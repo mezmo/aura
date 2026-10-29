@@ -642,6 +642,7 @@ impl WebhookClient {
         wire: &ApprovalRequestWire<'_>,
         timeout: Duration,
     ) -> Result<WebhookReply, ApprovalError> {
+        let deadline = Instant::now() + timeout;
         let builder = self
             .apply_operator_headers(self.client.post(self.url.as_str()).json(wire))
             .timeout(timeout);
@@ -654,6 +655,14 @@ impl WebhookClient {
                     return Err(ApprovalError::BadStatus {
                         status: status.as_u16(),
                     });
+                }
+                // 207: the receiver recorded the request but still reads it as waiting
+                // on a person. Mezmo Governance can answer so just after an approval
+                // wakes its sync wait; ask its status lookup until it has the decision.
+                if status == reqwest::StatusCode::MULTI_STATUS {
+                    return self
+                        .poll_pending(&wire.decision_id.to_string(), deadline, timeout)
+                        .await;
                 }
                 // Cloned here because `json()` consumes the response.
                 let response_headers = resp.headers().clone();
@@ -671,6 +680,61 @@ impl WebhookClient {
         }
     }
 }
+
+impl WebhookClient {
+    /// GET the webhook URL with `decision_id` as its only query, once a second,
+    /// until it answers other than 207 or `deadline` passes.
+    async fn poll_pending(
+        &self,
+        decision_id: &str,
+        deadline: Instant,
+        timeout: Duration,
+    ) -> Result<WebhookReply, ApprovalError> {
+        let mut url = reqwest::Url::parse(self.url.as_str())
+            .map_err(|e| ApprovalError::Transport(e.to_string()))?;
+        url.query_pairs_mut()
+            .clear()
+            .append_pair("decision_id", decision_id);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(WebhookReply::TimedOut { waited: timeout });
+            }
+            let resp = match self
+                .apply_operator_headers(self.client.get(url.clone()))
+                .timeout(left)
+                .send()
+                .await
+            {
+                Err(e) if e.is_timeout() => return Ok(WebhookReply::TimedOut { waited: timeout }),
+                Err(e) => return Err(ApprovalError::Transport(e.to_string())),
+                Ok(resp) => resp,
+            };
+            let status = resp.status();
+            if status == reqwest::StatusCode::MULTI_STATUS {
+                tokio::time::sleep(PENDING_POLL.min(left)).await;
+                continue;
+            }
+            if !status.is_success() {
+                return Err(ApprovalError::BadStatus {
+                    status: status.as_u16(),
+                });
+            }
+            let response_headers = resp.headers().clone();
+            return match resp.json::<ApprovalDecisionWire>().await {
+                Ok(wire) => Ok(WebhookReply::Decided {
+                    decision: ApprovalDecision::from(wire),
+                    response_headers,
+                }),
+                Err(e) if e.is_timeout() => Ok(WebhookReply::TimedOut { waited: timeout }),
+                Err(e) => Err(ApprovalError::Parse(e.to_string())),
+            };
+        }
+    }
+}
+
+/// How often [`WebhookClient::poll_pending`] asks again.
+const PENDING_POLL: Duration = Duration::from_secs(1);
 
 /// A configured webhook URL that would carry signed traffic in plaintext.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -2803,6 +2867,63 @@ mod tests {
             captured_bare, captured_empty,
             "WebhookClient::new and new_with_headers(HeaderMap::new()) must produce \
              byte-for-byte identical requests\n--- bare ---\n{captured_bare}\n--- empty ---\n{captured_empty}"
+        );
+    }
+
+    /// Governance answers 207 while a workflow still waits on a person. Its sync
+    /// answer, sent the moment an approval wakes it, can still read the workflow
+    /// as pending; the status lookup then has the decision.
+    #[tokio::test]
+    async fn webhook_pending_answer_is_rechecked_by_decision_id() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(2);
+        tokio::spawn(async move {
+            for (status, body) in [
+                (
+                    "207 Multi-Status",
+                    "{\"approved\": false, \"reason\": null}",
+                ),
+                ("200 OK", "{\"approved\": true, \"reason\": null}"),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let captured = read_full_request(&mut socket).await;
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = tx.send(captured).await;
+            }
+        });
+
+        let client = super::WebhookClient::new(
+            super::build_webhook_client(),
+            aura_config::WebhookUrl::new(format!(
+                "http://127.0.0.1:{port}/authorize?response_type=sync"
+            ))
+            .unwrap(),
+        );
+        let route = super::DecisionRoute::Webhook {
+            client,
+            timeout: std::time::Duration::from_secs(5),
+        };
+        let request = make_approval_request();
+        let decision_id = request.decision_id.to_string();
+        let cancel = crate::request_cancellation::RequestCancelToken::unbound();
+        let outcome = route.decide(request, &cancel).await.unwrap();
+
+        assert_eq!(
+            outcome,
+            ApprovalOutcome::Decided(ApprovalDecision::Approved)
+        );
+        let _post = rx.recv().await.unwrap();
+        let lookup = rx.recv().await.unwrap();
+        assert!(
+            lookup.starts_with(&format!("GET /authorize?decision_id={decision_id} ")),
+            "status lookup by decision id, got: {lookup}"
         );
     }
 }
