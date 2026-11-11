@@ -6,6 +6,7 @@ pub mod lenient_bool;
 pub mod lenient_int;
 pub mod loader;
 pub mod orchestration;
+pub mod plugins;
 pub mod scratchpad;
 pub mod session_store;
 pub mod skills;
@@ -25,6 +26,7 @@ pub use loader::ConfigLoader;
 pub use orchestration::{
     ArtifactsConfig, OrchestrationConfig, TimeoutsConfig, ToolVisibility, WorkerConfig,
 };
+pub use plugins::{PluginConfig, PluginId, PluginSettings, is_valid_plugin_id};
 pub use scratchpad::{ScratchpadConfig, ScratchpadRule, ScratchpadRules, ScratchpadToolEntry};
 pub use session_store::{
     FileSessionStoreConfig, RedisSessionStoreConfig, SessionStoreBackend, SessionStoreConfig,

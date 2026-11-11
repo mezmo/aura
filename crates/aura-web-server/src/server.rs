@@ -370,6 +370,21 @@ fn hitl_route_vs_server_window_warning(
     None
 }
 
+/// Fails for the first `[[plugins]]` entry, since no plugin is compiled into
+/// this build.
+fn refuse_unknown_plugins(configs: &[aura_config::Config]) -> Result<(), String> {
+    for config in configs {
+        if let Some(plugin) = config.plugins.first() {
+            return Err(format!(
+                "agent '{}': plugin `{}` is not compiled into this build",
+                config.agent_id(),
+                plugin.name
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Serve until SIGINT/SIGTERM, then drain in-flight streams and flush spans.
 pub async fn serve(args: ServerArgs) -> std::io::Result<()> {
     let result = run(args).await;
@@ -423,6 +438,14 @@ async fn run(args: ServerArgs) -> std::io::Result<()> {
         );
         warn_timeout_relationships(id, config, &args);
         aura::metrics::declare_config(config);
+    }
+
+    if let Err(message) = refuse_unknown_plugins(&configs) {
+        error!("{message}");
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            message,
+        ));
     }
 
     // Tool-name collisions are a config fault the request path can only warn
@@ -795,6 +818,39 @@ mod timeout_warning_tests {
         assert!(server_inactivity_vs_orchestration_warning(30).is_some());
         assert!(server_inactivity_vs_orchestration_warning(1).is_some());
         assert!(server_inactivity_vs_orchestration_warning(0).is_none());
+    }
+}
+
+#[cfg(test)]
+mod plugin_tests {
+    use super::*;
+
+    #[test]
+    fn a_plugin_entry_is_refused_by_name() {
+        let config = aura_config::load_config_from_str(
+            r#"
+[agent]
+name = "support"
+system_prompt = "Help."
+
+[agent.llm]
+provider = "openai"
+api_key = "test"
+model = "gpt-4o"
+
+[[plugins]]
+name = "tickets"
+"#,
+        )
+        .unwrap();
+        let err = refuse_unknown_plugins(std::slice::from_ref(&config)).unwrap_err();
+        assert_eq!(
+            err,
+            "agent 'support': plugin `tickets` is not compiled into this build"
+        );
+        let mut without = config;
+        without.plugins.clear();
+        assert!(refuse_unknown_plugins(&[without]).is_ok());
     }
 }
 

@@ -222,6 +222,14 @@ config:
   #           transport: http_streamable
   #           url: "http://example.com/mcp"
 
+  # -- Plugin entries → [[plugins]]
+  plugins: []
+  #   - name: <plugin>
+  #     id: <entry id>
+  #     settings:
+  #       token: "{{ env.PLUGIN_TOKEN }}"
+  #       concurrency: 4
+
   # -- Escape hatch: raw TOML appended after all structured sections
   extra_toml: ""
 

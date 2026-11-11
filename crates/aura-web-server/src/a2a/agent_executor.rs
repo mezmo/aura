@@ -882,6 +882,7 @@ mod tests {
             orchestration: None,
             hitl: None,
             governance: None,
+            plugins: Vec::new(),
             agent: aura_config::AgentConfig {
                 name: name.to_owned(),
                 alias: alias.map(str::to_owned),

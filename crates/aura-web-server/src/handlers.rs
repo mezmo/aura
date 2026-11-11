@@ -2384,6 +2384,7 @@ mod tests {
             orchestration: None,
             hitl: None,
             governance: None,
+            plugins: Vec::new(),
             agent: aura_config::AgentConfig {
                 name: "test-agent".to_string(),
                 ..aura_config::AgentConfig::default()

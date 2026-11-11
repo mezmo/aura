@@ -32,6 +32,8 @@ pub struct Config {
     /// Governance integration for catalog sync and policy endpoints.
     #[serde(default)]
     pub governance: Option<GovernanceConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<crate::plugins::PluginConfig>,
 }
 
 /// Reasoning effort level for GPT-5 models
@@ -434,6 +436,8 @@ impl Config {
         if let Some(orch) = &self.orchestration {
             orch.validate_worker_names()?;
         }
+
+        crate::plugins::validate_plugins(self.agent_id(), &self.plugins)?;
 
         Ok(())
     }
