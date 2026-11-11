@@ -1,0 +1,23 @@
+# Every kind of TOML value a plugin's settings take, nested in tables and
+# arrays, which a plugin's settings read as plugin_settings.json holds.
+
+text = "hi"
+flag = true
+count = 42
+negative = -7
+max_safe = 9007199254740991
+min_safe = -9007199254740991
+whole = 4.0
+negative_whole = -2.0
+ratio = 0.5
+past_exact = 9007199254740992.0
+list = [1, 2.0, "three", [true, "four"]]
+
+[table]
+nested = { name = "n", slots = 8.0 }
+
+[[table.items]]
+day = "monday"
+
+[[table.items]]
+count = 3
