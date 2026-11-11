@@ -2457,6 +2457,46 @@ mod traces {
     }
 
     #[tokio::test]
+    async fn a_chat_run_a_plugin_refuses_ends_its_span_with_the_refusal() {
+        let (captured, _capturing) = capture_spans();
+        let configs = vec![openai_agent(
+            "a",
+            vec![entry(
+                Some("strict"),
+                serde_json::json!({"tools": ["strict_post"], "begin": "fail"}),
+            )],
+        )];
+        let h = start(configs.clone()).await.unwrap();
+        let state = app_state(configs, h, true);
+
+        let (status, body) = chat(state, "cs_1").await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "{body}"
+        );
+        eventually("the run's span closed", || {
+            captured.contains("agent.stream")
+        })
+        .await;
+
+        let spans = captured.spans();
+        let [root] = spans
+            .iter()
+            .filter(|span| span.name == "agent.stream")
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let opentelemetry::trace::Status::Error { description } = &root.status else {
+            panic!("the span ends in an error: {:?}", root.status);
+        };
+        assert_eq!(
+            description,
+            "a plugin refused the run: plugin `strict` refused the run: no budget"
+        );
+    }
+
+    #[tokio::test]
     async fn plugin_tool_content_is_recorded_only_under_otel_record_content() {
         let (captured, _capturing) = capture_spans();
         let h = start(vec![agent(
@@ -3129,4 +3169,367 @@ async fn health_and_info_carry_the_plugin_rows() {
             reason: None,
         }]
     );
+}
+
+// ---------------------------------------------------------------------------
+// Http and plugin runs
+// ---------------------------------------------------------------------------
+
+fn openai_agent(name: &str, plugins: Vec<PluginConfig>) -> Config {
+    let mut config = aura_config::load_config_from_str(&format!(
+        r#"
+[agent]
+name = "{name}"
+system_prompt = "Help."
+
+[agent.llm]
+provider = "openai"
+api_key = "test"
+model = "gpt-4o"
+"#
+    ))
+    .unwrap();
+    config.plugins = plugins;
+    config
+}
+
+/// An app state over `configs` whose plugin host is `h`'s, and whose runtime
+/// answers every run with `hi`.
+fn app_state(configs: Vec<Config>, h: Harness, runtime_path: bool) -> Arc<crate::types::AppState> {
+    let mut state = crate::types::AppState::for_tests(configs);
+    state.runtime = h.runtime;
+    state.plugins = Arc::new(h.host);
+    state.runtime_chat_completions = runtime_path;
+    Arc::new(state)
+}
+
+async fn chat(
+    state: Arc<crate::types::AppState>,
+    session: &str,
+) -> (axum::http::StatusCode, serde_json::Value) {
+    chat_streamed(state, session, false).await
+}
+
+/// A chat request saying `hello`, read to the end of its body. A streamed
+/// body comes back as `Null`.
+async fn chat_streamed(
+    state: Arc<crate::types::AppState>,
+    session: &str,
+    stream: bool,
+) -> (axum::http::StatusCode, serde_json::Value) {
+    use axum::extract::State;
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("x-chat-session-id", session.parse().unwrap());
+    let request = serde_json::from_value(serde_json::json!({
+        "messages": [{"role": "user", "content": "hello"}],
+        "stream": stream,
+    }))
+    .unwrap();
+    let response =
+        crate::handlers::chat_completions(State(state), headers, axum::Json(request)).await;
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&body).unwrap_or_default())
+}
+
+#[tokio::test]
+async fn http_requests_cannot_name_a_plugins_session() {
+    for runtime_path in [false, true] {
+        let configs = vec![openai_agent("a", Vec::new())];
+        let h = start(configs.clone()).await.unwrap();
+        let state = app_state(configs, h, runtime_path);
+        for session in ["probe:A1:C1", "probe"] {
+            let (status, body) = chat(Arc::clone(&state), session).await;
+            assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["error"]["type"], "invalid_request_error");
+            let message = body["error"]["message"].as_str().unwrap();
+            assert!(message.contains("`probe:`"), "{message}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_runtime_chat_run_gets_plugin_tools_and_guidance() {
+    let configs = vec![openai_agent(
+        "a",
+        vec![entry(
+            None,
+            serde_json::json!({"tools": ["probe_post"], "guidance": "Post sparingly."}),
+        )],
+    )];
+    let h = start(configs.clone()).await.unwrap();
+    let log = Arc::clone(&h.log);
+    let run_prompts = Arc::clone(&h.run_prompts);
+    let state = app_state(configs, h, true);
+
+    let (status, body) = chat(state, "cs_1").await;
+
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    assert_eq!(body["choices"][0]["message"]["content"], "hi");
+    assert_eq!(
+        *run_prompts.lock().unwrap(),
+        [Some("Post sparingly.".to_owned())]
+    );
+    assert_eq!(log.count("begin_run probe"), 1, "{:?}", log.calls());
+}
+
+/// A fake OpenAI whose every streamed completion answers `hi`.
+async fn fake_openai() -> wiremock::MockServer {
+    let api = wiremock::MockServer::start().await;
+    let chunk = |delta: serde_json::Value, finish: Option<&str>| {
+        serde_json::json!({
+            "id": "c1",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": "gpt-4o",
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+        })
+    };
+    let body = format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        chunk(
+            serde_json::json!({"role": "assistant", "content": "hi"}),
+            None
+        ),
+        chunk(serde_json::json!({}), Some("stop")),
+    );
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/chat/completions"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+        .mount(&api)
+        .await;
+    api
+}
+
+/// `config` with its OpenAI base URL pointed at `api`.
+fn answered_by(mut config: Config, api: &wiremock::MockServer) -> Config {
+    if let aura_config::LlmConfig::OpenAI { base_url, .. } = &mut config.agent.llm {
+        *base_url = Some(api.uri());
+    }
+    config
+}
+
+/// The body of `api`'s one request; panics unless it received exactly one.
+async fn the_model_request(api: &wiremock::MockServer) -> serde_json::Value {
+    let [request] = api
+        .received_requests()
+        .await
+        .unwrap()
+        .try_into()
+        .expect("one model request");
+    request.body_json().unwrap()
+}
+
+fn offered_tools(body: &serde_json::Value) -> Vec<&str> {
+    body["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_request_bound_chat_run_gets_plugin_tools_and_guidance() {
+    let api = fake_openai().await;
+    let configs = vec![answered_by(
+        openai_agent(
+            "a",
+            vec![entry(
+                None,
+                serde_json::json!({"tools": ["probe_post"], "guidance": "Post sparingly."}),
+            )],
+        ),
+        &api,
+    )];
+    let h = start(configs.clone()).await.unwrap();
+    let state = app_state(configs, h, false);
+
+    let (status, body) = chat(state, "cs_1").await;
+
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    assert_eq!(body["choices"][0]["message"]["content"], "hi");
+    let request = the_model_request(&api).await;
+    assert!(offered_tools(&request).contains(&"probe_post"), "{request}");
+    assert!(
+        request["messages"].to_string().contains("Post sparingly."),
+        "{request}"
+    );
+}
+
+#[tokio::test]
+async fn a_begin_run_refused_under_fail_fails_the_chat_request() {
+    for runtime_path in [false, true] {
+        let api = fake_openai().await;
+        let configs = vec![answered_by(
+            openai_agent(
+                "a",
+                vec![
+                    entry(None, serde_json::json!({"tools": ["probe_search"]})),
+                    entry(
+                        Some("strict"),
+                        serde_json::json!({"tools": ["strict_post"], "begin": "fail"}),
+                    ),
+                ],
+            ),
+            &api,
+        )];
+        let h = start(configs.clone()).await.unwrap();
+        let log = Arc::clone(&h.log);
+        let run_prompts = Arc::clone(&h.run_prompts);
+        let state = app_state(configs, h, runtime_path);
+
+        let (status, body) = chat(state, "cs_1").await;
+
+        assert_eq!(
+            status,
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "runtime path {runtime_path}: {body}"
+        );
+        assert_eq!(body["error"]["type"], "internal_error");
+        assert_eq!(body["error"]["message"], "a plugin refused the run");
+        assert_eq!(log.count("begin_run strict"), 1);
+        assert!(
+            api.received_requests().await.unwrap().is_empty(),
+            "the request-bound path asked the model"
+        );
+        assert!(
+            run_prompts.lock().unwrap().is_empty(),
+            "the runtime streamed a run"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_begin_run_refusal_names_its_reason_only_with_debug_provider_errors() {
+    for runtime_path in [false, true] {
+        let api = fake_openai().await;
+        let configs = vec![answered_by(
+            openai_agent(
+                "a",
+                vec![entry(
+                    Some("strict"),
+                    serde_json::json!({"tools": ["strict_post"], "begin": "fail"}),
+                )],
+            ),
+            &api,
+        )];
+        let h = start(configs.clone()).await.unwrap();
+        let mut state = Arc::into_inner(app_state(configs, h, runtime_path)).unwrap();
+        state.debug_provider_errors = true;
+
+        let (status, body) = chat(Arc::new(state), "cs_1").await;
+
+        assert_eq!(
+            status,
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "runtime path {runtime_path}: {body}"
+        );
+        assert_eq!(
+            body["error"]["message"],
+            "a plugin refused the run: plugin `strict` refused the run: no budget",
+            "runtime path {runtime_path}"
+        );
+    }
+}
+
+/// A server host over `configs`, whose runs a rig agent builds.
+async fn start_rig(configs: Vec<Config>) -> Harness {
+    let runtime = Arc::new(AgentRuntime::new(
+        aura::runtime::RigBuilderPreparer::new(
+            Arc::new(configs.clone()),
+            aura::hitl::PendingApprovals::new(),
+        ),
+        RuntimeStores::in_memory(),
+    ));
+    start_over(configs, runtime).await.unwrap()
+}
+
+/// Agent `a`, answered by `api`, with a probe entry of `settings` and a
+/// `starter` entry whose background work holds, so its host starts runs
+/// the probe entry did not start.
+fn started_by_another_entry(api: &wiremock::MockServer, settings: serde_json::Value) -> Config {
+    answered_by(
+        openai_agent(
+            "a",
+            vec![
+                entry(None, settings),
+                entry(Some("starter"), serde_json::json!({"background": "hold"})),
+            ],
+        ),
+        api,
+    )
+}
+
+/// The `starter` entry's host, once its background work has run.
+async fn starter(h: &Harness) -> HostHandle {
+    eventually("the starter's background work ran", || {
+        h.log.count("background starter") == 1
+    })
+    .await;
+    h.log.hosts_of("background starter").pop().unwrap()
+}
+
+#[tokio::test]
+async fn a_run_another_entry_starts_gets_its_others_tools_and_guidance() {
+    let api = fake_openai().await;
+    let configs = vec![started_by_another_entry(
+        &api,
+        serde_json::json!({
+            "own": ["probe_search"],
+            "tools": ["probe_post"],
+            "guidance": "Post sparingly.",
+        }),
+    )];
+    let h = start_rig(configs).await;
+    let host = starter(&h).await;
+    let turn = host.await_turn(&host.session("C1")).await.unwrap();
+
+    let handle = host
+        .start_run(&turn, RunDescription::new("hello"))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        handle.outcome().await,
+        RunOutcome::Completed {
+            content: "hi".to_owned()
+        }
+    );
+    let body = the_model_request(&api).await;
+    let tools = offered_tools(&body);
+    assert!(tools.contains(&"probe_post"), "{tools:?}");
+    assert!(!tools.contains(&"probe_search"), "{tools:?}");
+    assert!(
+        body["messages"].to_string().contains("Post sparingly."),
+        "{body}"
+    );
+    assert_eq!(h.log.count("begin_run probe"), 1, "{:?}", h.log.calls());
+}
+
+#[tokio::test]
+async fn a_begin_run_refused_under_fail_refuses_another_entrys_start() {
+    let api = fake_openai().await;
+    let configs = vec![started_by_another_entry(
+        &api,
+        serde_json::json!({"tools": ["probe_post"], "begin": "fail"}),
+    )];
+    let h = start_rig(configs).await;
+    let host = starter(&h).await;
+    let turn = host.await_turn(&host.session("C1")).await.unwrap();
+
+    let refused = host
+        .start_run(&turn, RunDescription::new("hello"))
+        .await
+        .err()
+        .unwrap();
+
+    assert!(
+        matches!(&refused, StartError::Failed { message } if message.contains("plugin `probe` refused the run: no budget")),
+        "{refused:?}"
+    );
+    assert_eq!(h.log.count("begin_run probe"), 1);
+    assert!(api.received_requests().await.unwrap().is_empty());
 }
