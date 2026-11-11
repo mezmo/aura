@@ -777,6 +777,20 @@ pub struct ServerInfo {
     pub agents: Vec<AgentInfo>,
 }
 
+/// The state of one `[[plugins]]` entry in one server process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum PluginStatus {
+    Starting,
+    Running,
+    Standby,
+    Degraded,
+    /// A value this version of the crate does not know.
+    #[serde(other, skip_serializing)]
+    Unknown,
+}
+
 /// Worker phase for multi-agent orchestration.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1741,6 +1755,23 @@ mod tests {
         .expect("an unknown outcome should not fail approval_completed");
         assert!(matches!(completed.outcome, ApprovalOutcomeWire::Unknown));
         assert!(serde_json::to_value(&completed).is_err());
+    }
+
+    #[test]
+    fn plugin_statuses_use_lowercase_names_and_read_unknown_ones() {
+        let names: Vec<serde_json::Value> = [
+            PluginStatus::Starting,
+            PluginStatus::Running,
+            PluginStatus::Standby,
+            PluginStatus::Degraded,
+        ]
+        .iter()
+        .map(|status| serde_json::to_value(status).unwrap())
+        .collect();
+        assert_eq!(names, ["starting", "running", "standby", "degraded"]);
+        let later: PluginStatus = serde_json::from_value(serde_json::json!("paused")).unwrap();
+        assert_eq!(later, PluginStatus::Unknown);
+        assert!(serde_json::to_value(later).is_err());
     }
 
     #[test]
