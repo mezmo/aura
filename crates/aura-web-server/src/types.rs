@@ -255,6 +255,35 @@ impl AppState {
         crate::slack::run_tools(self.slack_api.as_ref(), config)
     }
 
+    /// Begins the plugin runs of chat run `run_id` (see
+    /// [`PluginHost::begin_runs`](crate::plugins::PluginHost::begin_runs)) and
+    /// returns them with every tool the run gets beyond the deployment's
+    /// `additional_tools`: the plugin tools and [`Self::run_tools`].
+    pub async fn begin_runs(
+        &self,
+        config: &aura_config::Config,
+        run_id: aura::RunId,
+    ) -> Result<crate::plugins::PluginRun, aura_plugin::StartError> {
+        let mut run = self
+            .plugins
+            .begin_runs(
+                config.agent_id(),
+                aura_plugin::RunInfo {
+                    run_id,
+                    origin: aura_plugin::RunOrigin::Chat,
+                },
+            )
+            .await?;
+        let plugins = Arc::clone(&run.run_tools);
+        let own = self.run_tools(config);
+        run.run_tools = Arc::new(move || {
+            let mut tools = plugins();
+            tools.extend(own());
+            tools
+        });
+        Ok(run)
+    }
+
     /// The configuration a request for `requested_model` runs under: the
     /// only loaded one regardless of the request, else the one whose alias
     /// or name matches the request, else the default agent's.

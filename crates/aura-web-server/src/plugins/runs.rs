@@ -233,6 +233,15 @@ pub struct PluginRun {
 }
 
 impl PluginRun {
+    /// A run that no plugin gives a tool.
+    pub(crate) fn without_plugins(run_id: RunId) -> Self {
+        Self {
+            run_id,
+            run_tools: aura::no_run_tools(),
+            guidance: None,
+        }
+    }
+
     /// What the run's scopes tell every agent of the run, for its run
     /// prompt.
     pub fn guidance(&self) -> Option<&str> {
