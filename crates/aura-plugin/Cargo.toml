@@ -1,0 +1,31 @@
+[package]
+name = "aura-plugin"
+version.workspace = true
+edition.workspace = true
+description = "The plugin backend: the traits a plugin implements and the host it calls"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+# The host side of the API: the backends a host implements for each
+# instance's shared state, and the constructors of the values a host hands
+# to plugins. A host turns it on, and so do a plugin's tests to build a test
+# double of a host.
+host = []
+
+[dependencies]
+aura-events = { path = "../aura-events" }
+async-trait = "0.1"
+futures = "0.3"
+serde_json = { workspace = true }
+tokio = { version = "1.45", features = ["macros", "sync"] }
+tokio-util = "0.7"
+tracing = { workspace = true }
+workspace-hack.workspace = true
+
+[dev-dependencies]
+aura-plugin = { path = ".", features = ["host"] }
+tokio = { workspace = true }
+tracing-subscriber = { workspace = true }

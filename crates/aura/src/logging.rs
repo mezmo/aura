@@ -296,16 +296,47 @@ where
     }
 }
 
-/// Keep operational warnings visible regardless of RUST_LOG setting.
+/// Build the default-mode console filter from `spec` and keep operational
+/// warnings visible under it.
 ///
 /// This is important for warnings that must never be silently filtered:
-/// `aura_config` (duplicate skill detection) and `aura::hitl` (the
-/// cleartext-capture exposure warning), both of which the default
-/// per-binary `info` filter would otherwise drop.
-fn ensure_operational_warnings(filter: EnvFilter) -> EnvFilter {
-    filter
+/// `aura_config` (duplicate skill detection), `aura::hitl` (the
+/// cleartext-capture exposure warning) and every plugin crate, whose target
+/// `aura_plugin` covers by prefix (a plugin's failures and its deprecated
+/// settings), all of which the default per-binary `info` filter would
+/// otherwise drop. The plugin directive is added only when no directive of
+/// `spec` covers the whole `aura_plugin` target, so it never lowers a level
+/// `RUST_LOG` asked for.
+fn ensure_operational_warnings(spec: &str) -> EnvFilter {
+    let filter = EnvFilter::new(spec)
         .add_directive("aura_config=warn".parse().unwrap())
-        .add_directive("aura::hitl=warn".parse().unwrap())
+        .add_directive("aura::hitl=warn".parse().unwrap());
+    if covers_plugin_targets(spec) {
+        filter
+    } else {
+        filter.add_directive("aura_plugin=warn".parse().unwrap())
+    }
+}
+
+/// Whether a directive in `spec` sets the level of every plugin target: a
+/// bare level, or a target that is `aura_plugin` or a prefix of it, since
+/// EnvFilter matches targets by prefix. A directive with a span filter sets
+/// the level only inside that span, so it covers nothing here. A directive
+/// for a longer target, such as one plugin crate's, keeps its own level
+/// beside `aura_plugin=warn`, since EnvFilter applies the most specific
+/// directive.
+fn covers_plugin_targets(spec: &str) -> bool {
+    const PLUGIN_TARGET: &str = "aura_plugin";
+    spec.split(',')
+        .map(str::trim)
+        .filter(|d| !d.is_empty() && !d.contains('['))
+        .any(|directive| {
+            let target = directive.split('=').next().unwrap_or_default();
+            target
+                .parse::<tracing_subscriber::filter::LevelFilter>()
+                .is_ok()
+                || PLUGIN_TARGET.starts_with(target)
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -574,9 +605,11 @@ pub fn init_logging(debug: bool, verbose: bool, binary_name: &str) {
         registry.init();
     } else {
         // Default: Only binary-specific info level logging on console
-        let console_filter = EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| format!("{binary_name}=info").into());
-        let console_filter = ensure_operational_warnings(console_filter);
+        let spec = std::env::var(EnvFilter::DEFAULT_ENV)
+            .ok()
+            .filter(|spec| EnvFilter::try_new(spec).is_ok())
+            .unwrap_or_else(|| format!("{binary_name}=info"));
+        let console_filter = ensure_operational_warnings(&spec);
 
         let registry =
             tracing_subscriber::registry().with(fmt::layer().with_filter(console_filter));
@@ -985,9 +1018,7 @@ mod tests {
         let buf = Arc::new(CapturedLog(std::sync::Mutex::new(Vec::new())));
         let subscriber = tracing_subscriber::fmt()
             .with_writer(buf.clone())
-            .with_env_filter(ensure_operational_warnings(EnvFilter::new(
-                "aura-web-server=info",
-            )))
+            .with_env_filter(ensure_operational_warnings("aura-web-server=info"))
             .with_ansi(false)
             .finish();
 
@@ -1008,6 +1039,115 @@ mod tests {
             !log.contains("info noise stays filtered"),
             "the directive is warn-level, not a blanket enable, got log: {log}"
         );
+    }
+
+    /// A plugin crate's warning reaches a default-mode console, since every
+    /// plugin crate's target starts with `aura_plugin`, while its info lines
+    /// stay dropped.
+    #[test]
+    fn default_console_filter_shows_plugin_crate_warnings() {
+        use std::sync::Arc;
+
+        let buf = Arc::new(CapturedLog(std::sync::Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_env_filter(ensure_operational_warnings("aura_web_server=info"))
+            .with_ansi(false)
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!(target: "aura_plugin_example::flags", "a deprecated flag is in use");
+            tracing::info!(target: "aura_plugin_example::flags", "plugin info stays filtered");
+        });
+
+        let log = String::from_utf8_lossy(&buf.0.lock().unwrap()).to_string();
+        assert!(log.contains("a deprecated flag is in use"), "{log}");
+        assert!(!log.contains("plugin info stays filtered"), "{log}");
+    }
+
+    /// A `RUST_LOG` that sets a level for plugin targets keeps it: neither a
+    /// global level nor a plugin directive is lowered to `warn`.
+    #[test]
+    fn rust_log_keeps_its_level_for_plugin_crates() {
+        use std::sync::Arc;
+
+        for spec in [
+            "debug",
+            "aura_plugin=debug",
+            "aura=debug",
+            "aura_plugin_example=debug",
+        ] {
+            let buf = Arc::new(CapturedLog(std::sync::Mutex::new(Vec::new())));
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(buf.clone())
+                .with_env_filter(ensure_operational_warnings(spec))
+                .with_ansi(false)
+                .finish();
+
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::debug!(target: "aura_plugin_example::ingress", "plugin debug line");
+            });
+
+            let log = String::from_utf8_lossy(&buf.0.lock().unwrap()).to_string();
+            assert!(log.contains("plugin debug line"), "{spec}: {log}");
+        }
+        assert!(!covers_plugin_targets("aura_web_server=info,rig=debug"));
+    }
+
+    /// A `RUST_LOG` that names one plugin crate keeps that crate's level and
+    /// still shows the warnings of every other plugin target.
+    #[test]
+    fn a_directive_for_one_plugin_crate_keeps_the_others_warnings() {
+        use std::sync::Arc;
+
+        let buf = Arc::new(CapturedLog(std::sync::Mutex::new(Vec::new())));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_env_filter(ensure_operational_warnings(
+                "aura_web_server=info,aura_plugin_example=debug",
+            ))
+            .with_ansi(false)
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!(target: "aura_plugin::inbox", "the inbox dropped a message");
+            tracing::warn!(target: "aura_plugin_other::executor", "another plugin warned");
+            tracing::info!(target: "aura_plugin_other::executor", "another plugin's info");
+            tracing::debug!(target: "aura_plugin_example::ingress", "plugin debug line");
+        });
+
+        let log = String::from_utf8_lossy(&buf.0.lock().unwrap()).to_string();
+        assert!(log.contains("the inbox dropped a message"), "{log}");
+        assert!(log.contains("another plugin warned"), "{log}");
+        assert!(!log.contains("another plugin's info"), "{log}");
+        assert!(log.contains("plugin debug line"), "{log}");
+    }
+
+    /// A directive that applies only inside a span leaves the warnings of plugin
+    /// targets outside it visible.
+    #[test]
+    fn a_span_directive_keeps_plugin_warnings_outside_the_span() {
+        use std::sync::Arc;
+
+        for spec in [
+            "aura_web_server=info,aura_plugin[ingress]=debug",
+            "aura_web_server=info,[ingress]=debug",
+        ] {
+            assert!(!covers_plugin_targets(spec), "{spec}");
+            let buf = Arc::new(CapturedLog(std::sync::Mutex::new(Vec::new())));
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(buf.clone())
+                .with_env_filter(ensure_operational_warnings(spec))
+                .with_ansi(false)
+                .finish();
+
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::warn!(target: "aura_plugin::inbox", "the inbox dropped a message");
+            });
+
+            let log = String::from_utf8_lossy(&buf.0.lock().unwrap()).to_string();
+            assert!(log.contains("the inbox dropped a message"), "{spec}: {log}");
+        }
     }
 
     /// Console lines longer than the formatter's limit are cut on a char
