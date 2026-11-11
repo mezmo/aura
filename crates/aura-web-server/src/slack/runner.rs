@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use aura::{Message, RigBuilder, RunToolFactory, StreamItem, ToolDyn, no_run_tools};
+use aura::{Message, RigBuilder, RunTool, RunToolFactory, StreamItem, no_run_tools};
 use futures_util::StreamExt;
 use tokio::sync::{Semaphore, mpsc};
 use tracing::{Instrument, debug, error, info, warn};
@@ -488,7 +488,7 @@ fn run_setup(
     let budget = Budget::new(search::SEARCHES_PER_MESSAGE);
     let factory: RunToolFactory = Arc::new(move || {
         let tool = SlackSearchTool::new(api.clone(), token.clone(), Arc::clone(&budget));
-        vec![Box::new(tool) as Box<dyn ToolDyn>]
+        vec![RunTool::new(Box::new(tool))]
     });
     (config, factory)
 }
@@ -948,8 +948,8 @@ mod tests {
         let first = tools();
         let second = tools();
         assert_eq!(first.len(), 1);
-        assert_eq!(first[0].name(), search::TOOL_NAME);
-        assert_eq!(second[0].name(), search::TOOL_NAME);
+        assert_eq!(first[0].tool.name(), search::TOOL_NAME);
+        assert_eq!(second[0].tool.name(), search::TOOL_NAME);
         assert!(with.agent.system_prompt.starts_with("Be brief."));
         assert!(with.agent.system_prompt.ends_with(search::CITATION_PROMPT));
         assert!(with.agent.system_prompt.contains("<#C1>"));

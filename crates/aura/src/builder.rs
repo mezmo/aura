@@ -647,7 +647,7 @@ impl PreparedAgent {
     /// the agent's [`BoundRun`], filled in by [`begin_run`](Self::begin_run).
     pub async fn prepare(
         build_context: &AgentBuildContext,
-        additional_tools: Vec<Box<dyn rig::tool::ToolDyn>>,
+        additional_tools: Vec<RunTool>,
         client_tools: Option<Vec<ClientTool>>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let run = Arc::new(BoundRun::default());
@@ -1412,7 +1412,7 @@ impl PreparedAgent {
         build_context: &AgentBuildContext,
         mcp_manager: &Option<Arc<McpManager>>,
         run: &Arc<BoundRun>,
-        additional_tools: Vec<Box<dyn rig::tool::ToolDyn>>,
+        additional_tools: Vec<RunTool>,
     ) -> Result<BuilderState<M>, Box<dyn std::error::Error + Send + Sync>>
     where
         M: rig::completion::CompletionModel + Send + Sync,
@@ -1426,7 +1426,7 @@ impl PreparedAgent {
         }
         // `(namespace, name)` of each tool registered behind the HITL config
         // gate: MCP tools behind the middleware stack, and native tools
-        // behind the gate layer alone (no namespace).
+        // behind the gate layer alone.
         let mut wrapped_tools: Vec<(Option<String>, String)> = Vec::new();
         let effective_filter = build_context
             .mcp_filter
@@ -1681,11 +1681,10 @@ impl PreparedAgent {
             builder_state = builder_state.add_tool(submit_tool);
         }
 
-        // Native run tools (the Slack tools) run through the HITL gate layer
-        // alone: a `[hitl]` pattern naming one parks it as it
-        // would an MCP tool, without the MCP-only layers (scratchpad,
-        // persistence) changing what the tool returns. They carry no
-        // namespace, so a namespace-scoped pattern never matches them.
+        // Native run tools get the HITL gate layer alone, so the MCP-only
+        // layers (scratchpad, persistence) never change what they return. A
+        // namespace-scoped pattern matches only a tool that carries a
+        // namespace.
         let additional_tools: Vec<Box<dyn rig::tool::ToolDyn>> = match &build_context
             .hitl_gate_layer
         {
@@ -1693,17 +1692,21 @@ impl PreparedAgent {
                 let stack = crate::tool_middleware::MiddlewareStack::new(vec![Arc::clone(gate)]);
                 additional_tools
                     .into_iter()
-                    .map(|tool| {
-                        wrapped_tools.push((None, tool.name()));
+                    .map(|RunTool { tool, namespace }| {
+                        wrapped_tools.push((namespace.clone(), tool.name()));
+                        let context = namespaced_context_factory(
+                            build_context.tool_context_factory.clone(),
+                            namespace,
+                        );
                         Box::new(crate::tool_middleware::MiddlewareToolDyn::new(
                             tool,
                             stack.clone(),
-                            build_context.tool_context_factory.clone(),
+                            context,
                         )) as Box<dyn rig::tool::ToolDyn>
                     })
                     .collect()
             }
-            _ => additional_tools,
+            _ => additional_tools.into_iter().map(|run| run.tool).collect(),
         };
 
         // Attach the agent-callable request_approval tool when HITL pre-built one
@@ -1924,6 +1927,25 @@ impl PreparedAgent {
     }
 }
 
+/// `base` unchanged when there is no namespace. Otherwise every context it
+/// makes carries `namespace`, the default one made when `base` is `None`
+/// included.
+fn namespaced_context_factory(
+    base: Option<crate::config::ToolContextFactory>,
+    namespace: Option<String>,
+) -> Option<crate::config::ToolContextFactory> {
+    let Some(namespace) = namespace else {
+        return base;
+    };
+    Some(Arc::new(move |tool_name: &str| {
+        let mut context = base
+            .as_ref()
+            .map_or_else(|| ToolCallContext::new(tool_name), |make| make(tool_name));
+        context.tool_namespace = Some(namespace.clone());
+        context
+    }))
+}
+
 impl Agent {
     /// The turn depth the run is prepared with.
     #[cfg(test)]
@@ -1942,7 +1964,7 @@ impl Agent {
     /// themselves.
     pub async fn new(
         build_context: &AgentBuildContext,
-        additional_tools: Vec<Box<dyn rig::tool::ToolDyn>>,
+        additional_tools: Vec<RunTool>,
         client_tools: Option<Vec<ClientTool>>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let prepared =
@@ -2521,7 +2543,35 @@ pub async fn build_streaming_agent(
 }
 
 /// A factory for the rig tools that exist for one run.
-pub type RunToolFactory = Arc<dyn Fn() -> Vec<Box<dyn rig::tool::ToolDyn>> + Send + Sync>;
+pub type RunToolFactory = Arc<dyn Fn() -> Vec<RunTool> + Send + Sync>;
+
+pub struct RunTool {
+    pub tool: Box<dyn rig::tool::ToolDyn>,
+    /// The HITL namespace its calls carry.
+    pub namespace: Option<String>,
+}
+
+impl RunTool {
+    /// `tool` with no namespace, so only a bare `[hitl]` pattern matches it.
+    pub fn new(tool: Box<dyn rig::tool::ToolDyn>) -> Self {
+        Self {
+            tool,
+            namespace: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_namespace(mut self, namespace: impl Into<String>) -> Self {
+        self.namespace = Some(namespace.into());
+        self
+    }
+}
+
+impl From<Box<dyn rig::tool::ToolDyn>> for RunTool {
+    fn from(tool: Box<dyn rig::tool::ToolDyn>) -> Self {
+        Self::new(tool)
+    }
+}
 
 /// A factory that yields no tools.
 pub fn no_run_tools() -> RunToolFactory {
@@ -3265,7 +3315,7 @@ mod tests {
         /// `[hitl]` gate on `pattern` placed as `prepare` places it.
         async fn compose_gated_native_agent(
             pattern: &str,
-            tool: CountingNativeTool,
+            tool: impl Into<RunTool>,
             run: Arc<crate::run_context::RunContext>,
         ) -> rig::agent::Agent<UnpromptedModel> {
             use crate::tool_middleware::WrapperLayer;
@@ -3296,7 +3346,7 @@ mod tests {
                 &build_context,
                 &None,
                 &Arc::default(),
-                vec![Box::new(tool) as Box<dyn rig::tool::ToolDyn>],
+                vec![tool.into()],
             )
             .await
             .expect("composition succeeds")
@@ -3337,6 +3387,57 @@ mod tests {
                 0,
                 "the gated native tool must not run without a decision",
             );
+        }
+
+        impl From<CountingNativeTool> for RunTool {
+            fn from(tool: CountingNativeTool) -> Self {
+                RunTool::new(Box::new(tool))
+            }
+        }
+
+        /// A run tool's namespace reaches its calls, so a namespace-scoped
+        /// pattern gates it and the approval names the namespace, while the
+        /// same pattern leaves a tool without a namespace alone.
+        #[tokio::test]
+        async fn a_run_tool_namespace_scopes_the_gate_and_reaches_the_approval() {
+            let (run, mut rx) = crate::run_context::RunContext::channel(
+                crate::run_context::named_run_id("req_native_gating_namespace"),
+            );
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let tool = CountingNativeTool {
+                name: "post_message",
+                calls: Arc::clone(&calls),
+            };
+            let namespaced = RunTool::new(Box::new(tool)).with_namespace("notify");
+            let agent = compose_gated_native_agent("notify:*", namespaced, run).await;
+            let _ = agent
+                .tool_server_handle
+                .call_tool("post_message", &json!({}).to_string())
+                .await;
+            let event = rx
+                .try_recv()
+                .expect("a namespaced tool matching the pattern must raise an approval");
+            let AgentEventPayload::ApprovalRequested(requested) = event.payload else {
+                panic!("the gate must raise Requested first");
+            };
+            assert_eq!(requested.tool_namespace.as_deref(), Some("notify"));
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+            let (run, mut rx) = crate::run_context::RunContext::channel(
+                crate::run_context::named_run_id("req_native_gating_bare"),
+            );
+            let tool = CountingNativeTool {
+                name: "post_message",
+                calls: Arc::clone(&calls),
+            };
+            let agent = compose_gated_native_agent("notify:*", tool, run).await;
+            agent
+                .tool_server_handle
+                .call_tool("post_message", &json!({}).to_string())
+                .await
+                .expect("a tool without a namespace runs past a namespace-scoped pattern");
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert!(rx.try_recv().is_err());
         }
 
         /// A native tool the pattern does not name runs ungated, and its
@@ -3404,7 +3505,7 @@ timeout_secs = 60
                 calls: Arc::clone(&calls),
             };
             let prepared = crate::rig_builder::RigBuilder::new(config, PendingApprovals::new())
-                .prepare_agent(None, vec![Box::new(tool)], None, None)
+                .prepare_agent(None, vec![tool.into()], None, None)
                 .await
                 .expect("agent prepares");
             let agent = prepared

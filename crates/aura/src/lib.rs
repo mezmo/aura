@@ -58,7 +58,7 @@ pub mod vector_store;
 pub mod webhook_utils;
 
 pub use builder::{
-    Agent, AgentBuilder, BeginRunError, FilesystemTools, PreparedAgent, RunToolFactory,
+    Agent, AgentBuilder, BeginRunError, FilesystemTools, PreparedAgent, RunTool, RunToolFactory,
     build_streaming_agent, build_streaming_agent_with_tools, no_run_tools,
 };
 pub use config::{AgentBuildContext, RunId, SessionId, ToolContextFactory};

@@ -153,13 +153,9 @@ impl AgentPreparer for RigBuilderPreparer {
         let client_tools = request
             .client_tools
             .filter(|_| config.agent.enable_client_tools);
+        let run_tools = (request.run_tools)();
         builder
-            .prepare_agent(
-                request.req_headers,
-                (request.run_tools)(),
-                client_tools,
-                session,
-            )
+            .prepare_agent(request.req_headers, run_tools, client_tools, session)
             .await
             .map(PreparedForRun::Prepared)
     }

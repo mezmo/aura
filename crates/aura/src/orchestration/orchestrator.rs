@@ -52,6 +52,7 @@ use rig::client::CompletionClient;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+use crate::builder::RunTool;
 use crate::config::{AgentBuildContext, LlmConfig};
 use crate::inactivity::{Liveness, STALL_MESSAGE, liveness_of};
 use crate::mcp::McpManager;
@@ -951,18 +952,14 @@ impl Orchestrator {
     /// The tools a worker executes itself beside its MCP tools: `wait_for`
     /// when an MCP manager exists, plus fresh instances of the run's own
     /// tools. Called once per worker built, with that worker's labels.
-    fn worker_own_tools(
-        &self,
-        worker: &crate::metrics::AgentLabels,
-    ) -> Vec<Box<dyn rig::tool::ToolDyn>> {
-        let mut tools: Vec<Box<dyn rig::tool::ToolDyn>> = self
+    fn worker_own_tools(&self, labels: &crate::metrics::AgentLabels) -> Vec<RunTool> {
+        let mut tools: Vec<RunTool> = self
             .mcp_manager
             .as_ref()
             .map(|mcp| {
-                vec![Box::new(super::tools::wait_for::WaitForTool::new(
-                    worker,
-                    Arc::clone(mcp),
-                )) as Box<dyn rig::tool::ToolDyn>]
+                vec![RunTool::new(Box::new(
+                    super::tools::wait_for::WaitForTool::new(labels, Arc::clone(mcp)),
+                ))]
             })
             .unwrap_or_default();
         tools.extend((self.run_tools)());
@@ -973,7 +970,10 @@ impl Orchestrator {
     /// every worker: the planner sees names only, so it costs one throwaway
     /// build of the tools.
     fn run_tool_names(&self) -> Vec<String> {
-        (self.run_tools)().iter().map(|tool| tool.name()).collect()
+        (self.run_tools)()
+            .iter()
+            .map(|run| run.tool.name())
+            .collect()
     }
 
     /// Tokens every call of a worker carries before its task prompt: the
@@ -2855,8 +2855,8 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     .collect()
             })
             .unwrap_or_default();
-        for tool in (self.run_tools)() {
-            let definition = tool.definition(String::new()).await;
+        for run in (self.run_tools)() {
+            let definition = run.tool.definition(String::new()).await;
             schemas.insert(definition.name, definition.parameters);
         }
         schemas
@@ -8817,23 +8817,20 @@ mod tests {
         let mut orchestrator = Orchestrator::new(AgentBuildContext::default())
             .await
             .unwrap();
-        assert!(
-            orchestrator
-                .worker_own_tools(&crate::metrics::AgentLabels::main("worker"))
-                .is_empty()
-        );
+        let labels = crate::metrics::AgentLabels::main("worker");
+        assert!(orchestrator.worker_own_tools(&labels).is_empty());
 
         let built = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = Arc::clone(&built);
         orchestrator.run_tools = Arc::new(move || {
             counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            vec![Box::new(Marker) as Box<dyn rig::tool::ToolDyn>]
+            vec![RunTool::new(Box::new(Marker))]
         });
-        let first = orchestrator.worker_own_tools(&crate::metrics::AgentLabels::main("worker"));
-        let second = orchestrator.worker_own_tools(&crate::metrics::AgentLabels::main("worker"));
+        let first = orchestrator.worker_own_tools(&labels);
+        let second = orchestrator.worker_own_tools(&labels);
         assert_eq!(first.len(), 1);
-        assert_eq!(first[0].name(), Marker::NAME);
-        assert_eq!(second[0].name(), Marker::NAME);
+        assert_eq!(first[0].tool.name(), Marker::NAME);
+        assert_eq!(second[0].tool.name(), Marker::NAME);
         assert_eq!(built.load(std::sync::atomic::Ordering::SeqCst), 2);
 
         // The planner's inventory lists them under a worker that has no MCP
@@ -9748,10 +9745,9 @@ mod tests {
         orchestrator.run_tools = Arc::new({
             let invocations = Arc::clone(&run_tool_invocations);
             move || {
-                vec![
-                    Box::new(test_rig::RecordingTool::new(Arc::clone(&invocations)))
-                        as Box<dyn rig::tool::ToolDyn>,
-                ]
+                vec![RunTool::new(Box::new(test_rig::RecordingTool::new(
+                    Arc::clone(&invocations),
+                )))]
             }
         });
         let setup_tool = Box::new(

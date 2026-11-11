@@ -1956,7 +1956,7 @@ pub enum CancelReasonWire {
 pub struct ApprovalRequested {
     pub decision_id: String,
     pub tool_name: String,
-    /// The MCP server (config key) `tool_name` came from.
+    /// The MCP server (config key) or plugin entry id `tool_name` came from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_namespace: Option<String>,
     pub origin: ApprovalOriginWire,
@@ -1968,7 +1968,7 @@ pub struct ApprovalRequested {
 pub struct ApprovalPending {
     pub decision_id: String,
     pub tool_name: String,
-    /// The MCP server (config key) `tool_name` came from.
+    /// The MCP server (config key) or plugin entry id `tool_name` came from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_namespace: Option<String>,
     pub arguments: serde_json::Value,
