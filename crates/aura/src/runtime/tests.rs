@@ -277,6 +277,8 @@ struct TestPreparer {
     attended: Arc<Mutex<Vec<Attendance>>>,
     /// A gate every fake agent's `stream` waits on before it returns.
     opening: Option<Arc<Notify>>,
+    /// Whether each `prepare` got a skill recorder, in order.
+    recorders: Mutex<Vec<bool>>,
 }
 
 impl TestPreparer {
@@ -290,6 +292,7 @@ impl TestPreparer {
             closed: Arc::default(),
             attended: Arc::default(),
             opening: None,
+            recorders: Mutex::new(Vec::new()),
         }
     }
 
@@ -373,6 +376,10 @@ impl AgentPreparer for TestPreparer {
                 .as_ref()
                 .map(|recorder| recorder.log().clone()),
         ));
+        self.recorders
+            .lock()
+            .unwrap()
+            .push(request.skill_recorder.is_some());
         let queued = self
             .queued
             .lock()
@@ -2731,6 +2738,88 @@ async fn a_run_opens_with_session_info_then_rehydrated_skills_then_mcp_status() 
         &agent_event(&events[2]).payload,
         AgentEventPayload::SkillsRehydrated { skills } if skills == &["deploy"]
     ));
+}
+
+/// A run without skill memory gets no recorder for its skill loads and no
+/// replay of the session's earlier ones, while a later run with it gets both.
+#[tokio::test]
+async fn a_run_without_skill_memory_records_and_replays_nothing() {
+    use crate::session_store::{
+        SKILL_INVOCATION_RECORD_VERSION, SkillInvocation, SkillInvocationRecord, SkillLogKey,
+    };
+
+    let skills = tempfile::TempDir::new().unwrap();
+    let described = || {
+        Prepared::Described(Fake {
+            skills: vec![skill(skills.path(), "deploy")],
+            ..Fake::single(Vec::new())
+        })
+    };
+    let mut preparer = TestPreparer::new(&["a"], vec![described(), described()]);
+    preparer.configs[0]
+        .agent
+        .skills
+        .local
+        .push(aura_config::LocalSkillSource {
+            source: skills.path().to_path_buf(),
+        });
+    let h = harness(preparer);
+    let session = SessionId::new("s1").unwrap();
+    let log = SkillLogKey::new(session.clone(), "a");
+    h.runtime
+        .shared
+        .skill_store
+        .record(
+            &log,
+            SkillInvocationRecord {
+                version: SKILL_INVOCATION_RECORD_VERSION,
+                invocation: SkillInvocation::LoadSkill {
+                    name: "deploy".to_owned(),
+                },
+                tool_call_id: "call_skill".to_owned(),
+                anchor: 1,
+                seq: 0,
+                invoked_at: chrono::Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
+    let history = || vec![Message::user("deploy it"), Message::assistant("deployed")];
+
+    let forgetful = h
+        .runtime
+        .start(StartRun {
+            history: history(),
+            skill_memory: false,
+            ..on_session("s1", "again")
+        })
+        .await
+        .unwrap();
+    h.ended(forgetful).await;
+    let remembering = h
+        .runtime
+        .start(StartRun {
+            history: history(),
+            ..on_session("s1", "again")
+        })
+        .await
+        .unwrap();
+    h.ended(remembering).await;
+
+    let events = h.journal(&session).await;
+    let rehydrated_in = |run: RunId| {
+        events
+            .iter()
+            .filter(|event| event.run_id == Some(run))
+            .any(|event| kind(event) == "skills_rehydrated")
+    };
+    assert!(!rehydrated_in(forgetful));
+    assert!(rehydrated_in(remembering));
+    assert_eq!(*h.preparer.recorders.lock().unwrap(), [false, true]);
+    assert_eq!(
+        h.runtime.shared.skill_store.list(&log).await.unwrap().len(),
+        1
+    );
 }
 
 /// Before its ending, a single agent's run appends a `Usage` event for what

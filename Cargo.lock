@@ -406,6 +406,7 @@ dependencies = [
  "aura",
  "aura-config",
  "aura-events",
+ "aura-plugin",
  "aura-test-utils",
  "axum 0.8.9",
  "base64",

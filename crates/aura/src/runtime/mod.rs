@@ -59,6 +59,7 @@ pub use prepare::RigBuilderPreparer;
 pub use record::RunActivity;
 pub use start::{Admitted, BusyLane, Caller, RunTarget, StartError, StartRun};
 pub use state::{AgentState, BlockReason};
+pub use task::panic_message;
 
 use prepare::AgentPreparer;
 use record::{Abandon, ObserverWrite, RunRecord, SessionRecord, SessionState};

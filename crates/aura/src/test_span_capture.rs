@@ -1,7 +1,8 @@
 //! In-memory OTel span capture for tests that assert on exported span
 //! attributes. Shared by the `decision_id_span` suites (`hitl::gate`,
 //! `hitl::tool`), the `applied_headers_span` suite (`mcp_tool_execution`),
-//! and, under the `test-support` feature, the web server's parity test.
+//! and, under the `test-support` feature, the web server's parity and plugin
+//! span tests.
 //!
 //! Gated on `otel`, and on `test` or `test-support`. Without `otel` there
 //! is no span data to assert against, and nothing outside tests needs a span
@@ -30,6 +31,26 @@ impl CapturedSpans {
         tracing::subscriber::set_default(
             tracing_subscriber::registry()
                 .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test"))),
+        )
+    }
+
+    /// Installs the capture as [`install`](Self::install) does, behind the
+    /// binary's OTel filter for `binary_name` and the OpenInference exporter.
+    /// The exporter adds `openinference.span.kind` to every span.
+    pub fn install_as_exported(&self, binary_name: &str) -> tracing::subscriber::DefaultGuard {
+        use tracing_subscriber::Layer;
+
+        let provider = TracerProvider::builder()
+            .with_simple_exporter(crate::openinference_exporter::OpenInferenceExporter::new(
+                self.clone(),
+            ))
+            .build();
+        tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(
+                tracing_opentelemetry::layer()
+                    .with_tracer(provider.tracer("aura"))
+                    .with_filter(crate::logging::otel_filter(binary_name)),
+            ),
         )
     }
 
