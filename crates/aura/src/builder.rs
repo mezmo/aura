@@ -1490,6 +1490,8 @@ impl PreparedAgent {
 
             let mut claimed: std::collections::HashMap<String, &str> =
                 std::collections::HashMap::new();
+            let native: std::collections::HashSet<String> =
+                additional_tools.iter().map(|run| run.tool.name()).collect();
             for (server_name, client, server_tools, label, transport_kind) in servers {
                 let filtered_tools: Vec<_> = server_tools
                     .iter()
@@ -1506,6 +1508,15 @@ impl PreparedAgent {
                 let client_arc = Arc::new(client.clone());
                 for mcp_tool in filtered_tools {
                     let tool_name = mcp_tool.name().as_str();
+                    if native.contains(tool_name) {
+                        tracing::warn!(
+                            "MCP tool '{}' from server '{}' is shadowed by a native tool of the \
+                             same name and will not be registered",
+                            tool_name,
+                            server_name,
+                        );
+                        continue;
+                    }
                     if let Some(winner) = claimed.get(tool_name) {
                         tracing::warn!(
                             "MCP tool '{}' from server '{}' is shadowed by the same name from \
@@ -2865,6 +2876,59 @@ pub(crate) mod test_support {
             counter,
         )
     }
+
+    #[derive(Clone, Default)]
+    pub(crate) struct CapturedLog(Arc<Mutex<Vec<u8>>>);
+
+    impl CapturedLog {
+        pub(crate) fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Ends a [`capture_warnings`] capture when dropped.
+    pub(crate) struct Capturing {
+        _default: tracing::subscriber::DefaultGuard,
+        _second: tracing::Dispatch,
+    }
+
+    /// Collects what this thread logs at warn and above until the guard
+    /// drops. A current-thread test runtime polls its tasks on this thread.
+    pub(crate) fn capture_warnings() -> (CapturedLog, Capturing) {
+        let log = CapturedLog::default();
+        let writer = log.clone();
+        let default = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+
+        // With one dispatcher registered, tracing caches each callsite's
+        // interest from the first thread to reach it, which may have no
+        // subscriber. A second dispatcher makes every callsite consult this
+        // thread's.
+        let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        (
+            log,
+            Capturing {
+                _default: default,
+                _second: second,
+            },
+        )
+    }
 }
 
 #[cfg(test)]
@@ -3724,6 +3788,93 @@ timeout_secs = 60
                 "the lower server id wins even though it is on a later transport",
             );
             assert!(zzz.tool_calls().is_empty());
+        }
+
+        #[derive(Debug, serde::Deserialize)]
+        struct NoArgs {}
+
+        /// A run tool named like the MCP tool below, counting its calls.
+        struct QueryRange(Arc<std::sync::atomic::AtomicUsize>);
+
+        impl rig::tool::Tool for QueryRange {
+            const NAME: &'static str = "query_range";
+            type Error = std::convert::Infallible;
+            type Args = NoArgs;
+            type Output = String;
+
+            async fn definition(&self, _prompt: String) -> rig::completion::ToolDefinition {
+                rig::completion::ToolDefinition {
+                    name: Self::NAME.to_owned(),
+                    description: "the run's own".to_owned(),
+                    parameters: json!({"type": "object"}),
+                }
+            }
+
+            async fn call(&self, _args: Self::Args) -> Result<Self::Output, Self::Error> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(String::new())
+            }
+        }
+
+        #[tokio::test]
+        async fn a_run_tool_shadows_the_mcp_tool_of_its_name_with_a_warning() {
+            use crate::builder::test_support::capture_warnings;
+
+            let victoria = RecordingMcpServer::start().await;
+            let manager = McpManager {
+                streamable_clients: HashMap::from([(
+                    "victoria".to_owned(),
+                    client_for("victoria", &victoria).await,
+                )]),
+                streamable_tools: HashMap::from([(
+                    "victoria".to_owned(),
+                    vec![declared_tool("query_range", "victoria")],
+                )]),
+                ..McpManager::with_sanitization(false)
+            };
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (log, _capturing) = capture_warnings();
+
+            let state = BuilderState::new(
+                &crate::metrics::AgentLabels::main("test"),
+                rig::agent::AgentBuilder::new(UnpromptedModel),
+            );
+            let agent = PreparedAgent::add_all_tools(
+                state,
+                &AgentBuildContext::default(),
+                &Some(Arc::new(manager)),
+                &Arc::default(),
+                vec![RunTool::new(Box::new(QueryRange(Arc::clone(&calls))))],
+            )
+            .await
+            .expect("composition succeeds")
+            .build();
+
+            let offered: Vec<String> = agent
+                .tool_server_handle
+                .get_tool_defs(None)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|def| def.name == "query_range")
+                .map(|def| def.description)
+                .collect();
+            assert_eq!(offered, ["the run's own"], "the MCP tool is left out");
+            agent
+                .tool_server_handle
+                .call_tool("query_range", &json!({}).to_string())
+                .await
+                .expect("the run tool answers");
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert!(victoria.tool_calls().is_empty());
+            let log = log.text();
+            assert!(
+                log.contains(
+                    "MCP tool 'query_range' from server 'victoria' is shadowed by a native tool \
+                     of the same name and will not be registered"
+                ),
+                "{log}"
+            );
         }
     }
 

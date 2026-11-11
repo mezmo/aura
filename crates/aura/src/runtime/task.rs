@@ -129,7 +129,7 @@ pub(super) async fn run(
 }
 
 /// The panic's message, or "no message" when its payload is not a string.
-fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
+pub fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
     panic
         .downcast_ref::<&str>()
         .copied()
@@ -212,6 +212,7 @@ async fn execute(
         timeout,
         liveness,
         caller,
+        skill_memory,
         span,
         ..
     } = start;
@@ -232,9 +233,10 @@ async fn execute(
 
         // A later run of the same agent rehydrates the skill invocations
         // logged here. Each one is anchored at this turn's position: after
-        // the history and the prompt.
+        // the history and the prompt. A run without skill memory neither
+        // logs nor rehydrates.
         let skill_log = SkillLogKey::new(chat.clone(), agent_id.clone());
-        let skill_recorder = (!config.agent.skills.local.is_empty()).then(|| {
+        let skill_recorder = (skill_memory && !config.agent.skills.local.is_empty()).then(|| {
             Arc::new(SkillInvocationRecorder::new(
                 Arc::clone(&shared.skill_store),
                 skill_log.clone(),

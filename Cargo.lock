@@ -406,8 +406,10 @@ dependencies = [
  "aura",
  "aura-config",
  "aura-events",
+ "aura-plugin",
  "aura-test-utils",
  "axum 0.8.9",
+ "backon",
  "base64",
  "bytes",
  "chrono",
@@ -1092,6 +1094,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cffb0e931875b666fc4fcb20fee52e9bbd1ef836fd9e9e04ec21555f9f85f7ef"
 dependencies = [
  "fastrand",
+ "tokio",
 ]
 
 [[package]]

@@ -313,6 +313,7 @@ pub(crate) async fn start_run(
                 timeout: optional_secs(state.streaming_timeout_secs),
                 liveness,
                 caller: Some(Caller { user, metadata }),
+                skill_memory: true,
                 span: span.clone(),
             },
             attach,
@@ -1816,6 +1817,7 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Response {
                 Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }),
             },
         },
+        "plugins": state.plugins.health(),
     }))
     .into_response()
 }
@@ -1905,7 +1907,13 @@ pub async fn info(
     let visible = state.configs.iter().filter(|config| !config.agent.hidden);
 
     let agents: Vec<AgentInfo> = if detail == ToolDetail::None {
-        visible.map(aura::agent_info).collect()
+        visible
+            .map(|config| {
+                let mut info = aura::agent_info(config);
+                info.plugins = state.plugins.overviews(config.agent_id());
+                info
+            })
+            .collect()
     } else {
         // Convert HeaderMap to HashMap for framework-agnostic passing
         let req_headers: HashMap<String, String> = headers
@@ -1924,6 +1932,9 @@ pub async fn info(
                 )
                 .await;
                 info.tools = native_tool_overviews(state.run_tools(config)).await;
+                info.tools
+                    .extend(state.plugins.tool_overviews(config.agent_id()));
+                info.plugins = state.plugins.overviews(config.agent_id());
                 info
             }))
             .await;

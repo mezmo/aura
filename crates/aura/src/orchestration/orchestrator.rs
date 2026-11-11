@@ -9799,6 +9799,85 @@ mod tests {
         );
     }
 
+    /// Built through the worker's real provider arm, so the lock is held only
+    /// to keep another test's queued override out of this build.
+    #[tokio::test]
+    async fn a_worker_run_tool_shadows_the_mcp_tool_of_its_name_with_a_warning() {
+        use crate::builder::test_support::capture_warnings;
+        use crate::mcp::client::tests::RecordingMcpServer;
+
+        let _serial = WORKER_OVERRIDE_LOCK.lock().await;
+        let victoria = RecordingMcpServer::start().await;
+        let client = crate::mcp::McpClient::new(
+            victoria.url.clone(),
+            "victoria".into(),
+            &std::collections::HashMap::new(),
+            "test/0",
+        )
+        .await
+        .expect("the loopback server completes the handshake");
+        let mcp_tool = crate::mcp::AuraTool::new(
+            rmcp::model::Tool::new(
+                "query_range".to_owned(),
+                "the server's".to_owned(),
+                Arc::new(serde_json::Map::new()),
+            ),
+            "victoria",
+        );
+        let mut orchestrator = Orchestrator::new(AgentBuildContext::default())
+            .await
+            .unwrap();
+        orchestrator.mcp_manager = Some(Arc::new(McpManager {
+            streamable_clients: std::collections::HashMap::from([("victoria".to_owned(), client)]),
+            streamable_tools: std::collections::HashMap::from([(
+                "victoria".to_owned(),
+                vec![mcp_tool],
+            )]),
+            ..McpManager::with_sanitization(false)
+        }));
+        let invocations: Arc<std::sync::Mutex<Vec<test_rig::ToolInvocation>>> = Arc::default();
+        orchestrator.run_tools = Arc::new({
+            let invocations = Arc::clone(&invocations);
+            move || {
+                vec![RunTool::new(Box::new(
+                    test_rig::RecordingTool::new(Arc::clone(&invocations)).with_name("query_range"),
+                ))]
+            }
+        });
+        let (log, _capturing) = capture_warnings();
+
+        let (worker, _) = orchestrator
+            .build_worker_provider_agent(&orchestrator.agent_build_context, &Arc::default())
+            .await
+            .unwrap();
+
+        let ProviderAgent::OpenAI(agent) = &worker else {
+            panic!("the default worker is built on its OpenAI arm");
+        };
+        let offered: Vec<String> = agent
+            .tool_server_handle
+            .get_tool_defs(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|def| def.name == "query_range")
+            .map(|def| def.description)
+            .collect();
+        assert_eq!(offered.len(), 1, "the MCP tool is left out: {offered:?}");
+        assert_ne!(offered[0], "the server's");
+        worker.call_tool("query_range", "{}").await.unwrap();
+        assert_eq!(invocations.lock().unwrap().len(), 1);
+        assert!(victoria.tool_calls().is_empty());
+        let log = log.text();
+        assert!(
+            log.contains(
+                "MCP tool 'query_range' from server 'victoria' is shadowed by a native tool of \
+                 the same name and will not be registered"
+            ),
+            "{log}"
+        );
+    }
+
     /// Depth exhaustion: the scripted model parks a gated call on the loop's
     /// final turn, so the stream ends at the depth break before the next
     /// `on_completion_call` could snapshot. The task fails and every parked

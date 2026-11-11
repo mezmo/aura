@@ -122,7 +122,7 @@ fn infer_span_kind(name: &str) -> &'static str {
         // Rig LLM-level spans (agent.turn carries per-call model + usage)
         "chat" | "chat_streaming" | "agent.turn" => "LLM",
         // Tool execution spans
-        "execute_tool" | "mcp.tool_call" => "TOOL",
+        "execute_tool" | "mcp.tool_call" | "plugin.tool_call" => "TOOL",
         // Vector store searches carry `retrieval.documents.*` attributes
         "vector.search" => "RETRIEVER",
         // Aura agent-level spans: the streaming root, the non-streaming
@@ -134,11 +134,14 @@ fn infer_span_kind(name: &str) -> &'static str {
         | "agent.chat"
         | "orchestration.planning"
         | "orchestration.worker" => "LLM",
-        // Aura chain / entry-point spans + orchestration lifecycle
+        // Aura chain / entry-point spans, orchestration lifecycle, and the
+        // host's calls into plugins
         "chat_completions"
         | "streaming_completion"
         | "orchestration"
-        | "orchestration.iteration" => "CHAIN",
+        | "orchestration.iteration"
+        | "plugin.call"
+        | "plugin.task" => "CHAIN",
         // Safe default
         _ => "CHAIN",
     }
@@ -590,6 +593,9 @@ mod tests {
         assert_eq!(infer_span_kind("chat_streaming"), "LLM");
         assert_eq!(infer_span_kind("execute_tool"), "TOOL");
         assert_eq!(infer_span_kind("mcp.tool_call"), "TOOL");
+        assert_eq!(infer_span_kind("plugin.tool_call"), "TOOL");
+        assert_eq!(infer_span_kind("plugin.call"), "CHAIN");
+        assert_eq!(infer_span_kind("plugin.task"), "CHAIN");
         assert_eq!(infer_span_kind("vector.search"), "RETRIEVER");
         assert_eq!(infer_span_kind("agent.stream"), "LLM");
         assert_eq!(infer_span_kind("agent.prompt"), "LLM");

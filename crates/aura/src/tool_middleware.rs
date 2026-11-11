@@ -527,8 +527,8 @@ where
 /// A native tool, which arrives as a boxed [`ToolDyn`], run through a
 /// [`MiddlewareStack`].
 ///
-/// [`MiddlewareTool`] needs a `Clone` rig `Tool`, and native run tools (the
-/// Slack tools) are registered as `Box<dyn ToolDyn>`. This
+/// [`MiddlewareTool`] needs a `Clone` rig `Tool`, and native run tools, such
+/// as plugin tools, are registered as `Box<dyn ToolDyn>`. This
 /// implements `ToolDyn` itself rather than `Tool`: rig's blanket `ToolDyn`
 /// impl serializes a `Tool`'s output, which would quote the inner tool's
 /// already-serialized output a second time. The output is returned as the

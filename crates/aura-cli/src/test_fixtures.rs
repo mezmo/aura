@@ -43,5 +43,6 @@ pub(crate) fn agent(id: &str, workers: Vec<WorkerOverview>) -> AgentInfo {
         workers,
         mcp_servers: None,
         tools: Vec::new(),
+        plugins: Vec::new(),
     }
 }
