@@ -67,6 +67,26 @@ fn final_response(
     }
 }
 
+/// Appends `run_prompt` to every prompt the run's coordinator and workers are
+/// built from: the system prompt and any override of it, each worker's
+/// preamble and the generic worker's system prompt.
+fn add_run_prompt(context: &mut AgentBuildContext, run_prompt: &str) {
+    let addition = format!("\n\n{run_prompt}");
+    context.agent.system_prompt.push_str(&addition);
+    if let Some(preamble) = context.preamble_override.as_mut() {
+        preamble.push_str(&addition);
+    }
+    if let Some(orchestration) = context.orchestration.as_mut() {
+        for worker in orchestration.workers.values_mut() {
+            worker.preamble.push_str(&addition);
+        }
+        orchestration
+            .worker_system_prompt
+            .get_or_insert_with(String::new)
+            .push_str(&addition);
+    }
+}
+
 impl OrchestratorFactory {
     /// A factory for the run `agent_build_context.run_id`, or for a fresh run when
     /// the build context names none. The orchestration it spawns sees the same id.
@@ -93,16 +113,21 @@ impl OrchestratorFactory {
     /// planning, worker, synthesis, and evaluation turns can accumulate into it.
     /// [`stream`](Self::stream) keeps a clone on the run it returns, so the
     /// streaming handler can read the totals for the final `aura.usage` event.
+    #[allow(clippy::too_many_arguments)]
     fn spawn_orchestration_stream(
         &self,
         query: String,
+        run_prompt: Option<String>,
         chat_history: Vec<rig::completion::Message>,
         tokens: RunTokens,
         run: std::sync::Arc<crate::run_context::RunContext>,
         usage_state: crate::UsageState,
         outer_budget: Option<Duration>,
     ) -> BoxStream<'static, Result<StreamItem, StreamError>> {
-        let agent_build_context = self.agent_build_context.clone();
+        let mut agent_build_context = self.agent_build_context.clone();
+        if let Some(run_prompt) = &run_prompt {
+            add_run_prompt(&mut agent_build_context, run_prompt);
+        }
         let run_tools = std::sync::Arc::clone(&self.run_tools);
 
         // Create channel for orchestrator events
@@ -246,6 +271,7 @@ impl StreamingAgent for OrchestratorFactory {
             return crate::streaming::AgentRun::refused(refused);
         }
         let attendance = options.attendance();
+        let run_prompt = options.run_prompt().map(str::to_owned);
         let (timeout, cancel) = options.into_parts();
         let cancel_token = cancel.unwrap_or_default();
 
@@ -272,6 +298,7 @@ impl StreamingAgent for OrchestratorFactory {
         let context = std::sync::Arc::clone(&run);
         let stream = self.spawn_orchestration_stream(
             query.to_string(),
+            run_prompt,
             chat_history,
             RunTokens {
                 cancel: cancel_token.clone(),
@@ -380,6 +407,52 @@ mod tests {
             final_response("hi".to_string(), &usage)
                 .cache_usage
                 .is_none()
+        );
+    }
+
+    /// A run prompt joins the system prompt the coordinator is built from,
+    /// every worker's preamble, and the generic worker's system prompt.
+    #[test]
+    fn a_run_prompt_reaches_the_coordinator_and_every_worker() {
+        let mut context = AgentBuildContext::default();
+        context.agent.system_prompt = "Coordinate.".to_owned();
+        let mut orchestration = crate::orchestration::OrchestrationConfig::default();
+        let worker: crate::orchestration::WorkerConfig =
+            serde_json::from_value(serde_json::json!({
+                "description": "searches",
+                "preamble": "You search.",
+            }))
+            .unwrap();
+        orchestration.workers.insert("finder".to_owned(), worker);
+        context.orchestration = Some(orchestration);
+
+        add_run_prompt(&mut context, "Sent by <@U1>.");
+
+        assert_eq!(context.agent.system_prompt, "Coordinate.\n\nSent by <@U1>.");
+        let orchestration = context.orchestration.unwrap();
+        assert_eq!(
+            orchestration.workers["finder"].preamble,
+            "You search.\n\nSent by <@U1>."
+        );
+        assert_eq!(
+            orchestration.worker_system_prompt.as_deref(),
+            Some("\n\nSent by <@U1>.")
+        );
+    }
+
+    /// A coordinator built from a preamble override reads the run prompt there.
+    #[test]
+    fn a_run_prompt_reaches_a_coordinator_whose_preamble_is_overridden() {
+        let mut context = AgentBuildContext {
+            preamble_override: Some("Coordinate instead.".to_owned()),
+            ..AgentBuildContext::default()
+        };
+
+        add_run_prompt(&mut context, "Sent by <@U1>.");
+
+        assert_eq!(
+            context.effective_preamble(),
+            "Coordinate instead.\n\nSent by <@U1>."
         );
     }
 

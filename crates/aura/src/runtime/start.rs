@@ -29,6 +29,8 @@ pub struct StartRun {
     /// The run this one continues.
     pub continues: Option<RunId>,
     pub prompt: String,
+    /// Context for this run only.
+    pub run_prompt: Option<String>,
     pub history: Vec<Message>,
     /// The longest the run may take.
     pub timeout: Option<Duration>,
@@ -89,6 +91,7 @@ impl StartRun {
             run_id: None,
             continues: None,
             prompt: prompt.into(),
+            run_prompt: None,
             history: Vec::new(),
             timeout: None,
             liveness: Liveness::default(),
