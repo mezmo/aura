@@ -37,6 +37,8 @@ pub struct StartRun {
     pub liveness: Liveness,
     /// Who asked for the run.
     pub caller: Option<Caller>,
+    /// Whether the run keeps skill memory.
+    pub skill_memory: bool,
     /// The run's `agent.stream` span, which the caller creates, or
     /// `Span::none()` for an untraced run.
     pub span: tracing::Span,
@@ -80,7 +82,8 @@ impl std::fmt::Debug for Caller {
 
 impl StartRun {
     /// A run of `prompt` on a new session with the default agent, no
-    /// history, no extra tools, no timeout, and the default liveness.
+    /// history, no extra tools, no timeout, the default liveness, and skill
+    /// memory.
     pub fn new(prompt: impl Into<String>) -> Self {
         Self {
             agent: None,
@@ -96,6 +99,7 @@ impl StartRun {
             timeout: None,
             liveness: Liveness::default(),
             caller: None,
+            skill_memory: true,
             span: tracing::Span::none(),
         }
     }
@@ -111,6 +115,7 @@ impl std::fmt::Debug for StartRun {
             .field("history", &self.history.len())
             .field("timeout", &self.timeout)
             .field("liveness", &self.liveness)
+            .field("skill_memory", &self.skill_memory)
             .finish_non_exhaustive()
     }
 }

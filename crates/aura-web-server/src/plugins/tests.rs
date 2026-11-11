@@ -1,0 +1,3132 @@
+//! Host tests against `probe`, a plugin whose settings script what each of
+//! its instances does and which records every call the host makes.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use aura::StreamItem;
+use aura::runtime::{AgentForRun, AgentRuntime, RunTarget, RuntimeStores};
+use aura::session_store::{InMemoryEventBus, InMemoryRecordStore};
+use aura::streaming::{AgentRun, RunOptions};
+use aura_config::{AgentConfig, Config, PluginConfig, PluginId, PluginSettings};
+use aura_events::run::{CancelCause, LifecycleEvent};
+use aura_events::{EmittingAgent, PluginStatus};
+use aura_plugin::{
+    Audience, ChatTurn, HostHandle, Plugin, PluginEntry, PluginError, PluginInstance,
+    PluginSession, ReportedStatus, RunDescription, RunId, RunInfo, RunOrigin, RunOutcome, RunScope,
+    SessionId, StartError, Started, ToolCall, ToolFailure, ToolSpec,
+};
+use aura_test_utils::mock_agent::{MockAgent, Step, items};
+use futures_util::StreamExt;
+use serde::Deserialize;
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+
+use super::*;
+use crate::types::ActiveRequestTracker;
+
+#[derive(Default)]
+struct Log {
+    /// Each call, with when it was made.
+    calls: Mutex<Vec<(String, tokio::time::Instant)>>,
+    /// Each host a call received, with the call.
+    hosts: Mutex<Vec<(String, HostHandle)>>,
+    /// Releases the tasks that background work spawned.
+    release: CancellationToken,
+    /// Releases the tool calls the probe holds.
+    hold: CancellationToken,
+}
+
+impl Log {
+    fn push(&self, call: impl Into<String>) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((call.into(), tokio::time::Instant::now()));
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(call, _)| call.clone())
+            .collect()
+    }
+
+    /// The time from each call starting with `prefix` to the next.
+    fn gaps(&self, prefix: &str) -> Vec<Duration> {
+        let calls = self.calls.lock().unwrap();
+        let at: Vec<_> = calls
+            .iter()
+            .filter(|(call, _)| call.starts_with(prefix))
+            .map(|(_, at)| *at)
+            .collect();
+        at.windows(2).map(|pair| pair[1] - pair[0]).collect()
+    }
+
+    fn count(&self, prefix: &str) -> usize {
+        self.calls()
+            .iter()
+            .filter(|call| call.starts_with(prefix))
+            .count()
+    }
+
+    fn received(&self, call: String, host: &HostHandle) {
+        self.hosts.lock().unwrap().push((call, Arc::clone(host)));
+    }
+
+    /// The hosts that calls starting with `prefix` received, in call order.
+    fn hosts_of(&self, prefix: &str) -> Vec<HostHandle> {
+        self.hosts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(call, _)| call.starts_with(prefix))
+            .map(|(_, host)| Arc::clone(host))
+            .collect()
+    }
+
+    /// The host the latest background work received.
+    fn host(&self) -> HostHandle {
+        self.hosts_of("background")
+            .pop()
+            .expect("an instance ran its background work")
+    }
+}
+
+struct Probe {
+    name: &'static str,
+    log: Arc<Log>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct ProbeSettings {
+    key: Option<String>,
+    /// `fail`, `flaky`, `hang`, `panic` or `meet`.
+    start: Option<String>,
+    /// How many attempts a `flaky` start fails before it starts.
+    #[serde(default)]
+    fails: usize,
+    /// The `retry_after` of a `flaky` start's failures, in seconds.
+    retry_after_secs: Option<u64>,
+    /// The `retry_after` of a `flaky` start's failures, in milliseconds.
+    retry_after_ms: Option<u64>,
+    /// `hold`, `fail`, `panic`, `return` or `spawn`.
+    background: Option<String>,
+    /// Seconds each attempt of failing background work runs first, in
+    /// attempt order.
+    fail_after: Vec<u64>,
+    /// Catalog tools only runs the probe did not start get.
+    tools: Vec<String>,
+    /// Catalog tools only the probe's own runs get.
+    own: Vec<String>,
+    /// `fail` or `hang`.
+    begin: Option<String>,
+    guidance: Option<String>,
+    /// The synchronous calls that panic: `configure`, `tool_catalog` and
+    /// `guidance`.
+    panics: Vec<String>,
+}
+
+impl ProbeSettings {
+    fn panics(&self, call: &str) {
+        if self.panics.iter().any(|named| named == call) {
+            panic!("the probe panicked in {call}");
+        }
+    }
+}
+
+struct ProbeInstance {
+    id: String,
+    settings: ProbeSettings,
+    log: Arc<Log>,
+}
+
+impl Plugin for Probe {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn configure(&self, entry: PluginEntry) -> Result<Box<dyn PluginInstance>, PluginError> {
+        let settings: ProbeSettings = serde_json::from_value(entry.settings)
+            .map_err(|error| PluginError::new(error.to_string()))?;
+        settings.panics("configure");
+        Ok(Box::new(ProbeInstance {
+            id: entry.id,
+            settings,
+            log: Arc::clone(&self.log),
+        }))
+    }
+}
+
+#[async_trait]
+impl PluginInstance for ProbeInstance {
+    async fn start(&self) -> Result<Started, PluginError> {
+        self.log.push(format!("start {}", self.id));
+        match self.settings.start.as_deref() {
+            Some("fail") => Err(PluginError::new("the token was refused")),
+            Some("flaky")
+                if self.log.count(&format!("start {}", self.id)) <= self.settings.fails =>
+            {
+                let failed = PluginError::transient("the app did not answer yet");
+                let retry_after = self
+                    .settings
+                    .retry_after_secs
+                    .map(Duration::from_secs)
+                    .or(self.settings.retry_after_ms.map(Duration::from_millis));
+                Err(match retry_after {
+                    Some(wait) => failed.with_retry_after(wait),
+                    None => failed,
+                })
+            }
+            Some("hang") => std::future::pending().await,
+            Some("panic") => panic!("the token store fell over"),
+            // Returns once two starts have begun, so it finishes only when
+            // the host starts instances at once.
+            Some("meet") => {
+                while self.log.count("start ") < 2 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                Ok(Started {
+                    instance_key: self.settings.key.clone(),
+                })
+            }
+            _ => Ok(Started {
+                instance_key: self.settings.key.clone(),
+            }),
+        }
+    }
+
+    async fn run_background(
+        &self,
+        host: HostHandle,
+        stop: CancellationToken,
+    ) -> Result<(), PluginError> {
+        if self.settings.background.is_none() {
+            return Ok(());
+        }
+        self.log.push(format!("background {}", self.id));
+        self.log.received(format!("background {}", self.id), &host);
+        let attempt = self.log.count(&format!("background {}", self.id));
+        match self.settings.background.as_deref() {
+            Some("fail") => {
+                if let Some(&secs) = self.settings.fail_after.get(attempt - 1) {
+                    tokio::time::sleep(Duration::from_secs(secs)).await;
+                }
+                return Err(PluginError::new("the socket was refused"));
+            }
+            Some("panic") => panic!("the socket loop fell over"),
+            Some("return") => return Ok(()),
+            Some("spawn") => {
+                let log = Arc::clone(&self.log);
+                host.spawn(Box::pin(async move {
+                    log.release.cancelled().await;
+                    log.push(format!("spawned task {attempt} finished"));
+                }));
+                return Err(PluginError::new("the socket was refused"));
+            }
+            _ => {}
+        }
+        host.set_status(ReportedStatus::Running, None);
+        stop.cancelled().await;
+        Ok(())
+    }
+
+    fn tool_catalog(&self) -> Vec<ToolSpec> {
+        self.settings.panics("tool_catalog");
+        self.log.push(format!("tool_catalog {}", self.id));
+        let settings = &self.settings;
+        [
+            (&settings.tools, Audience::Others),
+            (&settings.own, Audience::Own),
+        ]
+        .into_iter()
+        .flat_map(|(names, audience)| {
+            names.iter().map(move |name| ToolSpec {
+                name: name.clone(),
+                description: format!("{name} from {}", self.id),
+                parameters: serde_json::json!({"type": "object"}),
+                audience,
+            })
+        })
+        .collect()
+    }
+
+    async fn begin_run(
+        &self,
+        host: HostHandle,
+        run: RunInfo,
+    ) -> Result<Arc<dyn RunScope>, PluginError> {
+        self.log.push(format!("begin_run {}", self.id));
+        self.log.received(format!("begin_run {}", self.id), &host);
+        match self.settings.begin.as_deref() {
+            Some("fail") => Err(PluginError::new("no budget")),
+            Some("hang") => std::future::pending().await,
+            _ => Ok(Arc::new(ProbeScope {
+                id: self.id.clone(),
+                run: Some(run.run_id),
+                guidance: self.settings.guidance.clone(),
+                guidance_panics: self.settings.panics.iter().any(|call| call == "guidance"),
+                log: Arc::clone(&self.log),
+            })),
+        }
+    }
+}
+
+/// A probe scope, which logs under `id`.
+struct ProbeScope {
+    id: String,
+    /// The run `begin_run` began it for.
+    run: Option<RunId>,
+    guidance: Option<String>,
+    guidance_panics: bool,
+    log: Arc<Log>,
+}
+
+#[async_trait]
+impl RunScope for ProbeScope {
+    async fn call_tool(&self, call: ToolCall) -> Result<serde_json::Value, ToolFailure> {
+        self.log.push(format!("call {} {}", self.id, call.name));
+        if call.name.ends_with("_fails") {
+            return Err(ToolFailure::new("the channel was not found"));
+        }
+        if call.name.ends_with("_hangs") {
+            std::future::pending::<()>().await;
+        }
+        if call.name.ends_with("_panics") {
+            panic!("the probe panicked in call_tool");
+        }
+        if call.name.ends_with("_holds") {
+            self.log.hold.cancelled().await;
+            self.log.push(format!("returned {} {}", self.id, call.name));
+        }
+        Ok(serde_json::json!({"echo": call.args, "run": self.run}))
+    }
+
+    fn guidance(&self) -> Option<String> {
+        if self.guidance_panics {
+            panic!("the probe panicked in guidance");
+        }
+        self.guidance.clone()
+    }
+}
+
+/// A scope a test hands to `start_run` or `begin_runs` as the starting
+/// instance's own.
+fn own_scope(log: &Arc<Log>, guidance: Option<&str>) -> Arc<dyn RunScope> {
+    Arc::new(ProbeScope {
+        id: "own".to_owned(),
+        run: None,
+        guidance: guidance.map(str::to_owned),
+        guidance_panics: false,
+        log: Arc::clone(log),
+    })
+}
+
+fn entry(id: Option<&str>, settings: serde_json::Value) -> PluginConfig {
+    PluginConfig {
+        id: id.map(|id| PluginId::new(id).unwrap()),
+        name: "probe".to_owned(),
+        settings: PluginSettings::from(settings.as_object().cloned().unwrap_or_default()),
+    }
+}
+
+fn agent(name: &str, plugins: Vec<PluginConfig>) -> Config {
+    Config {
+        agent: AgentConfig {
+            name: name.to_owned(),
+            ..AgentConfig::default()
+        },
+        plugins,
+        ..Config::default()
+    }
+}
+
+type RunPrompts = Arc<Mutex<Vec<Option<String>>>>;
+
+struct Harness {
+    host: PluginHost,
+    log: Arc<Log>,
+    shutdown: CancellationToken,
+    tracker: Arc<ActiveRequestTracker>,
+    runtime: Arc<AgentRuntime>,
+    /// The run prompt of each run the answering runtime streamed.
+    run_prompts: RunPrompts,
+    records: Arc<dyn aura::session_store::RecordStore>,
+}
+
+/// Streams `inner`, recording the run prompt of each stream.
+struct Prompted {
+    inner: MockAgent,
+    run_prompts: RunPrompts,
+}
+
+#[async_trait]
+impl aura::StreamingAgent for Prompted {
+    fn get_provider_info(&self) -> (&str, &str) {
+        self.inner.get_provider_info()
+    }
+
+    fn run_id(&self) -> RunId {
+        self.inner.run_id()
+    }
+
+    async fn stream(
+        &self,
+        query: &str,
+        chat_history: Vec<aura::Message>,
+        options: RunOptions,
+        request_id: &str,
+    ) -> AgentRun {
+        self.run_prompts
+            .lock()
+            .unwrap()
+            .push(options.run_prompt().map(str::to_owned));
+        self.inner
+            .stream(query, chat_history, options, request_id)
+            .await
+    }
+
+    async fn cancel_and_close_mcp(&self, request_id: &str, reason: &str) -> usize {
+        self.inner.cancel_and_close_mcp(request_id, reason).await
+    }
+}
+
+/// A runtime whose every run answers `hi`, and the run prompts it streamed.
+fn answering_runtime(configs: &[Config]) -> (Arc<AgentRuntime>, RunPrompts) {
+    answering_runtime_over(configs, RuntimeStores::in_memory())
+}
+
+fn answering_runtime_over(
+    configs: &[Config],
+    stores: RuntimeStores,
+) -> (Arc<AgentRuntime>, RunPrompts) {
+    let run_prompts = RunPrompts::default();
+    let recorded = Arc::clone(&run_prompts);
+    let runtime = Arc::new(AgentRuntime::over_agents(
+        Arc::new(configs.to_vec()),
+        None,
+        stores,
+        move |_, run| {
+            let final_item = Ok(StreamItem::Final(aura::FinalResponseInfo {
+                content: "hi".to_owned(),
+                usage: rig::completion::Usage::new(),
+                cache_usage: None,
+            }));
+            let agent =
+                MockAgent::scripted(vec![Step::item(items::text("hi")), Step::item(final_item)])
+                    .for_run(run)
+                    .with_run_context();
+            Ok(AgentForRun {
+                agent: Arc::new(Prompted {
+                    inner: agent,
+                    run_prompts: Arc::clone(&recorded),
+                }),
+                attribution: EmittingAgent::single_agent(),
+            })
+        },
+    ));
+    (runtime, run_prompts)
+}
+
+/// A runtime whose every run ends once `gate` is notified.
+fn gated_runtime(configs: &[Config], gate: Arc<Notify>) -> Arc<AgentRuntime> {
+    gated_runtime_over(configs, gate, RuntimeStores::in_memory())
+}
+
+fn gated_runtime_over(
+    configs: &[Config],
+    gate: Arc<Notify>,
+    stores: RuntimeStores,
+) -> Arc<AgentRuntime> {
+    Arc::new(AgentRuntime::over_agents(
+        Arc::new(configs.to_vec()),
+        None,
+        stores,
+        move |_, run| {
+            let gate = Arc::clone(&gate);
+            let agent = MockAgent::scripted(vec![Step::effect(move |_| {
+                let gate = Arc::clone(&gate);
+                async move { gate.notified().await }
+            })])
+            .for_run(run)
+            .with_run_context();
+            Ok(AgentForRun {
+                agent: Arc::new(agent),
+                attribution: EmittingAgent::single_agent(),
+            })
+        },
+    ))
+}
+
+async fn start(configs: Vec<Config>) -> Result<Harness, PluginStartupError> {
+    let (runtime, run_prompts) = answering_runtime(&configs);
+    let mut h = start_over(configs, runtime).await?;
+    h.run_prompts = run_prompts;
+    Ok(h)
+}
+
+async fn start_over(
+    configs: Vec<Config>,
+    runtime: Arc<AgentRuntime>,
+) -> Result<Harness, PluginStartupError> {
+    start_bounded(configs, runtime, None).await
+}
+
+/// [`start_over`] with the server's streaming timeout set to
+/// `streaming_timeout`.
+async fn start_bounded(
+    configs: Vec<Config>,
+    runtime: Arc<AgentRuntime>,
+    streaming_timeout: Option<Duration>,
+) -> Result<Harness, PluginStartupError> {
+    let log = Arc::new(Log::default());
+    let shutdown = CancellationToken::new();
+    let tracker = Arc::new(ActiveRequestTracker::new());
+    let records: Arc<dyn aura::session_store::RecordStore> = Arc::new(InMemoryRecordStore::new());
+    let host = PluginHost::start_with(
+        ["probe", "twin"]
+            .map(|name| -> Box<dyn Plugin> {
+                Box::new(Probe {
+                    name,
+                    log: Arc::clone(&log),
+                })
+            })
+            .into(),
+        &configs,
+        HostDeps {
+            runtime: Arc::clone(&runtime),
+            records: Arc::clone(&records),
+            bus: Arc::new(InMemoryEventBus::new()),
+            shutdown: shutdown.clone(),
+            tracker: Arc::clone(&tracker),
+            streaming_timeout,
+        },
+    )
+    .await?;
+    Ok(Harness {
+        host,
+        log,
+        shutdown,
+        tracker,
+        runtime,
+        run_prompts: RunPrompts::default(),
+        records,
+    })
+}
+
+async fn eventually(what: &str, mut check: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !check() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting until {what}"));
+}
+
+fn error_of(started: Result<Harness, PluginStartupError>) -> String {
+    match started {
+        Ok(_) => panic!("startup was expected to fail"),
+        Err(error) => error.to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Startup
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn an_unknown_plugin_or_invalid_settings_fail_startup() {
+    let mut unknown = entry(None, serde_json::json!({}));
+    unknown.name = "tickets".to_owned();
+    let error = error_of(start(vec![agent("a", vec![unknown])]).await);
+    assert_eq!(
+        error,
+        "agent 'a': plugin `tickets` is not compiled into this build"
+    );
+
+    let invalid = entry(None, serde_json::json!({"bogus": 1}));
+    let error = error_of(start(vec![agent("a", vec![invalid])]).await);
+    assert!(
+        error.starts_with("agent 'a': plugin `probe`: unknown field"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_start_fails_startup() {
+    let failing = serde_json::json!({"start": "fail", "tools": ["probe_tool"]});
+    let error = error_of(start(vec![agent("a", vec![entry(None, failing)])]).await);
+    assert_eq!(
+        error,
+        "agent 'a': plugin `probe` failed to start: the token was refused"
+    );
+}
+
+#[tokio::test]
+async fn a_start_that_panics_reports_the_panic() {
+    let error = error_of(
+        start(vec![agent(
+            "a",
+            vec![entry(None, serde_json::json!({"start": "panic"}))],
+        )])
+        .await,
+    );
+    assert_eq!(
+        error,
+        "agent 'a': plugin `probe` failed to start: start panicked: the token store fell over"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_that_hangs_times_out() {
+    let error = error_of(
+        start(vec![agent(
+            "a",
+            vec![entry(None, serde_json::json!({"start": "hang"}))],
+        )])
+        .await,
+    );
+    assert_eq!(
+        error,
+        "agent 'a': plugin `probe` failed to start: start timed out after 60 s"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_transient_start_failure_is_retried_with_a_doubling_backoff() {
+    let h = start(vec![agent(
+        "a",
+        vec![entry(
+            None,
+            serde_json::json!({"start": "flaky", "fails": 2, "key": "A1"}),
+        )],
+    )])
+    .await
+    .unwrap();
+
+    let gaps = h.log.gaps("start probe");
+    let first = instance::START_BACKOFF;
+    assert_eq!(gaps.len(), 2);
+    assert!((first..=first * 2).contains(&gaps[0]), "{gaps:?}");
+    assert!((first * 2..=first * 4).contains(&gaps[1]), "{gaps:?}");
+    let [row] = h.host.health().try_into().unwrap();
+    assert_eq!(row.status, PluginStatus::Running);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failures_retry_after_sets_the_wait_and_one_past_the_deadline_ends_the_retries() {
+    let began = tokio::time::Instant::now();
+    let h = start(vec![agent(
+        "a",
+        vec![entry(
+            None,
+            serde_json::json!({"start": "flaky", "fails": 1, "retry_after_secs": 5}),
+        )],
+    )])
+    .await
+    .unwrap();
+    assert_eq!(h.log.count("start probe"), 2);
+    assert_eq!(began.elapsed(), Duration::from_secs(5));
+
+    let began = tokio::time::Instant::now();
+    let error = error_of(
+        start(vec![agent(
+            "a",
+            vec![entry(
+                None,
+                serde_json::json!({"start": "flaky", "fails": 1, "retry_after_secs": 120}),
+            )],
+        )])
+        .await,
+    );
+    assert_eq!(began.elapsed(), Duration::ZERO);
+    assert_eq!(
+        error,
+        "agent 'a': plugin `probe` failed to start: the app did not answer yet"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retry_after_under_the_first_backoff_waits_the_first_backoff() {
+    let began = tokio::time::Instant::now();
+    let h = start(vec![agent(
+        "a",
+        vec![entry(
+            None,
+            serde_json::json!({"start": "flaky", "fails": 2, "retry_after_ms": 100}),
+        )],
+    )])
+    .await
+    .unwrap();
+
+    assert_eq!(h.log.count("start probe"), 3);
+    assert_eq!(began.elapsed(), instance::START_BACKOFF * 2);
+}
+
+/// A start one at a time would leave the first `meet` waiting out its whole
+/// budget for the second.
+#[tokio::test(start_paused = true)]
+async fn instances_start_at_once() {
+    let began = tokio::time::Instant::now();
+    let meet = serde_json::json!({"start": "meet"});
+    let h = start(vec![
+        agent("a", vec![entry(None, meet.clone())]),
+        agent("b", vec![entry(None, meet)]),
+    ])
+    .await
+    .unwrap();
+
+    let waited = began.elapsed();
+    assert!(waited < Duration::from_secs(1), "{waited:?}");
+    assert!(
+        h.host
+            .health()
+            .iter()
+            .all(|row| row.status == PluginStatus::Running)
+    );
+}
+
+#[tokio::test]
+async fn a_panic_while_configuring_an_instance_fails_startup_with_its_message() {
+    for call in ["configure", "tool_catalog"] {
+        let panics = serde_json::json!({"background": "hold", "panics": [call]});
+        let error = error_of(start(vec![agent("a", vec![entry(None, panics)])]).await);
+        assert_eq!(
+            error,
+            format!("agent 'a': plugin `probe`: {call} panicked: the probe panicked in {call}")
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_host_reads_each_catalog_once_before_start() {
+    let h = start(vec![agent(
+        "a",
+        vec![entry(None, serde_json::json!({"tools": ["probe_search"]}))],
+    )])
+    .await
+    .unwrap();
+    let shared = h.host.shared.as_ref().unwrap();
+    for _ in 0..2 {
+        let run_id = RunId::mint();
+        let run = shared
+            .begin_runs("a", http_run(run_id), None)
+            .await
+            .unwrap();
+        assert_eq!(tool_names(&run, run_id).len(), 1);
+    }
+    assert_eq!(h.host.tool_overviews("a").len(), 1);
+
+    let calls = h.log.calls();
+    assert_eq!(h.log.count("tool_catalog"), 1, "{calls:?}");
+    let at = |prefix: &str| {
+        calls
+            .iter()
+            .position(|call| call.starts_with(prefix))
+            .unwrap_or_else(|| panic!("no {prefix} in {calls:?}"))
+    };
+    assert!(at("tool_catalog probe") < at("start probe"), "{calls:?}");
+}
+
+#[tokio::test]
+async fn instance_keys_outside_the_set_or_claimed_twice_fail_startup() {
+    let bad = serde_json::json!({"key": "app/1"});
+    let error = error_of(start(vec![agent("a", vec![entry(None, bad)])]).await);
+    assert!(error.contains("the instance key `app/1`"), "{error}");
+
+    let shared = serde_json::json!({"key": "A123"});
+    let error = error_of(
+        start(vec![
+            agent("a", vec![entry(None, shared.clone())]),
+            agent("b", vec![entry(None, shared)]),
+        ])
+        .await,
+    );
+    assert_eq!(
+        error,
+        "plugins `probe` on agent 'a' and `probe` on agent 'b' both serve the app with \
+         instance key `A123`"
+    );
+}
+
+/// A `.` in a key would let it take the keyless identity of another
+/// instance, `{entry id}.{agent uuid}`.
+#[tokio::test]
+async fn an_instance_key_past_its_length_or_with_a_dot_fails_startup() {
+    let long = "k".repeat(129);
+    for key in ["", long.as_str(), "app.1"] {
+        let keyed = serde_json::json!({ "key": key });
+        let error = error_of(start(vec![agent("a", vec![entry(None, keyed)])]).await);
+        assert!(
+            error.contains(&format!("the instance key `{key}`")),
+            "{key}: {error}"
+        );
+    }
+
+    let keyed = serde_json::json!({ "key": "k".repeat(128) });
+    let started = start(vec![agent("a", vec![entry(None, keyed)])]).await;
+    assert!(started.is_ok(), "a 128-byte key starts");
+}
+
+#[tokio::test]
+async fn instances_of_different_plugins_may_share_a_key_and_an_entry_id() {
+    let keyed = |plugin: &str, id: Option<&str>| PluginConfig {
+        name: plugin.to_owned(),
+        ..entry(id, serde_json::json!({"key": "A123"}))
+    };
+
+    for configs in [
+        vec![agent("a", vec![keyed("probe", None), keyed("twin", None)])],
+        vec![
+            agent("a", vec![keyed("probe", Some("chat"))]),
+            agent("b", vec![keyed("twin", Some("chat"))]),
+        ],
+    ] {
+        let h = start(configs).await.unwrap();
+        assert_eq!(h.host.health().len(), 2);
+        assert!(
+            h.host
+                .health()
+                .iter()
+                .all(|row| row.status == PluginStatus::Running)
+        );
+    }
+}
+
+#[tokio::test]
+async fn two_entries_registering_one_tool_fail_startup() {
+    let tools = serde_json::json!({"tools": ["shared_tool"]});
+    let error = error_of(
+        start(vec![agent(
+            "a",
+            vec![entry(None, tools.clone()), entry(Some("second"), tools)],
+        )])
+        .await,
+    );
+    assert_eq!(
+        error,
+        "agent 'a': plugins `probe` and `second` both register the tool `shared_tool`"
+    );
+}
+
+#[tokio::test]
+async fn statuses_rows_and_tools_describe_each_instance() {
+    let h = start(vec![agent(
+        "a",
+        vec![
+            entry(None, serde_json::json!({"own": ["probe_post"]})),
+            entry(
+                Some("held"),
+                serde_json::json!({"background": "hold", "key": "A1"}),
+            ),
+        ],
+    )])
+    .await
+    .unwrap();
+    eventually("the background work reports running", || {
+        h.log.count("background held") == 1
+    })
+    .await;
+
+    let health = serde_json::to_value(h.host.health()).unwrap();
+    assert_eq!(
+        health,
+        serde_json::json!([
+            {"agent": "a", "id": "probe", "plugin": "probe", "status": "running"},
+            {"agent": "a", "id": "held", "plugin": "probe", "status": "running"},
+        ])
+    );
+    assert_eq!(h.host.overviews("a").len(), 2);
+    assert!(h.host.overviews("b").is_empty());
+    let tools = h.host.tool_overviews("a");
+    assert_eq!(tools[0].name, "probe_post");
+    assert_eq!(
+        tools[0].description.as_deref(),
+        Some("probe_post from probe")
+    );
+}
+
+fn secs(secs: u64) -> Duration {
+    Duration::from_secs(secs)
+}
+
+/// Lets spawned tasks run without moving the paused clock.
+async fn settle() {
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn failing_background_work_restarts_with_backoff_and_reports_degraded() {
+    let h = start(vec![agent(
+        "a",
+        vec![entry(None, serde_json::json!({"background": "fail"}))],
+    )])
+    .await
+    .unwrap();
+    settle().await;
+    assert_eq!(h.log.count("background"), 1);
+    let row = &h.host.health()[0];
+    assert_eq!(row.status, PluginStatus::Degraded);
+    assert_eq!(row.reason.as_deref(), Some("the socket was refused"));
+
+    tokio::time::sleep(Duration::from_millis(6_500)).await;
+    settle().await;
+    let gaps = h.log.gaps("background");
+    assert_eq!(gaps.len(), 2, "{gaps:?}");
+    assert!((secs(1)..=secs(2)).contains(&gaps[0]), "{gaps:?}");
+    assert!((secs(2)..=secs(4)).contains(&gaps[1]), "{gaps:?}");
+
+    h.shutdown.cancel();
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    settle().await;
+    assert_eq!(
+        h.log.count("background"),
+        3,
+        "nothing restarts after shutdown"
+    );
+    let hosts = h.log.hosts_of("background");
+    assert!(
+        hosts.iter().all(|host| Arc::ptr_eq(host, &hosts[0])),
+        "every restart gets the same host"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn background_work_that_panics_restarts_and_reports_degraded() {
+    let h = start(vec![agent(
+        "a",
+        vec![entry(None, serde_json::json!({"background": "panic"}))],
+    )])
+    .await
+    .unwrap();
+    settle().await;
+    assert_eq!(h.log.count("background"), 1);
+    let row = &h.host.health()[0];
+    assert_eq!(row.status, PluginStatus::Degraded);
+    assert_eq!(
+        row.reason.as_deref(),
+        Some("the background work panicked: the socket loop fell over")
+    );
+
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    settle().await;
+    assert_eq!(h.log.count("background"), 2, "restarted within 2 s");
+    let hosts = h.log.hosts_of("background");
+    assert!(
+        Arc::ptr_eq(&hosts[0], &hosts[1]),
+        "the restart gets the same host"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn background_work_that_returns_ok_ends_and_reports_running() {
+    let h = start(vec![agent(
+        "a",
+        vec![entry(None, serde_json::json!({"background": "return"}))],
+    )])
+    .await
+    .unwrap();
+    let row = &h.host.health()[0];
+    assert_eq!(
+        row.status,
+        PluginStatus::Running,
+        "running once startup ends"
+    );
+
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    settle().await;
+    assert_eq!(h.log.count("background"), 1, "never restarted");
+    assert_eq!(h.host.health()[0].status, PluginStatus::Running);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_background_backoff_starts_over_after_work_that_ran_a_minute() {
+    let h = start(vec![agent(
+        "a",
+        vec![entry(
+            None,
+            serde_json::json!({"background": "fail", "fail_after": [0, 0, 60]}),
+        )],
+    )])
+    .await
+    .unwrap();
+    settle().await;
+    tokio::time::sleep(Duration::from_secs(70)).await;
+    settle().await;
+    let gaps = h.log.gaps("background");
+    assert!(gaps.len() >= 3, "{gaps:?}");
+    assert!(
+        (secs(61)..=secs(62)).contains(&gaps[2]),
+        "restarted 1 to 2 s after the stable work failed, not 4 to 8 s: {gaps:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_background_backoff_stops_doubling_at_a_minute() {
+    let h = start(vec![agent(
+        "a",
+        vec![entry(None, serde_json::json!({"background": "fail"}))],
+    )])
+    .await
+    .unwrap();
+    settle().await;
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    settle().await;
+    let gaps = h.log.gaps("background");
+    assert!(gaps.len() >= 8, "{gaps:?}");
+    for (step, gap) in gaps.iter().take(5).enumerate() {
+        let wait = secs(1 << step);
+        assert!((wait..=wait * 2).contains(gap), "doubles: {gaps:?}");
+    }
+    assert!(
+        gaps[5..]
+            .iter()
+            .all(|gap| (secs(30)..=secs(60)).contains(gap)),
+        "stays under 60 s: {gaps:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn tasks_spawned_by_background_work_keep_running_across_its_restart() {
+    let h = start(vec![agent(
+        "a",
+        vec![entry(None, serde_json::json!({"background": "spawn"}))],
+    )])
+    .await
+    .unwrap();
+    settle().await;
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    settle().await;
+    assert_eq!(h.log.count("background"), 2, "restarted within 2 s");
+    assert_eq!(h.log.count("spawned task"), 0);
+
+    h.log.release.cancel();
+    settle().await;
+    assert_eq!(
+        h.log.count("spawned task 1 finished"),
+        1,
+        "the first attempt's task outlived the restart"
+    );
+    assert_eq!(h.log.count("spawned task 2 finished"), 1);
+}
+
+#[tokio::test]
+async fn spawned_tasks_hold_the_drain_and_kv_is_namespaced() {
+    let h = start(vec![agent(
+        "a",
+        vec![
+            entry(None, serde_json::json!({"background": "hold", "key": "A1"})),
+            entry(Some("keyless"), serde_json::json!({"background": "hold"})),
+        ],
+    )])
+    .await
+    .unwrap();
+    eventually("the background work ran", || h.log.count("background") == 2).await;
+    let host = h.log.hosts_of("background probe").pop().unwrap();
+    let keyless = h.log.hosts_of("background keyless").pop().unwrap();
+
+    let minute = Duration::from_secs(60);
+    assert!(
+        host.kv()
+            .put_if_absent("seen", Vec::new(), minute)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !host
+            .kv()
+            .put_if_absent("seen", Vec::new(), minute)
+            .await
+            .unwrap()
+    );
+    assert!(
+        keyless
+            .kv()
+            .put_if_absent("seen", Vec::new(), minute)
+            .await
+            .unwrap()
+    );
+    let agent = kv::agent_uuid("a");
+    for namespace in [
+        "plugin/probe/A1".to_owned(),
+        format!("plugin/probe/keyless.{agent}"),
+    ] {
+        let stored = h
+            .records
+            .get(&kv::kv_namespace(&namespace), "seen")
+            .await
+            .unwrap();
+        assert!(stored.is_some(), "nothing stored under {namespace}");
+    }
+
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let opened = Arc::clone(&gate);
+    host.spawn(Box::pin(async move { opened.notified().await }));
+    let drained = {
+        let tracker = Arc::clone(&h.tracker);
+        tokio::spawn(async move { tracker.wait_for_drain().await })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!drained.is_finished(), "the spawned task counts");
+    gate.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), drained)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let plugin_token = host.shutdown();
+    plugin_token.cancel();
+    assert!(
+        !h.shutdown.is_cancelled(),
+        "a plugin cannot shut the server down"
+    );
+    h.shutdown.cancel();
+    assert!(host.shutdown().is_cancelled());
+}
+
+/// A store whose every call waits forever.
+struct HangingStore;
+
+#[async_trait]
+impl aura::session_store::RecordStore for HangingStore {
+    async fn put(
+        &self,
+        _namespace: &str,
+        _key: &str,
+        _value: Vec<u8>,
+        _ttl: Duration,
+        _group: Option<&str>,
+        _expect: aura::session_store::RecordExpect,
+    ) -> Result<bool, aura::session_store::SessionStoreError> {
+        std::future::pending().await
+    }
+
+    async fn get(
+        &self,
+        _namespace: &str,
+        _key: &str,
+    ) -> Result<Option<Vec<u8>>, aura::session_store::SessionStoreError> {
+        std::future::pending().await
+    }
+
+    async fn list(
+        &self,
+        _namespace: &str,
+        _group: &str,
+        _after: Option<&str>,
+        _limit: usize,
+        _max_bytes: usize,
+    ) -> Result<Vec<(String, Vec<u8>)>, aura::session_store::SessionStoreError> {
+        std::future::pending().await
+    }
+
+    async fn delete(
+        &self,
+        _namespace: &str,
+        _key: &str,
+    ) -> Result<bool, aura::session_store::SessionStoreError> {
+        std::future::pending().await
+    }
+}
+
+#[async_trait]
+impl aura::session_store::EventBus for HangingStore {
+    async fn publish(
+        &self,
+        _topic: &str,
+        _payload: bytes::Bytes,
+    ) -> Result<(), aura::session_store::SessionStoreError> {
+        std::future::pending().await
+    }
+
+    async fn subscribe(
+        &self,
+        _topic: &str,
+    ) -> Result<aura::session_store::Subscription, aura::session_store::SessionStoreError> {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bus_call_gives_up_on_a_store_that_does_not_answer() {
+    let bus = aura_plugin::PluginBus::new(
+        Arc::new(kv::SessionStoreBus(Arc::new(HangingStore))),
+        "plugin/probe/A1",
+    );
+    let calls: Vec<BoxFuture<'_, Option<aura_plugin::StoreError>>> = vec![
+        Box::pin(async { bus.publish("handoff", Vec::new()).await.err() }),
+        Box::pin(async { bus.subscribe("handoff").await.err() }),
+    ];
+
+    for call in calls {
+        let began = tokio::time::Instant::now();
+        let failed = call.await;
+        assert_eq!(began.elapsed(), Duration::from_secs(5));
+        assert!(
+            matches!(
+                &failed,
+                Some(aura_plugin::StoreError::Unavailable(reason))
+                    if reason == "the store did not answer within 5 s"
+            ),
+            "{failed:?}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_key_value_call_gives_up_on_a_store_that_does_not_answer() {
+    let kv = aura_plugin::PluginKv::new(
+        Arc::new(kv::SessionStoreRecords(Arc::new(HangingStore))),
+        "plugin/probe/A1/kv",
+    );
+    let began = tokio::time::Instant::now();
+
+    let failed = kv.get("seen").await.unwrap_err();
+
+    assert_eq!(began.elapsed(), Duration::from_secs(5));
+    assert!(
+        matches!(
+            &failed,
+            aura_plugin::StoreError::Unavailable(reason)
+                if reason == "the store did not answer within 5 s"
+        ),
+        "{failed:?}"
+    );
+}
+
+#[tokio::test]
+async fn background_work_and_begin_run_get_the_instances_one_host() {
+    let h = start(vec![agent(
+        "a",
+        vec![
+            entry(
+                None,
+                serde_json::json!({"background": "hold", "key": "A1", "tools": ["probe_search"]}),
+            ),
+            entry(Some("quiet"), serde_json::json!({"tools": ["quiet_post"]})),
+        ],
+    )])
+    .await
+    .unwrap();
+    eventually("the background work ran", || h.log.count("background") == 1).await;
+    let shared = h.host.shared.as_ref().unwrap();
+    for _ in 0..2 {
+        shared
+            .begin_runs("a", http_run(RunId::mint()), None)
+            .await
+            .unwrap();
+    }
+
+    let background = h.log.host();
+    let begun = h.log.hosts_of("begin_run probe");
+    assert_eq!(begun.len(), 2);
+    assert!(begun.iter().all(|host| Arc::ptr_eq(host, &background)));
+
+    let quiet = h.log.hosts_of("begin_run quiet");
+    assert_eq!(
+        quiet.len(),
+        2,
+        "an instance without background work has a host"
+    );
+    assert!(Arc::ptr_eq(&quiet[0], &quiet[1]));
+    assert!(!Arc::ptr_eq(&quiet[0], &background));
+    assert_eq!(quiet[0].agent().id, "a");
+}
+
+#[tokio::test]
+async fn sessions_carry_the_instance_key_or_the_entry_and_agent() {
+    let h = start(vec![agent(
+        "a",
+        vec![
+            entry(None, serde_json::json!({"background": "hold", "key": "A1"})),
+            entry(Some("keyless"), serde_json::json!({"background": "hold"})),
+        ],
+    )])
+    .await
+    .unwrap();
+    eventually("the background work ran", || h.log.count("background") == 2).await;
+    let keyed = h.log.hosts_of("background probe").pop().unwrap();
+    let keyless = h.log.hosts_of("background keyless").pop().unwrap();
+
+    assert_eq!(keyed.session("C1:T1").id().as_str(), "probe:A1:C1:T1");
+    let agent = kv::agent_uuid("a");
+    assert_eq!(
+        keyless.session("C1").id().as_str(),
+        format!("probe:keyless.{agent}:C1")
+    );
+}
+
+#[tokio::test]
+async fn reported_statuses_show_in_health() {
+    let h = start(vec![agent(
+        "a",
+        vec![entry(None, serde_json::json!({"background": "hold"}))],
+    )])
+    .await
+    .unwrap();
+    eventually("the background work ran", || h.log.count("background") == 1).await;
+    let host = h.log.host();
+
+    for (reported, shown) in [
+        (ReportedStatus::Standby, PluginStatus::Standby),
+        (ReportedStatus::Degraded, PluginStatus::Degraded),
+        (ReportedStatus::Running, PluginStatus::Running),
+    ] {
+        host.set_status(reported, Some(format!("{reported:?}")));
+        let [row] = h.host.health().try_into().unwrap();
+        assert_eq!(row.status, shown);
+        assert_eq!(row.reason, Some(format!("{reported:?}")));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Runs
+// ---------------------------------------------------------------------------
+
+fn session(id: &str) -> SessionId {
+    SessionId::new(id).unwrap()
+}
+
+fn http_run(run_id: RunId) -> RunInfo {
+    RunInfo {
+        run_id,
+        origin: RunOrigin::Chat,
+    }
+}
+
+fn tool_names(run: &PluginRun, _run_id: RunId) -> Vec<(String, Option<String>)> {
+    (run.run_tools)()
+        .iter()
+        .map(|tool| (tool.tool.name(), tool.namespace.clone()))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_plugin_run_reads_its_events_and_its_answer() {
+    let h = start(vec![agent(
+        "a",
+        vec![entry(
+            None,
+            serde_json::json!({"background": "hold", "own": ["probe_search"]}),
+        )],
+    )])
+    .await
+    .unwrap();
+    eventually("the background work ran", || h.log.count("background") == 1).await;
+    let host = h.log.host();
+    let turn = host.await_turn(&host.session("C1")).await.unwrap();
+    let mut run = RunDescription::new("where is it?");
+    run.history = vec![ChatTurn::user("earlier"), ChatTurn::assistant("answer")];
+    run.trace_fields = vec![
+        ("channel".to_owned(), "C1".to_owned()),
+        ("run.id".to_owned(), "forged".to_owned()),
+    ];
+
+    let mut handle = host.start_run(&turn, run).await.unwrap();
+
+    let events: Vec<_> = handle.events().collect().await;
+    assert!(matches!(
+        events.first().map(|event| &event.payload),
+        Some(aura_events::run::SessionEventPayload::Lifecycle(
+            LifecycleEvent::Started { prompt, .. }
+        )) if prompt == "where is it?"
+    ));
+    assert!(
+        events
+            .iter()
+            .all(|event| event.run_id == Some(handle.run_id()))
+    );
+    assert_eq!(
+        handle.outcome().await,
+        RunOutcome::Completed {
+            content: "hi".to_owned()
+        }
+    );
+    assert_eq!(h.log.count("begin_run probe"), 1);
+}
+
+/// An in-memory journal that spends a sequence number on an entry it never
+/// returns, just before each event `before` picks, so a subscriber meets a
+/// gap there.
+struct SkippingBefore {
+    before: fn(&aura_events::run::SessionEventPayload) -> bool,
+    inner: aura::session_store::InMemoryJournalStore,
+    skipped: Mutex<Vec<(SessionId, aura_events::SequenceNumber)>>,
+}
+
+impl SkippingBefore {
+    fn new(before: fn(&aura_events::run::SessionEventPayload) -> bool) -> Self {
+        Self {
+            before,
+            inner: aura::session_store::InMemoryJournalStore::default(),
+            skipped: Mutex::default(),
+        }
+    }
+}
+
+#[async_trait]
+impl aura::session_store::JournalStore for SkippingBefore {
+    async fn append(
+        &self,
+        session: &SessionId,
+        mut expected: Option<aura_events::SequenceNumber>,
+        run_id: Option<RunId>,
+        at: aura_events::Timestamp,
+        payload: aura_events::run::SessionEventPayload,
+    ) -> Result<Arc<aura_plugin::SessionEvent>, aura::session_store::SessionStoreError> {
+        if (self.before)(&payload) {
+            let skipped = self
+                .inner
+                .append(session, expected, run_id, at, payload.clone())
+                .await?;
+            self.skipped
+                .lock()
+                .unwrap()
+                .push((session.clone(), skipped.seq));
+            expected = Some(skipped.seq);
+        }
+        self.inner
+            .append(session, expected, run_id, at, payload)
+            .await
+    }
+
+    async fn read(
+        &self,
+        session: &SessionId,
+        from: aura_events::SequenceNumber,
+        to: aura_events::SequenceNumber,
+        limit: usize,
+    ) -> Result<Vec<aura::session_store::JournalEntry>, aura::session_store::SessionStoreError>
+    {
+        let entries = self.inner.read(session, from, to, limit).await?;
+        let skipped = self.skipped.lock().unwrap();
+        Ok(entries
+            .into_iter()
+            .filter(|entry| match entry {
+                aura::session_store::JournalEntry::Event(event) => {
+                    !skipped.contains(&(session.clone(), event.seq))
+                }
+                aura::session_store::JournalEntry::Undecodable { .. } => true,
+            })
+            .collect())
+    }
+
+    async fn latest(
+        &self,
+        session: &SessionId,
+    ) -> Result<Option<aura_events::SequenceNumber>, aura::session_store::SessionStoreError> {
+        self.inner.latest(session).await
+    }
+}
+
+fn is_started(payload: &aura_events::run::SessionEventPayload) -> bool {
+    matches!(
+        payload,
+        aura_events::run::SessionEventPayload::Lifecycle(LifecycleEvent::Started { .. })
+    )
+}
+
+fn is_finished(payload: &aura_events::run::SessionEventPayload) -> bool {
+    matches!(
+        payload,
+        aura_events::run::SessionEventPayload::Lifecycle(LifecycleEvent::Finished { .. })
+    )
+}
+
+/// Starts one run of an answering agent over a journal that skips an entry
+/// before each event `before` picks, and returns its handle.
+async fn run_over_gap(
+    before: fn(&aura_events::run::SessionEventPayload) -> bool,
+) -> (Harness, RunHandle) {
+    let configs = vec![agent(
+        "a",
+        vec![entry(None, serde_json::json!({"background": "hold"}))],
+    )];
+    let (runtime, _) = answering_runtime_over(
+        &configs,
+        RuntimeStores {
+            journals: Arc::new(SkippingBefore::new(before)),
+            ..RuntimeStores::in_memory()
+        },
+    );
+    let h = start_over(configs, runtime).await.unwrap();
+    eventually("the background work ran", || h.log.count("background") == 1).await;
+    let host = h.log.host();
+    let turn = host.await_turn(&host.session("C1")).await.unwrap();
+    let handle = host
+        .start_run(&turn, RunDescription::new("where is it?"))
+        .await
+        .unwrap();
+    (h, handle)
+}
+
+#[tokio::test]
+async fn a_gap_before_a_runs_start_leaves_its_answer() {
+    let (_h, handle) = run_over_gap(is_started).await;
+
+    assert_eq!(
+        handle.outcome().await,
+        RunOutcome::Completed {
+            content: "hi".to_owned()
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_run_whose_events_had_a_gap_fails_though_it_finished() {
+    let (h, handle) = run_over_gap(is_finished).await;
+    let run_id = handle.run_id();
+
+    assert_eq!(
+        handle.outcome().await,
+        RunOutcome::Failed {
+            message: "the run's events had a gap".to_owned()
+        }
+    );
+    let settled = h.runtime.settled(&run_id).await.unwrap();
+    assert!(
+        matches!(settled.ending, Some(LifecycleEvent::Finished { .. })),
+        "{:?}",
+        settled.ending
+    );
+}
+
+/// An in-memory journal that refuses every run's terminal event.
+#[derive(Default)]
+struct RefusingEndings(aura::session_store::InMemoryJournalStore);
+
+#[async_trait]
+impl aura::session_store::JournalStore for RefusingEndings {
+    async fn append(
+        &self,
+        session: &SessionId,
+        expected: Option<aura_events::SequenceNumber>,
+        run_id: Option<RunId>,
+        at: aura_events::Timestamp,
+        payload: aura_events::run::SessionEventPayload,
+    ) -> Result<Arc<aura_plugin::SessionEvent>, aura::session_store::SessionStoreError> {
+        if let aura_events::run::SessionEventPayload::Lifecycle(lifecycle) = &payload
+            && lifecycle.ends_run()
+        {
+            return Err(aura::session_store::SessionStoreError::Request {
+                reason: "the store is down".to_owned(),
+            });
+        }
+        self.0.append(session, expected, run_id, at, payload).await
+    }
+
+    async fn read(
+        &self,
+        session: &SessionId,
+        from: aura_events::SequenceNumber,
+        to: aura_events::SequenceNumber,
+        limit: usize,
+    ) -> Result<Vec<aura::session_store::JournalEntry>, aura::session_store::SessionStoreError>
+    {
+        self.0.read(session, from, to, limit).await
+    }
+
+    async fn latest(
+        &self,
+        session: &SessionId,
+    ) -> Result<Option<aura_events::SequenceNumber>, aura::session_store::SessionStoreError> {
+        self.0.latest(session).await
+    }
+}
+
+/// The runtime holds an ended run, and the session's stream with it, for its
+/// retention window, so the outcome of a run whose ending the journal refused
+/// comes from the runtime's settled ending well before the stream ends.
+#[tokio::test(start_paused = true)]
+async fn a_run_whose_ending_never_reaches_the_journal_takes_the_settled_ending() {
+    let configs = vec![agent(
+        "a",
+        vec![entry(None, serde_json::json!({"background": "hold"}))],
+    )];
+    let (runtime, _) = answering_runtime_over(
+        &configs,
+        RuntimeStores {
+            journals: Arc::new(RefusingEndings::default()),
+            ..RuntimeStores::in_memory()
+        },
+    );
+    let h = start_over(configs, runtime).await.unwrap();
+    eventually("the background work ran", || h.log.count("background") == 1).await;
+    let host = h.log.host();
+    let turn = host.await_turn(&host.session("C1")).await.unwrap();
+
+    let handle = host
+        .start_run(&turn, RunDescription::new("where is it?"))
+        .await
+        .unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(10), handle.outcome())
+        .await
+        .expect("the outcome comes soon after the runtime settles the run");
+
+    assert_eq!(
+        outcome,
+        RunOutcome::Completed {
+            content: "hi".to_owned()
+        }
+    );
+}
+
+/// A skill store that counts the reads of its logs.
+#[derive(Default)]
+struct CountedSkills {
+    inner: aura::session_store::InMemorySkillInvocationStore,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl CountedSkills {
+    fn reads(&self) -> usize {
+        self.reads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl aura::session_store::SkillInvocationStore for CountedSkills {
+    async fn record(
+        &self,
+        log: &aura::session_store::SkillLogKey,
+        record: aura::session_store::SkillInvocationRecord,
+    ) -> Result<(), aura::session_store::SessionStoreError> {
+        self.inner.record(log, record).await
+    }
+
+    async fn list(
+        &self,
+        log: &aura::session_store::SkillLogKey,
+    ) -> Result<
+        Vec<aura::session_store::SkillInvocationRecord>,
+        aura::session_store::SessionStoreError,
+    > {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.list(log).await
+    }
+}
+
+/// The runtime reads a session's skill log before a run with history only
+/// when the run has skill memory and its agent has local skills. A plugin
+/// run reads none, while a run with skill memory on the same session does.
+#[tokio::test]
+async fn a_plugin_run_starts_without_skill_memory() {
+    let mut config = agent(
+        "a",
+        vec![entry(None, serde_json::json!({"background": "hold"}))],
+    );
+    config
+        .agent
+        .skills
+        .local
+        .push(aura_config::LocalSkillSource {
+            source: "skills".into(),
+        });
+    let configs = vec![config];
+    let skills = Arc::new(CountedSkills::default());
+    let (runtime, _) = answering_runtime_over(
+        &configs,
+        RuntimeStores {
+            skills: Arc::clone(&skills) as _,
+            ..RuntimeStores::in_memory()
+        },
+    );
+    let h = start_over(configs, runtime).await.unwrap();
+    eventually("the background work ran", || h.log.count("background") == 1).await;
+    let host = h.log.host();
+    let session = host.session("C1");
+    let turn = host.await_turn(&session).await.unwrap();
+    let mut run = RunDescription::new("again");
+    run.history = vec![ChatTurn::user("deploy it"), ChatTurn::assistant("deployed")];
+
+    let handle = host.start_run(&turn, run).await.unwrap();
+    assert!(matches!(
+        handle.outcome().await,
+        RunOutcome::Completed { .. }
+    ));
+    assert_eq!(skills.reads(), 0);
+    drop(turn);
+
+    let remembering = h
+        .runtime
+        .start(aura::StartRun {
+            agent: Some("a".to_owned()),
+            target: RunTarget::Session(session.id().clone()),
+            history: vec![
+                aura::Message::user("deploy it"),
+                aura::Message::assistant("deployed"),
+            ],
+            ..aura::StartRun::new("again")
+        })
+        .await
+        .unwrap();
+    h.runtime.settled(&remembering).await;
+    assert_eq!(skills.reads(), 1);
+}
+
+#[tokio::test]
+async fn one_scope_serves_every_tool_an_instance_gives_a_run() {
+    let h = start(vec![agent(
+        "a",
+        vec![entry(
+            None,
+            serde_json::json!({"tools": ["probe_search", "probe_post"]}),
+        )],
+    )])
+    .await
+    .unwrap();
+    let shared = h.host.shared.as_ref().unwrap();
+    let run_id = RunId::mint();
+    let run = shared
+        .begin_runs("a", http_run(run_id), None)
+        .await
+        .unwrap();
+    let tools = (run.run_tools)();
+    for tool in &tools {
+        tool.tool.call("{}".to_owned()).await.unwrap();
+    }
+
+    assert_eq!(
+        h.log.count("begin_run probe"),
+        1,
+        "one scope for both tools"
+    );
+    assert_eq!(h.log.count("call probe"), 2, "{:?}", h.log.calls());
+}
+
+#[tokio::test]
+async fn a_run_outside_the_instances_own_sessions_is_refused() {
+    let h = start(vec![agent(
+        "a",
+        vec![
+            entry(None, serde_json::json!({"background": "hold", "key": "A1"})),
+            entry(
+                Some("other"),
+                serde_json::json!({"background": "hold", "key": "A10"}),
+            ),
+        ],
+    )])
+    .await
+    .unwrap();
+    eventually("the background work ran", || h.log.count("background") == 2).await;
+    let host = h.log.hosts_of("background probe").pop().unwrap();
+    let other = h.log.hosts_of("background other").pop().unwrap();
+
+    for outside in [
+        PluginSession::new(session("notify:A1:C1")),
+        other.session("C1"),
+        PluginSession::new(session("probe:A1")),
+    ] {
+        let turn = host.await_turn(&outside).await.unwrap();
+        let refused = host
+            .start_run(&turn, RunDescription::new("q"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&refused, StartError::Failed { message } if message.contains("outside the instance's prefix `probe:A1:`")),
+            "{outside}: {refused:?}"
+        );
+    }
+    assert_eq!(h.log.count("begin_run"), 0);
+}
+
+/// Several turns waiting on one session get it in the order they asked.
+#[tokio::test]
+async fn waiting_turns_take_the_session_in_the_order_they_asked() {
+    let configs = vec![agent(
+        "a",
+        vec![entry(
+            None,
+            serde_json::json!({"background": "hold", "tools": ["probe_search"]}),
+        )],
+    )];
+    let h = start(configs).await.unwrap();
+    eventually("the background work ran", || h.log.count("background") == 1).await;
+    let host = h.log.host();
+    let session = host.session("A1:C1");
+    let first = host.await_turn(&session).await.unwrap();
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let mut waiting = Vec::new();
+    for name in ["b", "c", "d"] {
+        let (host, session, order) = (Arc::clone(&host), session.clone(), Arc::clone(&order));
+        waiting.push(tokio::spawn(async move {
+            let turn = host.await_turn(&session).await.unwrap();
+            order.lock().unwrap().push(name);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            drop(turn);
+        }));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    drop(first);
+    for waiter in waiting {
+        waiter.await.unwrap();
+    }
+
+    assert_eq!(*order.lock().unwrap(), ["b", "c", "d"]);
+}
+
+#[tokio::test]
+async fn turns_go_in_arrival_order_and_a_start_waits_out_a_live_run() {
+    let configs = vec![agent(
+        "a",
+        vec![entry(
+            None,
+            serde_json::json!({"background": "hold", "own": ["probe_search"]}),
+        )],
+    )];
+    let gate = Arc::new(Notify::new());
+    let runtime = gated_runtime(&configs, Arc::clone(&gate));
+    let h = start_over(configs, runtime).await.unwrap();
+    eventually("the background work ran", || h.log.count("background") == 1).await;
+    let host = h.log.host();
+    let s1 = host.session("A1:C1");
+
+    let first = host.await_turn(&s1).await.unwrap();
+    let second = {
+        let host = Arc::clone(&host);
+        let s1 = s1.clone();
+        tokio::spawn(async move { host.await_turn(&s1).await.map(drop) })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!second.is_finished(), "the second turn waits for the first");
+
+    let elsewhere = h
+        .runtime
+        .start(aura::StartRun {
+            target: RunTarget::Session(s1.id().clone()),
+            ..aura::StartRun::new("from http")
+        })
+        .await
+        .unwrap();
+    let starting = {
+        let host = Arc::clone(&host);
+        tokio::spawn(async move {
+            let started = host.start_run(&first, RunDescription::new("q")).await;
+            (first, started.map(|run| run.run_id()))
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!starting.is_finished(), "the start waits out the live run");
+    gate.notify_one();
+    assert!(h.runtime.settled(&elsewhere).await.is_some());
+    let (first, started) = tokio::time::timeout(Duration::from_secs(5), starting)
+        .await
+        .unwrap()
+        .unwrap();
+    let ours = started.unwrap();
+
+    drop(first);
+    tokio::time::timeout(Duration::from_secs(5), second)
+        .await
+        .expect("the next turn goes once the first drops")
+        .unwrap()
+        .unwrap();
+    gate.notify_one();
+    assert!(h.runtime.settled(&ours).await.is_some());
+}
+
+/// A plugin may wrap `await_turn` in a timeout, so a waiter dropped midway
+/// must leave the line, and shutdown ends a waiter at once while the turn it
+/// waits for is still held.
+#[tokio::test]
+async fn a_waiting_turn_leaves_the_line_when_dropped_or_at_shutdown() {
+    let configs = vec![agent(
+        "a",
+        vec![entry(None, serde_json::json!({"background": "hold"}))],
+    )];
+    let h = start(configs).await.unwrap();
+    eventually("the background work ran", || h.log.count("background") == 1).await;
+    let host = h.log.host();
+    let s1 = host.session("C1");
+    let take = || {
+        let (host, s1) = (Arc::clone(&host), s1.clone());
+        tokio::spawn(async move { host.await_turn(&s1).await })
+    };
+    let held = host.await_turn(&s1).await.unwrap();
+
+    let dropped = tokio::time::timeout(Duration::from_millis(20), host.await_turn(&s1)).await;
+    assert!(dropped.is_err(), "the turn is held");
+    let next = take();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!next.is_finished(), "the next turn waits for the held one");
+    drop(held);
+    let next = tokio::time::timeout(Duration::from_secs(5), next)
+        .await
+        .expect("the dropped waiter left the line")
+        .unwrap()
+        .unwrap();
+
+    let waiting = take();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!waiting.is_finished());
+    h.shutdown.cancel();
+    let ended = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("shutdown ends the wait")
+        .unwrap();
+    assert!(ended.is_err());
+    drop(next);
+}
+
+/// Phase 1 refuses new turns, while a turn already held starts its run
+/// until the runtime's drain begins.
+#[tokio::test]
+async fn a_held_turn_starts_its_run_until_the_drain_begins() {
+    let configs = vec![agent(
+        "a",
+        vec![entry(None, serde_json::json!({"background": "hold"}))],
+    )];
+    let runtime = Arc::new(AgentRuntime::over_agents(
+        Arc::new(configs.clone()),
+        None,
+        RuntimeStores::in_memory(),
+        |_, run| {
+            Ok(AgentForRun {
+                agent: Arc::new(MockAgent::pending().for_run(run).with_run_context()),
+                attribution: EmittingAgent::single_agent(),
+            })
+        },
+    ));
+    let h = start_over(configs, runtime).await.unwrap();
+    eventually("the background work ran", || h.log.count("background") == 1).await;
+    let host = h.log.host();
+    let held = host.await_turn(&host.session("C1")).await.unwrap();
+    let late = host.await_turn(&host.session("C2")).await.unwrap();
+
+    h.shutdown.cancel();
+    assert!(host.await_turn(&host.session("C3")).await.is_err());
+    let handle = host
+        .start_run(&held, RunDescription::new("q"))
+        .await
+        .unwrap();
+
+    h.runtime.drain(Duration::from_secs(1)).await;
+    assert_eq!(
+        handle.outcome().await,
+        RunOutcome::Cancelled {
+            cause: CancelCause::Shutdown
+        }
+    );
+    assert!(matches!(
+        host.start_run(&late, RunDescription::new("q")).await,
+        Err(StartError::ShuttingDown)
+    ));
+}
+
+/// A run a plugin starts outside a spawned task holds the first shutdown
+/// phase's wait until it ends.
+#[tokio::test]
+async fn a_plugin_run_holds_the_shutdown_wait_until_it_ends() {
+    let configs = vec![agent(
+        "a",
+        vec![entry(
+            None,
+            serde_json::json!({"background": "hold", "own": ["probe_search"]}),
+        )],
+    )];
+    let runtime = Arc::new(AgentRuntime::over_agents(
+        Arc::new(configs.clone()),
+        None,
+        RuntimeStores::in_memory(),
+        |_, run| {
+            Ok(AgentForRun {
+                agent: Arc::new(MockAgent::pending().for_run(run).with_run_context()),
+                attribution: EmittingAgent::single_agent(),
+            })
+        },
+    ));
+    let h = start_over(configs, runtime).await.unwrap();
+    eventually("the background work ran", || h.log.count("background") == 1).await;
+    let host = h.log.host();
+    let turn = host.await_turn(&host.session("C1")).await.unwrap();
+    let handle = host
+        .start_run(&turn, RunDescription::new("q"))
+        .await
+        .unwrap();
+    drop(turn);
+
+    let drained = tokio::time::timeout(Duration::from_millis(200), h.tracker.wait_for_drain());
+    assert!(drained.await.is_err(), "the run is still live");
+
+    h.runtime.drain(Duration::from_secs(1)).await;
+    tokio::time::timeout(Duration::from_secs(5), h.tracker.wait_for_drain())
+        .await
+        .expect("the wait ends once the run has ended");
+    drop(handle);
+}
+
+#[tokio::test]
+async fn a_drained_run_ends_cancelled_for_shutdown() {
+    let configs = vec![agent(
+        "a",
+        vec![entry(
+            None,
+            serde_json::json!({"background": "hold", "own": ["probe_search"]}),
+        )],
+    )];
+    let runtime = Arc::new(AgentRuntime::over_agents(
+        Arc::new(configs.clone()),
+        None,
+        RuntimeStores::in_memory(),
+        |_, run| {
+            Ok(AgentForRun {
+                agent: Arc::new(MockAgent::pending().for_run(run).with_run_context()),
+                attribution: EmittingAgent::single_agent(),
+            })
+        },
+    ));
+    let h = start_over(configs, runtime).await.unwrap();
+    eventually("the background work ran", || h.log.count("background") == 1).await;
+    let host = h.log.host();
+    let turn = host.await_turn(&host.session("C1")).await.unwrap();
+    let handle = host
+        .start_run(&turn, RunDescription::new("q"))
+        .await
+        .unwrap();
+
+    h.shutdown.cancel();
+    h.runtime.drain(Duration::from_secs(1)).await;
+
+    assert_eq!(
+        handle.outcome().await,
+        RunOutcome::Cancelled {
+            cause: CancelCause::Shutdown
+        }
+    );
+}
+
+#[tokio::test]
+async fn run_tools_carry_the_entry_namespace_and_reach_their_scope() {
+    let h = start(vec![agent(
+        "a",
+        vec![entry(
+            None,
+            serde_json::json!({"tools": ["probe_search", "probe_fails"]}),
+        )],
+    )])
+    .await
+    .unwrap();
+    let shared = h.host.shared.as_ref().unwrap();
+    let run_id = RunId::mint();
+    let run = shared
+        .begin_runs("a", http_run(run_id), None)
+        .await
+        .unwrap();
+
+    let tools = (run.run_tools)();
+    assert_eq!(
+        tool_names(&run, run_id),
+        [
+            ("probe_search".to_owned(), Some("probe".to_owned())),
+            ("probe_fails".to_owned(), Some("probe".to_owned())),
+        ]
+    );
+    let answer = tools[0].tool.call("{\"q\":1}".to_owned()).await.unwrap();
+    let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(answer["echo"], serde_json::json!({"q": 1}));
+    assert_eq!(answer["run"], run_id.to_string());
+    let failed = tools[1].tool.call("{}".to_owned()).await.unwrap_err();
+    assert!(
+        failed.to_string().ends_with("the channel was not found"),
+        "{failed}"
+    );
+    assert!(
+        h.log
+            .calls()
+            .contains(&"call probe probe_search".to_owned())
+    );
+}
+
+/// A log sink a test reads back.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl Captured {
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+thread_local! {
+    static CAPTURING: std::cell::RefCell<Option<(Captured, tracing::Level)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Routes every log line to the buffer of the thread that wrote it, when
+/// that thread is capturing at the line's level.
+struct ThreadSink;
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for ThreadSink {
+    type Writer = Box<dyn std::io::Write + 'a>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        Box::new(std::io::sink())
+    }
+
+    fn make_writer_for(&'a self, meta: &tracing::Metadata<'_>) -> Self::Writer {
+        let level = *meta.level();
+        CAPTURING.with(|capturing| match &*capturing.borrow() {
+            Some((captured, at)) if level <= *at => {
+                Box::new(captured.clone()) as Box<dyn std::io::Write>
+            }
+            _ => Box::new(std::io::sink()),
+        })
+    }
+}
+
+/// Ends a capture when dropped.
+struct CaptureGuard;
+
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        CAPTURING.with(|capturing| capturing.borrow_mut().take());
+    }
+}
+
+/// Captures what this thread logs at `level` and above while the guard
+/// lives. A current-thread test runtime polls its spawned tasks here too.
+///
+/// The subscriber is global, installed once for the test binary. A
+/// thread-local default would miss lines whose callsite another test reached
+/// first with no subscriber, because tracing caches that interest.
+fn capture(level: tracing::Level) -> (Captured, CaptureGuard) {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(ThreadSink)
+            .with_ansi(false)
+            .finish();
+        let _ = tracing::subscriber::set_global_default(subscriber);
+    });
+    let captured = Captured::default();
+    CAPTURING.with(|capturing| *capturing.borrow_mut() = Some((captured.clone(), level)));
+    (captured, CaptureGuard)
+}
+
+#[test]
+fn log_lines_within_a_plugin_run_carry_its_trace_fields() {
+    let (captured, _capture) = capture(tracing::Level::INFO);
+    let (span, logged) = runs::run_span(
+        "probe",
+        &[
+            ("channel".to_owned(), "C1".to_owned()),
+            ("ts".to_owned(), "1.0".to_owned()),
+        ],
+    );
+    span.in_scope(|| tracing::info!("answering"));
+
+    assert_eq!(logged, "probe.channel=C1 probe.ts=1.0");
+    let text = captured.text();
+    let line = text
+        .lines()
+        .find(|line| line.contains("answering"))
+        .unwrap_or_else(|| panic!("no line inside the run: {text}"));
+    assert!(
+        line.contains("agent.stream{plugin.fields=probe.channel=C1 probe.ts=1.0}"),
+        "{line}"
+    );
+}
+
+#[cfg(feature = "otel")]
+mod traces {
+    use std::collections::HashMap;
+
+    use aura::test_span_capture::CapturedSpans;
+    use tracing::Instrument;
+
+    use super::*;
+
+    /// Ends a [`capture_spans`] capture when dropped.
+    struct Capturing {
+        _default: tracing::subscriber::DefaultGuard,
+        _second: tracing::Dispatch,
+    }
+
+    /// Collects the spans this thread closes, as the server exports them.
+    fn capture_spans() -> (CapturedSpans, Capturing) {
+        let captured = CapturedSpans::default();
+        let default = captured.install_as_exported("aura_web_server");
+
+        // A second dispatcher stops tracing caching a callsite's interest
+        // from a thread with no subscriber.
+        let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        (
+            captured,
+            Capturing {
+                _default: default,
+                _second: second,
+            },
+        )
+    }
+
+    /// The attributes of each exported span named `name`, in export order.
+    fn exported(captured: &CapturedSpans, name: &str) -> Vec<HashMap<String, String>> {
+        captured
+            .spans()
+            .iter()
+            .filter(|span| span.name == name)
+            .map(|span| {
+                span.attributes
+                    .iter()
+                    .map(|kv| (kv.key.as_str().to_owned(), kv.value.to_string()))
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn field<'a>(span: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
+        span.get(key).map(String::as_str)
+    }
+
+    async fn search_tool_run(h: &Harness) -> Vec<aura::RunTool> {
+        let run_id = RunId::mint();
+        let run = h
+            .host
+            .shared
+            .as_ref()
+            .unwrap()
+            .begin_runs("a", http_run(run_id), None)
+            .await
+            .unwrap();
+        (run.run_tools)()
+    }
+
+    #[tokio::test]
+    async fn plugin_calls_tool_calls_and_tasks_export_their_spans() {
+        let (captured, _capturing) = capture_spans();
+        let h = start(vec![agent(
+            "a",
+            vec![entry(
+                None,
+                serde_json::json!({"background": "hold", "tools": ["probe_search"]}),
+            )],
+        )])
+        .await
+        .unwrap();
+        eventually("the background work ran", || h.log.count("background") == 1).await;
+        h.log.host().spawn(Box::pin(async {}));
+        let tools = search_tool_run(&h).await;
+        tools[0].tool.call("{\"q\":1}".to_owned()).await.unwrap();
+        eventually("every span closed", || {
+            exported(&captured, "plugin.call").len() == 2
+                && captured.contains("plugin.task")
+                && captured.contains("plugin.tool_call")
+        })
+        .await;
+
+        let calls = exported(&captured, "plugin.call");
+        let ops: Vec<_> = calls.iter().map(|span| field(span, "op")).collect();
+        assert_eq!(ops, [Some("start"), Some("begin_run")]);
+        for span in calls.iter().chain(&exported(&captured, "plugin.task")) {
+            assert_eq!(field(span, "plugin"), Some("probe"), "{span:?}");
+            assert_eq!(field(span, "agent"), Some("a"), "{span:?}");
+            assert_eq!(
+                field(span, "openinference.span.kind"),
+                Some("CHAIN"),
+                "{span:?}"
+            );
+        }
+        let [tool_call] = exported(&captured, "plugin.tool_call").try_into().unwrap();
+        assert_eq!(field(&tool_call, "tool.name"), Some("probe_search"));
+        assert_eq!(field(&tool_call, "tool.namespace"), Some("probe"));
+        assert_eq!(field(&tool_call, "agent"), Some("a"));
+        assert_eq!(field(&tool_call, "tool.parameters.count"), Some("1"));
+        assert_eq!(field(&tool_call, "openinference.span.kind"), Some("TOOL"));
+    }
+
+    #[tokio::test]
+    async fn a_plugin_run_roots_its_own_trace_with_its_id_and_trace_fields() {
+        let (captured, _capturing) = capture_spans();
+        let h = start(vec![agent(
+            "a",
+            vec![entry(None, serde_json::json!({"background": "hold"}))],
+        )])
+        .await
+        .unwrap();
+        eventually("the background work ran", || h.log.count("background") == 1).await;
+        let host = h.log.host();
+        let turn = host.await_turn(&host.session("C1")).await.unwrap();
+        let mut run = RunDescription::new("where is it?");
+        run.trace_fields = vec![
+            ("channel".to_owned(), "C1".to_owned()),
+            ("run.id".to_owned(), "forged".to_owned()),
+        ];
+
+        let handle = host
+            .start_run(&turn, run)
+            .instrument(tracing::info_span!("ingress"))
+            .await
+            .unwrap();
+        let run_id = handle.run_id();
+        handle.outcome().await;
+        eventually("the run's root closed", || {
+            captured.contains("agent.stream") && captured.contains("ingress")
+        })
+        .await;
+
+        {
+            let spans = captured.spans();
+            let root = spans
+                .iter()
+                .find(|span| span.name == "agent.stream")
+                .unwrap();
+            let ingress = spans.iter().find(|span| span.name == "ingress").unwrap();
+            assert_eq!(root.parent_span_id, opentelemetry::trace::SpanId::INVALID);
+            assert_ne!(
+                root.span_context.trace_id(),
+                ingress.span_context.trace_id()
+            );
+        }
+        let [root] = exported(&captured, "agent.stream").try_into().unwrap();
+        let run_id = run_id.to_string();
+        assert_eq!(field(&root, "run.id"), Some(run_id.as_str()));
+        assert_eq!(field(&root, "probe.channel"), Some("C1"));
+        assert_eq!(field(&root, "probe.run.id"), Some("forged"));
+        assert_eq!(
+            field(&root, "plugin.fields"),
+            Some("probe.channel=C1 probe.run.id=forged")
+        );
+        assert_eq!(field(&root, "openinference.span.kind"), Some("LLM"));
+    }
+
+    /// An in-memory run store whose writes wait until `release` is cancelled.
+    /// A run's task writes its facts before it prepares the agent, so a run
+    /// stays in `Preparing` until then.
+    #[derive(Default)]
+    struct HoldingRuns {
+        inner: aura::session_store::InMemoryRunStore,
+        release: CancellationToken,
+    }
+
+    #[async_trait]
+    impl aura::session_store::RunStore for HoldingRuns {
+        async fn put(
+            &self,
+            facts: &aura::session_store::RunFacts,
+        ) -> Result<(), aura::session_store::SessionStoreError> {
+            self.release.cancelled().await;
+            self.inner.put(facts).await
+        }
+
+        async fn get(
+            &self,
+            run: &RunId,
+        ) -> Result<Option<aura::session_store::RunFacts>, aura::session_store::SessionStoreError>
+        {
+            self.inner.get(run).await
+        }
+
+        async fn list(
+            &self,
+            filter: &aura::session_store::RunFilter,
+        ) -> Result<Vec<aura::session_store::RunFacts>, aura::session_store::SessionStoreError>
+        {
+            self.inner.list(filter).await
+        }
+
+        async fn finish(
+            &self,
+            terminal: &aura_plugin::SessionEvent,
+            facts: &aura::session_store::RunFacts,
+        ) -> Result<(), aura::session_store::SessionStoreError> {
+            self.inner.finish(terminal, facts).await
+        }
+    }
+
+    /// The runtime records nothing on the span of a run stopped before its
+    /// agent is prepared, so the host records the run's id and its ending.
+    #[tokio::test]
+    async fn a_run_cancelled_while_preparing_ends_its_span_with_the_cancel() {
+        let (captured, _capturing) = capture_spans();
+        let configs = vec![agent(
+            "a",
+            vec![entry(None, serde_json::json!({"background": "hold"}))],
+        )];
+        let runs = Arc::new(HoldingRuns::default());
+        let (runtime, _) = answering_runtime_over(
+            &configs,
+            RuntimeStores {
+                runs: Arc::clone(&runs) as Arc<dyn aura::session_store::RunStore>,
+                ..RuntimeStores::in_memory()
+            },
+        );
+        let h = start_over(configs, runtime).await.unwrap();
+        eventually("the background work ran", || h.log.count("background") == 1).await;
+        let host = h.log.host();
+        let turn = host.await_turn(&host.session("C1")).await.unwrap();
+
+        let handle = host
+            .start_run(&turn, RunDescription::new("where is it?"))
+            .await
+            .unwrap();
+        let run_id = handle.run_id();
+        assert!(h.runtime.cancel(&run_id, CancelCause::Shutdown, None));
+        runs.release.cancel();
+        assert_eq!(
+            handle.outcome().await,
+            RunOutcome::Cancelled {
+                cause: CancelCause::Shutdown
+            }
+        );
+        drop(turn);
+        eventually("the run's root closed", || {
+            captured.contains("agent.stream")
+        })
+        .await;
+
+        let [root] = exported(&captured, "agent.stream").try_into().unwrap();
+        let run_id = run_id.to_string();
+        assert_eq!(field(&root, "run.id"), Some(run_id.as_str()));
+        assert_eq!(field(&root, "stream.termination"), Some("shutdown"));
+        let spans = captured.spans();
+        let status = &spans
+            .iter()
+            .find(|span| span.name == "agent.stream")
+            .unwrap()
+            .status;
+        assert_eq!(*status, opentelemetry::trace::Status::Unset);
+    }
+
+    /// The runtime records nothing on the span of a run whose agent fails to
+    /// prepare, so the host records the run's id and the failure.
+    #[tokio::test]
+    async fn a_run_whose_agent_fails_to_prepare_ends_its_span_with_the_failure() {
+        let (captured, _capturing) = capture_spans();
+        let configs = vec![agent(
+            "a",
+            vec![entry(None, serde_json::json!({"background": "hold"}))],
+        )];
+        let runtime = Arc::new(AgentRuntime::over_agents(
+            Arc::new(configs.clone()),
+            None,
+            RuntimeStores::in_memory(),
+            |_, _| Err(aura::BuilderError::InvalidProvider("none".to_owned())),
+        ));
+        let h = start_over(configs, runtime).await.unwrap();
+        eventually("the background work ran", || h.log.count("background") == 1).await;
+        let host = h.log.host();
+        let turn = host.await_turn(&host.session("C1")).await.unwrap();
+        let mut run = RunDescription::new("where is it?");
+        run.trace_fields = vec![("channel".to_owned(), "C1".to_owned())];
+
+        let handle = host.start_run(&turn, run).await.unwrap();
+        let run_id = handle.run_id().to_string();
+        assert!(matches!(handle.outcome().await, RunOutcome::Failed { .. }));
+        drop(turn);
+        eventually("the run's root closed", || {
+            captured.contains("agent.stream")
+        })
+        .await;
+
+        let [root] = exported(&captured, "agent.stream").try_into().unwrap();
+        assert_eq!(field(&root, "run.id"), Some(run_id.as_str()));
+        assert_eq!(field(&root, "probe.channel"), Some("C1"));
+        let spans = captured.spans();
+        let status = &spans
+            .iter()
+            .find(|span| span.name == "agent.stream")
+            .unwrap()
+            .status;
+        let opentelemetry::trace::Status::Error { description } = status else {
+            panic!("the span ends in an error: {status:?}");
+        };
+        assert!(
+            description.starts_with("preparing agent `a` failed"),
+            "{description}"
+        );
+    }
+
+    #[tokio::test]
+    async fn plugin_tool_content_is_recorded_only_under_otel_record_content() {
+        let (captured, _capturing) = capture_spans();
+        let h = start(vec![agent(
+            "a",
+            vec![entry(None, serde_json::json!({"tools": ["probe_search"]}))],
+        )])
+        .await
+        .unwrap();
+        let tools = search_tool_run(&h).await;
+
+        let was = aura::logging::set_record_content_for_tests(false);
+        let off = tools[0].tool.call("{\"q\":1}".to_owned()).await;
+        aura::logging::set_record_content_for_tests(true);
+        let on = tools[0].tool.call("{\"q\":2}".to_owned()).await;
+        aura::logging::set_record_content_for_tests(was);
+        off.unwrap();
+        on.unwrap();
+
+        let [off, on] = exported(&captured, "plugin.tool_call").try_into().unwrap();
+        assert_eq!(field(&off, "tool.parameters.count"), Some("1"));
+        assert_eq!(field(&off, "tool.parameters"), None);
+        assert_eq!(field(&off, "tool.result"), None);
+        assert_eq!(field(&on, "tool.parameters"), Some("{\"q\":2}"));
+        let result = field(&on, "tool.result").unwrap_or_default();
+        assert!(result.contains("\"echo\":{\"q\":2}"), "{result}");
+    }
+}
+
+#[tokio::test]
+async fn each_run_gets_the_tools_whose_audience_takes_it_in() {
+    let h = start(vec![agent(
+        "a",
+        vec![entry(
+            None,
+            serde_json::json!({
+                "tools": ["probe_others"],
+                "own": ["probe_own"],
+            }),
+        )],
+    )])
+    .await
+    .unwrap();
+    let shared = h.host.shared.as_ref().unwrap();
+    let names = |origin: RunOrigin| {
+        let shared = Arc::clone(shared);
+        async move {
+            let run_id = RunId::mint();
+            let run = shared
+                .begin_runs(
+                    "a",
+                    RunInfo {
+                        origin,
+                        ..http_run(run_id)
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            let names: Vec<String> = tool_names(&run, run_id)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect();
+            names
+        }
+    };
+
+    assert_eq!(names(RunOrigin::Chat).await, ["probe_others"]);
+    assert_eq!(
+        names(RunOrigin::Plugin {
+            id: "probe".to_owned()
+        })
+        .await,
+        ["probe_own"]
+    );
+    assert_eq!(
+        names(RunOrigin::Plugin {
+            id: "other".to_owned()
+        })
+        .await,
+        ["probe_others"]
+    );
+}
+
+#[tokio::test]
+async fn an_own_scope_for_a_run_the_instance_gives_no_tool_adds_nothing() {
+    let h = start(vec![agent(
+        "a",
+        vec![entry(None, serde_json::json!({"tools": ["probe_search"]}))],
+    )])
+    .await
+    .unwrap();
+    let shared = h.host.shared.as_ref().unwrap();
+    let run_id = RunId::mint();
+    let run = shared
+        .begin_runs(
+            "a",
+            RunInfo {
+                origin: RunOrigin::Plugin {
+                    id: "probe".to_owned(),
+                },
+                ..http_run(run_id)
+            },
+            Some((
+                PluginId::new("probe").unwrap(),
+                own_scope(&h.log, Some("unused")),
+            )),
+        )
+        .await
+        .unwrap();
+    assert!(tool_names(&run, run_id).is_empty());
+    assert_eq!(run.guidance(), None);
+}
+
+#[tokio::test]
+async fn a_run_of_an_agent_with_hitl_is_refused_before_any_scope_begins() {
+    let (captured, _default) = capture(tracing::Level::ERROR);
+    let mut gated = agent(
+        "a",
+        vec![entry(
+            None,
+            serde_json::json!({"background": "hold", "tools": ["probe_search"]}),
+        )],
+    );
+    gated.hitl = Some(aura_config::HitlConfig {
+        require_approval: Vec::new(),
+        route: aura_config::DecisionRouteConfig::Conversational { timeout_secs: 60 },
+        park: aura_config::ParkConfig::default(),
+    });
+    let h = start(vec![gated]).await.unwrap();
+    eventually("the background work ran", || h.log.count("background") == 1).await;
+    let host = h.log.host();
+    let turn = host.await_turn(&host.session("C1")).await.unwrap();
+
+    let refused = host
+        .start_run(&turn, RunDescription::new("q"))
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        refused,
+        StartError::Failed {
+            message: "agent `a` has a [hitl] block, and a plugin run has nobody to approve a \
+                      gated tool"
+                .to_owned()
+        }
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(h.log.count("begin_run"), 0);
+    assert!(h.runtime.session_state(turn.session().id()).is_none());
+    let logged = captured.text();
+    let line = logged
+        .lines()
+        .find(|line| line.contains("plugin run refused"))
+        .unwrap_or_else(|| panic!("no refusal in {logged}"));
+    for expected in ["ERROR", "plugin=probe", "agent=a", "has a [hitl] block"] {
+        assert!(line.contains(expected), "{expected}: {line}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_host_logs_each_plugin_runs_ending_once_at_its_level() {
+    let (captured, _default) = capture(tracing::Level::DEBUG);
+    let configs = vec![agent(
+        "a",
+        vec![entry(None, serde_json::json!({"background": "hold"}))],
+    )];
+    let completes = MockAgent::scripted(vec![
+        Step::item(items::text("hi")),
+        Step::item(Ok(StreamItem::Final(aura::FinalResponseInfo {
+            content: "hi".to_owned(),
+            usage: rig::completion::Usage::new(),
+            cache_usage: None,
+        }))),
+    ]);
+    let fails = MockAgent::scripted(vec![Step::item(Err("the provider fell over".into()))]);
+    let agents = Arc::new(Mutex::new(std::collections::VecDeque::from([
+        completes,
+        fails,
+        MockAgent::pending(),
+    ])));
+    let runtime = Arc::new(AgentRuntime::over_agents(
+        Arc::new(configs.clone()),
+        None,
+        RuntimeStores::in_memory(),
+        move |_, run| {
+            let agent = agents
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("one agent per run");
+            Ok(AgentForRun {
+                agent: Arc::new(agent.for_run(run).with_run_context()),
+                attribution: EmittingAgent::single_agent(),
+            })
+        },
+    ));
+    let h = start_bounded(configs, runtime, Some(Duration::from_millis(50)))
+        .await
+        .unwrap();
+    eventually("the background work ran", || h.log.count("background") == 1).await;
+    let host = h.log.host();
+
+    let mut endings = Vec::new();
+    for channel in ["C1", "C2", "C3"] {
+        let turn = host.await_turn(&host.session(channel)).await.unwrap();
+        let handle = host
+            .start_run(&turn, RunDescription::new("q"))
+            .await
+            .unwrap();
+        let run_id = handle.run_id();
+        endings.push((run_id, handle.outcome().await));
+    }
+
+    let logged = captured.text();
+    let ending_lines = |run_id: RunId| -> Vec<&str> {
+        logged
+            .lines()
+            .filter(|line| {
+                line.contains(&format!("run.id={run_id}"))
+                    && ["completed", "cancelled", "failed"]
+                        .iter()
+                        .any(|ending| line.contains(&format!("plugin run {ending}")))
+            })
+            .collect()
+    };
+    let mut seen = Vec::new();
+    for (run_id, outcome) in endings {
+        let expected = match &outcome {
+            RunOutcome::Completed { .. } => vec!["DEBUG", "plugin run completed"],
+            RunOutcome::Cancelled { cause } => {
+                assert_eq!(
+                    *cause,
+                    CancelCause::Deadline {
+                        after: Duration::from_millis(50)
+                    }
+                );
+                vec!["WARN", "plugin run cancelled", "cause=deadline after 50ms"]
+            }
+            RunOutcome::Failed { message } => {
+                assert!(message.contains("the provider fell over"), "{message}");
+                vec!["ERROR", "plugin run failed", "error=the provider fell over"]
+            }
+        };
+        let [line] = ending_lines(run_id)
+            .try_into()
+            .unwrap_or_else(|lines| panic!("{outcome:?} logged {lines:?}"));
+        for expected in expected.iter().chain(&["plugin=probe", "agent=a"]) {
+            assert!(line.contains(expected), "{expected}: {line}");
+        }
+        seen.push(expected[1]);
+    }
+    assert_eq!(
+        seen,
+        [
+            "plugin run completed",
+            "plugin run failed",
+            "plugin run cancelled"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_starting_instances_own_scope_stands_in_for_its_begin_run() {
+    let h = start(vec![agent(
+        "a",
+        vec![
+            entry(
+                None,
+                serde_json::json!({
+                    "background": "hold",
+                    "own": ["probe_search"],
+                    "guidance": "from begin_run",
+                }),
+            ),
+            entry(Some("other"), serde_json::json!({"tools": ["other_post"]})),
+        ],
+    )])
+    .await
+    .unwrap();
+    let shared = h.host.shared.as_ref().unwrap();
+    let run_id = RunId::mint();
+    let run = shared
+        .begin_runs(
+            "a",
+            RunInfo {
+                origin: RunOrigin::Plugin {
+                    id: "probe".to_owned(),
+                },
+                ..http_run(run_id)
+            },
+            Some((PluginId::new("probe").unwrap(), own_scope(&h.log, None))),
+        )
+        .await
+        .unwrap();
+    let tools = (run.run_tools)();
+    tools[0].tool.call("{}".to_owned()).await.unwrap();
+    assert_eq!(h.log.count("call own probe_search"), 1);
+    assert_eq!(h.log.count("begin_run probe"), 0);
+    assert_eq!(h.log.count("begin_run other"), 1);
+
+    eventually("the background work ran", || h.log.count("background") == 1).await;
+    let host = h.log.host();
+    let turn = host.await_turn(&host.session("C1")).await.unwrap();
+    let mut run = RunDescription::new("q");
+    run.scope = Some(own_scope(&h.log, Some("from the own scope")));
+    let handle = host.start_run(&turn, run).await.unwrap();
+    assert!(matches!(
+        handle.outcome().await,
+        RunOutcome::Completed { .. }
+    ));
+    assert_eq!(h.log.count("begin_run probe"), 0);
+    assert_eq!(
+        *h.run_prompts.lock().unwrap(),
+        [Some("from the own scope".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn guidance_follows_the_runs_own_run_prompt() {
+    let h = start(vec![agent(
+        "a",
+        vec![
+            entry(
+                None,
+                serde_json::json!({
+                    "background": "hold",
+                    "own": ["probe_search"],
+                    "guidance": "Cite with links.",
+                }),
+            ),
+            entry(
+                Some("other"),
+                serde_json::json!({"tools": ["other_post"], "guidance": "Post sparingly."}),
+            ),
+            entry(
+                Some("quiet"),
+                serde_json::json!({"tools": ["quiet_post"], "guidance": "  "}),
+            ),
+        ],
+    )])
+    .await
+    .unwrap();
+    eventually("the background work ran", || h.log.count("background") == 1).await;
+    let host = h.log.host();
+    let turn = host.await_turn(&host.session("C1")).await.unwrap();
+    let mut run = RunDescription::new("q");
+    run.run_prompt = Some("Sent by <@U1>.".to_owned());
+
+    let handle = host.start_run(&turn, run).await.unwrap();
+    handle.outcome().await;
+
+    assert_eq!(
+        *h.run_prompts.lock().unwrap(),
+        [Some(
+            "Sent by <@U1>.\n\nCite with links.\n\nPost sparingly.".to_owned()
+        )]
+    );
+}
+
+#[tokio::test]
+async fn a_panic_in_guidance_leaves_the_run_without_that_scopes_guidance() {
+    let (captured, _capture) = capture(tracing::Level::ERROR);
+    let h = start(vec![agent(
+        "a",
+        vec![
+            entry(
+                None,
+                serde_json::json!({
+                    "background": "hold",
+                    "own": ["probe_search"],
+                    "guidance": "Cite with links.",
+                }),
+            ),
+            entry(
+                Some("broken"),
+                serde_json::json!({
+                    "tools": ["broken_post"],
+                    "guidance": "Never shown.",
+                    "panics": ["guidance"],
+                }),
+            ),
+        ],
+    )])
+    .await
+    .unwrap();
+    eventually("the background work ran", || h.log.count("background") == 1).await;
+    let host = h.log.host();
+    let turn = host.await_turn(&host.session("C1")).await.unwrap();
+    let mut run = RunDescription::new("q");
+    run.run_prompt = Some("Sent by <@U1>.".to_owned());
+
+    let handle = host.start_run(&turn, run).await.unwrap();
+    let run_id = handle.run_id();
+
+    assert_eq!(
+        handle.outcome().await,
+        RunOutcome::Completed {
+            content: "hi".to_owned()
+        }
+    );
+    assert_eq!(
+        *h.run_prompts.lock().unwrap(),
+        [Some("Sent by <@U1>.\n\nCite with links.".to_owned())]
+    );
+    let logged = captured.text();
+    let line = logged
+        .lines()
+        .find(|line| line.contains("plugin guidance failed"))
+        .unwrap_or_else(|| panic!("no error in {logged}"));
+    for expected in [
+        "ERROR".to_owned(),
+        "plugin=broken".to_owned(),
+        "agent=a".to_owned(),
+        format!("run_id={run_id}"),
+        "guidance panicked: the probe panicked in guidance".to_owned(),
+    ] {
+        assert!(line.contains(&expected), "{expected}: {line}");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_begin_run_under_fail_refuses_the_run() {
+    let h = start(vec![agent(
+        "a",
+        vec![
+            entry(None, serde_json::json!({"tools": ["probe_search"]})),
+            entry(
+                Some("strict"),
+                serde_json::json!({"tools": ["strict_post"], "begin": "fail"}),
+            ),
+        ],
+    )])
+    .await
+    .unwrap();
+    let shared = h.host.shared.as_ref().unwrap();
+    let refused = shared
+        .begin_runs(
+            "a",
+            RunInfo {
+                origin: RunOrigin::Plugin {
+                    id: "other".to_owned(),
+                },
+                ..http_run(RunId::mint())
+            },
+            None,
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&refused, StartError::Failed { message } if message.contains("`strict` refused the run: no budget")),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_begin_run_that_hangs_times_out_and_refuses_the_run() {
+    let h = start(vec![agent(
+        "a",
+        vec![entry(
+            None,
+            serde_json::json!({"tools": ["probe_search"], "begin": "hang"}),
+        )],
+    )])
+    .await
+    .unwrap();
+    let shared = h.host.shared.as_ref().unwrap();
+    let began = tokio::time::Instant::now();
+
+    let refused = shared
+        .begin_runs("a", http_run(RunId::mint()), None)
+        .await
+        .err()
+        .unwrap();
+
+    assert_eq!(began.elapsed(), instance::BEGIN_RUN_TIMEOUT);
+    assert_eq!(
+        refused,
+        StartError::Failed {
+            message: "plugin `probe` refused the run: begin_run timed out after 10 s".to_owned()
+        }
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tool_call_that_hangs_times_out_with_an_error_for_the_model() {
+    let h = start(vec![agent(
+        "a",
+        vec![entry(None, serde_json::json!({"tools": ["probe_hangs"]}))],
+    )])
+    .await
+    .unwrap();
+    let shared = h.host.shared.as_ref().unwrap();
+    let run_id = RunId::mint();
+    let run = shared
+        .begin_runs("a", http_run(run_id), None)
+        .await
+        .unwrap();
+    let tools = (run.run_tools)();
+    let began = tokio::time::Instant::now();
+
+    let failed = tools[0].tool.call("{}".to_owned()).await.unwrap_err();
+
+    assert_eq!(began.elapsed(), instance::CALL_TOOL_TIMEOUT);
+    assert!(
+        failed
+            .to_string()
+            .ends_with("probe_hangs timed out after 120 s"),
+        "{failed}"
+    );
+}
+
+#[tokio::test]
+async fn a_tool_call_that_panics_fails_with_the_panic_for_the_model() {
+    let h = start(vec![agent(
+        "a",
+        vec![entry(None, serde_json::json!({"tools": ["probe_panics"]}))],
+    )])
+    .await
+    .unwrap();
+    let shared = h.host.shared.as_ref().unwrap();
+    let run_id = RunId::mint();
+    let run = shared
+        .begin_runs("a", http_run(run_id), None)
+        .await
+        .unwrap();
+    let tools = (run.run_tools)();
+
+    let failed = tools[0].tool.call("{}".to_owned()).await.unwrap_err();
+
+    assert!(
+        failed
+            .to_string()
+            .ends_with("probe_panics panicked: the probe panicked in call_tool"),
+        "{failed}"
+    );
+}
+
+#[test]
+fn every_ending_maps_to_an_outcome() {
+    use aura_events::TokenUsage;
+    use runs::outcome_of;
+
+    let usage = TokenUsage::default();
+    assert_eq!(
+        outcome_of(&LifecycleEvent::Finished { usage }, Some("hi")),
+        Some(RunOutcome::Completed {
+            content: "hi".to_owned()
+        })
+    );
+    assert!(matches!(
+        outcome_of(&LifecycleEvent::Finished { usage }, None),
+        Some(RunOutcome::Failed { .. })
+    ));
+    assert_eq!(
+        outcome_of(
+            &LifecycleEvent::Cancelled {
+                cause: CancelCause::Deadline {
+                    after: Duration::from_secs(1)
+                },
+                reason: None,
+                usage,
+            },
+            Some("partial"),
+        ),
+        Some(RunOutcome::Cancelled {
+            cause: CancelCause::Deadline {
+                after: Duration::from_secs(1)
+            }
+        })
+    );
+    assert_eq!(
+        outcome_of(
+            &LifecycleEvent::Failed {
+                error: "boom".to_owned(),
+                usage,
+            },
+            None,
+        ),
+        Some(RunOutcome::Failed {
+            message: "boom".to_owned()
+        })
+    );
+    assert!(matches!(
+        outcome_of(
+            &LifecycleEvent::Parked {
+                checkpoint: aura_events::run::CheckpointRef::new("run:x").unwrap(),
+                usage,
+            },
+            None,
+        ),
+        Some(RunOutcome::Failed { .. })
+    ));
+    assert_eq!(outcome_of(&LifecycleEvent::ClaimsExhausted, None), None);
+}
+
+#[test]
+fn reserved_prefixes_are_the_compiled_plugins() {
+    let host = PluginHost {
+        shared: None,
+        compiled: vec!["notify", "relay"],
+    };
+    assert_eq!(
+        host.reserved_prefix(&session("notify:A1:C1")).as_deref(),
+        Some("notify:")
+    );
+    assert_eq!(
+        host.reserved_prefix(&session("relay:a:x")).as_deref(),
+        Some("relay:")
+    );
+    assert_eq!(
+        host.reserved_prefix(&session("notify")).as_deref(),
+        Some("notify:"),
+        "the lanes of a chat named `notify` are sessions under `notify:`"
+    );
+    assert_eq!(host.reserved_prefix(&session("notifier")), None);
+    assert_eq!(host.reserved_prefix(&session("cs_123")), None);
+    assert_eq!(
+        host.reserved_prefix(&session("3f2b8c1e-5a4d-4e6f-9b7a-1c2d3e4f5a6b")),
+        None,
+        "Open WebUI's and LibreChat's chat ids are UUIDs"
+    );
+}
+
+#[tokio::test]
+async fn health_and_info_carry_the_plugin_rows() {
+    use axum::extract::{Query, State};
+    use axum::http::HeaderMap;
+
+    let configs = vec![agent(
+        "a",
+        vec![entry(None, serde_json::json!({"tools": ["probe_post"]}))],
+    )];
+    let h = start(configs.clone()).await.unwrap();
+    let mut state = crate::types::AppState::for_tests(configs);
+    state.plugins = Arc::new(h.host);
+    let state = Arc::new(state);
+
+    let health = crate::handlers::health(State(Arc::clone(&state))).await;
+    let body = axum::body::to_bytes(health.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let health: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        health["plugins"],
+        serde_json::json!([{
+            "agent": "a",
+            "id": "probe",
+            "plugin": "probe",
+            "status": "running",
+        }])
+    );
+
+    let info = crate::handlers::info(
+        State(state),
+        HeaderMap::new(),
+        Query(crate::handlers::InfoQuery::default()),
+    )
+    .await;
+    let body = axum::body::to_bytes(info.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let info: aura_events::ServerInfo = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        info.agents[0].plugins,
+        [aura_events::PluginOverview {
+            id: "probe".to_owned(),
+            plugin: "probe".to_owned(),
+            status: aura_events::PluginStatus::Running,
+            reason: None,
+        }]
+    );
+}

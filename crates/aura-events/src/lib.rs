@@ -759,6 +759,21 @@ pub struct AgentInfo {
     /// Tools the server itself executes for the agent, beside its MCP tools.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<NativeToolOverview>,
+    /// The agent's `[[plugins]]` entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<PluginOverview>,
+}
+
+/// One `[[plugins]]` entry of an agent, as this server process runs it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginOverview {
+    /// The entry's id.
+    pub id: String,
+    /// The plugin's name.
+    pub plugin: String,
+    pub status: PluginStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// One tool the server itself executes for an agent.

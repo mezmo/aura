@@ -1,0 +1,541 @@
+//! The plugin host: Aura's side of the plugin API.
+//!
+//! At startup the host builds one instance per agent and `[[plugins]]` entry
+//! and starts them all at once. It runs their background work for as long as
+//! the process serves, starts the runs they ask for on the runtime, and gives
+//! runs of their agent the tools they offer.
+
+mod instance;
+mod kv;
+mod registry;
+mod runs;
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use aura::runtime::AgentRuntime;
+use aura::session_store::{EventBus, RecordStore};
+use aura_config::Config;
+use aura_events::{NativeToolOverview, PluginOverview, PluginStatus};
+use aura_plugin::host::{BusBackend, KvBackend};
+use aura_plugin::{
+    AgentView, Host, HostHandle, Plugin, PluginBus, PluginEntry, PluginError, PluginKv,
+    PluginSession, ReportedStatus, RunDescription, RunHandle, SessionId, SessionTurn, ShuttingDown,
+    StartError,
+};
+use backon::{BackoffBuilder, ExponentialBuilder};
+use futures_util::FutureExt;
+use futures_util::future::BoxFuture;
+use serde::Serialize;
+use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
+
+use crate::types::{ActiveRequestGuard, ActiveRequestTracker};
+use instance::Instance;
+pub use runs::PluginRun;
+
+const BACKGROUND_BACKOFF: Duration = Duration::from_secs(1);
+const MAX_BACKGROUND_BACKOFF: Duration = Duration::from_secs(60);
+/// Background work that ran this long before it ended restarts at the first
+/// backoff step again.
+const BACKGROUND_STABLE: Duration = Duration::from_secs(60);
+
+pub struct HostDeps {
+    pub runtime: Arc<AgentRuntime>,
+    pub records: Arc<dyn RecordStore>,
+    pub bus: Arc<dyn EventBus>,
+    pub shutdown: CancellationToken,
+    pub tracker: Arc<ActiveRequestTracker>,
+    pub streaming_timeout: Option<Duration>,
+}
+
+pub struct PluginHost {
+    shared: Option<Arc<Shared>>,
+    /// The name of every plugin compiled into this build.
+    compiled: Vec<&'static str>,
+}
+
+pub(crate) struct Shared {
+    runtime: Arc<AgentRuntime>,
+    kv: Arc<dyn KvBackend>,
+    bus: Arc<dyn BusBackend>,
+    shutdown: CancellationToken,
+    tracker: Arc<ActiveRequestTracker>,
+    streaming_timeout: Option<Duration>,
+    instances: Vec<Arc<Instance>>,
+    turns: Arc<runs::Turns>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct PluginStartupError(String);
+
+/// One row of `/health`'s plugin list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PluginHealth {
+    pub agent: String,
+    pub id: String,
+    pub plugin: &'static str,
+    pub status: PluginStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl PluginHost {
+    /// A host with no plugins, for a process that loads none.
+    pub fn none() -> Self {
+        Self {
+            shared: None,
+            compiled: registry::plugins()
+                .iter()
+                .map(|plugin| plugin.name())
+                .collect(),
+        }
+    }
+
+    /// Builds an instance for every `[[plugins]]` entry of `configs` and
+    /// starts them. Startup fails for an unknown plugin, invalid settings, a
+    /// panic in `configure` or `tool_catalog`, two entries of
+    /// one agent registering one tool name, two instances of one plugin
+    /// that return one instance key, and a failed `start`.
+    pub async fn start(configs: &[Config], deps: HostDeps) -> Result<Self, PluginStartupError> {
+        Self::start_with(registry::plugins(), configs, deps).await
+    }
+
+    pub(crate) async fn start_with(
+        plugins: Vec<Box<dyn Plugin>>,
+        configs: &[Config],
+        deps: HostDeps,
+    ) -> Result<Self, PluginStartupError> {
+        let instances = configure(&plugins, configs)?;
+        let shared = Arc::new(Shared {
+            runtime: deps.runtime,
+            kv: Arc::new(kv::SessionStoreRecords(deps.records)),
+            bus: Arc::new(kv::SessionStoreBus(deps.bus)),
+            shutdown: deps.shutdown,
+            tracker: deps.tracker,
+            streaming_timeout: deps.streaming_timeout,
+            instances,
+            turns: Arc::default(),
+        });
+        shared.start_instances().await?;
+        Ok(Self {
+            shared: Some(shared),
+            compiled: plugins.iter().map(|plugin| plugin.name()).collect(),
+        })
+    }
+
+    fn instances(&self) -> impl Iterator<Item = &Arc<Instance>> {
+        self.shared
+            .iter()
+            .flat_map(|shared| shared.instances.iter())
+    }
+
+    /// Every instance's status, hidden agents included.
+    pub fn health(&self) -> Vec<PluginHealth> {
+        self.instances()
+            .map(|instance| {
+                let (status, reason) = instance.status();
+                PluginHealth {
+                    agent: instance.agent.id.clone(),
+                    id: instance.id.to_string(),
+                    plugin: instance.plugin,
+                    status,
+                    reason,
+                }
+            })
+            .collect()
+    }
+
+    /// The plugin rows of `agent` for `/aura/info`.
+    pub fn overviews(&self, agent: &str) -> Vec<PluginOverview> {
+        self.instances()
+            .filter(|instance| instance.agent.id == agent)
+            .map(|instance| {
+                let (status, reason) = instance.status();
+                PluginOverview {
+                    id: instance.id.to_string(),
+                    plugin: instance.plugin.to_owned(),
+                    status,
+                    reason,
+                }
+            })
+            .collect()
+    }
+
+    pub fn tool_overviews(&self, agent: &str) -> Vec<NativeToolOverview> {
+        self.instances()
+            .filter(|instance| instance.agent.id == agent)
+            .flat_map(|instance| instance.catalog())
+            .map(|tool| NativeToolOverview {
+                name: tool.name.clone(),
+                description: Some(tool.description.clone()),
+            })
+            .collect()
+    }
+
+    /// Whether `session` starts with the reserved prefix of a plugin compiled
+    /// into this build, whichever agent enables it. The prefix is returned.
+    pub fn reserved_prefix(&self, session: &SessionId) -> Option<String> {
+        self.compiled
+            .iter()
+            .map(|name| format!("{name}:"))
+            .find(|prefix| reserves(prefix, session))
+    }
+}
+
+/// Whether `prefix`, a reserved name and its colon, reserves `session`. A
+/// session under the prefix is reserved, and so is the name alone, since the
+/// session of each lane of a chat is `{chat}:{agent}:{n}`.
+fn reserves(prefix: &str, session: &SessionId) -> bool {
+    let session = session.as_str();
+    session.starts_with(prefix) || prefix.strip_suffix(':') == Some(session)
+}
+
+fn startup_error(message: String) -> PluginStartupError {
+    PluginStartupError(message)
+}
+
+fn configure(
+    plugins: &[Box<dyn Plugin>],
+    configs: &[Config],
+) -> Result<Vec<Arc<Instance>>, PluginStartupError> {
+    let mut instances = Vec::new();
+    for config in configs {
+        let agent = AgentView {
+            id: config.agent_id().to_owned(),
+            has_hitl: may_raise_approvals(config),
+        };
+        let mut tool_owners: HashMap<String, aura_config::PluginId> = HashMap::new();
+        for entry in &config.plugins {
+            let plugin = plugins
+                .iter()
+                .find(|plugin| plugin.name() == entry.name)
+                .ok_or_else(|| {
+                    startup_error(format!(
+                        "agent '{}': plugin `{}` is not compiled into this build",
+                        agent.id, entry.name
+                    ))
+                })?;
+            let id = entry
+                .id()
+                .map_err(|error| startup_error(format!("agent '{}': {error}", agent.id)))?;
+            let plugin_entry = PluginEntry {
+                id: id.to_string(),
+                agent: agent.clone(),
+                settings: entry.settings.to_value(),
+            };
+            let instance = instance::guarded_sync("configure", || plugin.configure(plugin_entry))
+                .and_then(|configured| configured)
+                .and_then(|inner| Instance::new(id.clone(), plugin.name(), agent.clone(), inner))
+                .map_err(|error| {
+                    startup_error(format!("agent '{}': plugin `{id}`: {error}", agent.id))
+                })?;
+            for tool in instance.catalog() {
+                if let Some(owner) = tool_owners.insert(tool.name.clone(), instance.id.clone()) {
+                    return Err(startup_error(format!(
+                        "agent '{}': plugins `{owner}` and `{}` both register the tool `{}`",
+                        agent.id, instance.id, tool.name
+                    )));
+                }
+            }
+            instances.push(Arc::new(instance));
+        }
+    }
+    Ok(instances)
+}
+
+/// Whether the agent's runs may raise approvals. A new approval source
+/// joins `[hitl]` here.
+fn may_raise_approvals(config: &Config) -> bool {
+    config.hitl.is_some()
+}
+
+/// An instance key: 1 to 128 of `[A-Za-z0-9_-]`, safe in a session id and a
+/// key-value name.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct InstanceKey(String);
+
+impl InstanceKey {
+    /// `key` as an instance key, or `key` back when it is not one.
+    pub(crate) fn parse(key: String) -> Result<Self, String> {
+        let valid = (1..=128).contains(&key.len())
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        if valid { Ok(Self(key)) } else { Err(key) }
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for InstanceKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Shared {
+    fn instances_of<'a>(&'a self, agent: &'a str) -> impl Iterator<Item = &'a Arc<Instance>> {
+        self.instances
+            .iter()
+            .filter(move |instance| instance.agent.id == agent)
+    }
+
+    /// The host `instance` calls. Its sessions and the namespace of its
+    /// key-value entries and topics come from the instance key, so it is
+    /// built only once `start` has returned.
+    fn host(self: &Arc<Self>, instance: &Arc<Instance>) -> HostHandle {
+        let namespace = kv::namespace(instance.plugin, &instance.identity());
+        Arc::new(InstanceHost {
+            shared: Arc::downgrade(self),
+            instance: Arc::downgrade(instance),
+            id: instance.id.clone(),
+            agent: instance.agent.clone(),
+            session_prefix: instance.session_prefix(),
+            shutdown: self.shutdown.clone(),
+            tracker: Arc::clone(&self.tracker),
+            kv: PluginKv::new(Arc::clone(&self.kv), kv::kv_namespace(&namespace)),
+            bus: PluginBus::new(Arc::clone(&self.bus), namespace),
+        })
+    }
+
+    /// Starts every instance at once, each within
+    /// [`START_TIMEOUT`](aura_plugin::START_TIMEOUT) and retrying a transient
+    /// failure within it, then checks the instance keys, gives each instance
+    /// its host, and starts background work. A failed start fails startup,
+    /// and so does an instance key outside the allowed set. Two instances of
+    /// one plugin with one key fail startup, since they would share one
+    /// identity.
+    async fn start_instances(self: &Arc<Self>) -> Result<(), PluginStartupError> {
+        let started =
+            futures_util::future::join_all(self.instances.iter().map(|instance| instance.start()))
+                .await;
+
+        let mut holders: HashMap<(&str, InstanceKey), String> = HashMap::new();
+        for (instance, started) in self.instances.iter().zip(started) {
+            let key = started.and_then(|started| match started.instance_key {
+                Some(key) => InstanceKey::parse(key).map(Some).map_err(|key| {
+                    PluginError::new(format!(
+                        "start returned the instance key `{key}`, which is not 1 to 128 of \
+                         A-Z, a-z, 0-9, `_` and `-`"
+                    ))
+                }),
+                None => Ok(None),
+            });
+            let key = key.map_err(|error| {
+                startup_error(format!(
+                    "agent '{}': plugin `{}` failed to start: {error}",
+                    instance.agent.id, instance.id
+                ))
+            })?;
+            if let Some(key) = &key {
+                let label = format!("`{}` on agent '{}'", instance.id, instance.agent.id);
+                if let Some(holder) = holders.insert((instance.plugin, key.clone()), label.clone())
+                {
+                    return Err(startup_error(format!(
+                        "plugins {holder} and {label} both serve the app with instance key \
+                         `{key}`"
+                    )));
+                }
+            }
+            let _ = instance.instance_key.set(key);
+            instance.set_host(self.host(instance));
+        }
+
+        for instance in &self.instances {
+            if let Some(host) = instance.host() {
+                self.run_background(instance, host);
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs the instance's background work with `host` until it returns `Ok`
+    /// or shutdown begins, restarting it with backoff and the same host each
+    /// time it errs or panics, and marking the instance degraded meanwhile.
+    /// The first attempt is polled once here, so an instance with no
+    /// background work is `running` by the time startup ends.
+    fn run_background(self: &Arc<Self>, instance: &Arc<Instance>, host: HostHandle) {
+        let stop = self.shutdown.child_token();
+        let attempt = {
+            let (instance, stop) = (Arc::clone(instance), stop.clone());
+            move || {
+                let (instance, host, stop) =
+                    (Arc::clone(&instance), Arc::clone(&host), stop.clone());
+                async move {
+                    AssertUnwindSafe(instance.inner.run_background(host, stop))
+                        .catch_unwind()
+                        .await
+                }
+                .boxed()
+            }
+        };
+        let mut began = tokio::time::Instant::now();
+        let mut first = attempt();
+        let early = (&mut first).now_or_never();
+        if matches!(early, Some(Ok(Ok(())))) && !stop.is_cancelled() {
+            background_finished(instance);
+            return;
+        }
+        let instance = Arc::clone(instance);
+        self.tracker.track_task(tokio::spawn(async move {
+            let mut ran = match early {
+                Some(ran) => ran,
+                None => first.await,
+            };
+            let restarts = backoff(BACKGROUND_BACKOFF, MAX_BACKGROUND_BACKOFF);
+            let mut delays = restarts.build();
+            loop {
+                if stop.is_cancelled() {
+                    return;
+                }
+                let reason = match ran {
+                    Ok(Ok(())) => {
+                        background_finished(&instance);
+                        return;
+                    }
+                    Ok(Err(error)) => error.message,
+                    Err(panic) => format!(
+                        "the background work panicked: {}",
+                        aura::runtime::panic_message(&*panic)
+                    ),
+                };
+                instance.set_status(PluginStatus::Degraded, Some(reason));
+                if began.elapsed() >= BACKGROUND_STABLE {
+                    delays = restarts.build();
+                }
+                let delay = delays.next().unwrap_or(MAX_BACKGROUND_BACKOFF);
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    () = tokio::time::sleep(delay) => {}
+                }
+                began = tokio::time::Instant::now();
+                ran = attempt().await;
+            }
+        }));
+    }
+}
+
+/// Waits that start at `first` and double toward `cap`. Jitter lengthens
+/// each wait by up to its own length, so the steps stop at half of `cap` and
+/// every wait falls between `first` and `cap`.
+pub(crate) fn backoff(first: Duration, cap: Duration) -> ExponentialBuilder {
+    ExponentialBuilder::new()
+        .with_min_delay(first)
+        .with_max_delay(cap / 2)
+        .with_jitter()
+        .without_max_times()
+}
+
+/// Background work that returned `Ok` has nothing more to do.
+fn background_finished(instance: &Instance) {
+    tracing::debug!(
+        plugin = %instance.id,
+        agent = %instance.agent.id,
+        "the plugin has no more background work"
+    );
+    instance.set_status(PluginStatus::Running, None);
+}
+
+/// What an instance reports for itself, as `/health` shows it.
+fn plugin_status(status: ReportedStatus) -> PluginStatus {
+    match status {
+        ReportedStatus::Running => PluginStatus::Running,
+        ReportedStatus::Standby => PluginStatus::Standby,
+        ReportedStatus::Degraded => PluginStatus::Degraded,
+    }
+}
+
+/// The host one instance calls. The instance keeps it, so it holds the
+/// instance and the shared state weakly.
+struct InstanceHost {
+    shared: Weak<Shared>,
+    instance: Weak<Instance>,
+    /// The instance's entry id.
+    id: aura_config::PluginId,
+    agent: AgentView,
+    /// `{plugin name}:{identity}:`.
+    session_prefix: String,
+    shutdown: CancellationToken,
+    tracker: Arc<ActiveRequestTracker>,
+    kv: PluginKv,
+    bus: PluginBus,
+}
+
+#[async_trait]
+impl Host for InstanceHost {
+    fn agent(&self) -> &AgentView {
+        &self.agent
+    }
+
+    fn shutdown(&self) -> CancellationToken {
+        self.shutdown.child_token()
+    }
+
+    fn set_status(&self, status: ReportedStatus, reason: Option<String>) {
+        if let Some(instance) = self.instance.upgrade() {
+            instance.set_status(plugin_status(status), reason);
+        }
+    }
+
+    fn session(&self, rest: &str) -> PluginSession {
+        let id = SessionId::new(format!("{}{rest}", self.session_prefix))
+            .expect("a session under a plugin's name is never blank");
+        PluginSession::new(id)
+    }
+
+    async fn await_turn(&self, session: &PluginSession) -> Result<SessionTurn, ShuttingDown> {
+        let shared = self.shared.upgrade().ok_or(ShuttingDown)?;
+        if self.shutdown.is_cancelled() {
+            return Err(ShuttingDown);
+        }
+        tokio::select! {
+            () = self.shutdown.cancelled() => Err(ShuttingDown),
+            guard = shared.turns.take(session.id()) => Ok(SessionTurn::new(session.clone(), guard)),
+        }
+    }
+
+    async fn start_run(
+        &self,
+        turn: &SessionTurn,
+        run: RunDescription,
+    ) -> Result<RunHandle, StartError> {
+        let (Some(shared), Some(instance)) = (self.shared.upgrade(), self.instance.upgrade())
+        else {
+            return Err(StartError::ShuttingDown);
+        };
+        shared.start_run(&instance, turn, run).await
+    }
+
+    fn spawn(&self, task: BoxFuture<'static, ()>) {
+        let active = ActiveRequestGuard::waiting(Arc::clone(&self.tracker));
+        let span = tracing::info_span!(
+            "plugin.task",
+            plugin = %self.id,
+            agent = %self.agent.id,
+        );
+        self.tracker.track_task(tokio::spawn(
+            async move {
+                let _active = active;
+                task.await;
+            }
+            .instrument(span),
+        ));
+    }
+
+    fn kv(&self) -> PluginKv {
+        self.kv.clone()
+    }
+
+    fn bus(&self) -> PluginBus {
+        self.bus.clone()
+    }
+}

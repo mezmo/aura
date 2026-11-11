@@ -184,8 +184,8 @@ pub fn should_record_content() -> bool {
 
 /// Force content recording on/off for a test, returning the previous value
 /// so the test can restore it.
-#[cfg(test)]
-pub(crate) fn set_record_content_for_tests(v: bool) -> bool {
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_record_content_for_tests(v: bool) -> bool {
     RECORD_CONTENT.swap(v, Ordering::Relaxed)
 }
 
