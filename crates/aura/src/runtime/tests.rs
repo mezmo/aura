@@ -219,6 +219,8 @@ impl StreamingAgent for FakeAgent {
 enum Prepared {
     /// A prepared agent over a model playing these turns.
     Scripted(Vec<ScriptedTurn>),
+    /// A prepared agent over this model, which records every request.
+    Model(ScriptedCompletionModel),
     /// A fake agent following these steps, attributed to the coordinator.
     Fake(Vec<Step>),
     /// A fake agent built from a `Fake`.
@@ -377,21 +379,22 @@ impl AgentPreparer for TestPreparer {
             .unwrap()
             .pop_front()
             .expect("the test queued an agent for this run");
-        match queued {
-            Prepared::Scripted(turns) => {
-                let model = ScriptedCompletionModel::new(turns);
-                let mut prepared = prepared_agent(
-                    ProviderAgent::Scripted(rig::agent::AgentBuilder::new(model).build()),
-                    ForwardedHeaders::default(),
-                    None,
-                );
-                prepared.turn_nudge = None;
-                Ok(PreparedForRun::Prepared(Arc::new(prepared)))
+        let model = match queued {
+            Prepared::Scripted(turns) => ScriptedCompletionModel::new(turns),
+            Prepared::Model(model) => model,
+            Prepared::Fake(steps) => {
+                return Ok(self.fake(request.run_id, Fake::coordinator(steps)));
             }
-            Prepared::Fake(steps) => Ok(self.fake(request.run_id, Fake::coordinator(steps))),
-            Prepared::Described(fake) => Ok(self.fake(request.run_id, fake)),
-            Prepared::Fail(error) => Err(BuilderError::AgentError(error)),
-        }
+            Prepared::Described(fake) => return Ok(self.fake(request.run_id, fake)),
+            Prepared::Fail(error) => return Err(BuilderError::AgentError(error)),
+        };
+        let mut prepared = prepared_agent(
+            ProviderAgent::Scripted(rig::agent::AgentBuilder::new(model).build()),
+            ForwardedHeaders::default(),
+            None,
+        );
+        prepared.turn_nudge = None;
+        Ok(PreparedForRun::Prepared(Arc::new(prepared)))
     }
 }
 
@@ -2183,6 +2186,38 @@ async fn settled_returns_an_ending_the_journal_refused() {
     ));
     let events = h.journal(&SessionId::new("s1").unwrap()).await;
     assert!(!events.iter().any(|event| event.ends_run()));
+}
+
+/// A run's own prompt goes before the prompt a single agent's model
+/// receives, and the journal's `Started` event keeps the bare prompt.
+#[tokio::test]
+async fn a_run_prompt_reaches_the_model_and_stays_out_of_the_journal() {
+    let model = ScriptedCompletionModel::new(vec![ScriptedTurn::text("hi")]);
+    let requests = model.requests();
+    let h = harness(TestPreparer::new(&["a"], vec![Prepared::Model(model)]));
+
+    let run = h
+        .runtime
+        .start(StartRun {
+            run_prompt: Some("This message is a DM.".to_owned()),
+            ..on_session("s1", "what now")
+        })
+        .await
+        .unwrap();
+    h.ended(run).await;
+
+    let sent = serde_json::to_string(&requests.lock().unwrap()[0].chat_history).unwrap();
+    assert!(
+        sent.contains("This message is a DM.\\n\\nwhat now"),
+        "{sent}"
+    );
+    let events = h.journal(&SessionId::new("s1").unwrap()).await;
+    match &events[0].payload {
+        SessionEventPayload::Lifecycle(LifecycleEvent::Started { prompt, .. }) => {
+            assert_eq!(prompt, "what now");
+        }
+        other => panic!("not Started: {other:?}"),
+    }
 }
 
 fn preparing(run_id: RunId) -> RunFacts {

@@ -2450,6 +2450,13 @@ impl StreamingAgent for Agent {
         // Set before the run starts, since its tools read attendance from
         // this context.
         run.attend(options.attendance());
+        // The preamble is fixed when the agent is prepared, so the run's own
+        // context goes before the prompt instead.
+        let query = match options.run_prompt() {
+            Some(run_prompt) => format!("{run_prompt}\n\n{query}"),
+            None => query.to_owned(),
+        };
+        let query = query.as_str();
 
         // The run's token is what its work watches and what dropping the
         // handle cancels. A caller that handed in a token of its own gets the

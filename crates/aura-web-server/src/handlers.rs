@@ -308,6 +308,7 @@ pub(crate) async fn start_run(
                 run_id: None,
                 continues: None,
                 prompt,
+                run_prompt: None,
                 history,
                 timeout: optional_secs(state.streaming_timeout_secs),
                 liveness,

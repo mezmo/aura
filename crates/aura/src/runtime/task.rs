@@ -207,6 +207,7 @@ async fn execute(
         run_tools,
         continues,
         prompt,
+        run_prompt,
         mut history,
         timeout,
         liveness,
@@ -381,7 +382,8 @@ async fn execute(
                 history,
                 RunOptions::bounded(timeout)
                     .cancelled_by(&record.cancel)
-                    .attended(attendance),
+                    .attended(attendance)
+                    .with_run_prompt(run_prompt),
                 &record.id.to_string(),
             )
             .await;
