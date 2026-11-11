@@ -1343,6 +1343,7 @@ async fn request_bound(script: Script, variant: Variant) -> Rendered {
         metadata_json: Some(serde_json::to_string(&metadata()).expect("metadata serializes")),
         tools_json: Vec::new(),
         rehydrated_skills: Vec::new(),
+        plugin_guidance: None,
     };
 
     let (chunks, mut received) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, String>>(64);

@@ -179,6 +179,20 @@ impl PluginHost {
             .collect()
     }
 
+    /// Calls `begin_run` on each instance of `agent` that gives `run.origin`
+    /// a tool, and returns the run with their tools and guidance. The caller
+    /// mints `run.run_id`.
+    pub async fn begin_runs(
+        &self,
+        agent: &str,
+        run: aura_plugin::RunInfo,
+    ) -> Result<PluginRun, StartError> {
+        match &self.shared {
+            Some(shared) => shared.begin_runs(agent, run, None).await,
+            None => Ok(PluginRun::without_plugins(run.run_id)),
+        }
+    }
+
     /// Whether `session` starts with the reserved prefix of a plugin compiled
     /// into this build, whichever agent enables it. The prefix is returned.
     pub fn reserved_prefix(&self, session: &SessionId) -> Option<String> {
