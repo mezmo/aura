@@ -566,6 +566,51 @@ impl JournalStore for PanickingJournalStore {
     }
 }
 
+/// A journal store that refuses every terminal event and appends the rest.
+struct RefusingEndingsJournalStore {
+    inner: Arc<InMemoryJournalStore>,
+}
+
+#[async_trait]
+impl JournalStore for RefusingEndingsJournalStore {
+    async fn append(
+        &self,
+        session: &SessionId,
+        expected: Option<SequenceNumber>,
+        run_id: Option<RunId>,
+        at: aura_events::Timestamp,
+        payload: SessionEventPayload,
+    ) -> Result<Arc<SessionEvent>, SessionStoreError> {
+        if let SessionEventPayload::Lifecycle(lifecycle) = &payload
+            && lifecycle.ends_run()
+        {
+            return Err(SessionStoreError::Request {
+                reason: "refused the ending".to_owned(),
+            });
+        }
+        self.inner
+            .append(session, expected, run_id, at, payload)
+            .await
+    }
+
+    async fn read(
+        &self,
+        session: &SessionId,
+        from: SequenceNumber,
+        to: SequenceNumber,
+        limit: usize,
+    ) -> Result<Vec<JournalEntry>, SessionStoreError> {
+        self.inner.read(session, from, to, limit).await
+    }
+
+    async fn latest(
+        &self,
+        session: &SessionId,
+    ) -> Result<Option<SequenceNumber>, SessionStoreError> {
+        self.inner.latest(session).await
+    }
+}
+
 /// A journal store whose `latest` call for one session waits on a gate.
 struct StallingJournalStore {
     inner: Arc<InMemoryJournalStore>,
@@ -2006,6 +2051,138 @@ async fn a_panicking_run_fails_and_frees_its_session() {
     );
     let next = h.runtime.start(on_session("s1", "again")).await.unwrap();
     assert_eq!(h.ended(next).await.run.status, RunStatus::Finished);
+}
+
+/// A start that names its run id runs under that id, and a start naming an
+/// id the runtime still holds is refused and leaves the session it opened.
+#[tokio::test]
+async fn a_caller_minted_run_id_names_the_run() {
+    let h = harness(TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]));
+    let minted = RunId::mint();
+
+    let run = h
+        .runtime
+        .start(StartRun {
+            run_id: Some(minted),
+            ..on_session("s1", "q")
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(run, minted);
+    assert_eq!(h.ended(run).await.run.run_id, minted);
+    let events = h.journal(&SessionId::new("s1").unwrap()).await;
+    assert!(events.iter().all(|event| event.run_id == Some(minted)));
+    let refused = h
+        .runtime
+        .start(StartRun {
+            run_id: Some(minted),
+            ..on_session("s2", "q")
+        })
+        .await;
+    assert!(
+        matches!(refused, Err(StartError::RunIdInUse(id)) if id == minted),
+        "{refused:?}"
+    );
+    assert!(
+        !h.runtime
+            .shared
+            .lock_sessions()
+            .contains_key(&SessionId::new("s2").unwrap())
+    );
+}
+
+/// `settled` resolves with the ending each run wrote: finished, failed,
+/// cancelled, or abandoned by a drain.
+#[tokio::test]
+async fn settled_returns_the_ending_each_run_wrote() {
+    let h = harness(TestPreparer::new(
+        &["a"],
+        vec![
+            Prepared::Fake(Vec::new()),
+            Prepared::Scripted(Vec::new()),
+            Prepared::Fake(vec![Step::Wait(Arc::new(Notify::new()))]),
+            Prepared::Fake(vec![Step::Stall]),
+        ],
+    ));
+
+    let finished = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    let settled = h.runtime.settled(&finished).await.unwrap();
+    assert!(matches!(
+        settled.ending,
+        Some(LifecycleEvent::Finished { .. })
+    ));
+
+    let failed = h.runtime.start(on_session("s2", "q")).await.unwrap();
+    let settled = h.runtime.settled(&failed).await.unwrap();
+    assert!(matches!(
+        settled.ending,
+        Some(LifecycleEvent::Failed { .. })
+    ));
+
+    let cancelled = h.runtime.start(on_session("s3", "q")).await.unwrap();
+    eventually("the run is running", || {
+        h.runtime.facts(&cancelled).unwrap().run.status == RunStatus::Running
+    })
+    .await;
+    assert!(h.runtime.cancel(&cancelled, CancelCause::External, None));
+    let settled = h.runtime.settled(&cancelled).await.unwrap();
+    assert!(matches!(
+        settled.ending,
+        Some(LifecycleEvent::Cancelled {
+            cause: CancelCause::External,
+            ..
+        })
+    ));
+
+    let stalled = h.runtime.start(on_session("s4", "q")).await.unwrap();
+    eventually("the run is running", || {
+        h.runtime.facts(&stalled).unwrap().run.status == RunStatus::Running
+    })
+    .await;
+    let settling = {
+        let runtime = Arc::clone(&h.runtime);
+        tokio::spawn(async move { runtime.settled(&stalled).await })
+    };
+    h.runtime.drain(Duration::from_millis(100)).await;
+    let settled = settling.await.unwrap().expect("a drain writes the ending");
+    assert!(matches!(
+        settled.ending,
+        Some(LifecycleEvent::Cancelled {
+            cause: CancelCause::Shutdown,
+            ..
+        })
+    ));
+
+    assert!(h.runtime.settled(&RunId::mint()).await.is_none());
+}
+
+/// A run whose ending the journal refuses still settles, with the ending it
+/// tried to write.
+#[tokio::test]
+async fn settled_returns_an_ending_the_journal_refused() {
+    let inner = Arc::new(InMemoryJournalStore::new());
+    let runs = Arc::new(InMemoryRunStore::new());
+    let h = harness_with(
+        TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]),
+        DEFAULT_RETENTION,
+        Arc::clone(&runs) as Arc<dyn RunStore>,
+        runs,
+        Arc::new(RefusingEndingsJournalStore {
+            inner: Arc::clone(&inner),
+        }),
+        inner,
+    );
+
+    let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    let settled = h.runtime.settled(&run).await.unwrap();
+
+    assert!(matches!(
+        settled.ending,
+        Some(LifecycleEvent::Finished { .. })
+    ));
+    let events = h.journal(&SessionId::new("s1").unwrap()).await;
+    assert!(!events.iter().any(|event| event.ends_run()));
 }
 
 fn preparing(run_id: RunId) -> RunFacts {

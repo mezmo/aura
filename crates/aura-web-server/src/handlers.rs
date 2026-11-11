@@ -305,6 +305,7 @@ pub(crate) async fn start_run(
                 client_tools,
                 run_tools: state.run_tools(&config),
                 target: RunTarget::Conversation { chat: chat.clone() },
+                run_id: None,
                 continues: None,
                 prompt,
                 history,
