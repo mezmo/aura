@@ -242,7 +242,8 @@ pub trait PluginInstance: Send + Sync {
     ///
     /// The [`Started::instance_key`] it returns names the app the instance
     /// serves. The host builds the instance's session ids and the namespace
-    /// of its [`PluginKv`] and [`PluginBus`] from the key.
+    /// of its [`PluginKv`] and [`PluginBus`] from the key. An instance
+    /// without a key takes the keyless identity of its entry id and agent.
     ///
     /// The default does nothing and returns no key.
     ///
@@ -256,7 +257,7 @@ pub trait PluginInstance: Send + Sync {
     /// # Cancellation
     ///
     /// The host drops the future once [`START_TIMEOUT`] passes, and the
-    /// attempt fails.
+    /// attempt fails with a transient error.
     async fn start(&self) -> Result<Started, PluginError> {
         Ok(Started::default())
     }

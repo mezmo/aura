@@ -25,8 +25,8 @@ use aura_events::{NativeToolOverview, PluginOverview, PluginStatus};
 use aura_plugin::host::{BusBackend, KvBackend};
 use aura_plugin::{
     AgentView, Host, HostHandle, Plugin, PluginBus, PluginEntry, PluginError, PluginKv,
-    PluginSession, ReportedStatus, RunDescription, RunHandle, SessionId, SessionTurn, ShuttingDown,
-    StartError,
+    PluginSession, ReportedStatus, RunDescription, RunHandle, START_TIMEOUT, SessionId,
+    SessionTurn, ShuttingDown, StartError,
 };
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
@@ -320,17 +320,19 @@ impl Shared {
         })
     }
 
-    /// Starts every instance at once, each within
-    /// [`START_TIMEOUT`](aura_plugin::START_TIMEOUT) and retrying a transient
-    /// failure within it, then checks the instance keys, gives each instance
+    /// Starts every instance at once, each within [`START_TIMEOUT`] and
+    /// retrying a transient failure within it, then checks the instance keys, gives each instance
     /// its host, and starts background work. A failed start fails startup,
     /// and so does an instance key outside the allowed set. Two instances of
     /// one plugin with one key fail startup, since they would share one
     /// identity.
     async fn start_instances(self: &Arc<Self>) -> Result<(), PluginStartupError> {
-        let started =
-            futures_util::future::join_all(self.instances.iter().map(|instance| instance.start()))
-                .await;
+        let started = futures_util::future::join_all(
+            self.instances
+                .iter()
+                .map(|instance| instance.start(START_TIMEOUT)),
+        )
+        .await;
 
         let mut holders: HashMap<(&str, InstanceKey), String> = HashMap::new();
         for (instance, started) in self.instances.iter().zip(started) {

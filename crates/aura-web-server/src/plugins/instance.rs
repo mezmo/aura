@@ -8,7 +8,7 @@ use std::time::Duration;
 use aura_events::PluginStatus;
 use aura_plugin::{
     AgentView, Audience, HostHandle, PluginError, PluginInstance, RunId, RunInfo, RunOrigin,
-    RunScope, START_TIMEOUT, Started, ToolSpec,
+    RunScope, Started, ToolSpec,
 };
 use futures_util::FutureExt;
 use tracing::Instrument;
@@ -140,18 +140,21 @@ impl Instance {
         )
     }
 
-    /// Starts the instance within [`START_TIMEOUT`]. A transient failure is
-    /// tried again after its `retry_after`, never under [`START_BACKOFF`], or
-    /// after a backoff from [`START_BACKOFF`] doubling up to
-    /// [`MAX_START_BACKOFF`], while the next attempt can begin before the
-    /// deadline. A wait past the deadline, however long, fails the start.
+    /// Starts the instance within `timeout`. A transient failure is tried
+    /// again after its `retry_after`, never under
+    /// [`START_BACKOFF`], or after a backoff from [`START_BACKOFF`] doubling
+    /// up to [`MAX_START_BACKOFF`], while the next attempt can begin before
+    /// the deadline. A wait past the deadline, however long, fails the start.
     /// Each attempt gets the time left, and the last failure is the result.
-    pub(crate) async fn start(&self) -> Result<Started, PluginError> {
-        let deadline = tokio::time::Instant::now() + START_TIMEOUT;
+    pub(crate) async fn start(&self, timeout: Duration) -> Result<Started, PluginError> {
+        let began = tokio::time::Instant::now();
+        let deadline = began.checked_add(timeout);
         let attempts = async {
             let mut backoff = START_BACKOFF;
             loop {
-                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let left = deadline.map_or(timeout, |deadline| {
+                    deadline.saturating_duration_since(tokio::time::Instant::now())
+                });
                 let error = match guarded(left, "start", self.inner.start()).await {
                     Ok(started) => return Ok(started),
                     Err(error) => error,
@@ -159,9 +162,12 @@ impl Instance {
                 let wait = error
                     .retry_after()
                     .map_or(backoff, |wait| wait.max(START_BACKOFF));
-                let fits = tokio::time::Instant::now()
-                    .checked_add(wait)
-                    .is_some_and(|next| next < deadline);
+                let next = tokio::time::Instant::now().checked_add(wait);
+                let fits = match (next, deadline) {
+                    (Some(next), Some(deadline)) => next < deadline,
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                };
                 if !error.is_transient() || !fits {
                     return Err(error);
                 }
@@ -211,7 +217,8 @@ impl Instance {
     }
 }
 
-/// `call` bounded by `timeout`, with a panic or a timeout as its error.
+/// `call` bounded by `timeout`, with a panic or a timeout as its error. A
+/// timeout is transient.
 async fn guarded<T>(
     timeout: Duration,
     op: &str,
@@ -220,7 +227,7 @@ async fn guarded<T>(
     match tokio::time::timeout(timeout, AssertUnwindSafe(call).catch_unwind()).await {
         Ok(Ok(result)) => result,
         Ok(Err(panic)) => Err(panicked(op, &*panic)),
-        Err(_) => Err(PluginError::new(format!(
+        Err(_) => Err(PluginError::transient(format!(
             "{op} timed out after {} s",
             timeout.as_secs()
         ))),

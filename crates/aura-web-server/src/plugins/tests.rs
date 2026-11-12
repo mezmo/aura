@@ -85,7 +85,7 @@ struct Probe {
 #[serde(default, deny_unknown_fields)]
 struct ProbeSettings {
     key: Option<String>,
-    /// `fail`, `flaky`, `hang`, `panic` or `meet`.
+    /// `fail`, `unreachable`, `flaky`, `hang`, `panic` or `meet`.
     start: Option<String>,
     /// How many attempts a `flaky` start fails before it starts.
     #[serde(default)]
@@ -131,6 +131,7 @@ impl Plugin for Probe {
     }
 
     fn configure(&self, entry: PluginEntry) -> Result<Box<dyn PluginInstance>, PluginError> {
+        self.log.push(format!("configure {}", entry.id));
         let settings: ProbeSettings = serde_json::from_value(entry.settings)
             .map_err(|error| PluginError::new(error.to_string()))?;
         settings.panics("configure");
@@ -148,6 +149,7 @@ impl PluginInstance for ProbeInstance {
         self.log.push(format!("start {}", self.id));
         match self.settings.start.as_deref() {
             Some("fail") => Err(PluginError::new("the token was refused")),
+            Some("unreachable") => Err(PluginError::transient("the app did not answer")),
             Some("flaky")
                 if self.log.count(&format!("start {}", self.id)) <= self.settings.fails =>
             {
@@ -563,13 +565,19 @@ async fn a_start_that_panics_reports_the_panic() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_start_that_hangs_times_out() {
+async fn a_start_that_hangs_times_out_after_the_servers_budget() {
+    let began = tokio::time::Instant::now();
     let error = error_of(
         start(vec![agent(
             "a",
             vec![entry(None, serde_json::json!({"start": "hang"}))],
         )])
         .await,
+    );
+    let waited = began.elapsed();
+    assert!(
+        (Duration::from_secs(60)..Duration::from_secs(61)).contains(&waited),
+        "{waited:?}"
     );
     assert_eq!(
         error,
