@@ -144,6 +144,13 @@ impl DirectBackend {
                     eprintln!("warning: {warning}");
                 }
             }
+            if !config.plugins.is_empty() {
+                eprintln!(
+                    "warning: agent '{}': the standalone CLI hosts no plugins, so its \
+                     [[plugins]] entries are left out",
+                    config.agent_id()
+                );
+            }
         }
 
         let configs = Arc::new(configs);

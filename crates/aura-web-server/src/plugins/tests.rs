@@ -590,13 +590,19 @@ async fn a_start_that_panics_reports_the_panic() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_start_that_hangs_times_out() {
+async fn a_start_that_hangs_times_out_after_the_servers_budget() {
+    let began = tokio::time::Instant::now();
     let error = error_of(
         start(vec![agent(
             "a",
             vec![entry(None, serde_json::json!({"start": "hang"}))],
         )])
         .await,
+    );
+    let waited = began.elapsed();
+    assert!(
+        (Duration::from_secs(60)..Duration::from_secs(61)).contains(&waited),
+        "{waited:?}"
     );
     assert_eq!(
         error,

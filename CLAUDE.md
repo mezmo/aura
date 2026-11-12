@@ -127,6 +127,7 @@ aura/
 - **Two backends:** standalone mode (default when `--api-url` absent) and HTTP mode (`--api-url`)
 - **Agent-config discovery** (standalone): `--config`/`AURA_CONFIG` → `./config.toml` → `~/.aura/agents/` → `~/.aura/agent.toml`. **First hit wins outright — locations are never merged**, so a local `config.toml` shadows the global agents completely (they are absent from `/model`; reach them with `--config ~/.aura/agents/`). No walk-up through parent directories, and `~/.aura/config.toml` is excluded (it is the legacy CLI-preferences name). Lives in `crates/aura-cli/src/agent_config.rs`; `aura init` offers to install into `~/.aura/agents/` (`--global`), prompting for the agent name that becomes both the filename and `[agent].name`
 - Standalone mode is enabled by the `standalone-cli` default feature; `--standalone` flag overrides `AURA_API_URL` env var but is mutually exclusive with the `--api-url` flag. HTTP-only builds: `--no-default-features`
+- Standalone mode hosts no plugins, and warns on stderr that an agent's `[[plugins]]` entries are left out
 - `--model` works in both modes: HTTP passes it as starting model; standalone matches against agent.name/agent.alias in configs
 - `--system-prompt` works in both modes: standalone prompts for append/replace; HTTP prompts for AURA vs OpenAI-compatible service
 - `--force` bypasses non-critical warnings (e.g. HTTP system-prompt in query mode)
