@@ -43,6 +43,22 @@ service:
   # -- Service port
   port: 80
 
+# The plugin listener serves the plugin routes the internet must reach, such as
+# a chat app's webhook, under /plugins/. Expose its Service through a load
+# balancer or your own Ingress. The chart ships no Ingress.
+pluginListener:
+  # -- Start the plugin listener (AURA_PLUGIN_LISTEN_ADDR) and its Service
+  enabled: false
+  # -- Container port of the plugin listener
+  port: 8081
+  service:
+    # -- Plugin listener Service type, such as LoadBalancer
+    type: ClusterIP
+    # -- Plugin listener Service port
+    port: 80
+    # -- Plugin listener Service annotations, such as a cloud load balancer's
+    annotations: {}
+
 # Server configuration
 server:
   # -- Host to bind to

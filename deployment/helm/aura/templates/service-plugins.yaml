@@ -1,0 +1,22 @@
+{{- if .Values.pluginListener.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ printf "%s-plugins" (include "aura.fullname" . | trunc 55 | trimSuffix "-") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "aura.labels" . | nindent 4 }}
+  {{- with .Values.pluginListener.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.pluginListener.service.type }}
+  ports:
+    - name: plugins
+      port: {{ .Values.pluginListener.service.port }}
+      targetPort: plugins
+      protocol: TCP
+  selector:
+    {{- include "aura.selectorLabels" . | nindent 4 }}
+{{- end }}
