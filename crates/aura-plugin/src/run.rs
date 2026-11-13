@@ -355,7 +355,8 @@ pub enum RunOutcome {
 ///
 /// [`Host::start_run`] returns it. Read the run's progress from
 /// [`events`](Self::events), then await [`outcome`](Self::outcome) for how it
-/// ended. Dropping the handle leaves the run going.
+/// ended. Dropping the handle leaves the run going, and [`Host::cancel_run`]
+/// with its [`run_id`](Self::run_id) stops it.
 ///
 /// # Examples
 ///
@@ -416,6 +417,7 @@ pub enum RunOutcome {
 /// ```
 ///
 /// [`Host::start_run`]: crate::Host::start_run
+/// [`Host::cancel_run`]: crate::Host::cancel_run
 pub struct RunHandle {
     run_id: RunId,
     events: mpsc::UnboundedReceiver<SessionEvent>,
@@ -444,7 +446,9 @@ impl RunHandle {
         }
     }
 
-    /// The run's id, which its events carry.
+    /// The run's id, which its events carry and [`Host::cancel_run`] takes.
+    ///
+    /// [`Host::cancel_run`]: crate::Host::cancel_run
     #[must_use]
     pub fn run_id(&self) -> RunId {
         self.run_id
@@ -480,16 +484,19 @@ impl RunHandle {
     ///
     /// - [`RunOutcome::Completed`] with the run's final answer.
     /// - [`RunOutcome::Cancelled`] with the cause the run was stopped for, such
-    ///   as [`CancelCause::Deadline`] for a run past the server's streaming
-    ///   timeout and [`CancelCause::Shutdown`] for a run the server's
+    ///   as [`CancelCause::External`] for [`Host::cancel_run`],
+    ///   [`CancelCause::Deadline`] for a run past the server's streaming
+    ///   timeout, and [`CancelCause::Shutdown`] for a run the server's
     ///   shutdown stopped.
     /// - [`RunOutcome::Failed`] for a run that failed, finished with no final
-    ///   answer, or lost events in the journal, and for a run the host
-    ///   dropped without an outcome.
+    ///   answer, parked to wait for an approval or lost events in the
+    ///   journal, and for a run the host dropped without an outcome.
     ///
     /// # Cancellation
     ///
     /// Dropping the future drops the handle, which leaves the run going.
+    ///
+    /// [`Host::cancel_run`]: crate::Host::cancel_run
     pub async fn outcome(self) -> RunOutcome {
         let Self {
             events, outcome, ..
