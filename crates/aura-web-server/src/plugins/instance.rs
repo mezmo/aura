@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use aura_events::PluginStatus;
 use aura_plugin::{
-    AgentView, Audience, HostHandle, PluginError, PluginInstance, RunId, RunInfo, RunOrigin,
-    RunScope, Started, ToolSpec,
+    AgentView, Audience, HostHandle, HttpRequest, HttpResponse, PluginError, PluginInstance, RunId,
+    RunInfo, RunOrigin, RunScope, Started, ToolSpec,
 };
 use backon::Retryable;
 use futures_util::FutureExt;
@@ -22,6 +22,7 @@ pub(crate) const CALL_TOOL_TIMEOUT: Duration = Duration::from_secs(120);
 /// [`MAX_START_BACKOFF`].
 pub(crate) const START_BACKOFF: Duration = Duration::from_millis(500);
 pub(crate) const MAX_START_BACKOFF: Duration = Duration::from_secs(8);
+pub(crate) const HANDLE_HTTP_TIMEOUT: Duration = Duration::from_secs(12);
 
 pub(crate) struct Instance {
     /// The entry id.
@@ -189,6 +190,25 @@ impl Instance {
             BEGIN_RUN_TIMEOUT,
             "begin_run",
             self.inner.begin_run(host, run),
+        )
+        .instrument(span)
+        .await
+    }
+
+    /// The instance's answer to `request`, which must arrive within
+    /// `HANDLE_HTTP_TIMEOUT`. The span records no bodies.
+    pub(crate) async fn handle_http(
+        &self,
+        request: HttpRequest,
+    ) -> Result<HttpResponse, PluginError> {
+        let Some(host) = self.host() else {
+            return Err(PluginError::new("the plugin did not start"));
+        };
+        let span = self.span("handle_http");
+        guarded(
+            HANDLE_HTTP_TIMEOUT,
+            "handle_http",
+            self.inner.handle_http(host, request),
         )
         .instrument(span)
         .await

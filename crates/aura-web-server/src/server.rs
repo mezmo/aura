@@ -184,7 +184,8 @@ pub struct ServerArgs {
     /// Canonical, externally-reachable base URL of this server (e.g.
     /// `https://aura.example.com`). It is published in the A2A agent card's
     /// interface endpoints — A2A clients require absolute URLs and pass them
-    /// straight to their HTTP layer. When unset, this is derived from
+    /// straight to their HTTP layer — and starts each plugin's route URL.
+    /// When unset, this is derived from
     /// --host/--port (0.0.0.0 / :: mapped to 127.0.0.1), which is fine for local
     /// use but should be set explicitly behind a proxy or in K8s. Integration
     /// tests reuse this same value to know where to reach the server.
@@ -222,6 +223,13 @@ pub struct ServerArgs {
     /// messages wait for a slot.
     #[arg(long, env = "AURA_SLACK_CONCURRENCY", default_value = "4", value_parser = parse_concurrency)]
     pub slack_concurrency: usize,
+
+    /// Address of the plugin listener (e.g. `0.0.0.0:8081`). It serves the
+    /// plugin routes the internet must reach, under `/plugins/`. Expose this
+    /// port and keep the API port private. When unset, those routes mount on
+    /// the API listener.
+    #[arg(long, env = "AURA_PLUGIN_LISTEN_ADDR")]
+    pub plugin_listen_addr: Option<String>,
 }
 
 fn parse_bot_token(raw: &str) -> Result<crate::slack::BotToken, String> {
@@ -269,6 +277,27 @@ fn advertised_base_url(server_url: Option<&str>, host: &str, port: u16) -> Strin
         other => other,
     };
     format!("http://{host}:{port}")
+}
+
+/// The API listener's routes apart from A2A: the server's own and the
+/// plugins', behind the shutdown gate.
+fn api_router(app_state: Arc<AppState>, ingress_hmac: Option<aura::hitl::WebhookHmac>) -> Router {
+    Router::new()
+        .route("/health", get(handlers::health))
+        .route("/aura/info", get(handlers::info))
+        .route("/v1/models", get(handlers::list_models))
+        .route("/v1/chat/completions", post(handlers::chat_completions))
+        .route(
+            "/v1/approvals/{decision_id}",
+            post(handlers::resolve_approval),
+        )
+        .with_state(app_state.clone())
+        .merge(app_state.plugins.api_router())
+        .layer(axum::extract::Extension(handlers::IngressHmac(
+            ingress_hmac,
+        )))
+        .layer(TraceLayer::new_for_http())
+        .layer(middleware::from_fn_with_state(app_state, shutdown_guard))
 }
 
 /// Middleware that rejects new requests with 503 when shutdown_token is cancelled.
@@ -580,6 +609,9 @@ async fn run(args: ServerArgs) -> std::io::Result<()> {
             streaming_timeout: (args.streaming_timeout_secs > 0)
                 .then(|| Duration::from_secs(args.streaming_timeout_secs)),
         },
+        crate::plugins::RouteDeps {
+            plugin_listener: args.plugin_listen_addr.is_some(),
+        },
     )
     .await
     .map_err(|e| {
@@ -630,24 +662,7 @@ async fn run(args: ServerArgs) -> std::io::Result<()> {
         args.host, args.port
     );
 
-    let app = Router::new()
-        .route("/health", get(handlers::health))
-        .route("/aura/info", get(handlers::info))
-        .route("/v1/models", get(handlers::list_models))
-        .route("/v1/chat/completions", post(handlers::chat_completions))
-        .route(
-            "/v1/approvals/{decision_id}",
-            post(handlers::resolve_approval),
-        )
-        .layer(axum::extract::Extension(handlers::IngressHmac(
-            ingress_hmac,
-        )))
-        .layer(TraceLayer::new_for_http())
-        .layer(middleware::from_fn_with_state(
-            app_state.clone(),
-            shutdown_guard,
-        ))
-        .with_state(app_state.clone());
+    let app = api_router(app_state.clone(), ingress_hmac);
 
     // Build the A2A router only when explicitly enabled.
     // A2A server:
@@ -705,16 +720,30 @@ async fn run(args: ServerArgs) -> std::io::Result<()> {
     let app = app.layer(middleware::from_fn(metrics::record_request));
 
     let listener = tokio::net::TcpListener::bind(format!("{}:{}", args.host, args.port)).await?;
+    let plugin_listener = match &args.plugin_listen_addr {
+        Some(addr) => {
+            let listener = tokio::net::TcpListener::bind(addr).await?;
+            info!("Starting the plugin listener on {addr}");
+            Some(listener)
+        }
+        None => None,
+    };
 
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    // Cancelled once the shutdown sequence below has run, which closes both
+    // listeners.
+    let served = CancellationToken::new();
 
     use tokio::signal::unix::{SignalKind, signal};
     let mut sigterm = signal(SignalKind::terminate()).expect("failed to register SIGTERM handler");
     tokio::spawn({
-        let shutdown_token = shutdown_token.clone();
-        let stream_shutdown_token = stream_shutdown_token.clone();
-        let active_requests = active_requests.clone();
-        let runtime = Arc::clone(&app_state.runtime);
+        let shutdown = Shutdown {
+            shutdown_token: shutdown_token.clone(),
+            stream_shutdown_token: stream_shutdown_token.clone(),
+            active_requests: active_requests.clone(),
+            runtime: Arc::clone(&app_state.runtime),
+            grace: shutdown_timeout,
+        };
+        let served = served.clone();
         async move {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {
@@ -724,58 +753,324 @@ async fn run(args: ServerArgs) -> std::io::Result<()> {
                     info!("Received SIGTERM, initiating graceful shutdown");
                 }
             }
-
-            // Phase 1: reject new requests (middleware returns 503) and let
-            // the runtime's runs and the tracked requests end on their own.
-            let mut clean_shutdown = false;
-            shutdown_token.cancel();
-            info!("Allowing {shutdown_timeout:?} for in-flight requests to complete");
-            let finished =
-                futures_util::future::join(runtime.idle(), active_requests.wait_for_drain());
-            if timeout(shutdown_timeout, finished).await.is_ok() {
-                clean_shutdown = true;
-            }
-
-            // Phase 2: terminate the remaining streams ([DONE] → MCP cleanup).
-            // Tracked requests stop through the stream shutdown token, and
-            // the runtime's runs through its drain.
-            if !clean_shutdown {
-                info!("Grace period expired, terminating remaining streams");
-                stream_shutdown_token.cancel();
-                let grace = Duration::from_secs(5);
-                let ((), drained) = tokio::join!(
-                    runtime.drain(grace),
-                    timeout(grace, active_requests.wait_for_drain()),
-                );
-                clean_shutdown = drained.is_ok();
-            }
-
-            // Phase 3: hard-stop any request task that ignored the
-            // cooperative signal above, so its `agent.stream` span closes
-            // before the OTel provider shuts down/flushes below (#305).
-            let mut unaborted_tasks = false;
-            if !clean_shutdown {
-                warn!("Stream shutdown grace period expired, aborting stragglers");
-                let abort_timeout = Duration::from_millis(400);
-                if timeout(abort_timeout, active_requests.abort_unfinished())
-                    .await
-                    .is_err()
-                {
-                    unaborted_tasks = true;
-                }
-            }
-
-            info!(clean_shutdown, unaborted_tasks, "shutdown complete");
+            shutdown.run().await;
             exit_token.cancel();
-            let _ = shutdown_tx.send(());
+            served.cancel();
         }
     });
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            shutdown_rx.await.ok();
-        })
-        .await
+    let api = axum::serve(listener, app).with_graceful_shutdown(served.clone().cancelled_owned());
+    match plugin_listener {
+        Some(listener) => {
+            let plugins = serve_plugin_listener(
+                listener,
+                app_state.plugins.plugin_router(),
+                served,
+                PLUGIN_HEADER_READ_TIMEOUT,
+                PLUGIN_CLOSE_WAIT,
+            );
+            let (api, ()) = tokio::join!(api.into_future(), plugins);
+            api
+        }
+        None => api.await,
+    }
+}
+
+/// How long a client of the plugin listener has to finish a request head it
+/// has begun.
+const PLUGIN_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long the plugin listener waits for its connections to close once
+/// shutdown's phases have run.
+const PLUGIN_CLOSE_WAIT: Duration = Duration::from_secs(5);
+
+/// Serves `router` over HTTP/1 on the plugin listener until `served` is
+/// cancelled, then waits up to `close_wait` for its connections to close. A
+/// connection that has begun a request head and not finished it within
+/// `header_read_timeout` is closed. One that sends nothing between requests
+/// stays open, as on the API listener, so a proxy that keeps its upstream
+/// connections never finds one closed under a request. A graceful close
+/// leaves open a connection that has read part of a head and a client that
+/// stops reading its response, so the `close_wait` bound keeps any one
+/// client on this public port from holding the server's exit.
+async fn serve_plugin_listener(
+    mut listener: tokio::net::TcpListener,
+    router: axum::Router,
+    served: CancellationToken,
+    header_read_timeout: Duration,
+    close_wait: Duration,
+) {
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use hyper_util::server::conn::auto::Builder;
+    use hyper_util::server::graceful::GracefulShutdown;
+    use hyper_util::service::TowerToHyperService;
+
+    let builder = Builder::new(TokioExecutor::new()).http1_only();
+    let graceful = GracefulShutdown::new();
+    loop {
+        let (stream, _) = tokio::select! {
+            accepted = axum::serve::Listener::accept(&mut listener) => accepted,
+            () = served.cancelled() => break,
+        };
+        let clock = Arc::new(HeadClock::default());
+        let timed = router.clone().layer(middleware::from_fn({
+            let clock = Arc::clone(&clock);
+            move |request: Request, next: Next| time_head(Arc::clone(&clock), request, next)
+        }));
+        let io = TokioIo::new(HeadTimed {
+            io: stream,
+            clock: Arc::clone(&clock),
+        });
+        let connection = builder
+            .serve_connection(io, TowerToHyperService::new(timed))
+            .into_owned();
+        let connection = graceful.watch(connection);
+        tokio::spawn(async move {
+            tokio::select! {
+                ended = connection => {
+                    if let Err(error) = ended {
+                        tracing::debug!(%error, "a plugin listener connection ended with an error");
+                    }
+                }
+                () = clock.overdue(header_read_timeout) => {
+                    tracing::debug!("a plugin listener connection left a request head unfinished");
+                }
+            }
+        });
+    }
+    drop(listener);
+    if timeout(close_wait, graceful.shutdown()).await.is_err() {
+        warn!("the plugin listener stopped waiting for its connections to close");
+    }
+}
+
+/// Counts a request on its connection's `clock` from its head until hyper
+/// drops its response body.
+async fn time_head(clock: Arc<HeadClock>, request: Request, next: Next) -> Response {
+    let in_flight = clock.head_arrived();
+    let response = next.run(request).await;
+    response.map(|body| axum::body::Body::new(InFlightBody { body, in_flight }))
+}
+
+pin_project_lite::pin_project! {
+    /// A response body and the request it answers.
+    struct InFlightBody {
+        #[pin]
+        body: axum::body::Body,
+        in_flight: InFlight,
+    }
+}
+
+impl http_body::Body for InFlightBody {
+    type Data = bytes::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        self.project().body.poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
+/// When one plugin listener connection began the request head it has yet to
+/// finish.
+#[derive(Default)]
+struct HeadClock {
+    state: std::sync::Mutex<HeadState>,
+    changed: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct HeadState {
+    /// When the client began the head it has yet to finish.
+    began: Option<tokio::time::Instant>,
+    /// Requests whose head has arrived and whose response has not ended.
+    in_flight: usize,
+}
+
+/// A request whose head has arrived and whose response has not ended.
+struct InFlight(Arc<HeadClock>);
+
+impl HeadClock {
+    fn state(&self) -> std::sync::MutexGuard<'_, HeadState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Notes that the client sent bytes. Bytes that arrive with no request in
+    /// flight begin a head, unless a head is already begun.
+    fn read(&self) {
+        let mut state = self.state();
+        if state.in_flight == 0 && state.began.is_none() {
+            state.began = Some(tokio::time::Instant::now());
+            drop(state);
+            self.changed.notify_one();
+        }
+    }
+
+    /// Ends the head the client had begun and counts its request.
+    fn head_arrived(self: &Arc<Self>) -> InFlight {
+        let mut state = self.state();
+        state.began = None;
+        state.in_flight += 1;
+        drop(state);
+        self.changed.notify_one();
+        InFlight(Arc::clone(self))
+    }
+
+    /// Resolves once the client has left a head unfinished for `within`.
+    async fn overdue(&self, within: Duration) {
+        loop {
+            let changed = self.changed.notified();
+            let began = self.state().began;
+            match began {
+                Some(began) => tokio::select! {
+                    () = tokio::time::sleep_until(began + within) => return,
+                    () = changed => {}
+                },
+                None => changed.await,
+            }
+        }
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.state().in_flight -= 1;
+    }
+}
+
+pin_project_lite::pin_project! {
+    /// A plugin listener connection that reports what its client sends to
+    /// the connection's [`HeadClock`].
+    struct HeadTimed<I> {
+        #[pin]
+        io: I,
+        clock: Arc<HeadClock>,
+    }
+}
+
+impl<I: tokio::io::AsyncRead> tokio::io::AsyncRead for HeadTimed<I> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.project();
+        let before = buf.filled().len();
+        let read = this.io.poll_read(cx, buf);
+        if buf.filled().len() > before {
+            this.clock.read();
+        }
+        read
+    }
+}
+
+impl<I: tokio::io::AsyncWrite> tokio::io::AsyncWrite for HeadTimed<I> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.project().io.poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.project().io.poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.project().io.poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.project().io.poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+}
+
+pub struct Shutdown {
+    pub shutdown_token: CancellationToken,
+    pub stream_shutdown_token: CancellationToken,
+    pub active_requests: Arc<ActiveRequestTracker>,
+    pub runtime: Arc<aura::runtime::AgentRuntime>,
+    /// Phase 1's wait, `SHUTDOWN_TIMEOUT_SECS`.
+    pub grace: Duration,
+}
+
+impl Shutdown {
+    /// Runs the shutdown phases. Once this returns, every response body the
+    /// server streams has ended, and the listeners close their connections.
+    pub async fn run(self) {
+        let Self {
+            shutdown_token,
+            stream_shutdown_token,
+            active_requests,
+            runtime,
+            grace,
+        } = self;
+
+        // Phase 1: reject new requests (middleware returns 503) and let
+        // the runtime's runs and the tracked requests end on their own.
+        shutdown_token.cancel();
+        info!("Allowing {grace:?} for in-flight requests to complete");
+        let finished = futures_util::future::join(runtime.idle(), active_requests.wait_for_drain());
+        let mut clean_shutdown = timeout(grace, finished).await.is_ok();
+
+        // Phase 2: terminate the remaining streams ([DONE] → MCP cleanup).
+        // Tracked requests stop through the stream shutdown token, and
+        // the runtime's runs through its drain.
+        if !clean_shutdown {
+            info!("Grace period expired, terminating remaining streams");
+            stream_shutdown_token.cancel();
+            let grace = Duration::from_secs(5);
+            let ((), drained) = tokio::join!(
+                runtime.drain(grace),
+                timeout(grace, active_requests.wait_for_drain()),
+            );
+            clean_shutdown = drained.is_ok();
+        }
+
+        // Phase 3: hard-stop any request task that ignored the
+        // cooperative signal above, so its `agent.stream` span closes
+        // before the OTel provider shuts down/flushes below (#305).
+        let mut unaborted_tasks = false;
+        if !clean_shutdown {
+            warn!("Stream shutdown grace period expired, aborting stragglers");
+            let abort_timeout = Duration::from_millis(400);
+            if timeout(abort_timeout, active_requests.abort_unfinished())
+                .await
+                .is_err()
+            {
+                unaborted_tasks = true;
+            }
+        }
+
+        info!(clean_shutdown, unaborted_tasks, "shutdown complete");
+    }
 }
 
 #[cfg(test)]
@@ -813,6 +1108,154 @@ mod timeout_warning_tests {
         assert!(server_inactivity_vs_orchestration_warning(30).is_some());
         assert!(server_inactivity_vs_orchestration_warning(1).is_some());
         assert!(server_inactivity_vs_orchestration_warning(0).is_none());
+    }
+}
+
+#[cfg(test)]
+mod plugin_listener_tests {
+    use tokio::io::AsyncWriteExt;
+
+    use super::*;
+
+    /// The client sends part of a request head and then nothing.
+    #[tokio::test]
+    async fn a_client_holding_part_of_a_head_does_not_keep_the_plugin_listener_open() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = CancellationToken::new();
+        let router = Router::new().route("/healthz", get(|| async { "ok" }));
+        let serving = tokio::spawn(serve_plugin_listener(
+            listener,
+            router,
+            served.clone(),
+            Duration::from_millis(500),
+            Duration::from_secs(3600),
+        ));
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        served.cancel();
+
+        tokio::time::timeout(Duration::from_secs(5), serving)
+            .await
+            .expect("the listener closes the connection and returns")
+            .unwrap();
+    }
+
+    /// Reads from `client` until its response's body, `ok`, has arrived.
+    async fn read_ok(client: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+
+        let mut response = Vec::new();
+        let mut chunk = [0; 1024];
+        while !response.ends_with(b"ok") {
+            let read = tokio::time::timeout(Duration::from_secs(5), client.read(&mut chunk))
+                .await
+                .expect("the listener answers")
+                .unwrap();
+            assert_ne!(read, 0, "the listener closed the connection");
+            response.extend_from_slice(&chunk[..read]);
+        }
+        String::from_utf8(response).unwrap()
+    }
+
+    /// A proxy keeps its upstream connection between requests for longer
+    /// than a client may take over a head.
+    #[tokio::test]
+    async fn an_idle_keep_alive_connection_outlives_the_header_read_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = CancellationToken::new();
+        let router = Router::new().route("/healthz", get(|| async { "ok" }));
+        let serving = tokio::spawn(serve_plugin_listener(
+            listener,
+            router,
+            served.clone(),
+            Duration::from_millis(300),
+            Duration::from_secs(5),
+        ));
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n";
+        client.write_all(request).await.unwrap();
+        assert!(read_ok(&mut client).await.starts_with("HTTP/1.1 200"));
+
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        client.write_all(request).await.unwrap();
+
+        assert!(read_ok(&mut client).await.starts_with("HTTP/1.1 200"));
+        served.cancel();
+        serving.await.unwrap();
+    }
+
+    /// The client finishes one request and then holds part of the next head.
+    #[tokio::test]
+    async fn a_head_left_unfinished_on_a_kept_connection_closes_it() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = CancellationToken::new();
+        let router = Router::new().route("/healthz", get(|| async { "ok" }));
+        let serving = tokio::spawn(serve_plugin_listener(
+            listener,
+            router,
+            served.clone(),
+            Duration::from_millis(300),
+            Duration::from_secs(5),
+        ));
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        read_ok(&mut client).await;
+
+        client
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\n")
+            .await
+            .unwrap();
+
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut rest))
+            .await
+            .expect("the listener closes the connection")
+            .ok();
+        served.cancel();
+        serving.await.unwrap();
+    }
+
+    /// The client holds part of a head for longer than the listener waits
+    /// for its connections to close.
+    #[tokio::test]
+    async fn a_connection_left_open_does_not_hold_the_plugin_listener_past_its_close_wait() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = CancellationToken::new();
+        let router = Router::new().route("/healthz", get(|| async { "ok" }));
+        let serving = tokio::spawn(serve_plugin_listener(
+            listener,
+            router,
+            served.clone(),
+            Duration::from_secs(3600),
+            Duration::from_millis(500),
+        ));
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        served.cancel();
+
+        tokio::time::timeout(Duration::from_secs(5), serving)
+            .await
+            .expect("the listener stops waiting for the connection and returns")
+            .unwrap();
     }
 }
 
@@ -872,5 +1315,23 @@ mod parse_args_tests {
             .render_usage()
             .to_string();
         assert!(usage.contains("aura webserver"), "usage was: {usage}");
+    }
+
+    #[test]
+    fn the_plugin_listener_is_off_unless_its_flag_or_variable_is_set() {
+        let command = ServerArgs::command();
+        let arg = command
+            .get_arguments()
+            .find(|arg| arg.get_id() == "plugin_listen_addr")
+            .unwrap();
+        assert_eq!(
+            arg.get_env(),
+            Some(OsString::from("AURA_PLUGIN_LISTEN_ADDR").as_os_str())
+        );
+        let args = ServerArgs::try_parse_from(["aura"]).unwrap();
+        assert_eq!(args.plugin_listen_addr, None);
+        let args =
+            ServerArgs::try_parse_from(["aura", "--plugin-listen-addr", "0.0.0.0:8081"]).unwrap();
+        assert_eq!(args.plugin_listen_addr.as_deref(), Some("0.0.0.0:8081"));
     }
 }
