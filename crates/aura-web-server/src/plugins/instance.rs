@@ -1,8 +1,9 @@
 //! One plugin instance as the host holds it, and the host's calls into it,
 //! each under its timeout and span.
 
+use std::collections::HashSet;
 use std::panic::AssertUnwindSafe;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use aura_events::PluginStatus;
@@ -35,6 +36,20 @@ pub(crate) struct Instance {
     pub(crate) instance_key: OnceLock<Option<InstanceKey>>,
     /// The handle the instance calls its host through.
     host: OnceLock<HostHandle>,
+    /// The runs this instance started that the host still follows.
+    runs: Mutex<HashSet<RunId>>,
+}
+
+/// Keeps a run among its instance's runs.
+pub(crate) struct HeldRun {
+    instance: Arc<Instance>,
+    run_id: RunId,
+}
+
+impl Drop for HeldRun {
+    fn drop(&mut self) {
+        self.instance.runs().remove(&self.run_id);
+    }
 }
 
 impl Instance {
@@ -58,7 +73,27 @@ impl Instance {
             status: Mutex::new((PluginStatus::Starting, None)),
             instance_key: OnceLock::new(),
             host: OnceLock::new(),
+            runs: Mutex::default(),
         })
+    }
+
+    fn runs(&self) -> MutexGuard<'_, HashSet<RunId>> {
+        self.runs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Holds `run_id` as a run this instance started, until the returned
+    /// guard drops.
+    pub(crate) fn hold_run(self: &Arc<Self>, run_id: RunId) -> HeldRun {
+        self.runs().insert(run_id);
+        HeldRun {
+            instance: Arc::clone(self),
+            run_id,
+        }
+    }
+
+    /// Whether this instance started `run_id` and the host still follows it.
+    pub(crate) fn holds_run(&self, run_id: &RunId) -> bool {
+        self.runs().contains(run_id)
     }
 
     pub(crate) fn host(&self) -> Option<HostHandle> {

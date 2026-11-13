@@ -527,6 +527,16 @@ pub trait Host: Send + Sync {
         run: RunDescription,
     ) -> Result<RunHandle, StartError>;
 
+    /// Stops a run this instance started, and returns whether it stopped
+    /// it.
+    ///
+    /// The run ends `Cancelled` for [`CancelCause::External`] with
+    /// `reason`. The host counts a run as this instance's from just before
+    /// it starts until its outcome is known. Returns `false` for a run
+    /// another instance started, a run this pod does not hold, and a run
+    /// whose stream has ended, which keeps the ending it earned.
+    fn cancel_run(&self, run: RunId, reason: Option<String>) -> bool;
+
     /// Runs `task` in a `plugin.task` span.
     ///
     /// The shutdown's grace period waits for `task` from this call on, and

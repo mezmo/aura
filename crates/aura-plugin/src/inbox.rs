@@ -627,6 +627,10 @@ pub(crate) mod tests {
             Ok(RunHandle::new(run_id, events, outcome))
         }
 
+        fn cancel_run(&self, _run: RunId, _reason: Option<String>) -> bool {
+            unreachable!("the inbox never cancels a run")
+        }
+
         fn spawn(&self, task: BoxFuture<'static, ()>) {
             self.spawned.fetch_add(1, Ordering::SeqCst);
             tokio::spawn(task);

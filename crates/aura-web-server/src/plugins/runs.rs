@@ -472,8 +472,10 @@ impl Shared {
         started
     }
 
-    /// Refuses a session outside the instance's own prefix, and any run of an
-    /// agent with a `[hitl]` block, before a scope begins. Once the run is
+    /// Refuses a session outside the instance's own prefix, and any run of
+    /// an agent with a `[hitl]` block, before a scope begins. The instance
+    /// holds the run from just before the runtime starts it until its
+    /// outcome is known, so `cancel_run` can stop it. Once the run is
     /// started, logs its ending when it ends.
     async fn try_start_run(
         self: &Arc<Self>,
@@ -589,6 +591,7 @@ impl Shared {
             };
             return Err(refused);
         }
+        let held = instance.hold_run(run_id);
         tracing::info!(
             run.id = %run_id,
             plugin = %instance.id,
@@ -605,6 +608,7 @@ impl Shared {
         self.tracker.track_task(tokio::spawn(async move {
             let _active = active;
             let outcome = follow_run(shared, run_id, span, subscription, events_tx).await;
+            drop(held);
             log_ending(run_id, &plugin, &agent, &outcome);
             let _ = outcome_tx.send(outcome);
         }));
@@ -613,7 +617,7 @@ impl Shared {
 }
 
 /// Logs how a plugin run ended, with its `run.id`, plugin and agent.
-fn log_ending(run_id: RunId, plugin: &str, agent: &str, outcome: &RunOutcome) {
+pub(super) fn log_ending(run_id: RunId, plugin: &str, agent: &str, outcome: &RunOutcome) {
     match outcome {
         RunOutcome::Completed { .. } => tracing::debug!(
             run.id = %run_id,

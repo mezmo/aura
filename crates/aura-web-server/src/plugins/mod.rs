@@ -25,9 +25,9 @@ use aura_config::Config;
 use aura_events::{NativeToolOverview, PluginOverview, PluginStatus};
 use aura_plugin::host::{BusBackend, KvBackend};
 use aura_plugin::{
-    AgentView, Host, HostHandle, Plugin, PluginBus, PluginEntry, PluginError, PluginKv,
-    PluginSession, ReportedStatus, RunDescription, RunHandle, START_TIMEOUT, SessionId,
-    SessionTurn, ShuttingDown, StartError,
+    AgentView, CancelCause, Host, HostHandle, Plugin, PluginBus, PluginEntry, PluginError,
+    PluginKv, PluginSession, ReportedStatus, RunDescription, RunHandle, RunId, START_TIMEOUT,
+    SessionId, SessionTurn, ShuttingDown, StartError,
 };
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
@@ -549,6 +549,16 @@ impl Host for InstanceHost {
             return Err(StartError::ShuttingDown);
         };
         shared.start_run(&instance, turn, run).await
+    }
+
+    /// Stops the run through the runtime for `CancelCause::External`,
+    /// once the instance is known to have started it.
+    fn cancel_run(&self, run: RunId, reason: Option<String>) -> bool {
+        let (Some(shared), Some(instance)) = (self.shared.upgrade(), self.instance.upgrade())
+        else {
+            return false;
+        };
+        instance.holds_run(&run) && shared.runtime.cancel(&run, CancelCause::External, reason)
     }
 
     fn spawn(&self, task: BoxFuture<'static, ()>) {

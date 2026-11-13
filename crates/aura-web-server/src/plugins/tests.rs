@@ -11,7 +11,7 @@ use aura::runtime::{AgentForRun, AgentRuntime, RunTarget, RuntimeStores};
 use aura::session_store::{InMemoryEventBus, InMemoryRecordStore};
 use aura::streaming::{AgentRun, RunOptions};
 use aura_config::{AgentConfig, Config, PluginConfig, PluginId, PluginSettings};
-use aura_events::run::{CancelCause, LifecycleEvent};
+use aura_events::run::{CancelCause, LifecycleEvent, SessionEventPayload};
 use aura_events::{EmittingAgent, PluginStatus};
 use aura_plugin::{
     Audience, ChatTurn, HostHandle, HttpMethod, HttpRequest, HttpResponse, Plugin, PluginEntry,
@@ -2951,6 +2951,227 @@ async fn a_run_of_an_agent_with_hitl_is_refused_before_any_scope_begins() {
     }
 }
 
+/// A runtime whose every run streams nothing and never ends on its own.
+fn pending_runtime(configs: &[Config]) -> Arc<AgentRuntime> {
+    Arc::new(AgentRuntime::over_agents(
+        Arc::new(configs.to_vec()),
+        None,
+        RuntimeStores::in_memory(),
+        |_, run| {
+            Ok(AgentForRun {
+                agent: Arc::new(MockAgent::pending().for_run(run).with_run_context()),
+                attribution: EmittingAgent::single_agent(),
+            })
+        },
+    ))
+}
+
+/// Reads `handle`'s events until one that `wanted` matches, and returns it.
+async fn read_until(
+    handle: &mut RunHandle,
+    wanted: impl Fn(&LifecycleEvent) -> bool,
+) -> LifecycleEvent {
+    let mut events = handle.events();
+    while let Some(event) = events.next().await {
+        if let SessionEventPayload::Lifecycle(lifecycle) = event.payload
+            && wanted(&lifecycle)
+        {
+            return lifecycle;
+        }
+    }
+    panic!("the run's events ended first");
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_run_stops_a_run_the_instance_started_as_cancelled_external() {
+    let configs = vec![agent(
+        "a",
+        vec![entry(
+            None,
+            serde_json::json!({"background": "hold", "own": ["probe_search"]}),
+        )],
+    )];
+    let h = start_over(configs.clone(), pending_runtime(&configs))
+        .await
+        .unwrap();
+    eventually("the background work ran", || h.log.count("background") == 1).await;
+    let host = h.log.host();
+    let turn = host.await_turn(&host.session("C1")).await.unwrap();
+    let mut handle = host
+        .start_run(&turn, RunDescription::new("q"))
+        .await
+        .unwrap();
+    let run_id = handle.run_id();
+    read_until(&mut handle, |event| {
+        matches!(event, LifecycleEvent::Started { .. })
+    })
+    .await;
+
+    assert!(host.cancel_run(run_id, Some("the task was withdrawn".to_owned())));
+
+    let ending = read_until(&mut handle, |event| event.ends_run()).await;
+    let LifecycleEvent::Cancelled { cause, reason, .. } = ending else {
+        panic!("the run ended {ending:?}");
+    };
+    assert_eq!(cause, CancelCause::External);
+    assert_eq!(reason.as_deref(), Some("the task was withdrawn"));
+    assert_eq!(
+        handle.outcome().await,
+        RunOutcome::Cancelled {
+            cause: CancelCause::External
+        }
+    );
+    assert!(!host.cancel_run(run_id, None), "an ended run");
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_run_refuses_a_run_the_instance_did_not_start() {
+    let configs = vec![agent(
+        "a",
+        vec![
+            entry(Some("p1"), serde_json::json!({"background": "hold"})),
+            entry(Some("p2"), serde_json::json!({"background": "hold"})),
+        ],
+    )];
+    let h = start_over(configs.clone(), pending_runtime(&configs))
+        .await
+        .unwrap();
+    eventually("the background work ran", || h.log.count("background") == 2).await;
+    let first = h.log.hosts_of("background p1").pop().unwrap();
+    let second = h.log.hosts_of("background p2").pop().unwrap();
+    let turn = first.await_turn(&first.session("C1")).await.unwrap();
+    let handle = first
+        .start_run(&turn, RunDescription::new("q"))
+        .await
+        .unwrap();
+    let run_id = handle.run_id();
+    let outside = h
+        .runtime
+        .start(aura::runtime::StartRun::new("q"))
+        .await
+        .unwrap();
+
+    assert!(!second.cancel_run(run_id, None), "another instance's run");
+    assert!(!first.cancel_run(outside, None), "a run no plugin started");
+    assert!(!first.cancel_run(RunId::mint(), None), "a run nobody holds");
+    assert!(h.runtime.activity(&run_id).is_some());
+    assert!(h.runtime.activity(&outside).is_some());
+
+    assert!(first.cancel_run(run_id, None));
+    assert_eq!(
+        handle.outcome().await,
+        RunOutcome::Cancelled {
+            cause: CancelCause::External
+        }
+    );
+    assert!(h.runtime.cancel(&outside, CancelCause::External, None));
+}
+
+/// An in-memory journal that holds each run's closing `Usage` reading,
+/// which the runtime appends after the run's stream has ended, until
+/// `release` is cancelled. `held` is notified as it starts holding one.
+#[derive(Default)]
+struct HoldingClosingReadings {
+    inner: aura::session_store::InMemoryJournalStore,
+    held: Notify,
+    release: CancellationToken,
+}
+
+#[async_trait]
+impl aura::session_store::JournalStore for HoldingClosingReadings {
+    async fn append(
+        &self,
+        session: &SessionId,
+        expected: Option<aura_events::SequenceNumber>,
+        run_id: Option<RunId>,
+        at: aura_events::Timestamp,
+        payload: SessionEventPayload,
+    ) -> Result<Arc<aura_plugin::SessionEvent>, aura::session_store::SessionStoreError> {
+        if let SessionEventPayload::Agent(event) = &payload
+            && matches!(
+                event.payload,
+                aura_events::agent::AgentEventPayload::Usage { .. }
+            )
+        {
+            self.held.notify_one();
+            self.release.cancelled().await;
+        }
+        self.inner
+            .append(session, expected, run_id, at, payload)
+            .await
+    }
+
+    async fn read(
+        &self,
+        session: &SessionId,
+        from: aura_events::SequenceNumber,
+        to: aura_events::SequenceNumber,
+        limit: usize,
+    ) -> Result<Vec<aura::session_store::JournalEntry>, aura::session_store::SessionStoreError>
+    {
+        self.inner.read(session, from, to, limit).await
+    }
+
+    async fn latest(
+        &self,
+        session: &SessionId,
+    ) -> Result<Option<aura_events::SequenceNumber>, aura::session_store::SessionStoreError> {
+        self.inner.latest(session).await
+    }
+}
+
+#[tokio::test]
+async fn cancel_run_leaves_a_run_whose_stream_has_ended_with_its_own_ending() {
+    let configs = vec![agent(
+        "a",
+        vec![entry(None, serde_json::json!({"background": "hold"}))],
+    )];
+    let journal = Arc::new(HoldingClosingReadings::default());
+    let runtime = Arc::new(AgentRuntime::over_agents(
+        Arc::new(configs.clone()),
+        None,
+        RuntimeStores {
+            journals: Arc::clone(&journal) as Arc<dyn aura::session_store::JournalStore>,
+            ..RuntimeStores::in_memory()
+        },
+        |_, run| {
+            let final_item = Ok(StreamItem::Final(aura::FinalResponseInfo {
+                content: "hi".to_owned(),
+                usage: rig::completion::Usage::new(),
+                cache_usage: None,
+            }));
+            Ok(AgentForRun {
+                agent: Arc::new(
+                    MockAgent::yielding([items::text("hi"), final_item])
+                        .for_run(run)
+                        .with_run_context(),
+                ),
+                attribution: EmittingAgent::single_agent(),
+            })
+        },
+    ));
+    let h = start_over(configs, runtime).await.unwrap();
+    eventually("the background work ran", || h.log.count("background") == 1).await;
+    let host = h.log.host();
+    let turn = host.await_turn(&host.session("C1")).await.unwrap();
+    let handle = host
+        .start_run(&turn, RunDescription::new("q"))
+        .await
+        .unwrap();
+    let run_id = handle.run_id();
+    journal.held.notified().await;
+
+    assert!(!host.cancel_run(run_id, None));
+
+    journal.release.cancel();
+    assert_eq!(
+        handle.outcome().await,
+        RunOutcome::Completed {
+            content: "hi".to_owned()
+        }
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_host_logs_each_plugin_runs_ending_once_at_its_level() {
     let (captured, _default) = capture(tracing::Level::DEBUG);
@@ -3377,7 +3598,7 @@ fn every_ending_maps_to_an_outcome() {
             message: "boom".to_owned()
         })
     );
-    assert!(matches!(
+    assert_eq!(
         outcome_of(
             &LifecycleEvent::Parked {
                 checkpoint: aura_events::run::CheckpointRef::new("run:x").unwrap(),
@@ -3385,8 +3606,10 @@ fn every_ending_maps_to_an_outcome() {
             },
             None,
         ),
-        Some(RunOutcome::Failed { .. })
-    ));
+        Some(RunOutcome::Failed {
+            message: "the run parked for an approval, which a plugin run cannot get".to_owned()
+        })
+    );
     assert_eq!(outcome_of(&LifecycleEvent::ClaimsExhausted, None), None);
 }
 
