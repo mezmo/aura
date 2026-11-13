@@ -285,7 +285,7 @@ test-integration-session-store-local: $(REPORT_DIR) ## Start an ephemeral Valkey
 	@echo "✅ Valkey is ready; running session-store integration tests..."
 	@trap 'docker stop $(VALKEY_TEST_NAME) >/dev/null 2>&1; exit 130' INT TERM; \
 	AURA_TEST_REDIS_URL=redis://127.0.0.1:$(VALKEY_TEST_PORT) \
-	cargo test --package aura-web-server --features integration-session-store --test redis_session_store_test --no-fail-fast; \
+	cargo test --package aura-web-server --features integration-session-store --lib --test redis_session_store_test --no-fail-fast; \
 	test_exit=$$?; \
 	docker stop $(VALKEY_TEST_NAME) >/dev/null 2>&1 || true; \
 	exit $$test_exit

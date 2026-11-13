@@ -1804,6 +1804,39 @@ async fn records_meet_the_contract_and_are_shared_across_connections() {
     );
 }
 
+#[tokio::test]
+async fn a_record_at_the_plugin_value_limit_round_trips() {
+    use aura::session_store::RecordExpect;
+
+    let records = connect(&test_config(60)).await.records();
+    let namespace = format!("ns/{}", uuid::Uuid::new_v4().simple());
+    let value = vec![7; aura_plugin::MAX_RECORD_VALUE_LEN];
+    records
+        .put(
+            &namespace,
+            "big",
+            value.clone(),
+            Duration::from_secs(60),
+            Some("ctx"),
+            RecordExpect::Absent,
+        )
+        .await
+        .unwrap();
+
+    let listed = records
+        .list(
+            &namespace,
+            "ctx",
+            None,
+            aura_plugin::MAX_LIST_LIMIT,
+            aura_plugin::MAX_LIST_BYTES,
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].1, value);
+}
+
 async fn raw_connection() -> redis::aio::MultiplexedConnection {
     let client = redis::Client::open(redis_url()).unwrap();
     client.get_multiplexed_async_connection().await.unwrap()
