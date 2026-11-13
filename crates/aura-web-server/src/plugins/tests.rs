@@ -8,24 +8,25 @@ use std::time::Duration;
 use async_trait::async_trait;
 use aura::StreamItem;
 use aura::runtime::{AgentForRun, AgentRuntime, RunTarget, RuntimeStores};
-use aura::session_store::{InMemoryEventBus, InMemoryRecordStore};
 use aura::streaming::{AgentRun, RunOptions};
 use aura_config::{AgentConfig, Config, PluginConfig, PluginId, PluginSettings};
 use aura_events::run::{CancelCause, LifecycleEvent, SessionEventPayload};
 use aura_events::{EmittingAgent, PluginStatus};
 use aura_plugin::{
     Audience, ChatTurn, HostHandle, HttpMethod, HttpRequest, HttpResponse, Plugin, PluginEntry,
-    PluginError, PluginInstance, PluginSession, ReportedStatus, RouteSpec, RunDescription, RunId,
-    RunInfo, RunOrigin, RunOutcome, RunScope, SessionId, StartError, Started, ToolCall,
-    ToolFailure, ToolSpec,
+    PluginError, PluginInstance, PluginSession, RecordPage, ReportedStatus, RouteSpec,
+    RunDescription, RunId, RunInfo, RunOrigin, RunOutcome, RunScope, SessionId, StartError,
+    Started, ToolCall, ToolFailure, ToolSpec,
 };
 use aura_test_utils::mock_agent::{MockAgent, Step, items};
 use futures_util::StreamExt;
+use futures_util::stream::BoxStream;
 use serde::Deserialize;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use super::*;
+use crate::session_store::{InMemorySessionStore, SessionStore};
 use crate::types::ActiveRequestTracker;
 
 #[derive(Default)]
@@ -590,12 +591,13 @@ async fn start_over(
     start_mounted(configs, runtime, Mounting::default()).await
 }
 
-/// How a test host on the server mounts routes, and the server's streaming
-/// timeout.
+/// How a test host on the server mounts routes, the server's streaming
+/// timeout, and the session store the host shares with other hosts.
 #[derive(Default)]
 struct Mounting {
     plugin_listener: bool,
     streaming_timeout: Option<Duration>,
+    store: Option<Arc<dyn SessionStore>>,
 }
 
 async fn start_mounted(
@@ -606,10 +608,13 @@ async fn start_mounted(
     let log = Arc::new(Log::default());
     let shutdown = CancellationToken::new();
     let tracker = Arc::new(ActiveRequestTracker::new());
-    let records: Arc<dyn aura::session_store::RecordStore> = Arc::new(InMemoryRecordStore::new());
     let routes = RouteDeps {
         plugin_listener: mounting.plugin_listener,
     };
+    let store = mounting
+        .store
+        .unwrap_or_else(|| Arc::new(InMemorySessionStore::new()));
+    let records = store.records();
     let host = PluginHost::start_with(
         ["probe", "twin"]
             .map(|name| -> Box<dyn Plugin> {
@@ -623,7 +628,7 @@ async fn start_mounted(
         HostDeps {
             runtime: Arc::clone(&runtime),
             records: Arc::clone(&records),
-            bus: Arc::new(InMemoryEventBus::new()),
+            bus: store.bus(),
             shutdown: shutdown.clone(),
             tracker: Arc::clone(&tracker),
             streaming_timeout: mounting.streaming_timeout,
@@ -1183,14 +1188,14 @@ async fn spawned_tasks_hold_the_drain_and_kv_is_namespaced() {
             .await
             .unwrap()
     );
-    let agent = kv::agent_uuid("a");
+    let agent = state::agent_uuid("a");
     for namespace in [
         "plugin/probe/A1".to_owned(),
         format!("plugin/probe/keyless.{agent}"),
     ] {
         let stored = h
             .records
-            .get(&kv::kv_namespace(&namespace), "seen")
+            .get(&state::kv_namespace(&namespace), "seen")
             .await
             .unwrap();
         assert!(stored.is_some(), "nothing stored under {namespace}");
@@ -1223,6 +1228,27 @@ async fn spawned_tasks_hold_the_drain_and_kv_is_namespaced() {
 
 /// A store whose every call waits forever.
 struct HangingStore;
+
+#[tokio::test(start_paused = true)]
+async fn a_key_value_call_gives_up_on_a_store_that_does_not_answer() {
+    let kv = aura_plugin::PluginKv::new(
+        Arc::new(state::SessionStoreRecords(Arc::new(HangingStore))),
+        "plugin/probe/A1/kv",
+    );
+    let began = tokio::time::Instant::now();
+
+    let failed = kv.get("seen").await.unwrap_err();
+
+    assert_eq!(began.elapsed(), Duration::from_secs(5));
+    assert!(
+        matches!(
+            &failed,
+            aura_plugin::StoreError::Unavailable(reason)
+                if reason == "the store did not answer within 5 s"
+        ),
+        "{failed:?}"
+    );
+}
 
 #[async_trait]
 impl aura::session_store::RecordStore for HangingStore {
@@ -1285,14 +1311,30 @@ impl aura::session_store::EventBus for HangingStore {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_bus_call_gives_up_on_a_store_that_does_not_answer() {
-    let bus = aura_plugin::PluginBus::new(
-        Arc::new(kv::SessionStoreBus(Arc::new(HangingStore))),
+async fn record_and_bus_calls_give_up_on_a_store_that_does_not_answer() {
+    let records = PluginRecords::new(
+        Arc::new(state::SessionStoreRecords(Arc::new(HangingStore))),
         "plugin/probe/A1",
     );
+    let bus = PluginBus::new(
+        Arc::new(state::SessionStoreBus(Arc::new(HangingStore))),
+        "plugin/probe/A1",
+    );
+    let minute = Duration::from_secs(60);
     let calls: Vec<BoxFuture<'_, Option<aura_plugin::StoreError>>> = vec![
-        Box::pin(async { bus.publish("handoff", Vec::new()).await.err() }),
-        Box::pin(async { bus.subscribe("handoff").await.err() }),
+        Box::pin(async {
+            records
+                .put("t1", Vec::new(), minute)
+                .group("ctx")
+                .if_absent()
+                .write()
+                .await
+                .err()
+        }),
+        Box::pin(async { records.list("ctx", None, 10).await.err() }),
+        Box::pin(async { records.delete("t1").await.err() }),
+        Box::pin(async { bus.publish("task/t1", Vec::new()).await.err() }),
+        Box::pin(async { bus.subscribe("task/t1").await.err() }),
     ];
 
     for call in calls {
@@ -1310,25 +1352,147 @@ async fn a_bus_call_gives_up_on_a_store_that_does_not_answer() {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_key_value_call_gives_up_on_a_store_that_does_not_answer() {
-    let kv = aura_plugin::PluginKv::new(
-        Arc::new(kv::SessionStoreRecords(Arc::new(HangingStore))),
-        "plugin/probe/A1/kv",
-    );
-    let began = tokio::time::Instant::now();
+/// An agent with the probe entries `probe` (key `A1`) and `other` (key
+/// `B1`), both running background work.
+fn two_keyed_entries() -> Vec<Config> {
+    vec![agent(
+        "a",
+        vec![
+            entry(None, serde_json::json!({"background": "hold", "key": "A1"})),
+            entry(
+                Some("other"),
+                serde_json::json!({"background": "hold", "key": "B1"}),
+            ),
+        ],
+    )]
+}
 
-    let failed = kv.get("seen").await.unwrap_err();
+/// A pod of [`two_keyed_entries`] over `store`, and the hosts of its
+/// `probe` and `other` instances.
+async fn pod_over(store: Arc<dyn SessionStore>) -> (Harness, HostHandle, HostHandle) {
+    let configs = two_keyed_entries();
+    let (runtime, _) = answering_runtime(&configs);
+    let mounting = Mounting {
+        store: Some(store),
+        ..Mounting::default()
+    };
+    let h = start_mounted(configs, runtime, mounting).await.unwrap();
+    eventually("the background work ran", || h.log.count("background") == 2).await;
+    let probe = h.log.hosts_of("background probe").pop().unwrap();
+    let other = h.log.hosts_of("background other").pop().unwrap();
+    (h, probe, other)
+}
 
-    assert_eq!(began.elapsed(), Duration::from_secs(5));
+async fn next_payload(subscription: &mut BoxStream<'static, Vec<u8>>) -> Vec<u8> {
+    tokio::time::timeout(Duration::from_secs(5), subscription.next())
+        .await
+        .expect("a payload within 5 s")
+        .expect("the subscription is open")
+}
+
+/// Two pods of one agent, each over its own handle to one session store:
+/// an instance on one pod shares its records and topics with the same
+/// instance on the other, and with no other instance.
+async fn two_pods_share_an_instances_records_and_topics_and_no_other(
+    first: Arc<dyn SessionStore>,
+    second: Arc<dyn SessionStore>,
+) {
+    let (_first, first_probe, first_other) = pod_over(first).await;
+    let (_second, second_probe, second_other) = pod_over(second).await;
+    let minute = Duration::from_secs(60);
+
     assert!(
-        matches!(
-            &failed,
-            aura_plugin::StoreError::Unavailable(reason)
-                if reason == "the store did not answer within 5 s"
-        ),
-        "{failed:?}"
+        first_probe
+            .records()
+            .put("t1", b"working".to_vec(), minute)
+            .group("ctx")
+            .if_absent()
+            .write()
+            .await
+            .unwrap()
     );
+    assert_eq!(
+        second_probe.records().list("ctx", None, 10).await.unwrap(),
+        RecordPage {
+            records: vec![("t1".to_owned(), b"working".to_vec())],
+            next: None,
+        }
+    );
+    assert_eq!(
+        second_other.records().list("ctx", None, 10).await.unwrap(),
+        RecordPage::default()
+    );
+
+    let (first_records, second_records) = (first_probe.records(), second_probe.records());
+    let (completed, canceled) = tokio::join!(
+        first_records
+            .put("t2", b"completed".to_vec(), minute)
+            .group("ctx")
+            .if_absent()
+            .write(),
+        second_records
+            .put("t2", b"canceled".to_vec(), minute)
+            .group("ctx")
+            .if_absent()
+            .write(),
+    );
+    let (completed, canceled) = (completed.unwrap(), canceled.unwrap());
+    assert!(
+        completed != canceled,
+        "exactly one write to an absent key wins"
+    );
+    let winner: &[u8] = if completed { b"completed" } else { b"canceled" };
+    let listed = first_probe.records().list("ctx", None, 10).await.unwrap();
+    assert_eq!(listed.records[1], ("t2".to_owned(), winner.to_vec()));
+
+    let mut probe_frames = second_probe.bus().subscribe("task/t1").await.unwrap();
+    let mut other_frames = second_other.bus().subscribe("task/t1").await.unwrap();
+    first_probe
+        .bus()
+        .publish("task/t1", b"frame 1".to_vec())
+        .await
+        .unwrap();
+    first_other
+        .bus()
+        .publish("task/t1", b"other's frame".to_vec())
+        .await
+        .unwrap();
+
+    assert_eq!(next_payload(&mut probe_frames).await, b"frame 1");
+    assert_eq!(
+        next_payload(&mut other_frames).await,
+        b"other's frame",
+        "the frame published first went to another instance's topic"
+    );
+}
+
+#[tokio::test]
+async fn two_pods_share_an_instances_records_and_topics_and_no_other_in_memory() {
+    let store: Arc<dyn SessionStore> = Arc::new(InMemorySessionStore::new());
+    two_pods_share_an_instances_records_and_topics_and_no_other(Arc::clone(&store), store).await;
+}
+
+#[cfg(feature = "integration-session-store")]
+#[tokio::test]
+async fn two_pods_share_an_instances_records_and_topics_and_no_other_over_redis() {
+    use crate::session_store::RedisSessionStore;
+
+    let config = aura_config::RedisSessionStoreConfig {
+        url: std::env::var("AURA_TEST_REDIS_URL")
+            .unwrap_or_else(|_| "redis://127.0.0.1:6379".to_owned()),
+        key_prefix: format!("aura:test:{}", uuid::Uuid::new_v4()),
+        connect_timeout: Duration::from_secs(5),
+        task_ttl_secs: None,
+        skills_ttl_secs: None,
+    };
+    let connect = async || {
+        let store = RedisSessionStore::connect(&config)
+            .await
+            .expect("failed to connect to redis; is it running? (see AURA_TEST_REDIS_URL)");
+        Arc::new(store) as Arc<dyn SessionStore>
+    };
+    two_pods_share_an_instances_records_and_topics_and_no_other(connect().await, connect().await)
+        .await;
 }
 
 #[tokio::test]
@@ -1371,25 +1535,64 @@ async fn background_work_and_begin_run_get_the_instances_one_host() {
 }
 
 #[tokio::test]
-async fn sessions_carry_the_instance_key_or_the_entry_and_agent() {
-    let h = start(vec![agent(
+async fn sessions_and_state_carry_the_instance_key_or_the_entry_and_agent() {
+    let store: Arc<dyn SessionStore> = Arc::new(InMemorySessionStore::new());
+    let configs = vec![agent(
         "a",
         vec![
             entry(None, serde_json::json!({"background": "hold", "key": "A1"})),
             entry(Some("keyless"), serde_json::json!({"background": "hold"})),
         ],
-    )])
-    .await
-    .unwrap();
+    )];
+    let (runtime, _) = answering_runtime(&configs);
+    let mounting = Mounting {
+        store: Some(Arc::clone(&store)),
+        ..Mounting::default()
+    };
+    let h = start_mounted(configs, runtime, mounting).await.unwrap();
     eventually("the background work ran", || h.log.count("background") == 2).await;
     let keyed = h.log.hosts_of("background probe").pop().unwrap();
     let keyless = h.log.hosts_of("background keyless").pop().unwrap();
 
+    let agent = state::agent_uuid("a");
     assert_eq!(keyed.session("C1:T1").id().as_str(), "probe:A1:C1:T1");
-    let agent = kv::agent_uuid("a");
     assert_eq!(
         keyless.session("C1").id().as_str(),
         format!("probe:keyless.{agent}:C1")
+    );
+    let hour = Duration::from_secs(3600);
+    keyed.kv().put("k", b"keyed".to_vec(), hour).await.unwrap();
+    keyless
+        .kv()
+        .put("k", b"keyless".to_vec(), hour)
+        .await
+        .unwrap();
+    let records = store.records();
+    assert_eq!(
+        records.get("plugin/probe/A1/kv", "k").await.unwrap(),
+        Some(b"keyed".to_vec())
+    );
+    assert_eq!(
+        records
+            .get(&format!("plugin/probe/keyless.{agent}/kv"), "k")
+            .await
+            .unwrap(),
+        Some(b"keyless".to_vec())
+    );
+
+    keyed
+        .records()
+        .put("k", b"record".to_vec(), hour)
+        .group("g")
+        .write()
+        .await
+        .unwrap();
+    let page = keyed.records().list("g", None, 10).await.unwrap();
+    assert_eq!(page.records, [("k".to_owned(), b"record".to_vec())]);
+    assert_eq!(
+        keyed.kv().get("k").await.unwrap(),
+        Some(b"keyed".to_vec()),
+        "a record never replaces a key-value entry"
     );
 }
 

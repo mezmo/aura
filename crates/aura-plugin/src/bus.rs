@@ -47,7 +47,7 @@ pub trait BusBackend: Send + Sync {
 /// [`subscribe`](PluginBus::subscribe) says which payloads reach a
 /// subscriber. The bus suits wake-ups and hints, and the fact
 /// itself belongs where a pod can read it again, such as in
-/// [`PluginKv`](crate::PluginKv). A plugin that needs order numbers
+/// [`PluginRecords`](crate::PluginRecords). A plugin that needs order numbers
 /// its own payloads.
 ///
 /// Cloning is cheap, and the clones share the topics.
@@ -76,7 +76,7 @@ pub trait BusBackend: Send + Sync {
 /// ) -> Result<bool, StoreError> {
 ///     let mut asks = bus.subscribe(&format!("cancel/{task_id}")).await?;
 ///
-///     // Read the task's state here, since a cancel asked before the
+///     // Read the task's record here, since a cancel asked before the
 ///     // subscription never arrives.
 ///     tokio::select! {
 ///         ask = asks.next() => Ok(ask.is_some()),

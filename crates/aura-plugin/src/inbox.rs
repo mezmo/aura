@@ -535,8 +535,8 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::{
-        AgentView, Host, PluginBus, PluginKv, ReportedStatus, RunId, RunOutcome, SessionTurn,
-        ShuttingDown,
+        AgentView, Host, PluginBus, PluginKv, PluginRecords, ReportedStatus, RunId, RunOutcome,
+        SessionTurn, ShuttingDown,
     };
 
     pub(crate) struct FakeHost {
@@ -637,6 +637,10 @@ pub(crate) mod tests {
         }
 
         fn kv(&self) -> PluginKv {
+            unreachable!("the inbox never reads the store")
+        }
+
+        fn records(&self) -> PluginRecords {
             unreachable!("the inbox never reads the store")
         }
 
