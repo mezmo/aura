@@ -54,12 +54,22 @@ spec:
             - name: http
               containerPort: {{ .Values.server.httpPort }}
               protocol: TCP
+            {{- if .Values.pluginListener.enabled }}
+            - name: plugins
+              containerPort: {{ .Values.pluginListener.port }}
+              protocol: TCP
+            {{- end }}
           env:
             # Server configuration
             - name: HOST
               value: {{ .Values.server.host | quote }}
             - name: PORT
               value: {{ .Values.server.httpPort | quote }}
+            {{- if .Values.pluginListener.enabled }}
+            # Plugin routes the internet must reach
+            - name: AURA_PLUGIN_LISTEN_ADDR
+              value: {{ printf "%s:%v" .Values.server.host .Values.pluginListener.port | quote }}
+            {{- end }}
             {{- if .Values.server.publicUrl }}
             # Canonical public origin for the A2A agent card's absolute URLs
             - name: AURA_SERVER_URL
