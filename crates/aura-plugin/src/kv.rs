@@ -1,12 +1,12 @@
-//! A plugin instance's key-value namespace, and the limits on its keys,
-//! values and times to live.
+//! A plugin instance's key-value namespace, and the limits its keys, values
+//! and times to live share with records and bus topics.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 
-/// The most bytes in a key or a bus topic, 256.
+/// The most bytes in a key, a record group or a bus topic, 256.
 pub const MAX_KEY_LEN: usize = 256;
 
 /// The most bytes in a key-value entry's value, 256 KiB.
@@ -18,7 +18,7 @@ pub const MIN_TTL: Duration = Duration::from_secs(1);
 /// The longest time to live a write may ask for, 30 days.
 pub const MAX_TTL: Duration = Duration::from_hours(30 * 24);
 
-/// A failed call to an instance's key-value store or bus.
+/// A failed call to an instance's key-value store, records or bus.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StoreError {
     /// The call fell outside the store's limits. The text says which.
@@ -82,8 +82,11 @@ pub trait KvBackend: Send + Sync {
 /// keys until each entry's time to live runs out.
 ///
 /// [`Host::kv`](crate::Host::kv) gives an instance its namespace, and the
-/// [crate docs](crate#shared-state) say which pods share it. The namespace
-/// suits claims and markers that expire, such as which pod took a message.
+/// [crate docs](crate#shared-state) say which pods share it. A write touches
+/// only its own key, so the namespace suits claims and markers that expire
+/// and are written often, such as which pod took a message. A value that pods
+/// update in place, or that a plugin lists, belongs in
+/// [`PluginRecords`](crate::PluginRecords).
 ///
 /// Cloning is cheap, and the clones share the namespace.
 ///

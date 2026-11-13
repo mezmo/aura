@@ -6,10 +6,10 @@
 //! runs of their agent the tools they offer.
 
 mod instance;
-mod kv;
 mod registry;
 mod routes;
 mod runs;
+mod state;
 #[cfg(test)]
 mod tests;
 
@@ -23,11 +23,11 @@ use aura::runtime::AgentRuntime;
 use aura::session_store::{EventBus, RecordStore};
 use aura_config::Config;
 use aura_events::{NativeToolOverview, PluginOverview, PluginStatus};
-use aura_plugin::host::{BusBackend, KvBackend};
+use aura_plugin::host::{BusBackend, KvBackend, RecordBackend};
 use aura_plugin::{
     AgentView, CancelCause, Host, HostHandle, Plugin, PluginBus, PluginEntry, PluginError,
-    PluginKv, PluginSession, ReportedStatus, RunDescription, RunHandle, RunId, START_TIMEOUT,
-    SessionId, SessionTurn, ShuttingDown, StartError,
+    PluginKv, PluginRecords, PluginSession, ReportedStatus, RunDescription, RunHandle, RunId,
+    START_TIMEOUT, SessionId, SessionTurn, ShuttingDown, StartError,
 };
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
@@ -64,6 +64,7 @@ pub struct PluginHost {
 pub(crate) struct Shared {
     runtime: Arc<AgentRuntime>,
     kv: Arc<dyn KvBackend>,
+    records: Arc<dyn RecordBackend>,
     bus: Arc<dyn BusBackend>,
     shutdown: CancellationToken,
     tracker: Arc<ActiveRequestTracker>,
@@ -124,10 +125,12 @@ impl PluginHost {
         route_deps: RouteDeps,
     ) -> Result<Self, PluginStartupError> {
         let instances = configure(&plugins, configs)?;
+        let records = Arc::new(state::SessionStoreRecords(deps.records));
         let shared = Arc::new(Shared {
             runtime: deps.runtime,
-            kv: Arc::new(kv::SessionStoreRecords(deps.records)),
-            bus: Arc::new(kv::SessionStoreBus(deps.bus)),
+            kv: Arc::clone(&records) as _,
+            records,
+            bus: Arc::new(state::SessionStoreBus(deps.bus)),
             shutdown: deps.shutdown,
             tracker: deps.tracker,
             streaming_timeout: deps.streaming_timeout,
@@ -333,10 +336,10 @@ impl Shared {
     }
 
     /// The host `instance` calls. Its sessions and the namespace of its
-    /// key-value entries and topics come from the instance key, so it is
-    /// built only once `start` has returned.
+    /// key-value entries, records and topics come from the instance key, so
+    /// it is built only once `start` has returned.
     fn host(self: &Arc<Self>, instance: &Arc<Instance>) -> HostHandle {
-        let namespace = kv::namespace(instance.plugin, &instance.identity());
+        let namespace = state::namespace(instance.plugin, &instance.identity());
         Arc::new(InstanceHost {
             shared: Arc::downgrade(self),
             instance: Arc::downgrade(instance),
@@ -345,7 +348,8 @@ impl Shared {
             session_prefix: instance.session_prefix(),
             shutdown: self.shutdown.clone(),
             tracker: Arc::clone(&self.tracker),
-            kv: PluginKv::new(Arc::clone(&self.kv), kv::kv_namespace(&namespace)),
+            kv: PluginKv::new(Arc::clone(&self.kv), state::kv_namespace(&namespace)),
+            records: PluginRecords::new(Arc::clone(&self.records), namespace.clone()),
             bus: PluginBus::new(Arc::clone(&self.bus), namespace),
         })
     }
@@ -503,6 +507,7 @@ struct InstanceHost {
     shutdown: CancellationToken,
     tracker: Arc<ActiveRequestTracker>,
     kv: PluginKv,
+    records: PluginRecords,
     bus: PluginBus,
 }
 
@@ -579,6 +584,10 @@ impl Host for InstanceHost {
 
     fn kv(&self) -> PluginKv {
         self.kv.clone()
+    }
+
+    fn records(&self) -> PluginRecords {
+        self.records.clone()
     }
 
     fn bus(&self) -> PluginBus {

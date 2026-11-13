@@ -109,7 +109,7 @@ impl Instance {
     pub(crate) fn identity(&self) -> String {
         match self.instance_key.get().cloned().flatten() {
             Some(key) => key.as_str().to_owned(),
-            None => format!("{}.{}", self.id, super::kv::agent_uuid(&self.agent.id)),
+            None => format!("{}.{}", self.id, super::state::agent_uuid(&self.agent.id)),
         }
     }
 

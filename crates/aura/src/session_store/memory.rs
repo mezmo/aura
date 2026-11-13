@@ -70,8 +70,8 @@ impl InMemoryApprovalStore {
 
     /// Lock decided map, dropping expired entries.
     fn lock_decided(&self) -> std::sync::MutexGuard<'_, BTreeMap<DecisionId, DecidedEntry>> {
-        let mut decided = self.decided.lock().expect("approval store lock poisoned");
         let now = chrono::Utc::now();
+        let mut decided = self.decided.lock().expect("approval store lock poisoned");
         decided.retain(|_, entry| entry.keep_until > now);
         decided
     }
@@ -94,11 +94,12 @@ impl ApprovalStore for InMemoryApprovalStore {
         decision: ApprovalDecision,
     ) -> Result<(), ResolveError> {
         // Lock removal provides at-most-once.
+        let now = chrono::Utc::now();
         let parked = {
             let mut entries = self.lock();
             if entries
                 .get(id)
-                .is_some_and(|parked| chrono::Utc::now() > parked.expires_at)
+                .is_some_and(|parked| now > parked.expires_at)
             {
                 return Err(ResolveError::NotFound);
             }

@@ -89,18 +89,20 @@
 //!
 //! # Shared state
 //!
-//! Each instance has two stores in one namespace of its own, so no other
+//! Each instance has three stores in one namespace of its own, so no other
 //! instance reads or writes them. The namespace joins the plugin's name with
 //! the instance's identity, which its sessions carry as well: the instance
 //! key, or the entry id and agent for an instance without a key.
 //!
 //! - [`Host::kv`] gives a [`PluginKv`] of small values that expire.
+//! - [`Host::records`] gives [`PluginRecords`], values that expire, which a
+//!   write can refuse to put over a live record and a read lists by group.
 //! - [`Host::bus`] gives a [`PluginBus`] of topics, best-effort and in no
 //!   order.
 //!
-//! Both sit on the server's session store, so pods share them when that
-//! store is Redis. A store that is full may drop the entry that expires
-//! soonest before its time to live runs out. Each call returns a
+//! All three sit on the server's session store, so pods share them when that
+//! store is Redis. A store that is full may drop the entry or record that
+//! expires soonest before its time to live runs out. Each call returns a
 //! [`StoreError`] when it fails. The host bounds each call at 5 s, a bus
 //! subscribe included, and retries nothing, so the plugin decides what a
 //! failure means for its work.
@@ -118,6 +120,7 @@ mod bus;
 mod http;
 pub mod inbox;
 mod kv;
+mod records;
 mod run;
 
 use std::sync::Arc;
@@ -132,6 +135,10 @@ pub use aura_events::{RunId, SessionId};
 pub use bus::{MAX_PAYLOAD_LEN, PluginBus};
 pub use http::{HttpMethod, HttpRequest, HttpResponse, RouteSpec};
 pub use kv::{MAX_KEY_LEN, MAX_TTL, MAX_VALUE_LEN, MIN_TTL, PluginKv, StoreError};
+pub use records::{
+    Expect, MAX_LIST_BYTES, MAX_LIST_LIMIT, MAX_RECORD_VALUE_LEN, PluginRecords, RecordPage,
+    RecordPut,
+};
 pub use run::{
     Audience, ChatRole, ChatTurn, RunDescription, RunHandle, RunInfo, RunOrigin, RunOutcome,
     RunScope, StartError, ToolCall, ToolFailure, ToolSpec,
@@ -142,12 +149,13 @@ pub use run::{
 ///
 /// A plugin never needs it. A host, or a test double of one in a plugin's
 /// tests, turns on the `host` feature, which also gives the constructors of
-/// [`PluginKv`], [`PluginBus`], [`PluginSession`], [`SessionTurn`] and
-/// [`RunHandle`].
+/// [`PluginKv`], [`PluginRecords`], [`PluginBus`], [`PluginSession`],
+/// [`SessionTurn`] and [`RunHandle`].
 #[cfg(feature = "host")]
 pub mod host {
     pub use crate::bus::BusBackend;
     pub use crate::kv::KvBackend;
+    pub use crate::records::RecordBackend;
 }
 
 /// A kind of plugin, which an agent enables with `[[plugins]]` entries.
@@ -255,9 +263,10 @@ pub trait PluginInstance: Send + Sync {
     ///
     /// The [`Started::instance_key`] it returns names the app the instance
     /// serves. The host builds the instance's session ids, the namespace of
-    /// its [`PluginKv`] and [`PluginBus`], and its route prefix from the key.
-    /// An instance without a key takes the keyless identity of its entry id
-    /// and agent. An instance that declares routes returns a key.
+    /// its [`PluginKv`], [`PluginRecords`] and [`PluginBus`], and its route
+    /// prefix from the key. An instance without a key takes the keyless
+    /// identity of its entry id and agent. An instance that declares routes
+    /// returns a key.
     ///
     /// The default does nothing and returns no key.
     ///
@@ -548,6 +557,9 @@ pub trait Host: Send + Sync {
     /// The instance's key-value store, in its namespace. See
     /// [shared state](crate#shared-state).
     fn kv(&self) -> PluginKv;
+
+    /// The instance's records, in the key-value store's namespace.
+    fn records(&self) -> PluginRecords;
 
     /// The instance's topics on the session store's bus, in the key-value
     /// store's namespace, so no other instance hears them.
