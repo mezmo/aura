@@ -11,7 +11,7 @@ hole works. The specification this surface implements is
 | Type | One business rule | Invalid state it forbids |
 | --- | --- | --- |
 | `EpochSqliteJournalStore` | A session's journal is one stream under one Epoch category in one SQLite file, appended under optimistic concurrency. | Two writers interleaving on one session: a stale `expected` is refused as `Conflict`, fencing the second writer. |
-| `JournalRecord` | A stored entry is exactly the serialized `SessionEvent`, self-describing: seq, run id, timestamp and session id are all in the payload. | A stored row whose meaning depends on a second identity field, an extracted discriminator or an out-of-band tag. |
+| `JournalRecord` | A permissive JSON transport with unit Epoch identity, not a statically validated `SessionEvent`: any valid JSON decodes as a record (the permissiveness C3's stored row relies on), and encoding a valid event is the append body's obligation under the F1 fill contract. | A stored row whose meaning depends on a second identity field, an extracted discriminator or an out-of-band tag. |
 | `SqliteSessionStore` | On this backend the journal is the only durable capability; approvals, tasks, skills, runs and the bus stay in memory. | The other capabilities silently becoming durable (or the journal silently staying volatile). |
 | `SessionStoreConfig::Sqlite` / `SessionStoreBackend::Sqlite` | The backend is chosen by deployment environment (`AURA_SESSION_STORE=sqlite`), never by agent TOML. | A per-agent configuration selecting a server-wide store. |
 | `SqliteSessionStoreConfig` | Carries the SQLite database file path. | — (see the required-path note below) |
@@ -152,6 +152,16 @@ them in the `cfg(test)` build before any fill lands.
 
 ## Test mapping (P72 test owner; no test behavior exists yet)
 
+Required bodies, per scenario: C1's oracle needs only F1's
+`map_append_error`. C2–C4 and the append/read/latest/reopen
+invariants need F1+F2 at store level. The ping discriminator needs
+F1 construction plus the F3 probe. The replay oracle needs F1+F2+F3,
+adding F4 only where a test exercises environment selection rather
+than constructing its config directly; the feature-off factory
+rejection is its F3 arm, plus F4 under that same condition.
+Environment parsing is F4. Naming the tests and settling their final
+dependency/red sets is the P72 test owner's work.
+
 - C1 (LockTimeout→Conflict mis-mapping) — a pure unit oracle over
   `map_append_error`: LockTimeout→Request, Conflict→Conflict with both
   numbers, Backend→Request.
@@ -206,17 +216,19 @@ them in the `cfg(test)` build before any fill lands.
 
 ## Verified against
 
-- Input commit `f76caf1f193189b98a33058d2cb5585405ce93f4`; this record
-  verifies the uncommitted skeleton sitting on top of it in the
-  `aura-a1-replay-skeleton` worktree. No skeleton commit exists yet;
-  the coordinator owns commits and will re-stamp this record over the
-  committed revision.
+- Source commit `bcdebf974e0b9f2e239415fc0e323b0bfd165d0a`, over input
+  `f76caf1f193189b98a33058d2cb5585405ce93f4`: the compiled skeleton
+  this record's anchors are verified against. Both fresh panel seats
+  reviewed that commit with zero blocking findings, each seat
+  independently passing the checks below. A documentation-only commit
+  on top of it (this record's own repair included) changes this
+  record, not the verified source.
 - Approved specification: `.review/aura-a1-replay/inputs/approved-spec-v2.md`,
   SHA256 `56a0bb59dfa9a543428fe15076e372a835e4a1d3d1562bb121cf01d99a2d188a`
   as named by the assignment. This executor's independent checksum
   re-verification was permission-denied and was not retried through
   another tool.
-- Checks verified at this uncommitted state, in both feature states:
+- Checks verified against that source commit, in both feature states:
   `cargo +nightly fmt --check`,
   `cargo check --workspace --all-targets --locked --offline`,
   `cargo check --workspace --all-targets --locked --offline --features aura-cli/session-store-sqlite`,
