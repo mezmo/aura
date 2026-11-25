@@ -6,15 +6,16 @@
 //!
 //! See `docs/design/session-storage.md` §8.
 //!
-//! | Env var                                   | Meaning                                             |
-//! | ----------------------------------------- | --------------------------------------------------- |
-//! | `AURA_SESSION_STORE`                      | backend: `memory` (default), `redis`, or `file`     |
-//! | `AURA_SESSION_STORE_URL`                  | `redis://` / `rediss://` (Valkey ok; `redis`)       |
-//! | `AURA_SESSION_STORE_PATH`                 | store root directory (`file`; required)             |
-//! | `AURA_SESSION_STORE_PREFIX`               | key/topic namespace (default `aura`)                |
-//! | `AURA_SESSION_STORE_CONNECT_TIMEOUT_SECS` | connection timeout (default 5)                      |
-//! | `AURA_SESSION_STORE_TASK_TTL_SECS`        | A2A task TTL, 0 = no expiry (default 86400)         |
-//! | `AURA_SESSION_STORE_SKILLS_TTL_SECS`      | skill-invocation TTL, 0 = no expiry (default 86400) |
+//! | Env var                                   | Meaning                                                   |
+//! | ----------------------------------------- | --------------------------------------------------------- |
+//! | `AURA_SESSION_STORE`                       | backend: `memory` (default), `redis`, `file`, or `sqlite` |
+//! | `AURA_SESSION_STORE_URL`                  | `redis://` / `rediss://` (Valkey ok; `redis`)             |
+//! | `AURA_SESSION_STORE_PATH`                 | store root directory (`file`; required)                   |
+//! | `AURA_SESSION_STORE_SQLITE_PATH`          | `sqlite` database file (`sqlite`; required)               |
+//! | `AURA_SESSION_STORE_PREFIX`               | key/topic namespace (default `aura`)                      |
+//! | `AURA_SESSION_STORE_CONNECT_TIMEOUT_SECS` | connection timeout (default 5)                            |
+//! | `AURA_SESSION_STORE_TASK_TTL_SECS`        | A2A task TTL, 0 = no expiry (default 86400)               |
+//! | `AURA_SESSION_STORE_SKILLS_TTL_SECS`      | skill-invocation TTL, 0 = no expiry (default 86400)       |
 
 use crate::error::ConfigError;
 use std::fmt;
@@ -32,6 +33,8 @@ pub enum SessionStoreBackend {
     Redis,
     /// File-backed approvals under a root directory.
     File,
+    /// SQLite-backed session journals over a database file.
+    Sqlite,
 }
 
 impl fmt::Display for SessionStoreBackend {
@@ -40,6 +43,7 @@ impl fmt::Display for SessionStoreBackend {
             SessionStoreBackend::Memory => "memory",
             SessionStoreBackend::Redis => "redis",
             SessionStoreBackend::File => "file",
+            SessionStoreBackend::Sqlite => "sqlite",
         };
         write!(f, "{s}")
     }
@@ -53,6 +57,7 @@ impl std::str::FromStr for SessionStoreBackend {
             "memory" => Ok(SessionStoreBackend::Memory),
             "redis" | "valkey" => Ok(SessionStoreBackend::Redis),
             "file" => Ok(SessionStoreBackend::File),
+            "sqlite" => todo!("P73 F4: parse the sqlite backend value"),
             other => Err(ConfigError::Validation(format!(
                 "unknown session store backend '{other}' (expected 'memory', 'redis', or 'file')"
             ))),
@@ -70,6 +75,8 @@ pub enum SessionStoreConfig {
     Redis(RedisSessionStoreConfig),
     /// Restart-durable approvals under a root directory.
     File(FileSessionStoreConfig),
+    /// Restart-durable session journals over a database file.
+    Sqlite(SqliteSessionStoreConfig),
 }
 
 /// Connection settings for the Redis/Valkey backend.
@@ -96,6 +103,13 @@ pub struct FileSessionStoreConfig {
     pub skills_ttl_secs: Option<NonZeroU64>,
 }
 
+/// Settings for the SQLite-backed session store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqliteSessionStoreConfig {
+    /// SQLite database file path.
+    pub path: String,
+}
+
 const DEFAULT_KEY_PREFIX: &str = "aura";
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_TASK_TTL_SECS: u64 = 86_400;
@@ -116,6 +130,9 @@ impl SessionStoreConfig {
             SessionStoreBackend::Memory => Ok(Self::Memory),
             SessionStoreBackend::Redis => Ok(Self::Redis(RedisSessionStoreConfig::from_env()?)),
             SessionStoreBackend::File => Ok(Self::File(FileSessionStoreConfig::from_env()?)),
+            SessionStoreBackend::Sqlite => {
+                todo!("P73 F4: read the required SQLite path from the environment")
+            }
         }
     }
 
@@ -126,6 +143,7 @@ impl SessionStoreConfig {
             Self::Memory => SessionStoreBackend::Memory,
             Self::Redis(_) => SessionStoreBackend::Redis,
             Self::File(_) => SessionStoreBackend::File,
+            Self::Sqlite(_) => SessionStoreBackend::Sqlite,
         }
     }
 }
@@ -173,6 +191,15 @@ impl FileSessionStoreConfig {
                     .unwrap_or(DEFAULT_SKILLS_TTL_SECS),
             ),
         })
+    }
+}
+
+impl SqliteSessionStoreConfig {
+    /// Read the SQLite database path from the environment. The path is
+    /// required.
+    #[expect(dead_code, reason = "todo!() body; filled by P73 (F4)")]
+    fn from_env() -> Result<Self, ConfigError> {
+        todo!("P73 F4: read AURA_SESSION_STORE_SQLITE_PATH, required")
     }
 }
 
