@@ -2,16 +2,16 @@
 
 <!-- vale ai-tells.VerbTricolon = NO -->
 <!-- vale-reason: This paragraph defines the map and identifies its fixed specification; it contains no parallel verb list. -->
-The integrated map from the approved specification to the candidate's
-named tests and the bodies each requires. The candidate is the
-accepted skeleton (all 14 behavior bodies are holes) plus the tests
-written against it. Expected behavior comes from approved
-specification revision 2, referenced below as the spec by section
-name; SHA256
+The integrated map from the approved specification to the named tests
+and the bodies each requires. The map was written against the
+accepted skeleton, all 14 behavior bodies holes, and its red-set
+sections below record that first-red stage as history; the completed
+candidate is source revision `ee445112`, where all 14 bodies are
+filled and every new test name is green in its proper feature build.
+Expected behavior comes from approved specification revision 2,
+referenced below as the spec by section name; SHA256
 56a0bb59dfa9a543428fe15076e372a835e4a1d3d1562bb121cf01d99a2d188a,
-staged with the P72 inputs. No fill body exists. Every check named
-here is an expectation for the coordinator's runs, not a recorded
-result.
+staged with the P72 inputs.
 <!-- vale ai-tells.VerbTricolon = YES -->
 
 Fixture access: the loose undecodable writer and the ordinary heads
@@ -100,7 +100,8 @@ parse, env dispatch, sqlite config env read).
 
 ## The 14 holes and the tests that require them
 
-All 14 remain unfilled. Required by names the tests whose path
+All 14 are filled at source revision `ee445112`; the numbering is
+kept as the map's reference. Required by names the tests whose path
 includes the hole once the earlier holes on that path have filled; a
 first-red run reaches only the first hole on each path (hole 1 for
 the database-backed tests; holes 3 and 6 for the pure mapper tests;
@@ -128,9 +129,9 @@ No test requires F4 through the integration target: both integration
 tests construct their `SessionStoreConfig` directly, so environment
 selection is owned by the config suite alone.
 
-## Expected first-red set
+## The recorded first-red set
 
-Todo panics prove reachability only; no compile error is intended.
+Todo panics proved reachability only; no compile error was intended.
 
 - aura-config filter: 4 red, each first-panicking at hole 12 (the
   parse arm runs before the dispatch holes), plus 1 passing check
@@ -151,12 +152,21 @@ Todo panics prove reachability only; no compile error is intended.
   (`feature_off_factory_refuses_the_sqlite_backend`, hole 11's
   todo).
 
-The candidate holds 27 distinct new test names. The feature-on run set
-covers 26 of them: 24 expected reds and 2 already-real passes. The
-feature-off build runs the remaining name separately as one
+The candidate held 27 distinct new test names. The feature-on run set
+covered 26 of them: 24 expected reds and 2 already-real passes. The
+feature-off build ran the remaining name separately as one
 integration red. Across both builds: 25 expected reds and 2 passes.
+All 27 names are green at source revision `ee445112` in their proper
+feature builds: 26 in the feature-on workspace matrix, and the
+remaining integration name in the feature-off matrix.
 
-## Intermediate-red sets, fill by fill
+## Intermediate-red sets, fill by fill (planned grouping)
+
+The sets below are the contract's planned grouping, retained as the
+plan of record. The actual execution grouped the probe (hole 8) with
+the F2 dispatch, so the recorded after-F2 state is the whole private
+filter green, ping included, and F3's unit took the server store and
+factory arms alone.
 
 - After F1 (holes 1-3): the five `map_append_error` mappers pass; the
   two `map_load_error` mappers stay red (hole 6). Every ordinary test
@@ -172,32 +182,38 @@ integration red. Across both builds: 25 expected reds and 2 passes.
 - After F4 (holes 12-14): the config suite goes green. The complete
   candidate is green in both feature states.
 
-## Pending critical controls
+## Critical controls: thirteen rejected, the rest unexecuted
 
-Each control below needs its production body to exist before it can
-run; all stay pending with this candidate, owned by the coordinator's
-disposable-worktree mutation pass after the P73 fills. A hole panic is
-not a rejection.
+Each row names a wrong body and the test meant to reject it. Thirteen
+selected mutants were compiled in the coordinator's disposable control
+worktrees and failed on their named discriminators — eight adapter
+controls on the tree committed as `6102809b`, five wiring controls on
+the tree committed as `ee445112` — per the control evidence retained
+with the board's private continuation receipt. The rows marked not
+executed remain pending, so these results cover only the selected controls.
+The c4-unchecked failure occurred under the debug test profile;
+it certifies neither release-mode behavior nor crash durability.
+A hole panic is not a rejection; no control ran against holes.
 
-| Wrong body | Rejected by |
-| --- | --- |
-| C1: `LockTimeout` mapped to `Conflict` | `lock_timeout_maps_to_request_not_conflict` |
-| OCC sides swapped, or `None` treated as append-anywhere | `a_failed_append_keeps_both_numbers_and_mints_nothing` |
-| Envelope stamped from a wrong base, or the caller's `run_id` dropped | `append_read_and_latest_preserve_the_whole_envelope`, `a_reopen_retains_events_and_continues_the_dense_sequence` |
-| Half-open read bounds | `read_pages_inclusively_oldest_first_with_limit_counting_entries` |
-| Zero limit read as unlimited | `missing_stream_zero_limit_reversed_range_and_past_tail_read_empty` |
-| C2: stream key truncated (or hashed) to fit the bound | `an_overlong_session_id_fails_as_request_and_cannot_alias_its_prefix` |
-| C3: the undecodable row skipped, or the read stopped at it | `an_undecodable_row_returns_in_place_with_its_json_and_the_read_continues` |
-| C3: `raw` carried as something other than the re-serialized stored JSON | the same test's byte assertion |
-| C4: the ceiling head-read removed, so an at-ceiling append is attempted | the two exhaustion-`Request` assertions (`the_last_representable_append_lands_and_exhaustion_refuses_without_a_change`, `a_stored_maximum_row_answers_reads_and_refuses_appends_beyond_the_ceiling`) |
-| C4: every at-ceiling expectation answered `Request` without reading the head, or the head fabricated | `an_at_ceiling_expectation_conflicts_with_the_head_the_store_actually_read` |
-| C4: the ceiling guard comparing expected and actual at 32-bit width, misclassifying the colliding head as exhaustion | the same test's full-width `Conflict` equality |
-| C4: a truncating cast in the adapter's read bounds | the above-ceiling cursor reads in `a_stored_maximum_row_answers_reads_and_refuses_appends_beyond_the_ceiling` |
-| F3: `ping` shaped as a migration, taking the write lock | `the_probe_answers_beside_a_held_write_transaction` |
-| Factory or runtime handoff kept volatile | `configured_factory_runtime_replays_after_reopen` |
-| `latest` forgetting a reopened stream | the reopen tests and the replay oracle |
-| Feature-off arm answering a filesystem error instead of naming the feature | `feature_off_factory_refuses_the_sqlite_backend` |
-| Config: missing path silently defaulted; blank accepted as a path; sqlite mis-dispatched | `sqlite_requires_path`, `sqlite_empty_path_is_treated_as_missing`, `sqlite_backend_reads_path_from_env` |
+| Wrong body | Rejected by | Control run |
+| --- | --- | --- |
+| C1: `LockTimeout` mapped to `Conflict` | `lock_timeout_maps_to_request_not_conflict` | rejected (adapter control c1) |
+| OCC sides swapped, or `None` treated as append-anywhere | `a_failed_append_keeps_both_numbers_and_mints_nothing` | not executed |
+| Envelope stamped from a wrong base, or the caller's `run_id` dropped | `append_read_and_latest_preserve_the_whole_envelope`, `a_reopen_retains_events_and_continues_the_dense_sequence` | not executed |
+| Half-open read bounds | `read_pages_inclusively_oldest_first_with_limit_counting_entries` | not executed |
+| Zero limit read as unlimited | `missing_stream_zero_limit_reversed_range_and_past_tail_read_empty` | not executed |
+| C2: stream key truncated (or hashed) to fit the bound | `an_overlong_session_id_fails_as_request_and_cannot_alias_its_prefix` | rejected (adapter control c2) |
+| C3: the undecodable row skipped, or the read stopped at it | `an_undecodable_row_returns_in_place_with_its_json_and_the_read_continues` | rejected (adapter control c3-skip) |
+| C3: `raw` carried as something other than the re-serialized stored JSON | the same test's byte assertion | rejected (adapter control c3-raw) |
+| C4: the ceiling head-read removed, so an at-ceiling append is attempted | the two exhaustion-`Request` assertions (`the_last_representable_append_lands_and_exhaustion_refuses_without_a_change`, `a_stored_maximum_row_answers_reads_and_refuses_appends_beyond_the_ceiling`) | rejected (adapter control c4-unchecked, against `the_last_representable_append_lands_and_exhaustion_refuses_without_a_change`; failed by debug-profile overflow, no release-mode claim) |
+| C4: every at-ceiling expectation answered `Request` without reading the head, or the head fabricated | `an_at_ceiling_expectation_conflicts_with_the_head_the_store_actually_read` | not executed |
+| C4: the ceiling guard comparing expected and actual at 32-bit width, misclassifying the colliding head as exhaustion | the same test's full-width `Conflict` equality | rejected (adapter control c4-collision) |
+| C4: a truncating cast in the adapter's read bounds | the above-ceiling cursor reads in `a_stored_maximum_row_answers_reads_and_refuses_appends_beyond_the_ceiling` | rejected (adapter control c4-read) |
+| F3: `ping` shaped as a migration, taking the write lock | `the_probe_answers_beside_a_held_write_transaction` | rejected (adapter control probe) |
+| Factory or runtime handoff kept volatile | `configured_factory_runtime_replays_after_reopen` | rejected (wiring control volatile) |
+| `latest` forgetting a reopened stream | the reopen tests and the replay oracle | not executed |
+| Feature-off arm answering a filesystem error instead of naming the feature | `feature_off_factory_refuses_the_sqlite_backend` | rejected (wiring control feature-off) |
+| Config: missing path silently defaulted; blank accepted as a path; sqlite mis-dispatched | `sqlite_requires_path`, `sqlite_empty_path_is_treated_as_missing`, `sqlite_backend_reads_path_from_env` | rejected (wiring controls default-path, blank-path, dispatch) |
 
 ## Exclusions
 
@@ -212,5 +228,5 @@ not a rejection.
 | The adapter-written `event_type` column's on-disk value | the fixed type is pinned at the `Event` impl (the representation test); the page read never consults the column, so no adapter-path assertion exists |
 | Epoch's esdb, postgres and redis backends | not compiled in (`default-features = false`); nothing to test |
 | The feature-off factory arm under the feature-on command | compiled out; owned by the feature-off build in the stage matrix |
-| Marker and allowance maintenance (`#[expect]` sweeps, the module-level `dead_code` allowance) | owned by the P73 fill units per `DESIGN.md`, never by tests |
+| Marker and allowance maintenance (`#[expect]` sweeps, the module-level `dead_code` allowance) | owned by the P73 fill units and the type owner's final reconciliation per `DESIGN.md`, never by tests |
 | Living-document updates (the InMemory-only sentence, storage design anchors, `DESIGN.md` stage notes) | owned by the fill and integration Gate D reconciliations, not by this map |

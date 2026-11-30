@@ -120,7 +120,7 @@ impl SessionStoreConfig {
     /// `AURA_SESSION_STORE*` environment variables, defaulting to in-memory
     /// when unset. Backend-specific vars are only read (and only required)
     /// when their backend is selected: the URL for `redis`, the path for
-    /// `file`.
+    /// `file`, and the database path for `sqlite`.
     pub fn from_env() -> Result<Self, ConfigError> {
         let backend = env_var("AURA_SESSION_STORE")
             .map(|raw| raw.parse())
