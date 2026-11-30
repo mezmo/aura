@@ -160,8 +160,8 @@ integration red. Across both builds: 25 expected reds and 2 passes.
 
 - After F1 (holes 1-3): the five `map_append_error` mappers pass; the
   two `map_load_error` mappers stay red (hole 6). Every ordinary test
-  and this unit's C3 test proceed past seeding: the paging, empty-arms
-  and C2 tests panic at hole 4 (their first `read`); the envelope, OCC,
+  and this unit's C3 test proceed past seeding: the paging, empty-arms,
+  C2 and C3 tests panic at hole 4 (their first `read`); the envelope, OCC,
   separation and reopen tests at hole 5 (their first `latest`); this
   unit's three ceiling tests at hole 5. The ping test panics at hole 8.
 - After F2 (holes 4-7): the whole private filter is green except the
