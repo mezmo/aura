@@ -7,11 +7,6 @@
 //! `epoch_journal/DESIGN.md` carries the type map and the hole
 //! inventory.
 
-// Skeleton entry (typed-holes): the constructor, private helpers and
-// category constant are unreachable until the P73 fill units wire
-// them; the last fill unit removes this allowance.
-#![allow(dead_code)]
-
 use std::sync::Arc;
 
 use async_trait::async_trait;
