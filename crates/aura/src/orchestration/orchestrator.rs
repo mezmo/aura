@@ -252,16 +252,22 @@ struct CoordinatorArtifacts {
 // Helper Functions
 // ============================================================================
 
-/// Apply the per-worker skill override onto a worker's build context, cloned
-/// from the agent's.
+/// Fit a worker's build context, cloned from the agent's, to the worker's
+/// skills.
 ///
 /// Overrides live in `worker_skills`, keyed by worker name and discovered by
 /// `RigBuilder` at build time: a present key replaces `[agent.skills]` for
 /// that worker; an absent key inherits.
-fn apply_worker_skills_override(
+fn apply_worker_skills(
     worker_build_context: &mut crate::config::AgentBuildContext,
     worker_name: Option<&str>,
 ) {
+    // The clone carries the coordinator's recorder. A worker gets no chat
+    // history, so nothing rehydrates the skills it loads, and recording them
+    // would replay task-scoped loads into the session's later turns. The
+    // worker's run begins with no recorder too, and clearing the config keeps
+    // any other agent built from it from recording.
+    worker_build_context.skill_recorder = None;
     if let Some(override_skills) =
         worker_name.and_then(|name| worker_build_context.worker_skills.get(name))
     {
@@ -1040,7 +1046,7 @@ impl Orchestrator {
             worker_build_context.llm = override_llm.clone();
         }
 
-        apply_worker_skills_override(&mut worker_build_context, worker_name);
+        apply_worker_skills(&mut worker_build_context, worker_name);
 
         // Per-worker scratchpad override falls back to [agent.scratchpad].
         // Each worker gets a FRESH ContextBudget scoped to its effective LLM —
@@ -1223,6 +1229,8 @@ impl Orchestrator {
         // a denial short-circuits the call. The gate only implements
         // `pre_call`, so placing it outside leaves the documented
         // `transform_output` ordering above untouched.
+        let mut hitl_gate = None;
+        let mut hitl_approval_tool = None;
         if let Some(hitl) = worker_build_context.hitl.clone() {
             let (run_id_str, session_id) = {
                 let p = self.persistence.lock().await;
@@ -1259,18 +1267,20 @@ impl Orchestrator {
             if let Some(recorded) = recorded {
                 gate = gate.with_recorded_decisions(Arc::clone(recorded));
             }
-            let gate_layer: Arc<dyn ToolMiddleware> = Arc::new(WrapperLayer(Arc::new(gate)));
+            let gate = Arc::new(gate);
+            let gate_layer: Arc<dyn ToolMiddleware> = Arc::new(WrapperLayer(gate.clone()));
             layers.insert(0, Arc::clone(&gate_layer));
             worker_build_context.hitl_gate_layer = Some(gate_layer);
-            worker_build_context.hitl_request_approval_tool = Some(
-                crate::hitl::RequestApprovalTool::new(
-                    hitl.route.clone(),
-                    scope,
-                    worker_build_context.agent.name.clone(),
-                    worker_build_context.instance_id.clone(),
-                )
-                .with_gated_patterns(hitl.patterns.clone()),
-            );
+            hitl_gate = Some(gate);
+            let approval_tool = crate::hitl::RequestApprovalTool::new(
+                hitl.route.clone(),
+                scope,
+                worker_build_context.agent.name.clone(),
+                worker_build_context.instance_id.clone(),
+            )
+            .with_gated_patterns(hitl.patterns.clone());
+            hitl_approval_tool = Some(approval_tool.clone());
+            worker_build_context.hitl_request_approval_tool = Some(approval_tool);
         }
 
         let stack = MiddlewareStack::new(layers);
@@ -1400,11 +1410,8 @@ impl Orchestrator {
         // A worker is prepared for exactly one task attempt, so its single
         // run begins here, within the run that owns the orchestration.
         let prepared = Arc::new(PreparedAgent {
-            // A worker's gate and approval tool captured their run when
-            // `create_worker` built them, inside that run, so there is nothing
-            // for `begin_run_within` to bind.
-            hitl_gate: None,
-            hitl_approval_tool: None,
+            hitl_gate,
+            hitl_approval_tool,
             inner: provider_agent,
             model: model_name,
             max_depth: resolved_depth,
@@ -1425,10 +1432,9 @@ impl Orchestrator {
             run,
             active: Default::default(),
         });
-        // Workers are per-run ephemeral and receive no chat history, so their
-        // skill invocations are never rehydrated into the session — recording
-        // them would leak task-scoped loads across turns. Their runs record
-        // none; the coordinator's run records the request's.
+        // A worker's run records no skill loads, for the reason
+        // `apply_worker_skills` gives; the coordinator's run records the
+        // request's.
         let agent = prepared.begin_run_within(&self.orchestration_run(), None)?;
 
         Ok(AgentWithPreamble {
@@ -8288,7 +8294,7 @@ mod tests {
     // Worker Skills Override Resolution Tests
     // ========================================================================
 
-    /// Per-worker skills resolution (`apply_worker_skills_override`, called by
+    /// Per-worker skills resolution (`apply_worker_skills`, called by
     /// `create_worker`): the cloned AgentBuildContext keeps `[agent.skills]`
     /// unless the discovered `worker_skills` map carries an entry for the
     /// worker; an explicit empty entry disables skills.
@@ -8319,7 +8325,7 @@ mod tests {
 
         let resolve = |worker_name: &str| {
             let mut worker_build_context = agent_build_context.clone();
-            super::apply_worker_skills_override(&mut worker_build_context, Some(worker_name));
+            super::apply_worker_skills(&mut worker_build_context, Some(worker_name));
             worker_build_context.agent.skills
         };
 
@@ -8332,6 +8338,30 @@ mod tests {
         assert_eq!(replaced[0].name, "worker-skill");
 
         assert!(resolve("disabling").is_empty());
+    }
+
+    #[test]
+    fn a_worker_build_context_drops_the_coordinators_skill_recorder() {
+        use crate::session_store::{InMemorySkillInvocationStore, SkillLogKey};
+        use crate::skill_tool::SkillInvocationRecorder;
+
+        let agent_build_context = crate::config::AgentBuildContext {
+            skill_recorder: Some(Arc::new(SkillInvocationRecorder::new(
+                Arc::new(InMemorySkillInvocationStore::new()),
+                SkillLogKey::new(crate::config::SessionId::new("sess").unwrap(), "agent"),
+                1,
+            ))),
+            ..crate::config::AgentBuildContext::default()
+        };
+
+        for worker_name in [None, Some("operations")] {
+            let mut worker_build_context = agent_build_context.clone();
+            super::apply_worker_skills(&mut worker_build_context, worker_name);
+            assert!(
+                worker_build_context.skill_recorder.is_none(),
+                "worker {worker_name:?} must not record skill loads into the session",
+            );
+        }
     }
 
     // ========================================================================
@@ -9542,6 +9572,58 @@ mod tests {
                 .is_err(),
             "no further approval events fire after the sweep"
         );
+    }
+
+    /// Rig runs a worker's tools on its own server task, where no run is in
+    /// scope, so a gate built outside the orchestration run reaches it only
+    /// through the binding the worker's run makes when it begins.
+    #[tokio::test]
+    async fn a_worker_built_outside_a_run_parks_onto_the_orchestration_run() {
+        let _serial = WORKER_OVERRIDE_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (orchestrator, _store, _registry, request_id) =
+            override_park_orchestrator(dir.path(), 4).await;
+        let (run, mut events) =
+            crate::run_context::RunContext::channel(request_id.parse().expect("a run id"));
+        orchestrator
+            .unscoped_run
+            .set(run)
+            .expect("no agent of this orchestrator has begun a run");
+
+        let (_model, gated_invocations) = gated_worker_override(vec![
+            ScriptedTurn::tool_calls(vec![ScriptedToolCall::new(
+                "call_0",
+                test_rig::ECHO_TOOL_NAME,
+                serde_json::json!({"namespace": "prod"}),
+            )]),
+            ScriptedTurn::text("answered the parked call's sentinel"),
+        ]);
+        let params = TaskExecutionParams {
+            task_description: "apply the manifest",
+            task_context: &None,
+            worker_name: Some("operations"),
+        };
+        let (emitter, _event_rx) = unobserved_emitter(32);
+        assert!(crate::run_context::current_run().is_none());
+        let outcome = orchestrator
+            .execute_task(0, &params, Some(&emitter), None, None)
+            .await;
+
+        assert!(
+            matches!(outcome, Ok(TaskOutcome::Blocked { .. })),
+            "the gated call parks the task"
+        );
+        assert!(gated_invocations.lock().unwrap().is_empty());
+        let event = tokio::time::timeout(Duration::from_secs(1), events.recv())
+            .await
+            .expect("the orchestration run's observer sees the approval")
+            .expect("the run's channel stays open");
+        match event.payload {
+            aura_events::agent::AgentEventPayload::ApprovalRequested(requested) => {
+                assert_eq!(requested.tool_name, test_rig::ECHO_TOOL_NAME);
+            }
+            other => panic!("expected approval_requested, got {other:?}"),
+        }
     }
 
     /// The gate `create_worker` builds reaches a worker's native run tools.

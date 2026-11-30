@@ -84,15 +84,17 @@ impl ScratchpadMiddleware {
         // flagged tool's output is presumed large enough to need one.
         // Withhold it rather than pass through the overflow scratchpad
         // exists to prevent — the same choice the read tools make with
-        // `ScratchpadToolError::NoRun`.
+        // `ScratchpadToolError::NoRun`. The call has already run, so the
+        // message asks for no retry. A retry would run the tool again, and
+        // its output would be withheld the same way.
         let Some(budget) = self.run.scratchpad_budget() else {
             tracing::warn!(
                 "Scratchpad: {} output withheld — no run is bound",
                 ctx.tool_name
             );
             return format!(
-                "[scratchpad: {} output withheld: no run is bound to count it against. \
-                 Retry the tool call.]",
+                "[scratchpad: the {} call ran, and its output was withheld because no run \
+                 is bound to count it against.]",
                 ctx.tool_name
             );
         };
@@ -206,11 +208,12 @@ impl ScratchpadMiddleware {
                 // Returning the full payload here would re-introduce the exact
                 // overflow scratchpad exists to prevent — the output already
                 // exceeded the per-tool threshold by token count. Surface a
-                // compact error pointer instead so the LLM can react and retry.
+                // compact note instead. The call has already run, so the note
+                // does not ask for it again.
                 format!(
-                    "[scratchpad: failed to save {} output (~{} tokens): {}. \
-                     The output was too large for the context window and could not be \
-                     persisted. Retry the tool call, narrow the query, or proceed without it.]",
+                    "[scratchpad: the {} call ran, but its output (~{} tokens) could not be \
+                     saved: {}. It was too large for the context window, so it was withheld. \
+                     Narrow the query or proceed without it.]",
                     ctx.tool_name, output_tokens, e
                 )
             }
@@ -424,6 +427,24 @@ mod tests {
         // Verify file was written
         let files = storage.list_files().await.unwrap();
         assert!(!files.is_empty());
+    }
+
+    #[tokio::test]
+    async fn withheld_output_says_the_call_ran_and_asks_for_no_retry() {
+        let tmp = TempDir::new().unwrap();
+        let storage = Arc::new(
+            ScratchpadStorage::with_base_dir(tmp.path(), "req-wrap-no-run")
+                .await
+                .unwrap(),
+        );
+        let tools = HashMap::from([("deploy".to_string(), 10)]);
+        let wrapper = ScratchpadMiddleware::new(tools, storage, Arc::new(BoundRun::default()));
+
+        let result = run(&wrapper, &ToolCallContext::new("deploy"), "applied").await;
+
+        assert!(result.contains("deploy call ran"), "{result}");
+        assert!(result.contains("withheld"), "{result}");
+        assert!(!result.to_lowercase().contains("retry"), "{result}");
     }
 
     #[test]
@@ -727,9 +748,13 @@ mod tests {
         // exists to prevent. The wrapper must instead surface a compact error
         // pointer so the LLM sees something small and actionable.
         assert!(
-            result.contains("[scratchpad: failed"),
+            result.contains("[scratchpad: the failing_tool call ran"),
             "On write failure, output should be a compact error pointer; got: {}",
             &result[..result.len().min(200)]
+        );
+        assert!(
+            !result.to_lowercase().contains("retry"),
+            "The call already ran, so the pointer must not ask for it again: {result}"
         );
         assert!(
             result.len() < large_output.len(),

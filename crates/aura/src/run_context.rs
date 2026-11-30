@@ -133,11 +133,13 @@ impl RunContext {
 
     /// A context for one agent within `parent`'s run, such as an
     /// orchestration worker or the coordinator. It shares the parent's id,
-    /// event channel, cancellation and attendance, and keeps its own tool
-    /// state. Its tool-call queue stays empty, because the agent streams
-    /// under its own key rather than the run's id. Attendance is shared, not
-    /// copied, because presence and claims belong to the session, so a
-    /// worker's tools see the same value as the run's.
+    /// event channel and attendance, and keeps its own tool state. Its
+    /// tool-call queue stays empty, because the agent streams under its own
+    /// key rather than the run's id. Attendance is shared, not copied,
+    /// because presence and claims belong to the session, so a worker's
+    /// tools see the same value as the run's. Its token is a child of the
+    /// parent's, so stopping the parent stops it, and stopping it leaves the
+    /// parent and the parent's other agents running.
     pub fn child(
         parent: &Arc<Self>,
         scratchpad_budget: Option<ContextBudget>,
@@ -148,7 +150,7 @@ impl RunContext {
             id: parent.id,
             tool_calls: Mutex::new(VecDeque::new()),
             events: parent.events.clone(),
-            cancel: parent.cancel.clone(),
+            cancel: parent.cancel.child_token(),
             attendance: Arc::clone(&parent.attendance),
             scratchpad_budget,
             turn_nudge,
@@ -317,14 +319,6 @@ impl BoundRun {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
             .or_else(current_run)
-    }
-
-    /// The run's id, or empty outside a run so an approval raised then still
-    /// carries a well-formed id even though nothing routes it.
-    pub fn id_or_empty(&self) -> String {
-        self.get()
-            .map(|run| run.id().to_string())
-            .unwrap_or_default()
     }
 
     /// The run's context budget.
@@ -639,7 +633,6 @@ mod tests {
     fn an_unbound_slot_outside_a_run_resolves_nothing() {
         let slot = BoundRun::default();
         assert!(slot.get().is_none());
-        assert_eq!(slot.id_or_empty(), "");
         assert!(slot.scratchpad_budget().is_none());
         assert!(slot.turn_nudge().is_none());
     }
@@ -660,7 +653,7 @@ mod tests {
             Some(Arc::clone(&nudge)),
         ));
 
-        assert_eq!(slot.id_or_empty(), named_run_id("req_a").to_string());
+        assert_eq!(slot.get().map(|run| run.id()), Some(named_run_id("req_a")));
         slot.scratchpad_budget().unwrap().record_intercepted(7);
         assert_eq!(
             budget.scratchpad_usage().0,
@@ -670,17 +663,19 @@ mod tests {
         assert!(Arc::ptr_eq(&slot.turn_nudge().unwrap(), &nudge));
 
         slot.bind(RunContext::detached(named_run_id("req_b")));
-        assert_eq!(slot.id_or_empty(), named_run_id("req_b").to_string());
+        assert_eq!(slot.get().map(|run| run.id()), Some(named_run_id("req_b")));
         assert!(slot.scratchpad_budget().is_none());
     }
 
-    /// A worker's run is the orchestration run as its observer and its
-    /// cancellation see it, with the worker's own tool state.
+    /// A worker's run is the orchestration run as its observer sees it, with
+    /// the worker's own tool state. Stopping the run stops the worker, and
+    /// stopping the worker leaves the run and its other workers running.
     #[tokio::test]
     async fn a_child_shares_its_parents_identity_and_keeps_its_own_state() {
         let (parent, mut events) = RunContext::channel(named_run_id("req_parent"));
         let nudge = TurnNudgeState::new(true, None, 2).unwrap();
         let child = RunContext::child(&parent, None, Some(Arc::clone(&nudge)), None);
+        let sibling = RunContext::child(&parent, None, None, None);
 
         assert_eq!(child.id(), parent.id());
         assert!(Arc::ptr_eq(child.turn_nudge().unwrap(), &nudge));
@@ -699,10 +694,20 @@ mod tests {
             "what the child emits reaches the parent's observer",
         );
 
+        child.cancel_token().cancel();
+        assert!(
+            !parent.cancel_token().is_cancelled(),
+            "stopping the worker leaves the run going",
+        );
+        assert!(
+            !sibling.cancel_token().is_cancelled(),
+            "stopping the worker leaves its sibling going",
+        );
+
         parent.cancel_token().cancel();
         assert!(
-            child.cancel_token().is_cancelled(),
-            "stopping the run stops the worker",
+            sibling.cancel_token().is_cancelled(),
+            "stopping the run stops its workers",
         );
     }
 

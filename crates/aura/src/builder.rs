@@ -989,9 +989,9 @@ impl PreparedAgent {
         Ok(self.start_run(run, Some(events))?)
     }
 
-    /// Begin a run of this agent within `parent`, for an orchestration
-    /// worker or coordinator: the same id, observer and cancellation as the
-    /// run that owns the orchestration, with fresh tool state of its own and
+    /// Begin a run of this agent within `parent`, the run that owns the
+    /// orchestration, for a worker or coordinator. The run is
+    /// [`RunContext::child`] of `parent`, with fresh tool state of its own and
     /// `skill_recorder` recording its skill-tool invocations. The parent's
     /// request already carries the forwarded headers this agent was prepared
     /// with, so there is nothing to check.

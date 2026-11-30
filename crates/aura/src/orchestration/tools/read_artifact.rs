@@ -129,15 +129,16 @@ impl ReadArtifactTool {
         };
         // No run bound means no budget to check the artifact against;
         // withhold it rather than inline an unbounded read, as the
-        // scratchpad read tools do with `ScratchpadToolError::NoRun`.
+        // scratchpad read tools do with `ScratchpadToolError::NoRun`. A retry
+        // would be withheld the same way, so the message asks for none.
         let Some(budget) = run.scratchpad_budget() else {
             tracing::warn!(
                 "read_artifact: artifact {} withheld — no run is bound",
                 filename
             );
             return format!(
-                "[artifact '{filename}' withheld: no run is bound to count it against. \
-                 Retry the read_artifact call.]"
+                "[read_artifact ran, and artifact '{filename}' was withheld because no run \
+                 is bound to count it against.]"
             );
         };
 
@@ -909,6 +910,26 @@ mod tests {
     fn bytes_shown(content: &str) -> usize {
         let tail = content.rsplit("showing the first ").next().unwrap();
         tail.split(' ').next().unwrap().parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_budgeted_read_with_no_run_withholds_without_asking_for_a_retry() {
+        let temp_dir = TempDir::new().unwrap();
+        let persistence = ExecutionPersistence::new(temp_dir.path().join("memory"), None)
+            .await
+            .unwrap();
+        persistence
+            .write_result_artifact(0, Some("research"), 1, "a short result")
+            .await
+            .unwrap();
+        let tool = ReadArtifactTool::new(Arc::new(Mutex::new(persistence)))
+            .with_budget(Arc::new(BoundRun::default()));
+
+        let content = read_result(&tool).await.content;
+
+        assert!(content.contains("read_artifact ran"), "{content}");
+        assert!(content.contains("withheld"), "{content}");
+        assert!(!content.to_lowercase().contains("retry"), "{content}");
     }
 
     #[tokio::test]

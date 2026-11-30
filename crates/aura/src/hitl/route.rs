@@ -755,7 +755,7 @@ fn header_value(headers: &reqwest::header::HeaderMap, name: &str) -> Option<Stri
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use serde_json::json;
 
     use super::super::decision::{
@@ -2479,7 +2479,7 @@ mod tests {
     /// first, so this captures through a global subscriber that writes each
     /// line to the emitting thread's buffer and drops lines from threads
     /// that are not capturing.
-    fn capture_thread_warn_log<R>(body: impl FnOnce() -> R) -> (R, String) {
+    pub(in crate::hitl) fn capture_thread_warn_log<R>(body: impl FnOnce() -> R) -> (R, String) {
         static INSTALL: std::sync::Once = std::sync::Once::new();
         INSTALL.call_once(|| {
             tracing::subscriber::set_global_default(

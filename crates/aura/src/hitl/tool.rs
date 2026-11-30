@@ -48,8 +48,6 @@ impl RequestApprovalTool {
         Self {
             route,
             scope,
-            // A worker's tool is built inside its run; a single agent's is built
-            // before one exists and is bound by `begin_run`.
             run: Arc::new(crate::run_context::BoundRun::captured()),
             agent_name,
             instance_id,
