@@ -1,9 +1,10 @@
-# Design record: the SQLite journal adapter (skeleton)
+# Design record: the SQLite journal adapter
 
-The A1 experiment's SQLite journal persistence as a skeleton. The type
-surface and seams below are real; every behavior body is a named hole
-owned by a P73 fill unit, and none is implemented. No claim below says a
-hole works. The specification this surface implements is
+The A1 experiment's SQLite journal persistence. The type surface and
+seams below are real, and all fourteen behavior bodies named in the
+inventory below are filled — the adapter bodies committed as
+`6102809b`, the server/config wiring on top of them as `ee445112`.
+The specification this surface implements is
 `.review/aura-a1-replay/inputs/approved-spec-v2.md` (revision 2).
 
 ## Type-to-rule map
@@ -39,9 +40,9 @@ decode stage.
 | `EpochSqliteJournalStore` | `pub` in that private module | `SqliteSessionStore` (field, `open`, `ping`) | Constructed only by `connect`. |
 | `JournalRecord` (+ `new`/`payload`) | `pub` in that private module | the store's stream type; the private tests | Trivial accessors are real. |
 | `JOURNAL_CATEGORY`, `JOURNAL_EVENT_TYPE` | private consts | `connect` (F1), the `Event` impl | `aura-journal` and `aura.session_event`, both under the storage's 255-character bound. |
-| `map_append_error`, `map_load_error`, `decode_entry` | private fns | `append`/`read` fills; the private test module | Pure seams so the error-mapping and decode oracles need no database. |
-| `EpochSqliteJournalStore::ping` | `pub` in that private module | `SqliteSessionStore::ping` (real delegation) | The probe body itself is the F3 hole. |
-| `SqliteSessionStore` | `pub` in `pub mod session_store` | `build_session_store`'s F3 arm | Mirrors `RedisSessionStore`'s placement. |
+| `map_append_error`, `map_load_error`, `decode_entry` | private fns | `append`/`read`; the private test module | Pure seams so the error-mapping and decode oracles need no database. |
+| `EpochSqliteJournalStore::ping` | `pub` in that private module | `SqliteSessionStore::ping` (real delegation) | The probe body is filled; it ran with the F2 dispatch, not F3 (see the inventory note). |
+| `SqliteSessionStore` | `pub` in `pub mod session_store` | `build_session_store`'s sqlite arm | Mirrors `RedisSessionStore`'s placement. |
 | `epoch_journal::tests` | `#[cfg(test)]` child module | P72's private test suite | A child module reaches the parent's private items; production bodies need no edit for the private oracles. |
 | dependency `epoch-journal` | optional, `=0.2.0-beta.1`, `default-features = false`, `features = ["sqlite"]`, behind `session-store-sqlite` | `aura-web-server` | Epoch's defaults pull esdb and redis backends this server never uses. `aura-cli` forwards the feature for `aura webserver`; standalone CLI storage is untouched. |
 | dev-dependency `rusqlite` | `0.37`, `bundled`, test targets only | the P72 boundary/lock fixtures | The same rusqlite the `epoch-journal` sqlite feature builds on; writes rows the public append path cannot produce. |
@@ -54,14 +55,18 @@ edit. The adapter implements the `EventStreams` surface, not the older
 and cannot live behind `Arc<dyn JournalStore>`.
 
 `SqliteSessionStoreConfig` is imported through its module path
-(`aura_config::session_store::SqliteSessionStoreConfig`); the crate-root
-facade re-export in `aura-config/src/lib.rs` is outside this skeleton's
-edit scope.
+(`aura_config::session_store::SqliteSessionStoreConfig`); no crate-root
+facade re-export in `aura-config/src/lib.rs` is added, so the module
+path is the contract.
 
-## Hole inventory: 14 holes, none implemented
+## Hole inventory: 14 named bodies, all filled
 
-Fill units are P73's; F1 construction/append/error mapping, F2
-read/latest/decode, F3 server store/ping/factory, F4 environment config.
+The numbering, ownership and marker columns below are the historical
+fill contract, kept unchanged as `MANIFEST.md`'s reference; the marker
+column records the skeleton-era marker each body carried, and every
+one of them is swept now. Fill units are P73's; F1
+construction/append/error mapping, F2 read/latest/decode, F3 server
+store/ping/factory, F4 environment config.
 
 | # | Hole | File | Owner | Marker |
 | --- | --- | --- | --- | --- |
@@ -79,6 +84,10 @@ read/latest/decode, F3 server store/ping/factory, F4 environment config.
 | 12 | `FromStr` `"sqlite"` arm | aura-config session_store.rs | F4 | none (arm has no binding) |
 | 13 | `SessionStoreConfig::from_env` sqlite dispatch arm | aura-config session_store.rs | F4 | none |
 | 14 | `SqliteSessionStoreConfig::from_env` | aura-config session_store.rs | F4 | `#[expect(dead_code)]` (nothing calls it until 13 fills) |
+
+F2 filled the probe (hole 8) alongside the module's remaining bodies.
+F3 filled the server store and both factory arms. The table preserves
+the original assignment rather than this execution grouping.
 
 Implemented for real, not holes: `JournalRecord` and its accessors and
 `Event` impl, the `SessionStore` impl over `SqliteSessionStore`
@@ -132,35 +141,36 @@ factory arm opens the store; the feature-off arm answers
 mirroring the redis arms.
 
 F4 parses `"sqlite"` in `FromStr` and reads the required
-`AURA_SESSION_STORE_SQLITE_PATH` in `from_env`. The same fill updates
-the `FromStr` error's accepted-values message to name `sqlite`; until
-then the message lists only the values the parser accepts.
+`AURA_SESSION_STORE_SQLITE_PATH` in `from_env`, and updates the
+`FromStr` error's accepted-values message to name `sqlite`.
 
-### Marker maintenance (owned by the type owner, swept by the fills)
+### Marker maintenance (historical: owned by the type owner, swept by the fills)
 
-Each `#[expect(unused_variables)]` marker is swept by its owning fill
-when the body starts using its parameters; a body that still ignores one
-keeps its marker and sweeps by hand. The `#[expect(dead_code)]` on
-`SqliteSessionStoreConfig::from_env` is swept by F4 together with the
+The sweep plan each fill inherited, now complete. Each
+`#[expect(unused_variables)]` marker was swept by its owning fill when
+the body started using its parameters. The `#[expect(dead_code)]` on
+`SqliteSessionStoreConfig::from_env` was swept by F4 together with the
 `FromStr` message update. The module-level `#![allow(dead_code)]` at
-`epoch_journal.rs`'s entry covers the constructor, private helpers and
-category constant that no live code reaches yet; it is removed when the
-last of F1–F3 lands, at which point every item in the module is alive.
-Per-item `dead_code` expectations are deliberately not used here:
-P72's private tests reference the module's items, which would unfulfil
-them in the `cfg(test)` build before any fill lands.
+`epoch_journal.rs`'s entry covered the constructor, private helpers and
+category constant that no live code reached while the fills ran; it
+was removed by the type owner's final reconciliation once every item
+in the module was alive, not by a fill unit. Per-item `dead_code`
+expectations were deliberately not used: P72's private tests reference
+the module's items, which would have unfulfilled them in the
+`cfg(test)` build before any fill landed.
 
 ## Test mapping
 
 Required bodies, per scenario: C1's oracle needs only F1's
 `map_append_error`. C2–C4 and the append/read/latest/reopen
 invariants need F1+F2 at store level. The ping discriminator needs
-F1 construction plus the F3 probe. The replay oracle needs F1+F2+F3,
+F1 construction plus the probe. The replay oracle needs F1+F2+F3,
 adding F4 only where a test exercises environment selection rather
 than constructing its config directly; the feature-off factory
 rejection is its F3 arm, plus F4 under that same condition.
 Environment parsing is F4. [MANIFEST.md](MANIFEST.md) owns the named tests
-and their body dependencies, including the expected intermediate red sets.
+and their body dependencies, including the recorded first-red set and
+the planned intermediate-red sets.
 
 - C1 (LockTimeout→Conflict mis-mapping) — a pure unit oracle over
   `map_append_error`: LockTimeout→Request, Conflict→Conflict with both
@@ -190,14 +200,14 @@ and their body dependencies, including the expected intermediate red sets.
   `BackendUnavailable`; asserted in the integration target's feature-off
   build, separately from its feature-on replay test.
 - F4 — through the public `SessionStoreConfig::from_env()` with the
-  env vars set, matching the existing suite's pattern. The private
-  `SqliteSessionStoreConfig::from_env` is not called directly by tests,
-  which is what keeps its `#[expect(dead_code)]` fulfilled until F4.
+  env vars set, matching the existing suite's pattern; the private
+  `SqliteSessionStoreConfig::from_env` is not called directly by tests.
 
 ## Residual risks
 
-- No hole works. Runtime behavior, including every mapping above, is
-  unverified until its fill lands and its named tests pass.
+- The fills carry the coordinator's supplied verification evidence (see
+  "Verified against"), not an independent rerun recorded here; no claim
+  above is stronger than that evidence.
 - A conflict fences the journal for good (journal.rs stops appending
   after one), so the C1 LockTimeout mis-mapping is the most damaging
   wrong body available; the oracle is pure and cheap, and must not be
@@ -210,30 +220,47 @@ and their body dependencies, including the expected intermediate red sets.
   where it stands; SQLite never forgets, so that difference is
   documented here rather than implemented.
 - The `aura-config` facade re-export of `SqliteSessionStoreConfig`
-  (`aura-config/src/lib.rs`) is not added because that file is outside
-  this skeleton's edit scope; the import path above is the interim
-  contract.
+  (`aura-config/src/lib.rs`) is not added; the module path above is
+  the contract.
 
 ## Verified against
 
-- P72 test source: `49844fd4eee86e1d9459153f2a929751068359fd`. Tests and
-  their coverage map are present; the production source and all fourteen
-  behavior holes are unchanged from the skeleton below. First-red results
-  establish reachability, not implemented persistence or executed
-  wrong-body controls.
+- Filled source revision `ee445112` (tree
+  `503bc152dd18c842c848c01035c3d677409744ba`): all fourteen bodies
+  named above are filled, and this record's current-state claims are
+  stamped against it. The basis is the coordinator's supplied
+  evidence, retained with the board's private continuation receipt,
+  not an independent rerun by this record. Both strict no-todo Clippy
+  states and nightly fmt pass on that tree, and the full workspace
+  test matrix exits zero in both feature states with all 27 new test
+  names green in their proper builds. Thirteen selected wrong-body
+  controls — eight adapter, five wiring, on the trees later committed
+  as `6102809b` and `ee445112` — compile and fail on their named
+  discriminators; no exhaustive mutation or release/crash
+  certification is claimed.
+- Independent implementation review status, from the coordinator's
+  follow-up: the coherent adapter at `6102809b` and the coherent
+  wiring at `ee445112` each carry an independent Sol implementation
+  review PASS with zero findings, the owner having verified the
+  reviewers' native metadata. Neither PASS closes this card's final
+  Gate D or user acceptance; both remain open.
+- P72 test source: `49844fd4eee86e1d9459153f2a929751068359fd`. At that
+  revision the tests and their coverage map were present and the
+  production source was still the unfilled skeleton; the first-red
+  results established reachability, not implemented persistence or
+  executed wrong-body controls.
 - Source commit `bcdebf974e0b9f2e239415fc0e323b0bfd165d0a`, over input
-  `f76caf1f193189b98a33058d2cb5585405ce93f4`: the compiled skeleton
-  this record's anchors are verified against. Both fresh panel seats
-  reviewed that commit with zero blocking findings, each seat
-  independently passing the checks below. A documentation-only commit
-  on top of it (this record's own repair included) changes this
-  record, not the verified source.
+  `f76caf1f193189b98a33058d2cb5585405ce93f4`: the compiled skeleton.
+  Both fresh panel seats reviewed that commit with zero blocking
+  findings, each seat independently passing the checks below. A
+  documentation-only commit on top of it (this record's own repair
+  included) changes this record, not the verified source.
 - Approved specification: `.review/aura-a1-replay/inputs/approved-spec-v2.md`,
   SHA256 `56a0bb59dfa9a543428fe15076e372a835e4a1d3d1562bb121cf01d99a2d188a`
   as named by the assignment. This executor's independent checksum
   re-verification was permission-denied and was not retried through
   another tool.
-- Checks verified against that source commit, in both feature states:
+- Checks verified against the skeleton commit, in both feature states:
   `cargo +nightly fmt --check`,
   `cargo check --workspace --all-targets --locked --offline`,
   `cargo check --workspace --all-targets --locked --offline --features aura-cli/session-store-sqlite`,
