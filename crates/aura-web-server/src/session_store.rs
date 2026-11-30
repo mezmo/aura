@@ -76,18 +76,17 @@ pub async fn build_session_store(
             Ok(Arc::new(RedisSessionStore::connect(redis_config).await?))
         }
         #[cfg(feature = "session-store-sqlite")]
-        SessionStoreConfig::Sqlite(config) => {
-            todo!("P73 F3: open the SQLite session store over {}", config.path)
-        }
+        SessionStoreConfig::Sqlite(config) => Ok(Arc::new(SqliteSessionStore::open(config).await?)),
         #[cfg(not(feature = "session-store-redis"))]
         SessionStoreConfig::Redis(_) => Err(SessionStoreError::BackendUnavailable {
             backend: SessionStoreBackend::Redis.to_string(),
             feature: "session-store-redis".to_string(),
         }),
         #[cfg(not(feature = "session-store-sqlite"))]
-        SessionStoreConfig::Sqlite(_) => {
-            todo!("P73 F3: refuse the sqlite backend as BackendUnavailable")
-        }
+        SessionStoreConfig::Sqlite(_) => Err(SessionStoreError::BackendUnavailable {
+            backend: SessionStoreBackend::Sqlite.to_string(),
+            feature: "session-store-sqlite".to_string(),
+        }),
     }
 }
 
@@ -237,9 +236,15 @@ pub struct SqliteSessionStore {
 impl SqliteSessionStore {
     /// Open the journal database under the configured path, failing fast
     /// when it cannot be opened or migrated.
-    #[expect(unused_variables, reason = "todo!() body; filled by P73 (F3)")]
     pub async fn open(config: &SqliteSessionStoreConfig) -> Result<Self, SessionStoreError> {
-        todo!("P73 F3: connect the journal store, keep every other capability in memory")
+        Ok(Self {
+            approvals: Arc::new(InMemoryApprovalStore::new()),
+            tasks: Arc::new(InMemoryTaskStore::new()),
+            skills: Arc::new(InMemorySkillInvocationStore::new()),
+            journals: Arc::new(EpochSqliteJournalStore::connect(&config.path).await?),
+            runs: Arc::new(InMemoryRunStore::new()),
+            bus: Arc::new(InMemoryEventBus::new()),
+        })
     }
 }
 
