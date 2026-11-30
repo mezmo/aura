@@ -16,8 +16,8 @@ result.
 
 Fixture access: the loose undecodable writer and the ordinary heads
 use Epoch's public stream APIs; the dev-only rusqlite 0.37 (bundled)
-writes only the two sparse ceiling rows. No external SQLite tool is
-invoked. The sparse ceiling rows are storage-representation fixtures;
+writes only the three sparse boundary rows. No external SQLite tool is
+invoked. The sparse boundary rows are storage-representation fixtures;
 they carry no production-ingress or crash-certification claim.
 
 ## Scope of the claim
@@ -88,7 +88,7 @@ parse, env dispatch, sqlite config env read).
 | `an_undecodable_row_returns_in_place_with_its_json_and_the_read_continues` | C3; invariant 4 | F1 #1,#2 + F2 #4,#7 | todo panic #1 | skipping the undecodable row; failing the whole read (dropped suffix); `raw` that is not the re-serialized stored JSON; a limit that ignores the selected row; a wrong entry position |
 | `the_last_representable_append_lands_and_exhaustion_refuses_without_a_change` | C4: the ceiling rule | F1 #1,#2,#3 + F2 #4,#5 | todo panic #1 | an unchecked append at the ceiling (a conflict or overflow where the exhausted `Request` belongs); a refusal that still mints |
 | `a_stored_maximum_row_answers_reads_and_refuses_appends_beyond_the_ceiling` | C4: the ceiling and the u64 recheck | F1 #1,#2,#3 + F2 #4,#5 | todo panic #1 | above-ceiling read cursors aliasing the stored maximum; a narrowing upper bound dropping it; a renumbered expected side; a fabricated actual; refusals that move rows or head |
-| `an_at_ceiling_expectation_conflicts_with_the_head_the_store_actually_read` | C4: the head read behind the ceiling rule | F1 #1,#2,#3 + F2 #5 | todo panic #1 | unconditional exhaustion for at-ceiling expectations; a fabricated or renumbered head; a refusal that mints |
+| `an_at_ceiling_expectation_conflicts_with_the_head_the_store_actually_read` | C4: the head read behind the ceiling rule | F1 #1,#2,#3 + F2 #4,#5 | todo panic #1 | a 32-bit ceiling guard mistaking the colliding lower head (`u32::MAX`) for exhaustion; unconditional exhaustion for at-ceiling expectations; a fabricated or renumbered head; a refusal that mints |
 | `the_probe_answers_beside_a_held_write_transaction` | F3: the probe is a page read, never a migration | F1 #1 + F3 #8 | todo panic #1 | a probe taking the database's write lock (`migrate`-shaped), which the held transaction must fail |
 
 ### public-path integration target (`tests/epoch_journal.rs`)
@@ -191,6 +191,7 @@ not a rejection.
 | C3: `raw` carried as something other than the re-serialized stored JSON | the same test's byte assertion |
 | C4: the ceiling head-read removed, so an at-ceiling append is attempted | the two exhaustion-`Request` assertions (`the_last_representable_append_lands_and_exhaustion_refuses_without_a_change`, `a_stored_maximum_row_answers_reads_and_refuses_appends_beyond_the_ceiling`) |
 | C4: every at-ceiling expectation answered `Request` without reading the head, or the head fabricated | `an_at_ceiling_expectation_conflicts_with_the_head_the_store_actually_read` |
+| C4: the ceiling guard comparing expected and actual at 32-bit width, misclassifying the colliding head as exhaustion | the same test's full-width `Conflict` equality |
 | C4: a truncating cast in the adapter's read bounds | the above-ceiling cursor reads in `a_stored_maximum_row_answers_reads_and_refuses_appends_beyond_the_ceiling` |
 | F3: `ping` shaped as a migration, taking the write lock | `the_probe_answers_beside_a_held_write_transaction` |
 | Factory or runtime handoff kept volatile | `configured_factory_runtime_replays_after_reopen` |
