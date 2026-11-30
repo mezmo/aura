@@ -642,15 +642,19 @@ async fn an_overlong_session_id_fails_as_request_and_cannot_alias_its_prefix() {
 
 // The representation and boundary fixtures: the record's transparent
 // form over no database, and the states a normal append sequence
-// cannot construct — a row this binary cannot decode, a position at
-// the storage ceiling, and a competing writer holding the database's
-// write lock. Rows the public append path cannot produce go in through
-// the dev-only rusqlite; these fixtures test the storage
-// representation, not a production-ingress or crash-certification
-// claim.
+// cannot construct — a row this binary cannot decode, boundary
+// positions at and below the storage ceiling, and a competing writer
+// holding the database's write lock. Rows the public append path
+// cannot produce go in through the dev-only rusqlite; these fixtures
+// test the storage representation, not a production-ingress or
+// crash-certification claim.
 
 /// The largest position SQLite storage can hold.
 const MAX_STORED_POSITION: u64 = i64::MAX as u64;
+
+/// A stored position a 32-bit comparison cannot tell apart from the
+/// ceiling: the colliding lower head.
+const COLLIDING_LOWER_POSITION: u64 = u32::MAX as u64;
 
 /// A transparent JSON record over the journal's own category and event
 /// type, standing in for a future binary's row: the permissiveness the
@@ -671,7 +675,7 @@ impl Event for LooseRecord {
 }
 
 /// Insert one stored row directly, at a position and with a payload
-/// the adapter's own append path cannot produce: the sparse ceiling
+/// the adapter's own append path cannot produce: the sparse boundary
 /// rows. `position` must be representable, and the envelope's own
 /// serialization is the payload.
 fn store_row(path: &str, session: &SessionId, position: u64, event: &SessionEvent) {
@@ -1063,9 +1067,10 @@ async fn a_stored_maximum_row_answers_reads_and_refuses_appends_beyond_the_ceili
 
 /// An expectation at the ceiling answers from the head the store
 /// actually read, never an assumed one: nothing for a stream it never
-/// saw, and the ordinary low head for a stream that has room to grow —
-/// so a body that answers exhaustion for every at-ceiling expectation,
-/// or fabricates the head it reports, fails here.
+/// saw, and both numbers at full width against the colliding lower
+/// head, a stored position a 32-bit comparison would mistake for the
+/// ceiling. Exhaustion answered for every at-ceiling expectation, or
+/// a comparison narrowed to 32 bits, fails here.
 #[tokio::test]
 async fn an_at_ceiling_expectation_conflicts_with_the_head_the_store_actually_read() {
     let (_file, path) = journal_file();
@@ -1097,8 +1102,14 @@ async fn an_at_ceiling_expectation_conflicts_with_the_head_the_store_actually_re
         "the refused append mints nothing on a stream the store never saw"
     );
 
+    // The colliding lower head: a sparse position below the ceiling
+    // whose 32-bit narrowing is the ceiling's own, so a guard compared
+    // at that width would answer exhaustion here. The conflict must
+    // keep both numbers at full width, and the refusal must change
+    // neither the head nor the row the stream holds.
     let low = fixture_session("sess_ceiling_low");
-    append_all(&store, &low, &fixture_events(&low)).await;
+    let low_head = expected_event(&low, COLLIDING_LOWER_POSITION, None, 1, observer_attached());
+    store_row(&path, &low, COLLIDING_LOWER_POSITION, &low_head);
     let colliding = store
         .append(
             &low,
@@ -1108,18 +1119,23 @@ async fn an_at_ceiling_expectation_conflicts_with_the_head_the_store_actually_re
             observer_attached(),
         )
         .await
-        .expect_err("an at-ceiling expectation against a lower head is refused");
+        .expect_err("an at-ceiling expectation against the colliding head is refused");
     assert_eq!(
         colliding,
         SessionStoreError::Conflict {
             expected: Some(journal_seq(MAX_STORED_POSITION)),
-            actual: Some(journal_seq(3)),
+            actual: Some(journal_seq(COLLIDING_LOWER_POSITION)),
         }
     );
     assert_eq!(
         store.latest(&low).await.unwrap(),
-        Some(journal_seq(3)),
-        "the refused append mints nothing: the low head stands"
+        Some(journal_seq(COLLIDING_LOWER_POSITION)),
+        "the refused append mints nothing: the colliding head stands"
+    );
+    assert_eq!(
+        read_seqs(&store, &low, 1, COLLIDING_LOWER_POSITION + 1, usize::MAX).await,
+        vec![COLLIDING_LOWER_POSITION],
+        "the refused append added no row beside the fixture's own"
     );
 }
 
