@@ -42,7 +42,7 @@ decode stage.
 | `map_append_error`, `map_load_error`, `decode_entry` | private fns | `append`/`read` fills; the private test module | Pure seams so the error-mapping and decode oracles need no database. |
 | `EpochSqliteJournalStore::ping` | `pub` in that private module | `SqliteSessionStore::ping` (real delegation) | The probe body itself is the F3 hole. |
 | `SqliteSessionStore` | `pub` in `pub mod session_store` | `build_session_store`'s F3 arm | Mirrors `RedisSessionStore`'s placement. |
-| `epoch_journal::tests` | `#[cfg(test)]` child module, file empty | P72 fills it | A child module reaches the parent's private items; production bodies need no edit for the private oracles. |
+| `epoch_journal::tests` | `#[cfg(test)]` child module | P72's private test suite | A child module reaches the parent's private items; production bodies need no edit for the private oracles. |
 | dependency `epoch-journal` | optional, `=0.2.0-beta.1`, `default-features = false`, `features = ["sqlite"]`, behind `session-store-sqlite` | `aura-web-server` | Epoch's defaults pull esdb and redis backends this server never uses. `aura-cli` forwards the feature for `aura webserver`; standalone CLI storage is untouched. |
 | dev-dependency `rusqlite` | `0.37`, `bundled`, test targets only | the P72 boundary/lock fixtures | The same rusqlite the `epoch-journal` sqlite feature builds on; writes rows the public append path cannot produce. |
 
@@ -150,7 +150,7 @@ Per-item `dead_code` expectations are deliberately not used here:
 P72's private tests reference the module's items, which would unfulfil
 them in the `cfg(test)` build before any fill lands.
 
-## Test mapping (P72 test owner; no test behavior exists yet)
+## Test mapping
 
 Required bodies, per scenario: C1's oracle needs only F1's
 `map_append_error`. C2–C4 and the append/read/latest/reopen
@@ -159,8 +159,8 @@ F1 construction plus the F3 probe. The replay oracle needs F1+F2+F3,
 adding F4 only where a test exercises environment selection rather
 than constructing its config directly; the feature-off factory
 rejection is its F3 arm, plus F4 under that same condition.
-Environment parsing is F4. Naming the tests and settling their final
-dependency/red sets is the P72 test owner's work.
+Environment parsing is F4. [MANIFEST.md](MANIFEST.md) owns the named tests
+and their body dependencies, including the expected intermediate red sets.
 
 - C1 (LockTimeout→Conflict mis-mapping) — a pure unit oracle over
   `map_append_error`: LockTimeout→Request, Conflict→Conflict with both
@@ -185,10 +185,10 @@ dependency/red sets is the P72 test owner's work.
 - Replay oracle — the production factory over the approved config:
   seed, reopen, `build_runtime`, `attach`, exact ordered replay and
   dense continuation. Lives in the P72-owned integration target
-  `tests/epoch_journal.rs`, which does not exist yet.
+  `tests/epoch_journal.rs`.
 - Feature-off factory rejection — the feature-off arm answers
-  `BackendUnavailable`; asserted in a feature-off build (the P74
-  matrix), not under the P72 feature-on command.
+  `BackendUnavailable`; asserted in the integration target's feature-off
+  build, separately from its feature-on replay test.
 - F4 — through the public `SessionStoreConfig::from_env()` with the
   env vars set, matching the existing suite's pattern. The private
   `SqliteSessionStoreConfig::from_env` is not called directly by tests,
@@ -216,6 +216,11 @@ dependency/red sets is the P72 test owner's work.
 
 ## Verified against
 
+- P72 test source: `49844fd4eee86e1d9459153f2a929751068359fd`. Tests and
+  their coverage map are present; the production source and all fourteen
+  behavior holes are unchanged from the skeleton below. First-red results
+  establish reachability, not implemented persistence or executed
+  wrong-body controls.
 - Source commit `bcdebf974e0b9f2e239415fc0e323b0bfd165d0a`, over input
   `f76caf1f193189b98a33058d2cb5585405ce93f4`: the compiled skeleton
   this record's anchors are verified against. Both fresh panel seats
