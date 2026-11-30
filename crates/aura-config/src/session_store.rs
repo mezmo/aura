@@ -228,6 +228,7 @@ mod tests {
             "AURA_SESSION_STORE",
             "AURA_SESSION_STORE_URL",
             "AURA_SESSION_STORE_PATH",
+            "AURA_SESSION_STORE_SQLITE_PATH",
             "AURA_SESSION_STORE_PREFIX",
             "AURA_SESSION_STORE_CONNECT_TIMEOUT_SECS",
             "AURA_SESSION_STORE_TASK_TTL_SECS",
@@ -440,5 +441,57 @@ mod tests {
         let config = SessionStoreConfig::from_env();
         clear_env();
         assert_eq!(config.unwrap(), SessionStoreConfig::Memory);
+    }
+
+    #[test]
+    fn sqlite_backend_parses() {
+        let parsed: SessionStoreBackend = "sqlite".parse().unwrap();
+        assert_eq!(parsed, SessionStoreBackend::Sqlite);
+    }
+
+    #[test]
+    fn sqlite_backend_displays() {
+        assert_eq!(SessionStoreBackend::Sqlite.to_string(), "sqlite");
+    }
+
+    #[test]
+    fn sqlite_backend_reads_path_from_env() {
+        let _guard = test_env_lock::lock();
+        clear_env();
+        unsafe {
+            std::env::set_var("AURA_SESSION_STORE", "sqlite");
+            std::env::set_var("AURA_SESSION_STORE_SQLITE_PATH", "/var/lib/aura/journal.db");
+        }
+        let config = SessionStoreConfig::from_env();
+        clear_env();
+        assert_eq!(
+            config.unwrap(),
+            SessionStoreConfig::Sqlite(SqliteSessionStoreConfig {
+                path: "/var/lib/aura/journal.db".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn sqlite_requires_path() {
+        let _guard = test_env_lock::lock();
+        clear_env();
+        unsafe { std::env::set_var("AURA_SESSION_STORE", "sqlite") };
+        let err = SessionStoreConfig::from_env().unwrap_err();
+        clear_env();
+        assert!(err.to_string().contains("AURA_SESSION_STORE_SQLITE_PATH"));
+    }
+
+    #[test]
+    fn sqlite_empty_path_is_treated_as_missing() {
+        let _guard = test_env_lock::lock();
+        clear_env();
+        unsafe {
+            std::env::set_var("AURA_SESSION_STORE", "sqlite");
+            std::env::set_var("AURA_SESSION_STORE_SQLITE_PATH", "  ");
+        }
+        let err = SessionStoreConfig::from_env().unwrap_err();
+        clear_env();
+        assert!(err.to_string().contains("AURA_SESSION_STORE_SQLITE_PATH"));
     }
 }
