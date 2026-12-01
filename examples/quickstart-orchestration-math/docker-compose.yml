@@ -54,6 +54,8 @@ services:
       # OpenTelemetry → Phoenix
       OTEL_EXPORTER_OTLP_ENDPOINT: "http://phoenix:4317"
       OTEL_RECORD_CONTENT: "true"
+      # Phoenix takes traces only; metrics stay on the server's /metrics.
+      AURA_METRICS_OTLP: "false"
     volumes:
       - ./config.toml:/app/config/config.toml:ro
     depends_on:

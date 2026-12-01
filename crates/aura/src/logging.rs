@@ -316,14 +316,14 @@ fn ensure_operational_warnings(filter: EnvFilter) -> EnvFilter {
 ///
 /// Scheme comparison is case-insensitive because URI schemes are.
 #[cfg(feature = "otel")]
-fn endpoint_uses_tls(endpoint: &str) -> bool {
+pub(crate) fn endpoint_uses_tls(endpoint: &str) -> bool {
     endpoint.trim().to_ascii_lowercase().starts_with("https://")
 }
 
 /// Wire protocol carrying spans to the collector.
 #[cfg(feature = "otel")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OtlpProtocol {
+pub(crate) enum OtlpProtocol {
     Grpc,
     HttpProtobuf,
 }
@@ -342,14 +342,20 @@ fn parse_otlp_protocol(value: &str) -> Option<OtlpProtocol> {
     }
 }
 
-/// Resolve the export protocol from the environment, defaulting to gRPC.
-///
-/// `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` wins over the generic
-/// `OTEL_EXPORTER_OTLP_PROTOCOL`. An unrecognised value warns and falls back
-/// rather than dropping traces silently.
+/// Resolve the span export protocol from the environment, defaulting to gRPC.
 #[cfg(feature = "otel")]
 fn resolve_otlp_protocol() -> OtlpProtocol {
-    let configured = std::env::var("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL")
+    resolve_otlp_protocol_from("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL")
+}
+
+/// Resolve an export protocol from the environment, defaulting to gRPC.
+///
+/// The signal-specific variable `signal_var` wins over the generic
+/// `OTEL_EXPORTER_OTLP_PROTOCOL`. An unrecognised value warns and falls back
+/// rather than dropping the signal silently.
+#[cfg(feature = "otel")]
+pub(crate) fn resolve_otlp_protocol_from(signal_var: &str) -> OtlpProtocol {
+    let configured = std::env::var(signal_var)
         .or_else(|_| std::env::var("OTEL_EXPORTER_OTLP_PROTOCOL"))
         .ok();
 
@@ -436,25 +442,36 @@ pub fn init_otel_provider() -> Option<&'static TracerProvider> {
     };
     let exporter = crate::openinference_exporter::OpenInferenceExporter::new(otlp_exporter);
 
-    let service_name = std::env::var("OTEL_SERVICE_NAME").unwrap_or_else(|_| "aura".to_string());
-    // Phoenix routes traces to a project solely by the
-    // `openinference.project.name` resource attribute (its OTLP receiver
-    // ignores `service.name`); without it, traces land in Phoenix's
-    // default project.
-    let project_name =
-        std::env::var("PHOENIX_PROJECT_NAME").unwrap_or_else(|_| service_name.clone());
-
+    let resource = trace_resource(
+        crate::metrics::service_resource(),
+        std::env::var("PHOENIX_PROJECT_NAME").ok(),
+    );
     let provider = TracerProvider::builder()
         .with_batch_exporter(exporter, opentelemetry_sdk::runtime::Tokio)
-        .with_resource(opentelemetry_sdk::Resource::new(vec![
-            opentelemetry::KeyValue::new("service.name", service_name),
-            opentelemetry::KeyValue::new("service.version", env!("CARGO_PKG_VERSION")),
-            opentelemetry::KeyValue::new("openinference.project.name", project_name),
-        ]))
+        .with_resource(resource)
         .build();
 
     let _ = TRACER_PROVIDER.set(provider);
     TRACER_PROVIDER.get()
+}
+
+/// `service` with the `openinference.project.name` attribute set to
+/// `phoenix_project`, or else to the service's name. Phoenix routes traces to
+/// a project solely by that attribute (its OTLP receiver ignores
+/// `service.name`); without it, traces land in Phoenix's default project.
+#[cfg(feature = "otel")]
+fn trace_resource(
+    service: opentelemetry_sdk::Resource,
+    phoenix_project: Option<String>,
+) -> opentelemetry_sdk::Resource {
+    let project = phoenix_project.unwrap_or_else(|| {
+        service
+            .get(opentelemetry::Key::new("service.name"))
+            .map_or_else(|| "aura".to_owned(), |name| name.to_string())
+    });
+    service.merge(&opentelemetry_sdk::Resource::new([
+        opentelemetry::KeyValue::new("openinference.project.name", project),
+    ]))
 }
 
 /// Build an `OpenTelemetryLayer` for a given subscriber type `S`.
@@ -893,6 +910,51 @@ pub async fn shutdown_tracer() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Traces carry the resource metrics do, so a `service.name` from
+    /// `OTEL_RESOURCE_ATTRIBUTES` names both, and Phoenix's project follows
+    /// it unless `PHOENIX_PROJECT_NAME` names one.
+    #[cfg(feature = "otel")]
+    #[test]
+    fn traces_name_the_service_metrics_name() {
+        use opentelemetry::{Key, KeyValue, Value};
+        use opentelemetry_sdk::Resource;
+
+        let shared = crate::metrics::service_resource();
+        assert_eq!(
+            shared.get(Key::new("service.instance.id")),
+            crate::metrics::service_resource().get(Key::new("service.instance.id")),
+            "one instance for traces and metrics"
+        );
+
+        let service = crate::metrics::instance_resource(Resource::new([KeyValue::new(
+            "service.name",
+            "sre-agent",
+        )]));
+        let traced = super::trace_resource(service.clone(), None);
+        assert_eq!(
+            traced.get(Key::new("service.name")),
+            Some(Value::from("sre-agent"))
+        );
+        assert_eq!(
+            traced.get(Key::new("openinference.project.name")),
+            Some(Value::from("sre-agent"))
+        );
+        assert_eq!(
+            traced.get(Key::new("service.instance.id")),
+            service.get(Key::new("service.instance.id"))
+        );
+
+        let traced = super::trace_resource(service, Some("phoenix".to_owned()));
+        assert_eq!(
+            traced.get(Key::new("service.name")),
+            Some(Value::from("sre-agent"))
+        );
+        assert_eq!(
+            traced.get(Key::new("openinference.project.name")),
+            Some(Value::from("phoenix"))
+        );
+    }
 
     /// Minimal tracing-capture facility (same shape as the one in
     /// `hitl::route` tests): a shared buffer that implements `io::Write` by
