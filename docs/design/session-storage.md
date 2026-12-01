@@ -38,7 +38,8 @@ code does.
 session journals are in-memory on the memory and redis backends; a
 journal-only SQLite backend behind the `session-store-sqlite` cargo
 feature (`AURA_SESSION_STORE=sqlite`, required
-`AURA_SESSION_STORE_SQLITE_PATH`) makes them restart-durable, with
+`AURA_SESSION_STORE_SQLITE_PATH`) makes them restart-durable with a file-backed database.
+Explicitly setting the path to `:memory:` selects a volatile database, with
 approvals, tasks, skills, runs and the bus still in memory. Its
 adapter and design record live at
 `crates/aura-web-server/src/session_store/epoch_journal/` (`DESIGN.md`,
