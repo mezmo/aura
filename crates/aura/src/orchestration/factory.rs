@@ -35,7 +35,7 @@ pub struct OrchestratorFactory {
 /// A run's cancellation, and the signal that its task ended.
 struct RunTokens {
     cancel: CancellationToken,
-    finished: Option<CancellationToken>,
+    finished: CancellationToken,
 }
 
 /// The response an orchestrated run finishes with.
@@ -113,13 +113,17 @@ impl OrchestratorFactory {
         let RunTokens { cancel, finished } = tokens;
         let cancel_token_clone = cancel.clone();
         // Marks the run finished on every exit path, which is what lets the
-        // timeout watcher stop rather than sleeping out its full duration. It is
-        // not the run's cancel token: a run that finished was not cancelled.
-        let done_guard = finished.map(CancellationToken::drop_guard);
+        // timeout watcher stop rather than sleeping out its full duration, and
+        // what the run's reader waits on before recording the run. It is not
+        // the run's cancel token: a run that finished was not cancelled.
+        let done_guard = finished.drop_guard();
         // Capture parent span so child spans nest correctly in tracing.
         let parent_span = tracing::Span::current();
         tokio::spawn(tracing::Instrument::instrument(
             crate::run_context::with_run(std::sync::Arc::clone(&run), async move {
+                // Declared first so it drops last: the task's streams, and
+                // what their meters record on the way out, go before the
+                // run is marked finished.
                 let _done_guard = done_guard;
                 let mut orchestrator = match Orchestrator::new(agent_build_context).await {
                     Ok(o) => o,
@@ -245,9 +249,8 @@ impl StreamingAgent for OrchestratorFactory {
         let (timeout, cancel) = options.into_parts();
         let cancel_token = cancel.unwrap_or_default();
 
-        // Only a watcher observes this, so an unbounded run needs none.
-        let finished = timeout.map(|timeout| {
-            let finished = CancellationToken::new();
+        let finished = CancellationToken::new();
+        if let Some(timeout) = timeout {
             // Fire-and-forget: self-terminates when the run ends or the timeout fires.
             let _watcher_handle = spawn_timeout_watcher(
                 timeout,
@@ -255,8 +258,7 @@ impl StreamingAgent for OrchestratorFactory {
                 finished.clone(),
                 run_id.to_string(),
             );
-            finished
-        });
+        }
 
         // Share one UsageState between the inner orchestrator (writer) and the
         // streaming handler (reader) so aura.usage reflects the aggregate of
@@ -273,7 +275,7 @@ impl StreamingAgent for OrchestratorFactory {
             chat_history,
             RunTokens {
                 cancel: cancel_token.clone(),
-                finished,
+                finished: finished.clone(),
             },
             run,
             usage_state.clone(),
@@ -283,6 +285,7 @@ impl StreamingAgent for OrchestratorFactory {
         crate::streaming::AgentRun::new(stream, cancel_token, usage_state)
             .observed_by(run_events)
             .within(context)
+            .ending_with(finished)
     }
 
     async fn cancel_and_close_mcp(&self, _request_id: &str, _reason: &str) -> usize {

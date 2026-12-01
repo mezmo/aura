@@ -303,6 +303,43 @@ pub(super) fn spawn_timeout_watcher(
     })
 }
 
+/// A worker's build context: the coordinator's, under the worker's own name
+/// when it is a named one. Rig stamps the name on turn spans as
+/// `gen_ai.agent.name`, where any name is fine; the metrics label the
+/// worker by the name [`worker_label`] gives it, so a name the config never
+/// declared labels no series (`AgentBuildContext::agent_labels`). A task
+/// without a specialised worker runs on the config's own agent and keeps
+/// its name and labels.
+fn worker_context(
+    base: &AgentBuildContext,
+    worker_name: Option<&str>,
+    workers: &std::collections::HashMap<String, super::config::WorkerConfig>,
+) -> AgentBuildContext {
+    let mut context = base.clone();
+    if let Some(name) = worker_name {
+        context.agent.name = name.to_owned();
+        context.worker = Some(worker_label(workers, Some(name), &base.config_agent).to_owned());
+    }
+    context
+}
+
+/// The `aura.worker` label of a task: the worker's name when `workers`
+/// declares it, `base` for a task without a specialised worker, which runs
+/// on the config's own agent under that agent's name, and `unknown` for any
+/// other name. A plan's worker name is the planner's own text, so a name
+/// the config never declared is kept out of the label set.
+fn worker_label<'a>(
+    workers: &'a std::collections::HashMap<String, super::config::WorkerConfig>,
+    worker_name: Option<&'a str>,
+    base: &'a str,
+) -> &'a str {
+    match worker_name {
+        None => base,
+        Some(name) if workers.contains_key(name) => name,
+        Some(_) => "unknown",
+    }
+}
+
 /// Extract task_id from a tool_call_id string.
 ///
 /// Tool call IDs follow the format: `task{id}_{toolname}_{counter}`
@@ -836,9 +873,9 @@ impl Orchestrator {
         // Initialize MCP manager (shared across coordinator and all workers via Arc)
         let mcp_manager = if let Some(ref mcp_config) = agent_build_context.mcp {
             tracing::info!("Orchestrator: initializing MCP connections");
-            Some(Arc::new(
-                McpManager::initialize_from_config(mcp_config).await?,
-            ))
+            let manager = McpManager::initialize_from_config(mcp_config).await?;
+            manager.record_connection_metrics(&agent_build_context.config_agent);
+            Some(Arc::new(manager))
         } else {
             None
         };
@@ -913,16 +950,19 @@ impl Orchestrator {
 
     /// The tools a worker executes itself beside its MCP tools: `wait_for`
     /// when an MCP manager exists, plus fresh instances of the run's own
-    /// tools. Called once per worker built.
-    fn worker_own_tools(&self) -> Vec<Box<dyn rig::tool::ToolDyn>> {
+    /// tools. Called once per worker built, with that worker's labels.
+    fn worker_own_tools(
+        &self,
+        worker: &crate::metrics::AgentLabels,
+    ) -> Vec<Box<dyn rig::tool::ToolDyn>> {
         let mut tools: Vec<Box<dyn rig::tool::ToolDyn>> = self
             .mcp_manager
             .as_ref()
             .map(|mcp| {
-                vec![
-                    Box::new(super::tools::wait_for::WaitForTool::new(Arc::clone(mcp)))
-                        as Box<dyn rig::tool::ToolDyn>,
-                ]
+                vec![Box::new(super::tools::wait_for::WaitForTool::new(
+                    worker,
+                    Arc::clone(mcp),
+                )) as Box<dyn rig::tool::ToolDyn>]
             })
             .unwrap_or_default();
         tools.extend((self.run_tools)());
@@ -1025,15 +1065,9 @@ impl Orchestrator {
         ));
 
         // Create a modified config for workers with extension fields
-        let mut worker_build_context = self.agent_build_context.clone();
+        let mut worker_build_context =
+            worker_context(&self.agent_build_context, worker_name, &self.config.workers);
         let worker_cfg = worker_name.and_then(|name| self.config.workers.get(name));
-
-        // Named workers report their own agent name (Rig stamps it on turn
-        // spans as `gen_ai.agent.name`); the generic worker keeps the base
-        // agent's name.
-        if let Some(name) = worker_name {
-            worker_build_context.agent.name = name.to_string();
-        }
 
         // Resolve per-worker LLM override (falls back to [agent.llm] when absent)
         if let Some(override_llm) = worker_cfg.and_then(|w| w.llm.as_ref()) {
@@ -1116,6 +1150,7 @@ impl Orchestrator {
                 };
 
                 let build = scratchpad::build_scratchpad(scratchpad::ScratchpadBuildInputs {
+                    agent: worker_build_context.agent_labels(),
                     sp_cfg,
                     storage_dir: &iter_dir,
                     read_root: Some(&read_root),
@@ -1144,6 +1179,7 @@ impl Orchestrator {
             let initial_used = self.worker_fixed_overhead(worker_cfg, &*token_counter);
             scratchpad_budget = Some(
                 scratchpad::ContextBudget::new(
+                    &worker_build_context.agent_labels(),
                     window as usize,
                     scratchpad::ScratchpadConfig::default().context_safety_margin,
                     initial_used,
@@ -1407,6 +1443,7 @@ impl Orchestrator {
             hitl_approval_tool: None,
             inner: provider_agent,
             model: model_name,
+            agent_labels: worker_build_context.agent_labels(),
             max_depth: resolved_depth,
             mcp_manager: self.mcp_manager.clone(),
             fallback_tool_parsing: false,
@@ -1429,7 +1466,8 @@ impl Orchestrator {
         // skill invocations are never rehydrated into the session — recording
         // them would leak task-scoped loads across turns. Their runs record
         // none; the coordinator's run records the request's.
-        let agent = prepared.begin_run_within(&self.orchestration_run(), None)?;
+        let mut agent = prepared.begin_run_within(&self.orchestration_run(), None)?;
+        agent.count_calls_in(self.usage_state.clone());
 
         Ok(AgentWithPreamble {
             agent,
@@ -2887,6 +2925,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
     /// Shared helper that eliminates per-provider duplication in `create_coordinator`.
     #[allow(clippy::too_many_arguments)]
     fn build_agent_with_tools<M: rig::completion::CompletionModel + Send + Sync>(
+        agent: &crate::metrics::AgentLabels,
         completion_model: M,
         preamble: &str,
         temperature: Option<f64>,
@@ -2909,7 +2948,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
         if let Some(max) = max_tokens {
             builder = builder.max_tokens(max);
         }
-        let mut state = BuilderState::Initial(builder);
+        let mut state = BuilderState::new(agent, builder);
         if let Some(list_tools) = tools.list_tools {
             state = state.add_tool(list_tools);
         }
@@ -2996,6 +3035,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
             .filter(|sp| sp.enabled && sp.coordinator);
         let Some(sp_cfg) = sp_cfg else {
             let budget = scratchpad::ContextBudget::new(
+                &self.agent_build_context.agent_labels(),
                 window as usize,
                 scratchpad::ScratchpadConfig::default().context_safety_margin,
                 0,
@@ -3020,6 +3060,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
             (run_dir, read_root)
         };
         let build = scratchpad::build_scratchpad(scratchpad::ScratchpadBuildInputs {
+            agent: self.agent_build_context.agent_labels(),
             sp_cfg,
             storage_dir: &run_dir,
             read_root: Some(&read_root),
@@ -3232,6 +3273,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
         let prepared = Arc::new(PreparedAgent {
             inner: provider_agent,
             model: model_name,
+            agent_labels: self.agent_build_context.agent_labels(),
             max_depth,
             mcp_manager: None, // Coordinator doesn't have MCP tools
             fallback_tool_parsing: false,
@@ -3252,10 +3294,11 @@ Assign tasks to the worker whose tools best match the required operations."#,
             run,
             active: Default::default(),
         });
-        let agent = prepared.begin_run_within(
+        let mut agent = prepared.begin_run_within(
             &self.orchestration_run(),
             self.agent_build_context.skill_recorder.clone(),
         )?;
+        agent.count_calls_in(self.usage_state.clone());
 
         Ok(AgentWithPreamble {
             agent,
@@ -3308,6 +3351,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     });
                 }
                 Ok(ProviderAgent::OpenAI(Self::build_agent_with_tools(
+                    &self.agent_build_context.agent_labels(),
                     cm,
                     preamble,
                     temperature,
@@ -3338,6 +3382,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     cm = cm.with_prompt_caching();
                 }
                 Ok(ProviderAgent::Anthropic(Self::build_agent_with_tools(
+                    &self.agent_build_context.agent_labels(),
                     cm,
                     preamble,
                     temperature,
@@ -3376,6 +3421,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     cm = cm.with_prompt_caching();
                 }
                 Ok(ProviderAgent::Bedrock(Self::build_agent_with_tools(
+                    &self.agent_build_context.agent_labels(),
                     cm,
                     preamble,
                     temperature,
@@ -3402,6 +3448,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     .map_err(|e| format!("Failed to build Gemini coordinator: {}", e))?
                     .completion_model(model);
                 Ok(ProviderAgent::Gemini(Self::build_agent_with_tools(
+                    &self.agent_build_context.agent_labels(),
                     cm,
                     preamble,
                     temperature,
@@ -3423,6 +3470,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     .map_err(|e| format!("Failed to build Ollama coordinator: {}", e))?
                     .completion_model(model);
                 Ok(ProviderAgent::Ollama(Self::build_agent_with_tools(
+                    &self.agent_build_context.agent_labels(),
                     cm,
                     preamble,
                     temperature,
@@ -3449,6 +3497,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     .map_err(|e| format!("Failed to build OpenRouter coordinator: {}", e))?
                     .completion_model(model);
                 Ok(ProviderAgent::OpenRouter(Self::build_agent_with_tools(
+                    &self.agent_build_context.agent_labels(),
                     cm,
                     preamble,
                     temperature,
@@ -3479,7 +3528,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
         let shared_mcp: Option<Arc<McpManager>> = self.mcp_manager.clone();
 
         // Box<dyn ToolDyn> is not Clone, so each provider arm constructs its own instance.
-        let wait_for_tools = || self.worker_own_tools();
+        let wait_for_tools = || self.worker_own_tools(&worker_build_context.agent_labels());
 
         // Test-only model injection (park/reify rig): a queued override builds
         // this worker from a scripted model. The override's extra tools go
@@ -3499,7 +3548,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
             builder = builder.name(&worker_build_context.agent.name);
             builder = builder.provider_name(llm_provider).model_name(llm_model);
             builder = builder.preamble(preamble);
-            let mut state = BuilderState::Initial(builder);
+            let mut state = BuilderState::new(&worker_build_context.agent_labels(), builder);
             for tool in worker_override.extra_tools {
                 let shim = DynToolAsTool::new(tool);
                 match (
@@ -3578,7 +3627,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 if let Some(max) = worker_build_context.llm.max_tokens() {
                     builder = builder.max_tokens(max);
                 }
-                let state = BuilderState::Initial(builder);
+                let state = BuilderState::new(&worker_build_context.agent_labels(), builder);
                 let state = PreparedAgent::add_all_tools(
                     state,
                     worker_build_context,
@@ -3622,7 +3671,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 if let Some(params) = additional_params {
                     builder = builder.additional_params(params.clone());
                 }
-                let state = BuilderState::Initial(builder);
+                let state = BuilderState::new(&worker_build_context.agent_labels(), builder);
                 let state = PreparedAgent::add_all_tools(
                     state,
                     worker_build_context,
@@ -3674,7 +3723,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 if let Some(params) = additional_params {
                     builder = builder.additional_params(params.clone());
                 }
-                let state = BuilderState::Initial(builder);
+                let state = BuilderState::new(&worker_build_context.agent_labels(), builder);
                 let state = PreparedAgent::add_all_tools(
                     state,
                     worker_build_context,
@@ -3711,7 +3760,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 if let Some(params) = additional_params {
                     builder = builder.additional_params(params.clone());
                 }
-                let state = BuilderState::Initial(builder);
+                let state = BuilderState::new(&worker_build_context.agent_labels(), builder);
                 let state = PreparedAgent::add_all_tools(
                     state,
                     worker_build_context,
@@ -3747,7 +3796,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     builder = builder.additional_params(params.clone());
                 }
 
-                let state = BuilderState::Initial(builder);
+                let state = BuilderState::new(&worker_build_context.agent_labels(), builder);
                 let state = PreparedAgent::add_all_tools(
                     state,
                     worker_build_context,
@@ -3787,7 +3836,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 if let Some(params) = additional_params {
                     builder = builder.additional_params(params.clone());
                 }
-                let state = BuilderState::Initial(builder);
+                let state = BuilderState::new(&worker_build_context.agent_labels(), builder);
                 let state = PreparedAgent::add_all_tools(
                     state,
                     worker_build_context,
@@ -4747,7 +4796,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
         let srd = submit_result_decision.clone();
         let park_registration =
             crate::streaming_request_hook::ParkCellRegistration::new(&park.key, park.cell.clone());
-        let stream = worker
+        let run = worker
             .inner
             .stream_chat_message_with_timeout(
                 current_prompt,
@@ -4758,7 +4807,12 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 worker.scratchpad_budget().cloned(),
                 worker.client_tool_names.clone(),
             )
-            .await
+            .await;
+        let progress = run.usage().call_progress();
+        let stream = run
+            .map_stream(|stream| {
+                worker.meter_turn_usage(stream, Some(self.usage_state.clone()), Some(progress))
+            })
             .into_events();
         let stream_result = Self::drive_forward_loop(
             stream,
@@ -6425,7 +6479,7 @@ fn park_verdict_lines(plan: &Plan) -> Vec<String> {
 }
 
 /// Check if an error indicates a MaxDepthError from rig's ReAct loop.
-fn is_max_depth_error(error: &(dyn std::error::Error + Send + Sync)) -> bool {
+pub(crate) fn is_max_depth_error(error: &(dyn std::error::Error + Send + Sync)) -> bool {
     let msg = error.to_string();
     msg.contains("MaxDepthError") || msg.contains("reached limit")
 }
@@ -6434,7 +6488,7 @@ fn is_max_depth_error(error: &(dyn std::error::Error + Send + Sync)) -> bool {
 ///
 /// True when the error indicates context window overflow. Delegates to
 /// `categorize_failure_error` so classification stays in one place.
-fn is_context_overflow_error(error: &dyn std::error::Error) -> bool {
+pub(crate) fn is_context_overflow_error(error: &dyn std::error::Error) -> bool {
     matches!(
         Orchestrator::categorize_failure_error(&error.to_string()),
         FailureCategory::ContextOverflow
@@ -6474,6 +6528,70 @@ fn context_overflow_suggestion(phase: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A named worker is labelled beside its config; a task without one
+    /// runs on the config's own agent, labelled as that agent is declared.
+    /// A worker the plan names but the config never declared keeps the
+    /// plan's name on its spans and is labelled `unknown`.
+    #[test]
+    fn a_worker_s_context_labels_it_as_the_metrics_declare_it() {
+        use crate::metrics::AgentLabels;
+        let base = AgentBuildContext {
+            config_agent: "declared".to_owned(),
+            agent: crate::config::AgentSettings {
+                name: "Declared Agent".to_owned(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let workers = declared_workers(&["scout"]);
+        assert_eq!(
+            worker_context(&base, Some("scout"), &workers).agent_labels(),
+            AgentLabels::new("declared", "scout")
+        );
+        let invented = worker_context(&base, Some("sc0ut"), &workers);
+        assert_eq!(invented.agent.name, "sc0ut");
+        assert_eq!(
+            invented.agent_labels(),
+            AgentLabels::new("declared", "unknown")
+        );
+        assert_eq!(
+            worker_context(&base, None, &workers).agent_labels(),
+            AgentLabels::main("declared")
+        );
+    }
+
+    /// Worker declarations by name, with nothing else set.
+    fn declared_workers(
+        names: &[&str],
+    ) -> std::collections::HashMap<String, super::super::config::WorkerConfig> {
+        names
+            .iter()
+            .map(|name| {
+                (
+                    (*name).to_owned(),
+                    super::super::config::WorkerConfig {
+                        description: "looks".to_owned(),
+                        preamble: "look".to_owned(),
+                        mcp_filter: None,
+                        vector_stores: vec![],
+                        turn_depth: None,
+                        llm: None,
+                        scratchpad: None,
+                        skills: None,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_task_is_labelled_by_a_declared_worker_or_not_at_all() {
+        let workers = declared_workers(&["scout"]);
+        assert_eq!(worker_label(&workers, None, "main"), "main");
+        assert_eq!(worker_label(&workers, Some("scout"), "main"), "scout");
+        assert_eq!(worker_label(&workers, Some("sc0ut"), "main"), "unknown");
+    }
 
     /// Returns an emitter and the receiver of its item stream. The stream
     /// holds up to `capacity` items, and nobody observes the run's event
@@ -8636,7 +8754,11 @@ mod tests {
         let mut orchestrator = Orchestrator::new(AgentBuildContext::default())
             .await
             .unwrap();
-        assert!(orchestrator.worker_own_tools().is_empty());
+        assert!(
+            orchestrator
+                .worker_own_tools(&crate::metrics::AgentLabels::main("worker"))
+                .is_empty()
+        );
 
         let built = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = Arc::clone(&built);
@@ -8644,8 +8766,8 @@ mod tests {
             counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             vec![Box::new(Marker) as Box<dyn rig::tool::ToolDyn>]
         });
-        let first = orchestrator.worker_own_tools();
-        let second = orchestrator.worker_own_tools();
+        let first = orchestrator.worker_own_tools(&crate::metrics::AgentLabels::main("worker"));
+        let second = orchestrator.worker_own_tools(&crate::metrics::AgentLabels::main("worker"));
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].name(), Marker::NAME);
         assert_eq!(second[0].name(), Marker::NAME);
@@ -9736,18 +9858,29 @@ mod tests {
     // and keeps what it streamed.
     // ====================================================================
 
+    /// What a cut worker's run left behind.
+    struct CutRun {
+        state: TaskState,
+        requests: usize,
+        events: tokio::sync::mpsc::Receiver<Result<StreamItem, StreamError>>,
+        #[cfg(feature = "otel")]
+        usage: crate::UsageState,
+        /// The inference histogram's samples the run added under the
+        /// worker's labels.
+        #[cfg(feature = "otel")]
+        inference_samples: u64,
+    }
+
     /// A worker that streams text and one echo result, then makes `last`
     /// its second turn. Holds the override lock for the run.
     async fn run_cut_worker(
         timeouts: crate::orchestration::TimeoutsConfig,
         result_summary_length: usize,
         last: ScriptedTurn,
-    ) -> (
-        TaskState,
-        usize,
-        tokio::sync::mpsc::Receiver<Result<StreamItem, StreamError>>,
-    ) {
+    ) -> CutRun {
         let _serial = WORKER_OVERRIDE_LOCK.lock().await;
+        #[cfg(feature = "otel")]
+        let inference_samples_before = cut_worker_inference_samples();
         let dir = tempfile::tempdir().unwrap();
         let workers = std::collections::HashMap::from([(
             "operations".to_string(),
@@ -9763,6 +9896,7 @@ mod tests {
             },
         )]);
         let build_context = AgentBuildContext {
+            config_agent: CUT_WORKER_CONFIG.to_owned(),
             memory_dir: Some(dir.path().to_string_lossy().into_owned()),
             orchestration: Some(OrchestrationConfig {
                 enabled: true,
@@ -9802,7 +9936,57 @@ mod tests {
         let (emitter, event_rx) = unobserved_emitter(256);
         orchestrator.execute(&mut plan, &emitter).await.unwrap();
         let requests = model.requests().lock().unwrap().len();
-        (plan.tasks[0].state.clone(), requests, event_rx)
+        CutRun {
+            state: plan.tasks[0].state.clone(),
+            requests,
+            events: event_rx,
+            #[cfg(feature = "otel")]
+            usage: orchestrator.usage_state.clone(),
+            #[cfg(feature = "otel")]
+            inference_samples: cut_worker_inference_samples() - inference_samples_before,
+        }
+    }
+
+    /// The config agent of [`run_cut_worker`]'s runs, which no other test
+    /// labels its metrics with.
+    const CUT_WORKER_CONFIG: &str = "cut-worker";
+
+    /// The inference histogram's sample count under the cut worker's labels,
+    /// read from the process's registry, which the test that reads the count
+    /// initialises; a test that does not reads nothing.
+    #[cfg(feature = "otel")]
+    fn cut_worker_inference_samples() -> u64 {
+        let config = format!(r#"aura_agent="{CUT_WORKER_CONFIG}""#);
+        crate::metrics::render_prometheus()
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| {
+                line.starts_with("gen_ai_client_inference_duration_seconds_count{")
+                    && line.contains(&config)
+                    && line.contains(r#"gen_ai_agent_name="operations""#)
+            })
+            .map(|line| line.rsplit(' ').next().unwrap().parse::<u64>().unwrap())
+            .sum()
+    }
+
+    /// A worker call the per-call deadline cuts while the provider is still
+    /// streaming is one of the run's `inference_calls`, as it is one sample
+    /// of the inference histogram (`abandoned`): the worker's meter counts
+    /// in the run's usage state, so the two agree on every call.
+    #[cfg(feature = "otel")]
+    #[tokio::test(start_paused = true)]
+    async fn a_cut_worker_call_is_one_of_the_run_s_inference_calls() {
+        crate::metrics::init(false).unwrap();
+        let run = run_cut_worker(
+            timeouts(5, 0),
+            2000,
+            ScriptedTurn::text_then_stall("thinking"),
+        )
+        .await;
+        timed_out_failure(&run.state);
+        assert_eq!(run.requests, 2);
+        assert_eq!(run.usage.llm_turns(), 2, "the tool turn and the cut call");
+        assert_eq!(run.inference_samples, 2);
     }
 
     fn timeouts(per_call: u64, inactivity: u64) -> crate::orchestration::TimeoutsConfig {
@@ -9828,7 +10012,12 @@ mod tests {
     /// streamed, and its last turn still reported as context usage.
     #[tokio::test(start_paused = true)]
     async fn per_call_timeout_fails_the_task_as_agent_timeout() {
-        let (state, requests, mut events) = run_cut_worker(
+        let CutRun {
+            state,
+            requests,
+            mut events,
+            ..
+        } = run_cut_worker(
             timeouts(5, 0),
             2000,
             ScriptedTurn::tool_calls(vec![ScriptedToolCall::new(
@@ -9866,7 +10055,9 @@ mod tests {
     /// agent_timeout, keeping the text of both turns and the tool result.
     #[tokio::test(start_paused = true)]
     async fn inactivity_stall_keeps_the_partial_output() {
-        let (state, requests, _events) = run_cut_worker(
+        let CutRun {
+            state, requests, ..
+        } = run_cut_worker(
             timeouts(60, 5),
             2000,
             ScriptedTurn::text_then_stall("found two idle nodes"),
@@ -10539,7 +10730,7 @@ mod tests {
     /// Each kept tool result is capped at `result_summary_length`.
     #[tokio::test(start_paused = true)]
     async fn partial_output_caps_each_tool_result() {
-        let (state, _requests, _events) = run_cut_worker(
+        let CutRun { state, .. } = run_cut_worker(
             timeouts(5, 0),
             7,
             ScriptedTurn::tool_calls(vec![ScriptedToolCall::new(

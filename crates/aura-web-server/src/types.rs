@@ -1,3 +1,4 @@
+use aura::metrics::Ingress;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -85,17 +86,44 @@ impl ActiveRequestTracker {
 /// produces exactly one decrement.
 pub struct ActiveRequestGuard {
     tracker: Arc<ActiveRequestTracker>,
+    ingress: Option<Ingress>,
 }
 
 impl ActiveRequestGuard {
-    pub fn new(tracker: Arc<ActiveRequestTracker>) -> Self {
+    /// A request that is a run from the start: tracked for the drain and
+    /// counted in `aura.runs.active` under `ingress`.
+    pub fn new(tracker: Arc<ActiveRequestTracker>, ingress: Ingress) -> Self {
+        let mut guard = Self::waiting(tracker);
+        guard.started(ingress);
+        guard
+    }
+
+    /// A request the drain waits for that is not a run yet, such as a
+    /// message queued for an answer slot. [`started`](Self::started) makes
+    /// it one.
+    pub fn waiting(tracker: Arc<ActiveRequestTracker>) -> Self {
         tracker.increment();
-        Self { tracker }
+        Self {
+            tracker,
+            ingress: None,
+        }
+    }
+
+    /// Counts the request in `aura.runs.active` under `ingress` from now
+    /// until the guard drops. A second call changes nothing.
+    pub fn started(&mut self, ingress: Ingress) {
+        if self.ingress.is_none() {
+            aura::metrics::runs_active_add(ingress, 1);
+            self.ingress = Some(ingress);
+        }
     }
 }
 
 impl Drop for ActiveRequestGuard {
     fn drop(&mut self) {
+        if let Some(ingress) = self.ingress {
+            aura::metrics::runs_active_add(ingress, -1);
+        }
         self.tracker.decrement();
     }
 }

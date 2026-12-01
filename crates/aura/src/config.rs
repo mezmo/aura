@@ -50,6 +50,11 @@ pub use aura_events::{RunId, SessionId};
 pub struct AgentBuildContext {
     pub llm: LlmConfig,
     pub agent: AgentSettings,
+    /// The loaded config's identifier, as the server routes it: its alias
+    /// when set, otherwise its `[agent].name`.
+    pub config_agent: String,
+    /// The name the metrics label this worker by.
+    pub worker: Option<String>,
     pub vector_stores: Vec<VectorStoreConfig>,
     pub mcp: Option<McpConfig>,
     pub tools: Option<ToolsConfig>,
@@ -136,6 +141,8 @@ impl Clone for AgentBuildContext {
         Self {
             llm: self.llm.clone(),
             agent: self.agent.clone(),
+            config_agent: self.config_agent.clone(),
+            worker: self.worker.clone(),
             vector_stores: self.vector_stores.clone(),
             mcp: self.mcp.clone(),
             tools: self.tools.clone(),
@@ -226,6 +233,17 @@ impl std::fmt::Debug for AgentBuildContext {
 }
 
 impl AgentBuildContext {
+    /// How this agent's metrics name it: the loaded config's identifier on
+    /// both labels for the config's own agent, which is what `declare_config`
+    /// declares its series under, and the worker's name beside it for a named
+    /// worker.
+    pub fn agent_labels(&self) -> crate::metrics::AgentLabels {
+        match &self.worker {
+            Some(worker) => crate::metrics::AgentLabels::new(&self.config_agent, worker),
+            None => crate::metrics::AgentLabels::main(&self.config_agent),
+        }
+    }
+
     /// The stack MCP tools run through: the placed layers outside the
     /// caller's `tool_wrapper`, so the wrapper sees the raw tool output and
     /// every layer still runs when both are set.
