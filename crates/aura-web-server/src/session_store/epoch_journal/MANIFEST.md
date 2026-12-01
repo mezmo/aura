@@ -82,6 +82,9 @@ parse, env dispatch, sqlite config env read).
 
 ### private: representation and boundary fixtures
 
+`an_overlong_session_id_with_nul_is_refused` covers C2 when SQLite's text
+length differs from the full key's character count (F1 #2, F2 #4-#5).
+
 | Test | Spec anchor | Bodies | First red | Rejects |
 | --- | --- | --- | --- | --- |
 | `a_journal_record_is_its_payload_with_a_fixed_type_and_no_identity` | the record's contract: transparent JSON with a fixed event type and unit identity | none: `JournalRecord` and its `Event` impl are real | passes | a wrapper around the payload; JSON the record refuses; an event type read out of the payload or over the length bound; the record naming its own stream |
@@ -92,6 +95,9 @@ parse, env dispatch, sqlite config env read).
 | `the_probe_answers_beside_a_held_write_transaction` | F3: the probe is a page read, never a migration | F1 #1 + F3 #8 | todo panic #1 | a probe taking the database's write lock (`migrate`-shaped), which the held transaction must fail |
 
 ### public-path integration target (`tests/epoch_journal.rs`)
+
+`explicit_memory_database_is_volatile` covers explicit `:memory:` selection,
+successful appends and an empty journal after reopening (F1-F3).
 
 | Test | Spec anchor | Bodies | First red | Rejects |
 | --- | --- | --- | --- | --- |

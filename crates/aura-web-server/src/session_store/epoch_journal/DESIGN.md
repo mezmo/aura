@@ -13,7 +13,7 @@ The specification this surface implements is
 | --- | --- | --- |
 | `EpochSqliteJournalStore` | A session's journal is one stream under one Epoch category in one SQLite file, appended under optimistic concurrency. | Two writers interleaving on one session: a stale `expected` is refused as `Conflict`, fencing the second writer. |
 | `JournalRecord` | A permissive JSON transport with unit Epoch identity, not a statically validated `SessionEvent`: any valid JSON decodes as a record (the permissiveness C3's stored row relies on), and encoding a valid event is the append body's obligation under the F1 fill contract. | A stored row whose meaning depends on a second identity field, an extracted discriminator or an out-of-band tag. |
-| `SqliteSessionStore` | On this backend the journal is the only durable capability; approvals, tasks, skills, runs and the bus stay in memory. | The other capabilities silently becoming durable (or the journal silently staying volatile). |
+| `SqliteSessionStore` | File-backed SQLite persists journals; explicit `:memory:` selection is volatile. Other capabilities stay in memory. | The other capabilities silently becoming durable. |
 | `SessionStoreConfig::Sqlite` / `SessionStoreBackend::Sqlite` | The backend is chosen by deployment environment (`AURA_SESSION_STORE=sqlite`), never by agent TOML. | A per-agent configuration selecting a server-wide store. |
 | `SqliteSessionStoreConfig` | Carries the SQLite database file path. | — (see the required-path note below) |
 
