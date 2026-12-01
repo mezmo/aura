@@ -75,7 +75,7 @@ pub enum SessionStoreConfig {
     Redis(RedisSessionStoreConfig),
     /// Restart-durable approvals under a root directory.
     File(FileSessionStoreConfig),
-    /// Restart-durable session journals over a database file.
+    /// SQLite-backed session journals.
     Sqlite(SqliteSessionStoreConfig),
 }
 
@@ -194,7 +194,7 @@ impl FileSessionStoreConfig {
 
 impl SqliteSessionStoreConfig {
     /// Read the SQLite database path from the environment. The path is
-    /// required.
+    /// required; `:memory:` selects a volatile database.
     fn from_env() -> Result<Self, ConfigError> {
         let path = env_var("AURA_SESSION_STORE_SQLITE_PATH").ok_or_else(|| {
             ConfigError::Validation(
