@@ -684,13 +684,16 @@ impl PreparedAgent {
             let scope = crate::hitl::AgentScope::Single {
                 session_id: build_context_owned.session_id.clone(),
             };
-            let wrapper = Arc::new(crate::hitl::HitlApprovalWrapper::new(
-                hitl.patterns.clone(),
-                hitl.route.clone(),
-                scope.clone(),
-                build_context_owned.agent.name.clone(),
-                build_context_owned.instance_id.clone(),
-            ));
+            let wrapper = Arc::new(
+                crate::hitl::HitlApprovalWrapper::new(
+                    hitl.patterns.clone(),
+                    hitl.route.clone(),
+                    scope.clone(),
+                    build_context_owned.agent.name.clone(),
+                    build_context_owned.instance_id.clone(),
+                )
+                .metered_as(build_context_owned.agent_labels()),
+            );
             hitl_gate = Some(Arc::clone(&wrapper));
             let gate_layer: Arc<dyn crate::tool_middleware::ToolMiddleware> =
                 Arc::new(WrapperLayer(wrapper));
@@ -702,6 +705,7 @@ impl PreparedAgent {
                 build_context_owned.agent.name.clone(),
                 build_context_owned.instance_id.clone(),
             )
+            .metered_as(build_context_owned.agent_labels())
             .with_gated_patterns(hitl.patterns.clone());
             hitl_approval_tool = Some(approval_tool.clone());
             build_context_owned.hitl_request_approval_tool = Some(approval_tool);

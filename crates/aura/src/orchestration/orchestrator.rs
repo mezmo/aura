@@ -1281,7 +1281,8 @@ impl Orchestrator {
                 scope.clone(),
                 worker_build_context.agent.name.clone(),
                 worker_build_context.instance_id.clone(),
-            );
+            )
+            .metered_as(worker_build_context.agent_labels());
             // The park arm needs the store-bearing route; webhook deployments
             // keep the live decision path.
             if let (
@@ -1305,6 +1306,7 @@ impl Orchestrator {
                     worker_build_context.agent.name.clone(),
                     worker_build_context.instance_id.clone(),
                 )
+                .metered_as(worker_build_context.agent_labels())
                 .with_gated_patterns(hitl.patterns.clone()),
             );
         }
@@ -2176,6 +2178,33 @@ impl Orchestrator {
         let base =
             ctx.build_continuation_prompt(max_iterations, show_tool_chain, content_max_length);
         format!("Current time: {timestamp}\n\n{base}")
+    }
+
+    /// One worker task's outcome and wall-clock, in the metrics, under the
+    /// label [`worker_label`] gives the task's worker.
+    fn record_task_metric(&self, worker_name: Option<&str>, outcome: &str, duration_ms: u64) {
+        crate::metrics::record_task(
+            &self.agent_build_context.config_agent,
+            worker_label(
+                &self.config.workers,
+                worker_name,
+                &self.agent_build_context.config_agent,
+            ),
+            outcome,
+            std::time::Duration::from_millis(duration_ms),
+        );
+    }
+
+    /// One routing decision, in the metrics. A post-execute call that fails
+    /// before it routes records its own decision where it is handled.
+    fn record_routing_metric(&self, response: &PlanningResponse) {
+        use crate::metrics::decision;
+        let decision = match response {
+            PlanningResponse::Direct { .. } => decision::DIRECT_ANSWER,
+            PlanningResponse::Clarification { .. } => decision::CLARIFICATION,
+            PlanningResponse::StepsPlan { .. } => decision::ORCHESTRATED,
+        };
+        crate::metrics::record_routing_decision(&self.agent_build_context.config_agent, decision);
     }
 
     /// Stream a planning call with transient-provider retry and backoff.
@@ -3969,6 +3998,11 @@ Assign tasks to the worker whose tools best match the required operations."#,
                             .await;
                         let result_for_event = final_result.clone();
                         let success = exec_result.structured_output.is_some();
+                        self.record_task_metric(
+                            worker_name.as_deref(),
+                            if success { "completed" } else { "soft_failure" },
+                            duration_ms,
+                        );
                         if let Some(t) = plan.get_task_mut(task_id) {
                             if success {
                                 t.complete(final_result);
@@ -4004,6 +4038,11 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     // The partial output goes through the artifact flow
                     // like a result, but the task fails as a timeout.
                     Ok(TaskOutcome::TimedOut { message }) => {
+                        self.record_task_metric(
+                            worker_name.as_deref(),
+                            "agent_timeout",
+                            duration_ms,
+                        );
                         let final_result = self
                             .maybe_create_artifact(
                                 &wave_persistence,
@@ -4033,6 +4072,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     // is kept apart from the error, so code that rewrites the
                     // error still keeps the output.
                     Ok(TaskOutcome::FailedWithOutput { error, output }) => {
+                        self.record_task_metric(worker_name.as_deref(), "failed", duration_ms);
                         let category = Self::categorize_failure_error(&error);
                         let output = self
                             .maybe_create_artifact(
@@ -4073,6 +4113,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     }) => {
                         // The task awaits human decisions: no artifact, no
                         // completion event; one blocked event per parked call.
+                        self.record_task_metric(worker_name.as_deref(), "blocked", duration_ms);
                         let worker_id = worker_name.clone().unwrap_or(self.orchestrator_id.clone());
                         for call in &pending {
                             emitter
@@ -4102,6 +4143,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     Err(e) => {
                         let err_str = e.to_string();
                         let category = Self::categorize_failure_error(&err_str);
+                        self.record_task_metric(worker_name.as_deref(), "failed", duration_ms);
                         if let Some(t) = plan.get_task_mut(task_id) {
                             t.fail(err_str.clone(), category);
                         }
@@ -5273,6 +5315,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
             )
             .await?;
         let initial_planning_ms = planning_start.elapsed().as_millis() as u64;
+        self.record_routing_metric(&response);
 
         let result = match response {
             PlanningResponse::Direct {
@@ -5408,7 +5451,13 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 )
                 .await?
             {
-                IterationOutcome::FinalResult(s) => break s,
+                IterationOutcome::FinalResult(s) => {
+                    crate::metrics::record_planning_cycles(
+                        &self.agent_build_context.config_agent,
+                        iteration as u64,
+                    );
+                    break s;
+                }
                 IterationOutcome::Continue {
                     new_plan,
                     previous_context: pc,
@@ -5714,6 +5763,9 @@ Assign tasks to the worker whose tools best match the required operations."#,
             )
             .await;
 
+        if let Ok((response, _, _)) = &routing {
+            self.record_routing_metric(response);
+        }
         let decision_elapsed = decision_start.elapsed();
         let decision_latency = decision_elapsed.as_secs_f64();
         // The continuation decision call doubles as the planning step for the
@@ -5937,18 +5989,29 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     .record("orchestration.post_execute_decision", "coordinator_error");
                 let err_str = e.to_string();
                 let category = Self::categorize_failure_error(&err_str);
-                let note = match category {
-                    FailureCategory::AgentTimeout => {
-                        format!("Post-execute coordinator call timed out: {}", err_str)
-                    }
-                    FailureCategory::DepthExhausted => {
+                let (decision, note) = match category {
+                    FailureCategory::AgentTimeout => (
+                        crate::metrics::decision::COORDINATOR_TIMEOUT,
+                        format!("Post-execute coordinator call timed out: {}", err_str),
+                    ),
+                    FailureCategory::DepthExhausted => (
+                        crate::metrics::decision::COORDINATOR_TURN_BUDGET_EXHAUSTED,
                         format!(
                             "Post-execute coordinator exhausted its turn budget without routing: {}",
                             err_str
-                        )
-                    }
-                    _ => format!("Post-execute coordinator call failed: {}", err_str),
+                        ),
+                    ),
+                    _ => (
+                        crate::metrics::decision::COORDINATOR_ERROR,
+                        format!("Post-execute coordinator call failed: {}", err_str),
+                    ),
                 };
+                // The run ends `ok` with the raw task results, so this routing
+                // decision is what the metrics keep of the failed call.
+                crate::metrics::record_routing_decision(
+                    &self.agent_build_context.config_agent,
+                    decision,
+                );
                 tracing::warn!("{}", note);
                 let raw = Self::build_raw_task_results(&plan, &note);
                 Self::emit_event(

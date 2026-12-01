@@ -35,6 +35,8 @@ pub struct RequestApprovalTool {
     gated_patterns: Arc<[GlobPattern]>,
     /// Names of the registered tools the config gate wraps and a pattern matches.
     gated_tools: Arc<[String]>,
+    /// How the tool's metrics name the agent that calls it.
+    labels: crate::metrics::AgentLabels,
 }
 
 impl RequestApprovalTool {
@@ -51,11 +53,20 @@ impl RequestApprovalTool {
             // A worker's tool is built inside its run; a single agent's is built
             // before one exists and is bound by `begin_run`.
             run: Arc::new(crate::run_context::BoundRun::captured()),
+            labels: crate::metrics::AgentLabels::main(&agent_name),
             agent_name,
             instance_id,
             gated_patterns: Arc::from([]),
             gated_tools: Arc::from([]),
         }
+    }
+
+    /// Name the agent in the tool's metrics as `labels` do, which a worker
+    /// needs so its config is named beside it.
+    #[must_use]
+    pub fn metered_as(mut self, labels: crate::metrics::AgentLabels) -> Self {
+        self.labels = labels;
+        self
     }
 
     /// Names the patterns the config gate enforces, which
@@ -172,6 +183,18 @@ fn approval_outcome_to_tool_result(
         Err(e) => Err(ToolError::ToolCallError(
             format!("Approval request failed: {e}. You may try again or notify the user.").into(),
         )),
+    }
+}
+
+/// `aura.decision` of an approval outcome, with the values the config
+/// gate's live arm records.
+fn outcome_metric_label(result: &Result<ApprovalOutcome, ApprovalError>) -> &'static str {
+    match result {
+        Ok(ApprovalOutcome::Decided(ApprovalDecision::Approved)) => "approved",
+        Ok(ApprovalOutcome::Decided(ApprovalDecision::Denied { .. })) => "denied",
+        Ok(ApprovalOutcome::TimedOut { .. }) => "timeout",
+        Ok(ApprovalOutcome::Cancelled(_)) => "cancelled",
+        Err(_) => "error",
     }
 }
 
@@ -304,12 +327,20 @@ impl Tool for RequestApprovalTool {
             .unwrap_or_else(crate::request_cancellation::RequestCancelToken::unbound);
         // `DecisionRoute` emits the lifecycle itself; the scope is how those
         // events find the run, since rig calls this off it.
+        let pending = crate::metrics::hitl_pending(&self.labels);
+        let asked = std::time::Instant::now();
         let decided = match run {
             Some(run) => {
                 crate::run_context::with_run(run, self.route.decide(request, &cancel)).await
             }
             None => self.route.decide(request, &cancel).await,
         };
+        drop(pending);
+        crate::metrics::record_hitl_decision(
+            &self.labels,
+            outcome_metric_label(&decided),
+            asked.elapsed(),
+        );
         approval_outcome_to_tool_result(decided, &args.action_description)
     }
 }
@@ -574,6 +605,101 @@ mod tests {
             .with_gated_tools([(None, "slack_post_message")]);
         let description = scoped.definition(String::new()).await.description;
         assert!(!description.contains("slack_post_message"), "{description}");
+    }
+
+    /// A live `request_approval` counts as pending while it waits and records
+    /// its decision, as the config gate's live arm does.
+    #[cfg(feature = "otel")]
+    #[tokio::test]
+    async fn a_request_is_pending_until_decided_and_its_decision_is_recorded() {
+        crate::metrics::init(false).unwrap();
+        let agent = "request-approval-metered";
+        let store: Arc<dyn ApprovalStore> = Arc::new(InMemoryApprovalStore::new());
+        let bus: Arc<dyn EventBus> = Arc::new(InMemoryEventBus::new());
+        let registry = PendingApprovals::with_backend(store, bus);
+        let route = Arc::new(DecisionRoute::Conversational {
+            registry: registry.clone(),
+            timeout: std::time::Duration::from_secs(60),
+        });
+        let tool = RequestApprovalTool::new(
+            route,
+            AgentScope::Single { session_id: None },
+            "test-agent".to_string(),
+            "test-instance-id".to_string(),
+        )
+        .metered_as(crate::metrics::AgentLabels::main(agent));
+        let args = RequestApprovalArgs {
+            action_description: "deploy".to_string(),
+            risk_rationale: "prod change".to_string(),
+            context: None,
+            tool_call_intent: None,
+        };
+
+        let (run, mut rx) = crate::run_context::RunContext::channel(aura_events::RunId::mint());
+        let call = tokio::spawn(crate::run_context::with_run(run, async move {
+            tool.call(args).await
+        }));
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("requested event should arrive")
+            .expect("event channel open");
+        let AgentEventPayload::ApprovalRequested(req) = event.payload else {
+            panic!("expected Requested event");
+        };
+        let decision_id = DecisionId::parse(&req.decision_id).expect("valid decision id");
+
+        let pending =
+            format!(r#"aura_hitl_pending{{aura_agent="{agent}",gen_ai_agent_name="{agent}"}} 1"#);
+        let text = crate::metrics::render_prometheus().expect("render");
+        assert!(text.contains(&pending), "missing `{pending}` in:\n{text}");
+
+        registry
+            .resolve(&decision_id, ApprovalDecision::Denied { reason: None })
+            .await
+            .expect("resolve");
+        call.await
+            .expect("call task did not panic")
+            .expect("denied is Ok");
+
+        let text = crate::metrics::render_prometheus().expect("render");
+        for needle in [
+            format!(r#"aura_hitl_pending{{aura_agent="{agent}",gen_ai_agent_name="{agent}"}} 0"#),
+            format!(
+                r#"aura_hitl_decision_duration_seconds_count{{aura_agent="{agent}",aura_decision="denied",gen_ai_agent_name="{agent}"}} 1"#
+            ),
+        ] {
+            assert!(text.contains(&needle), "missing `{needle}` in:\n{text}");
+        }
+    }
+
+    #[test]
+    fn every_outcome_has_the_gate_s_label() {
+        let cases = [
+            (
+                Ok(ApprovalOutcome::Decided(ApprovalDecision::Approved)),
+                "approved",
+            ),
+            (
+                Ok(ApprovalOutcome::Decided(ApprovalDecision::Denied {
+                    reason: None,
+                })),
+                "denied",
+            ),
+            (
+                Ok(ApprovalOutcome::TimedOut {
+                    waited: std::time::Duration::from_secs(1),
+                }),
+                "timeout",
+            ),
+            (
+                Ok(ApprovalOutcome::Cancelled(CancelReason::ClientDisconnected)),
+                "cancelled",
+            ),
+            (Err(ApprovalError::Transport("down".to_string())), "error"),
+        ];
+        for (outcome, label) in cases {
+            assert_eq!(outcome_metric_label(&outcome), label);
+        }
     }
 
     #[tokio::test]
