@@ -30,6 +30,7 @@ use crate::streaming::{
     collect_stream_to_completion, process_sse_stream_full, sse_body,
 };
 use crate::types::*;
+use aura::metrics::{AgentRole, Ingress, RunMeasure};
 
 // ---------------------------------------------------------------------------
 // The runtime-backed chat path.
@@ -1149,13 +1150,15 @@ pub async fn execute_completion(
     config: CompletionConfig,
     delivery: DeliveryMode,
 ) {
-    let _active_guard = ActiveRequestGuard::new(config.active_requests.clone());
+    let _active_guard = ActiveRequestGuard::new(config.active_requests.clone(), Ingress::Http);
 
     let _resource_guard =
         RequestResourceGuard::new(config.request_id.clone(), config.pending_approvals.clone());
 
     let invocation_parameters = aura::logging::llm_invocation_parameters(&setup.config.agent.llm);
     let orchestration_enabled = setup.config.orchestration_enabled();
+    let agent_name = setup.config.agent_id().to_owned();
+    let started = tokio::time::Instant::now();
 
     // Destructure to move chat_history instead of cloning
     let RequestSetup {
@@ -1187,6 +1190,7 @@ pub async fn execute_completion(
         .await;
     let cancel_tx = run.cancel_token();
     let usage_state = run.usage().clone();
+    let work_end = run.work_end();
 
     // The run's events are buffered from the moment it starts, so taking the
     // receiver after `stream` returns loses nothing it already emitted.
@@ -1226,6 +1230,12 @@ pub async fn execute_completion(
             let (outcome, termination) =
                 collect_stream_to_completion(&config.stream_config, &config.turn_context, stream)
                     .await;
+            let termination = collected_termination(
+                termination,
+                &config.stream_shutdown_token,
+                started.elapsed(),
+                config.timeout_duration,
+            );
 
             if outcome.usage.is_some() && !outcome.content.is_empty() {
                 response_content.set(outcome.content.clone());
@@ -1253,7 +1263,7 @@ pub async fn execute_completion(
                 rehydrated_skills,
             };
 
-            process_sse_stream_full(
+            let termination = process_sse_stream_full(
                 &config.stream_config,
                 &config.turn_context,
                 stream,
@@ -1265,11 +1275,32 @@ pub async fn execute_completion(
                 config.inactivity_timeout,
                 callbacks,
             )
-            .await
+            .await;
+            collected_termination(
+                termination,
+                &config.stream_shutdown_token,
+                started.elapsed(),
+                config.timeout_duration,
+            )
         }
     };
 
+    let duration = run_duration(started, work_end.as_ref(), &config.stream_shutdown_token).await;
     otel_ctx.record_output(&termination);
+    aura::metrics::record_run(RunMeasure {
+        agent: &agent_name,
+        ingress: Ingress::Http,
+        role: AgentRole::Main,
+        orchestration: orchestration_enabled,
+        error_type: termination.error_type(),
+        duration,
+        inference_calls: Some(usage_state.llm_turns()),
+        // An orchestrated run gets no per-run tool count: the hook that
+        // counts them is only on a single agent's stream, and worker and
+        // coordinator tool calls are measured per tool in
+        // gen_ai.execute_tool.duration instead.
+        tool_calls: (!orchestration_enabled).then(|| usage_state.tool_calls()),
+    });
 
     match &termination {
         StreamTermination::Complete => {
@@ -1290,6 +1321,63 @@ pub async fn execute_completion(
     }
 
     aura::logging::flush_tracer().await;
+}
+
+/// How long a run's reader waits for the run's work to end before recording
+/// the run, once its stream has ended (`AgentRun::work_end`).
+pub(crate) const WORK_END_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Reads how long a run took as its stream ended, then waits for the run's
+/// work to end (`WorkEnd::wait`), so the usage the caller reads next holds
+/// what that work recorded and the duration leaves the wait out. A task
+/// that is stopped drops its streams on the way out, and what their meters
+/// record then lands before the caller records the run. A worker stuck in a
+/// tool holds the task past the grace, and the caller goes on without it.
+/// The wait ends once `drain`, the server's stream drain, begins, since the
+/// drain aborts the caller a few seconds later and a caller that waited
+/// through it would lose the run's record.
+pub(crate) async fn run_duration(
+    started: tokio::time::Instant,
+    work_end: Option<&aura::streaming::WorkEnd>,
+    drain: &tokio_util::sync::CancellationToken,
+) -> std::time::Duration {
+    let duration = started.elapsed();
+    if let Some(work_end) = work_end {
+        work_end.wait(WORK_END_GRACE, drain).await;
+    }
+    duration
+}
+
+/// How a run ended, for the run metric, from how its stream ended. A run
+/// the server's drain or its deadline stops ends its stream with an error,
+/// or with no item at all when an orchestrated run is cancelled, so read
+/// off the stream alone it is a provider failure or a normal end: the
+/// collecting path has no timers of its own, and the SSE path's can lose
+/// the race to such an ending. A cancelled shutdown token names the drain,
+/// and a run at or past its deadline names the timeout.
+fn collected_termination(
+    from_stream: StreamTermination,
+    shutdown: &tokio_util::sync::CancellationToken,
+    elapsed: std::time::Duration,
+    timeout: Option<std::time::Duration>,
+) -> StreamTermination {
+    run_cut(shutdown, elapsed, timeout).unwrap_or(from_stream)
+}
+
+/// `Shutdown` once the drain has begun, `Timeout` for a run that ran for
+/// its deadline or past it, and `None` for a run neither stopped.
+pub(crate) fn run_cut(
+    shutdown: &tokio_util::sync::CancellationToken,
+    elapsed: std::time::Duration,
+    timeout: Option<std::time::Duration>,
+) -> Option<StreamTermination> {
+    if shutdown.is_cancelled() {
+        return Some(StreamTermination::Shutdown);
+    }
+    if timeout.is_some_and(|timeout| elapsed >= timeout) {
+        return Some(StreamTermination::Timeout);
+    }
+    None
 }
 
 /// Build the final JSON response for non-streaming completions.
@@ -2101,6 +2189,84 @@ fn error_response(
 
 #[cfg(test)]
 mod tests {
+    /// A run's duration stops as its stream ends, whatever the wait for its
+    /// work adds, and the server's drain cuts that wait short so the run is
+    /// recorded before the drain aborts its reader.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_s_duration_leaves_out_the_wait_for_its_work() {
+        use std::time::Duration;
+        use tokio_util::sync::CancellationToken;
+
+        let stuck = aura::streaming::AgentRun::new(
+            Box::pin(futures_util::stream::empty()),
+            CancellationToken::new(),
+            aura::UsageState::new(),
+        )
+        .ending_with(CancellationToken::new());
+        let work_end = stuck.work_end();
+        let drain = CancellationToken::new();
+
+        let started = tokio::time::Instant::now();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let duration = super::run_duration(started, work_end.as_ref(), &drain).await;
+        assert_eq!(duration, Duration::from_secs(2));
+        assert_eq!(
+            started.elapsed(),
+            Duration::from_secs(2) + super::WORK_END_GRACE
+        );
+
+        drain.cancel();
+        let started = tokio::time::Instant::now();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let duration = super::run_duration(started, work_end.as_ref(), &drain).await;
+        assert_eq!(duration, Duration::from_secs(2));
+        assert_eq!(
+            started.elapsed(),
+            Duration::from_secs(2),
+            "the drain waits for nothing"
+        );
+    }
+
+    /// The collecting path reads a stopped run off its stream as a failure
+    /// or a normal end; the drain and the deadline name it instead.
+    #[test]
+    fn a_collected_run_s_ending_names_the_drain_or_the_deadline() {
+        use super::StreamTermination as T;
+        use super::collected_termination as ending;
+        use std::time::Duration;
+
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let limit = Some(Duration::from_secs(30));
+        let early = Duration::from_secs(1);
+        let late = Duration::from_secs(30);
+        let error = || T::StreamError("x".into());
+        assert!(matches!(
+            ending(T::Complete, &shutdown, early, limit),
+            T::Complete
+        ));
+        assert!(matches!(
+            ending(error(), &shutdown, early, limit),
+            T::StreamError(_)
+        ));
+        assert!(matches!(
+            ending(T::Complete, &shutdown, late, limit),
+            T::Timeout
+        ));
+        assert!(matches!(
+            ending(error(), &shutdown, late, limit),
+            T::Timeout
+        ));
+        assert!(matches!(
+            ending(T::Complete, &shutdown, late, None),
+            T::Complete
+        ));
+        shutdown.cancel();
+        assert!(matches!(
+            ending(T::Complete, &shutdown, early, None),
+            T::Shutdown
+        ));
+    }
+
     use super::*;
     use crate::types::{ChatMessage, ChatMessageFunctionCall, ChatMessageToolCall, Role};
     use aura::skill_tool::{LOAD_SKILL_TOOL_NAME, READ_SKILL_FILE_TOOL_NAME};

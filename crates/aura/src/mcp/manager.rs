@@ -10,6 +10,9 @@ use tracing::{debug, info, warn};
 
 /// MCP client for managing connections to MCP servers
 pub struct McpManager {
+    /// Servers whose connection is opened per request, with the request's
+    /// forwarded headers.
+    pub per_request_servers: std::collections::HashSet<String>,
     pub server_info: HashMap<String, ServerInfo>,
     /// Store streamable HTTP clients for http_streamable transport
     pub streamable_clients: HashMap<String, McpClient>,
@@ -59,6 +62,31 @@ impl McpManager {
             stdio_tools: HashMap::new(),
             sanitize_schemas,
             user_agent: default_mcp_user_agent(),
+            per_request_servers: std::collections::HashSet::new(),
+        }
+    }
+
+    /// Record every server's connection state and tool count for `agent`
+    /// in the metrics. The gauges hold the newest attempt: every request
+    /// connects again as its agent is built (`PreparedAgent::prepare` for a
+    /// single agent, `Orchestrator::new` under orchestration), so a server
+    /// that drops shows as disconnected from the next request on, not only
+    /// at startup. A server reached with forwarded request headers is left
+    /// out: its connection is one caller's, so one caller's expired token
+    /// would read as the server down for everyone, and the startup probe,
+    /// which has no request to forward, would read as every pod starting
+    /// disconnected.
+    pub fn record_connection_metrics(&self, agent: &str) {
+        for (server, info) in &self.server_info {
+            if self.per_request_servers.contains(server) {
+                continue;
+            }
+            crate::metrics::set_mcp_server_status(
+                agent,
+                server,
+                matches!(info.status, ConnectionStatus::Connected),
+                info.tools_count as u64,
+            );
         }
     }
 
@@ -82,6 +110,9 @@ impl McpManager {
 
         for (server_name, server_config) in &mcp_config.servers {
             info!("Connecting to MCP server: {}", server_name);
+            if server_config.forwards_request_headers() {
+                manager.per_request_servers.insert(server_name.clone());
+            }
 
             let transport = Self::transport_label(server_config).to_string();
             let connect_result = tokio::time::timeout(
@@ -1046,9 +1077,12 @@ impl McpManager {
     /// tools under (`None` matches everything). Resolution otherwise uses
     /// [`resolve_winning_tools`](Self::resolve_winning_tools), so a name the
     /// filter excludes or that another server's tool shadows is unreachable
-    /// here exactly as it would be through normal registration.
+    /// here exactly as it would be through normal registration. The call
+    /// is recorded in the MCP operation metric under `agent`, as a
+    /// registered tool's is.
     pub async fn execute_fallback_tool(
         &self,
+        agent: &crate::metrics::AgentLabels,
         tool_name: &str,
         arguments: &str,
         filter: Option<&[GlobPattern]>,
@@ -1079,10 +1113,16 @@ impl McpManager {
             "Executing fallback tool '{}' via server '{}'",
             tool_name, server_name
         );
-        client
-            .call_tool(tool_name, args_map, None)
-            .await
-            .map_err(|e| format!("Tool execution failed: {}", e))
+        let started = std::time::Instant::now();
+        let result = client.call_tool(tool_name, args_map, None).await;
+        crate::metrics::record_mcp_operation(
+            agent,
+            client.namespace().as_ref(),
+            tool_name,
+            super::execution::mcp_error_type(&result),
+            started.elapsed(),
+        );
+        result.map_err(|e| format!("Tool execution failed: {}", e))
     }
 }
 
@@ -1094,6 +1134,44 @@ impl Default for McpManager {
 
 #[cfg(test)]
 mod tests {
+    /// The connection gauges describe the connections a config owns. A
+    /// server reached with forwarded request headers connects per request,
+    /// so its state is nobody's to publish.
+    #[test]
+    fn connection_gauges_leave_out_servers_reached_with_forwarded_headers() {
+        if !crate::metrics::is_available() {
+            return;
+        }
+        crate::metrics::init(false).unwrap();
+        let mut manager = super::McpManager::new();
+        for name in ["static", "forwarded"] {
+            manager.server_info.insert(
+                name.to_owned(),
+                super::ServerInfo {
+                    name: name.to_owned(),
+                    description: None,
+                    tools_count: 3,
+                    status: super::ConnectionStatus::Connected,
+                    transport: "http_streamable".to_owned(),
+                },
+            );
+        }
+        manager.per_request_servers.insert("forwarded".to_owned());
+        manager.record_connection_metrics("gauge-agent");
+
+        let text = crate::metrics::render_prometheus().unwrap();
+        for needle in [
+            r#"aura_mcp_server_connected{aura_agent="gauge-agent",aura_mcp_server="static",gen_ai_agent_name="gauge-agent"} 1"#,
+            r#"aura_mcp_server_tools{aura_agent="gauge-agent",aura_mcp_server="static",gen_ai_agent_name="gauge-agent"} 3"#,
+        ] {
+            assert!(text.contains(needle), "missing {needle} in:\n{text}");
+        }
+        assert!(
+            !text.contains(r#"aura_mcp_server="forwarded""#),
+            "a per-request server was published:\n{text}"
+        );
+    }
+
     use super::*;
     use crate::config::{McpConfig, McpServerConfig};
     use serde_json::json;
@@ -1226,7 +1304,12 @@ mod tests {
             };
 
             manager
-                .execute_fallback_tool("query_range", "{}", None)
+                .execute_fallback_tool(
+                    &crate::metrics::AgentLabels::main("test"),
+                    "query_range",
+                    "{}",
+                    None,
+                )
                 .await
                 .expect("the surviving tool is callable");
 
@@ -1269,7 +1352,12 @@ mod tests {
             // the filter must exclude it regardless.
             let filter = vec![aura_config::GlobPattern::from("public:*")];
             manager
-                .execute_fallback_tool("list_pods", "{}", Some(&filter))
+                .execute_fallback_tool(
+                    &crate::metrics::AgentLabels::main("test"),
+                    "list_pods",
+                    "{}",
+                    Some(&filter),
+                )
                 .await
                 .expect("the filter-passing tool is callable");
 
@@ -1284,7 +1372,12 @@ mod tests {
         async fn an_unknown_name_is_an_error() {
             let manager = McpManager::with_sanitization(false);
             let err = manager
-                .execute_fallback_tool("does_not_exist", "{}", None)
+                .execute_fallback_tool(
+                    &crate::metrics::AgentLabels::main("test"),
+                    "does_not_exist",
+                    "{}",
+                    None,
+                )
                 .await
                 .expect_err("no server advertises this name");
             assert!(err.contains("does_not_exist"), "{err}");

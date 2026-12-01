@@ -16,6 +16,7 @@ use super::events::{
 use super::search::{self, SlackSearchTool};
 use super::socket_mode;
 use crate::types::{ActiveRequestGuard, AppState};
+use aura::metrics::{AgentRole, Ingress, RunMeasure};
 
 /// Capacity of the socket-to-dispatcher channel.
 const EVENT_QUEUE: usize = 64;
@@ -247,9 +248,9 @@ fn queue_answer(ingress: &Arc<SlackIngress>, inbound: Inbound, earlier: Option<V
     );
     let ingress = Arc::clone(ingress);
     let tracker = Arc::clone(&ingress.state.active_requests);
-    let active = ActiveRequestGuard::new(Arc::clone(&tracker));
+    let active = ActiveRequestGuard::waiting(Arc::clone(&tracker));
     let task = async move {
-        let _active = active;
+        let mut active = active;
         let slot = tokio::select! {
             biased;
             () = ingress.state.shutdown_token.cancelled() => return,
@@ -257,6 +258,9 @@ fn queue_answer(ingress: &Arc<SlackIngress>, inbound: Inbound, earlier: Option<V
         };
         drop(waiting);
         if slot.is_ok() {
+            // A run from here, not from the queue, so the gauge reads what
+            // is running rather than what is waiting for a slot.
+            active.started(Ingress::Slack);
             ingress.answer(inbound, earlier, run_id).await;
         }
     };
@@ -370,6 +374,8 @@ impl SlackIngress {
         })
         .expect("the id starts with \"slack:\", so it is not blank");
         let (config, tools) = run_setup(&self.config, &self.api, inbound);
+        let agent_name = config.agent_id().to_owned();
+        let orchestration = config.orchestration_enabled();
         debug!(
             request_id,
             search = inbound.action_token.is_some(),
@@ -383,6 +389,7 @@ impl SlackIngress {
 
         let timeout = (self.state.streaming_timeout_secs > 0)
             .then(|| Duration::from_secs(self.state.streaming_timeout_secs));
+        let started = tokio::time::Instant::now();
         let run = agent
             .stream(
                 &inbound.text,
@@ -392,6 +399,8 @@ impl SlackIngress {
                 request_id,
             )
             .await;
+        let usage = run.usage().clone();
+        let work_end = run.work_end();
 
         // The run's own deadline only fires between hook points, so the
         // consumer bounds the wall clock too and, on timeout or shutdown,
@@ -401,6 +410,28 @@ impl SlackIngress {
             () = self.state.stream_shutdown_token.cancelled() => Err(RunError::Cancelled),
             outcome = bounded(timeout, final_content(run.into_events())) => outcome,
         };
+        let outcome = cut_outcome(
+            outcome,
+            &self.state.stream_shutdown_token,
+            started.elapsed(),
+            timeout,
+        );
+        let duration = crate::handlers::run_duration(
+            started,
+            work_end.as_ref(),
+            &self.state.stream_shutdown_token,
+        )
+        .await;
+        aura::metrics::record_run(RunMeasure {
+            agent: &agent_name,
+            ingress: Ingress::Slack,
+            role: AgentRole::Main,
+            orchestration,
+            error_type: outcome.as_ref().err().map(RunError::metric_error_type),
+            duration,
+            inference_calls: Some(usage.llm_turns()),
+            tool_calls: (!orchestration).then(|| usage.tool_calls()),
+        });
         match &outcome {
             Err(RunError::TimedOut) => {
                 agent
@@ -495,6 +526,25 @@ where
     content.ok_or(RunError::NoFinal)
 }
 
+/// A failed run as the drain or its deadline name it. A run they stop
+/// ends its stream with an error, or with no final answer, before the
+/// consumer's own timer fires; a run that gave its answer keeps it.
+fn cut_outcome(
+    outcome: Result<String, RunError>,
+    shutdown: &tokio_util::sync::CancellationToken,
+    elapsed: Duration,
+    timeout: Option<Duration>,
+) -> Result<String, RunError> {
+    let Err(error) = outcome else {
+        return outcome;
+    };
+    Err(match crate::handlers::run_cut(shutdown, elapsed, timeout) {
+        Some(crate::streaming::StreamTermination::Shutdown) => RunError::Cancelled,
+        Some(crate::streaming::StreamTermination::Timeout) => RunError::TimedOut,
+        _ => error,
+    })
+}
+
 async fn bounded<F>(limit: Option<Duration>, work: F) -> Result<String, RunError>
 where
     F: Future<Output = Result<String, RunError>>,
@@ -521,6 +571,21 @@ enum RunError {
     TimedOut,
     #[error("run cancelled by server shutdown")]
     Cancelled,
+}
+
+impl RunError {
+    /// `error.type` for the run metric. Build failures never reach the
+    /// metric, since the run is recorded only once it has streamed.
+    fn metric_error_type(&self) -> &'static str {
+        match self {
+            RunError::Slack(_) => "slack_error",
+            RunError::Build(_) => "build_error",
+            RunError::Stream(_) => "stream_error",
+            RunError::NoFinal => "no_final",
+            RunError::TimedOut => "timeout",
+            RunError::Cancelled => "shutdown",
+        }
+    }
 }
 
 /// Map earlier messages, oldest first, onto chat history: each message
@@ -599,6 +664,43 @@ fn bot_took_part_before(messages: &[SlackMessage], bot: &BotIdentity, ts: &str) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A run its own deadline cut ends its stream before the consumer's
+    /// timer fires; it is still a timeout, and so is shutdown's cut.
+    #[test]
+    fn a_run_cut_by_its_deadline_or_the_drain_is_named_for_it() {
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let limit = Some(Duration::from_secs(30));
+        let early = Duration::from_secs(1);
+        let late = Duration::from_secs(30);
+        let failed = || Err(RunError::Stream("x".into()));
+
+        assert!(matches!(
+            cut_outcome(failed(), &shutdown, early, limit),
+            Err(RunError::Stream(_))
+        ));
+        assert!(matches!(
+            cut_outcome(failed(), &shutdown, late, limit),
+            Err(RunError::TimedOut)
+        ));
+        assert!(matches!(
+            cut_outcome(Err(RunError::NoFinal), &shutdown, late, limit),
+            Err(RunError::TimedOut)
+        ));
+        assert!(matches!(
+            cut_outcome(Err(RunError::NoFinal), &shutdown, late, None),
+            Err(RunError::NoFinal)
+        ));
+        assert!(matches!(
+            cut_outcome(Ok("answer".into()), &shutdown, late, limit),
+            Ok(answer) if answer == "answer"
+        ));
+        shutdown.cancel();
+        assert!(matches!(
+            cut_outcome(Err(RunError::NoFinal), &shutdown, early, limit),
+            Err(RunError::Cancelled)
+        ));
+    }
 
     fn bot() -> BotIdentity {
         BotIdentity {
