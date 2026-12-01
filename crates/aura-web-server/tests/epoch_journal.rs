@@ -43,6 +43,35 @@ use aura_web_server::types::build_runtime;
 #[cfg(feature = "session-store-sqlite")]
 use futures::StreamExt;
 
+#[cfg(feature = "session-store-sqlite")]
+#[tokio::test]
+async fn explicit_memory_database_is_volatile() {
+    let config = SessionStoreConfig::Sqlite(SqliteSessionStoreConfig {
+        path: ":memory:".to_owned(),
+    });
+    let session = session();
+    let events = seeded_events(&session, seed_run());
+    {
+        let store = build_session_store(&config).await.unwrap();
+        store.ping().await.unwrap();
+        seed(&store.journals(), &session, &events).await;
+        assert_eq!(
+            store.journals().latest(&session).await.unwrap(),
+            Some(seq(3))
+        );
+    }
+    let reopened = build_session_store(&config).await.unwrap();
+    assert_eq!(reopened.journals().latest(&session).await.unwrap(), None);
+    assert!(
+        reopened
+            .journals()
+            .read(&session, seq(1), seq(3), 3)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
 /// How long one read of the session's stream waits.
 #[cfg(feature = "session-store-sqlite")]
 const READ_DEADLINE: Duration = Duration::from_secs(5);

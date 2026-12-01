@@ -538,6 +538,23 @@ async fn a_reopen_retains_events_and_continues_the_dense_sequence() {
     );
 }
 
+#[tokio::test]
+async fn an_overlong_session_id_with_nul_is_refused() {
+    let (_file, path) = journal_file();
+    let store = EpochSqliteJournalStore::connect(&path).await.unwrap();
+    let session = fixture_session(&format!("a\0{}", "é".repeat(254)));
+    let result = store
+        .append(&session, None, None, fixture_at(0), text_delta("refused"))
+        .await;
+    assert!(matches!(result, Err(SessionStoreError::Request { .. })));
+    assert_eq!(store.latest(&session).await.unwrap(), None);
+    assert!(
+        read_seqs(&store, &session, 1, 9, usize::MAX)
+            .await
+            .is_empty()
+    );
+}
+
 /// Storage bounds a stream key at 255 characters, and a session id one
 /// past that bound is a backend refusal: the append fails as `Request`
 /// and lands nowhere a truncating rewrite of the key could reach, so
@@ -551,7 +568,7 @@ async fn an_overlong_session_id_fails_as_request_and_cannot_alias_its_prefix() {
         .expect("the journal store connects");
 
     // The stream-key bound the schema's CHECK enforces.
-    let sibling_key = format!("sess_{}", "a".repeat(250));
+    let sibling_key = format!("sess_{}", "é".repeat(250));
     assert_eq!(sibling_key.chars().count(), 255);
     let overlong_key = format!("{sibling_key}X");
     let sibling = SessionId::new(sibling_key).expect("a non-blank session id");
