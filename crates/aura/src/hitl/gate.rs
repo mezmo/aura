@@ -77,8 +77,6 @@ impl HitlApprovalWrapper {
             patterns,
             route,
             scope,
-            // A worker's gate is built inside its run; a single agent's is
-            // built before one exists and is bound by `begin_run`.
             run: crate::run_context::BoundRun::captured(),
             agent_name,
             instance_id,
@@ -96,14 +94,22 @@ impl HitlApprovalWrapper {
         self.run.get()
     }
 
-    /// Hands an approval to the run's observer, warning when there is no run to
+    /// Hands an approval to `run`'s observer, warning when there is no run to
     /// hand it to — an approval nobody sees is a request that stalls unanswered.
-    async fn emit(&self, event: aura_events::agent::AgentEvent) {
-        match self.run() {
+    async fn emit(
+        &self,
+        run: Option<&Arc<crate::run_context::RunContext>>,
+        event: aura_events::agent::AgentEvent,
+    ) {
+        match run {
             Some(run) => {
                 run.emit(event).await;
             }
-            None => tracing::warn!("no run bound to this gate; its approval reaches no observer"),
+            None => tracing::warn!(
+                scope = ?self.scope,
+                agent_name = %self.agent_name,
+                "no run bound to this gate; its approval reaches no observer"
+            ),
         }
     }
 
@@ -243,13 +249,19 @@ impl HitlApprovalWrapper {
         // task returns still sweeps this ticket.
         park.guard.record(std::slice::from_ref(&call));
 
-        // The lifecycle pair goes to the live request, not the owner id.
-        self.emit(super::events::requested_event(&parked.request))
-            .await;
-        self.emit(super::events::pending_event(
-            &parked.request,
-            &parked.expires_at,
-        ))
+        // The lifecycle pair goes to the live request, not the owner id, and
+        // both events go to the one run the slot held, so a rebind cannot split
+        // them across runs.
+        let run = self.run();
+        self.emit(
+            run.as_ref(),
+            super::events::requested_event(&parked.request),
+        )
+        .await;
+        self.emit(
+            run.as_ref(),
+            super::events::pending_event(&parked.request, &parked.expires_at),
+        )
         .await;
 
         park.cell.push(call);
@@ -262,6 +274,53 @@ impl HitlApprovalWrapper {
         Ok(PreCallOutcome::ShortCircuit {
             output: PARK_SENTINEL.to_string(),
         })
+    }
+
+    /// Raises the approval as `run`'s and waits on `run`'s token for its
+    /// decision.
+    async fn decide(
+        &self,
+        run: Option<Arc<crate::run_context::RunContext>>,
+        matched: &str,
+        args: &Value,
+        ctx: &ToolCallContext,
+    ) -> Result<PreCallOutcome, ToolError> {
+        let request = ApprovalRequest {
+            version: PROTOCOL_VERSION,
+            instance_id: self.instance_id.clone(),
+            decision_id: DecisionId::generate(),
+            request_id: run
+                .as_ref()
+                .map(|run| run.id().to_string())
+                .unwrap_or_default(),
+            scope: self.scope.clone(),
+            origin: ApprovalOrigin::ConfigGate {
+                matched_pattern: matched.to_string(),
+                agent_name: self.agent_name.clone(),
+            },
+            items: vec![ApprovalItem {
+                tool_name: ctx.tool_name.clone(),
+                tool_namespace: ctx.tool_namespace.clone(),
+                arguments: args.clone(),
+                tool_call_intent: ctx.tool_call_intent.clone(),
+            }],
+        };
+        let cancel = run
+            .as_ref()
+            .map(|run| {
+                crate::request_cancellation::RequestCancelToken::from(run.cancel_token().clone())
+            })
+            .unwrap_or_else(crate::request_cancellation::RequestCancelToken::unbound);
+        // `DecisionRoute` emits the lifecycle itself; the scope is how those
+        // events find the run, since rig calls this off it.
+        let decision = match run {
+            Some(run) => {
+                crate::run_context::with_run(run, self.route.decide_for_gate(request, &cancel))
+                    .await
+            }
+            None => self.route.decide_for_gate(request, &cancel).await,
+        };
+        approval_result_to_pre_call(decision)
     }
 }
 
@@ -315,40 +374,9 @@ impl ToolWrapper for HitlApprovalWrapper {
         if let Some(park) = &self.park {
             return self.park_pre_call(park, matched, args, ctx).await;
         }
-        let run = self.run();
-        let request = ApprovalRequest {
-            version: PROTOCOL_VERSION,
-            instance_id: self.instance_id.clone(),
-            decision_id: DecisionId::generate(),
-            request_id: self.run.id_or_empty(),
-            scope: self.scope.clone(),
-            origin: ApprovalOrigin::ConfigGate {
-                matched_pattern: matched.to_string(),
-                agent_name: self.agent_name.clone(),
-            },
-            items: vec![ApprovalItem {
-                tool_name: ctx.tool_name.clone(),
-                tool_namespace: ctx.tool_namespace.clone(),
-                arguments: args.clone(),
-                tool_call_intent: ctx.tool_call_intent.clone(),
-            }],
-        };
-        let cancel = run
-            .as_ref()
-            .map(|run| {
-                crate::request_cancellation::RequestCancelToken::from(run.cancel_token().clone())
-            })
-            .unwrap_or_else(crate::request_cancellation::RequestCancelToken::unbound);
-        // `DecisionRoute` emits the lifecycle itself; the scope is how those
-        // events find the run, since rig calls this off it.
-        let decision = match run {
-            Some(run) => {
-                crate::run_context::with_run(run, self.route.decide_for_gate(request, &cancel))
-                    .await
-            }
-            None => self.route.decide_for_gate(request, &cancel).await,
-        };
-        approval_result_to_pre_call(decision)
+        // One read of the slot, so a rebind cannot raise one run's approval
+        // on another run's token.
+        self.decide(self.run(), matched, args, ctx).await
     }
 }
 
@@ -699,6 +727,65 @@ mod tests {
             }
         }
 
+        /// A parked approval with no run to reach is logged with the worker it
+        /// came from, since nothing else will ever show it.
+        #[test]
+        fn a_park_with_no_run_warns_with_its_scope_and_agent() {
+            let (registry, route) = conv_route(Duration::from_secs(60));
+            let cell = Arc::new(crate::orchestration::BlockedCell::default());
+            let gate = HitlApprovalWrapper::new(
+                Arc::from(["kubectl_*".into()]),
+                route,
+                AgentScope::Worker {
+                    run_id: "0191e8c0-1111-7000-8000-000000000042".parse().unwrap(),
+                    task: crate::orchestration::TaskIdentity::new(
+                        7,
+                        Some("operations".to_string()),
+                    ),
+                    session_id: Some(crate::config::SessionId::new("park-sess").unwrap()),
+                },
+                "test-agent".to_string(),
+                "test-instance".to_string(),
+            )
+            .with_park(
+                registry.clone(),
+                cell,
+                ParkGuard::new(registry, "0191e8c0-1111-7000-8000-000000000042".to_string()),
+            );
+
+            let (outcome, log) = crate::hitl::route::tests::capture_thread_warn_log(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async move {
+                        gate.pre_call(
+                            &serde_json::json!({}),
+                            &ToolCallContext::new("kubectl_apply"),
+                        )
+                        .await
+                    })
+            });
+
+            assert!(matches!(outcome, Ok(PreCallOutcome::ShortCircuit { .. })));
+            let warning = log
+                .lines()
+                .find(|line| line.contains("reaches no observer"))
+                .unwrap_or_else(|| panic!("no no-run warning in: {log}"));
+            for expected in [
+                "0191e8c0-1111-7000-8000-000000000042",
+                "task_id: 7",
+                "operations",
+                "park-sess",
+                "test-agent",
+            ] {
+                assert!(
+                    warning.contains(expected),
+                    "the warning names {expected}: {warning}"
+                );
+            }
+        }
+
         #[tokio::test]
         async fn two_gated_calls_append_two_cell_entries() {
             let (registry, route) = conv_route(Duration::from_secs(60));
@@ -1037,6 +1124,77 @@ mod tests {
             err.to_string().contains("approval cancelled"),
             "the failure must name the cancellation, got: {err}"
         );
+    }
+
+    /// A rebind between the slot read and the approval does not split the
+    /// approval across two runs. The registered request names the run whose
+    /// token releases the call.
+    #[tokio::test]
+    async fn an_approval_belongs_to_the_run_the_call_took_after_a_rebind() {
+        use crate::hitl::PendingApprovals;
+        use crate::session_store::{ApprovalStore, InMemoryApprovalStore, InMemoryEventBus};
+
+        let store = Arc::new(InMemoryApprovalStore::new());
+        let registry = PendingApprovals::with_backend(
+            store.clone() as Arc<dyn ApprovalStore>,
+            Arc::new(InMemoryEventBus::new()),
+        );
+        let gate = Arc::new(HitlApprovalWrapper::new(
+            Arc::from(["kubectl_*".into()]),
+            Arc::new(DecisionRoute::Conversational {
+                registry,
+                timeout: Duration::from_secs(3_600),
+            }),
+            AgentScope::Single { session_id: None },
+            "test-agent".to_string(),
+            "test-instance-id".to_string(),
+        ));
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let taken_id = crate::run_context::named_run_id("req_taken");
+        let (taken, mut events) =
+            crate::run_context::RunContext::channel_on(taken_id, cancel.clone());
+        let (rebound, _rebound_events) = crate::run_context::RunContext::channel(
+            crate::run_context::named_run_id("req_rebound"),
+        );
+        gate.bind_run(taken);
+        let run = gate.run();
+        gate.bind_run(rebound);
+
+        let gated = Arc::clone(&gate);
+        let call = tokio::spawn(async move {
+            let args = serde_json::json!({ "namespace": "prod" });
+            let ctx = ToolCallContext::new("kubectl_apply");
+            gated.decide(run, "kubectl_*", &args, &ctx).await
+        });
+
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("the taken run's observer sees the approval")
+            .expect("the run's channel stays open");
+        let aura_events::agent::AgentEventPayload::ApprovalRequested(requested) = event.payload
+        else {
+            panic!("expected Requested, got {:?}", event.payload);
+        };
+        let decision_id = DecisionId::parse(&requested.decision_id).expect("a decision id");
+        let parked = store
+            .get(&decision_id)
+            .await
+            .unwrap()
+            .expect("the approval is registered");
+        assert_eq!(
+            parked.request.request_id,
+            taken_id.to_string(),
+            "the approval names the run whose token it waits on",
+        );
+
+        cancel.cancel();
+        let err = tokio::time::timeout(Duration::from_secs(5), call)
+            .await
+            .expect("stopping the taken run releases the call")
+            .expect("the call task did not panic")
+            .expect_err("a cancelled approval fails the call closed");
+        assert!(err.to_string().contains("approval cancelled"), "{err}");
     }
 
     #[test]
