@@ -2,7 +2,7 @@
   <h1>AURA</h1>
   <p><strong>AURA is a production-tested SRE agent platform you can deploy in minutes.</strong></p>
   <a href="https://www.youtube.com/watch?v=TERHoRzT8cE">
-    <img src="https://img.youtube.com/vi/TERHoRzT8cE/hqdefault.jpg" alt="Watch the AURA demo on YouTube" width="720">
+    <img src="docs/images/incident-flow.png" alt="Watch AURA investigate a failure, propose a fix, and verify recovery after human approval" width="720">
   </a>
   <p><a href="https://www.youtube.com/watch?v=TERHoRzT8cE">▶ Watch the AURA demo on YouTube</a></p>
   <p>
