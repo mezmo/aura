@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720">
   <title>AURA incident response: failure, investigate, fix, approve, recover</title>
-  <desc>AURA investigates a failure and proposes a fix. A human approves the change before recovery.</desc>
+  <desc>AURA investigates a failure and proposes a fix. A human approves the change before recovery. Click to watch the demo on YouTube.</desc>
   <defs>
     <linearGradient id="aura" x1="0" x2="1"><stop stop-color="#78dce8"/><stop offset="1" stop-color="#b59aff"/></linearGradient>
     <marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto"><path d="m1 1 4 3-4 3" fill="none" stroke="#778395" stroke-width="1.6"/></marker>
@@ -32,5 +32,10 @@
     <text x="640" y="471">FIX</text>
     <text x="884" y="471" fill="#ffc777">APPROVE</text>
     <text x="1128" y="471">RECOVER</text>
+  </g>
+  <g>
+    <rect x="448" y="574" width="86" height="60" rx="16" fill="#ff0033"/>
+    <path d="M482 588v32l27-16z" fill="#ffffff"/>
+    <text x="554" y="615" fill="#f3f6fb" font-family="Arial,Helvetica,sans-serif" font-size="34" font-weight="700">Watch the demo</text>
   </g>
 </svg>
