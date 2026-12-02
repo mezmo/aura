@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720">
+  <title>AURA incident response: failure, investigate, fix, approve, recover</title>
+  <desc>AURA investigates a failure and proposes a fix. A human approves the change before recovery.</desc>
+  <defs>
+    <linearGradient id="aura" x1="0" x2="1"><stop stop-color="#78dce8"/><stop offset="1" stop-color="#b59aff"/></linearGradient>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto"><path d="m1 1 4 3-4 3" fill="none" stroke="#778395" stroke-width="1.6"/></marker>
+  </defs>
+  <rect width="1280" height="720" rx="20" fill="#0b1018"/>
+  <rect x="286" y="224" width="464" height="290" rx="28" fill="#141b2c" stroke="#394667" stroke-width="2"/>
+  <text x="518" y="182" fill="url(#aura)" font-family="Arial,Helvetica,sans-serif" font-size="52" font-weight="800" text-anchor="middle" letter-spacing="8">AURA</text>
+  <path d="M396 218v-14h244v14" stroke="url(#aura)" stroke-width="3" fill="none"/>
+  <g fill="none" stroke="#778395" stroke-width="3" marker-end="url(#arrow)">
+    <path d="M236 353h68"/><path d="M480 353h68"/><path d="M724 353h68"/><path d="M968 353h68"/>
+  </g>
+  <g stroke-width="4" fill="#121a26">
+    <circle cx="152" cy="353" r="72" stroke="#ff747c"/>
+    <circle cx="396" cy="353" r="72" stroke="#78dce8"/>
+    <circle cx="640" cy="353" r="72" stroke="#b59aff"/>
+    <circle cx="884" cy="353" r="72" stroke="#ffc777" fill="#282117"/>
+    <circle cx="1128" cy="353" r="72" stroke="#83e2aa"/>
+  </g>
+  <g fill="none" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
+    <path d="m128 329 48 48m0-48-48 48" stroke="#ff747c"/>
+    <g stroke="#78dce8"><circle cx="388" cy="345" r="23"/><path d="m406 363 21 21"/></g>
+    <g stroke="#b59aff"><path d="m619 334-19 19 19 19m42-38 19 19-19 19m-14-49-14 60"/></g>
+    <g stroke="#ffc777"><circle cx="880" cy="335" r="17"/><path d="M852 380v-5c0-27 48-27 48-4m-7 8 10 10 20-23"/></g>
+    <path d="m1099 354 20 20 38-43" stroke="#83e2aa"/>
+  </g>
+  <g font-family="Arial,Helvetica,sans-serif" font-size="27" font-weight="800" text-anchor="middle" fill="#f3f6fb" letter-spacing="1">
+    <text x="152" y="471">FAILURE</text>
+    <text x="396" y="471">INVESTIGATE</text>
+    <text x="640" y="471">FIX</text>
+    <text x="884" y="471" fill="#ffc777">APPROVE</text>
+    <text x="1128" y="471">RECOVER</text>
+  </g>
+</svg>
