@@ -1,0 +1,22 @@
+{{- if .Values.metrics.port }}
+# The separate metrics port gets a Service of its own, ClusterIP whatever the
+# API Service's type, so /metrics is reachable in-cluster only and the API
+# Service carries no scrape port. The ServiceMonitor selects it by component.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "aura.fullname" . }}-metrics
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "aura.labels" . | nindent 4 }}
+    app.kubernetes.io/component: metrics
+spec:
+  type: ClusterIP
+  ports:
+    - name: metrics
+      port: {{ .Values.metrics.port }}
+      targetPort: metrics
+      protocol: TCP
+  selector:
+    {{- include "aura.selectorLabels" . | nindent 4 }}
+{{- end }}

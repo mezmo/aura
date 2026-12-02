@@ -18,6 +18,18 @@ spec:
     metadata:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- /* An operator's own podAnnotations keep their value for a key both set. */}}
+        {{- if .Values.metrics.podAnnotations.enabled }}
+        {{- if not (hasKey .Values.podAnnotations "prometheus.io/scrape") }}
+        prometheus.io/scrape: "true"
+        {{- end }}
+        {{- if not (hasKey .Values.podAnnotations "prometheus.io/path") }}
+        prometheus.io/path: /metrics
+        {{- end }}
+        {{- if not (hasKey .Values.podAnnotations "prometheus.io/port") }}
+        prometheus.io/port: {{ include "aura.metricsPort" . | quote }}
+        {{- end }}
+        {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -54,6 +66,14 @@ spec:
             - name: http
               containerPort: {{ .Values.server.httpPort }}
               protocol: TCP
+            {{- if .Values.metrics.port }}
+            {{- if eq (toString .Values.metrics.port) (toString .Values.server.httpPort) }}
+            {{- fail "metrics.port must differ from server.httpPort; leave it empty to serve /metrics on the API port" }}
+            {{- end }}
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
+              protocol: TCP
+            {{- end }}
           env:
             # Server configuration
             - name: HOST
@@ -84,6 +104,13 @@ spec:
               value: {{ .Values.streaming.emitReasoning | quote }}
             - name: STREAMING_TIMEOUT_SECS
               value: {{ .Values.streaming.timeoutSecs | quote }}
+            # Metrics
+            {{- if .Values.metrics.port }}
+            - name: AURA_METRICS_LISTEN
+              value: {{ include "aura.metricsListen" . | quote }}
+            {{- end }}
+            - name: AURA_METRICS_OTLP
+              value: {{ .Values.metrics.otlpPush | quote }}
             # Pod identity for instance ID derivation (downward API).
             # POD_NAME and POD_NAMESPACE feed the K8s tier of the env_seed
             # priority chain in aura::instance_id.
