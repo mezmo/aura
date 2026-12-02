@@ -1,0 +1,63 @@
+# compose/metrics/metrics.yml
+# Prometheus + Grafana for looking at aura's /metrics locally.
+#
+# Prometheus scrapes one target, AURA_SCRAPE_TARGET: by default an aura
+# started on this host (host.docker.internal:8080), otherwise the address
+# given, such as the aura-web-server service of compose/base.yml. One target,
+# so a server reachable both ways is still one instance on the dashboards.
+# Grafana provisions the Prometheus datasource and
+# deployment/grafana/aura-overview.json as its home dashboard, with anonymous
+# admin access, so there is no login; both ports bind this host's loopback
+# only. Run the commands from the repository root: the mounts are anchored
+# on $PWD so they resolve the same whichever compose file comes first.
+#
+# Against a host-run server (it must bind 0.0.0.0, the default 127.0.0.1 is
+# unreachable from the Prometheus container):
+#   HOST=0.0.0.0 AURA_METRICS_OTLP=false cargo run --bin aura -- webserver
+#   docker compose -f compose/metrics/metrics.yml up -d
+#   open http://localhost:3000
+# Against the compose stack:
+#   AURA_SCRAPE_TARGET=aura-web-server:8080 docker compose -f compose/base.yml -f compose/dev.yml -f compose/metrics/metrics.yml up -d
+# A host server on another port (the target is read when the prometheus
+# service is created):
+#   AURA_SCRAPE_TARGET=host.docker.internal:18210 docker compose -f compose/metrics/metrics.yml up -d --force-recreate
+
+services:
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=2d
+    configs:
+      - source: prometheus_config
+        target: /etc/prometheus/prometheus.yml
+        mode: 0444
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+
+  grafana:
+    image: grafana/grafana:12.2.0
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/aura-overview.json
+    volumes:
+      - ${PWD:?is unset; the mounts are anchored on it and need it to be the repository root}/compose/metrics/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ${PWD:?is unset; the mounts are anchored on it and need it to be the repository root}/deployment/grafana:/var/lib/grafana/dashboards:ro
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
+    depends_on:
+      - prometheus
+
+configs:
+  prometheus_config:
+    content: |
+      global:
+        scrape_interval: 5s
+      scrape_configs:
+        - job_name: aura
+          static_configs:
+            - targets: ["${AURA_SCRAPE_TARGET:-host.docker.internal:8080}"]
