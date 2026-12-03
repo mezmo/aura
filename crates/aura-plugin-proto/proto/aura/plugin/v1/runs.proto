@@ -1,0 +1,102 @@
+// runs.proto of aura.plugin.v1 holds `RunsService`, the entry's runs. See
+// spec/execution.md, Runs.
+
+syntax = "proto3";
+
+package aura.plugin.v1;
+
+import "aura/plugin/v1/types.proto";
+import "google/protobuf/timestamp.proto";
+
+option csharp_namespace = "Mezmo.Aura.Plugin.V1";
+option java_multiple_files = true;
+option java_outer_classname = "RunsProto";
+option java_package = "com.mezmo.aura.plugin.v1";
+
+service RunsService {
+  // Streams the text of a run's answer from the run's start, then its
+  // outcome.
+  rpc Events(RunsServiceEventsRequest)
+      returns (stream RunsServiceEventsResponse);
+}
+
+message RunsServiceEventsRequest {
+  string run_id = 1;
+}
+
+// One part of the stream. No case reads as a part to skip.
+message RunsServiceEventsResponse {
+  oneof part {
+    // A piece of the run's answer, in order.
+    string text = 1;
+    // The run ended, as the stream's last part.
+    RunOutcome outcome = 2;
+    // The stream cannot read the run, as its last part.
+    RunGone gone = 3;
+  }
+}
+
+// The run is not one the host delivered to this entry on this pod, its
+// delivery has ended, or its id does not parse.
+message RunGone {}
+
+// How the run ended. Present means the run ended, and no case reads as
+// `other`.
+message RunOutcome {
+  oneof kind {
+    Completed completed = 1;
+    CancelCause cancelled = 2;
+    RunFailed failed = 3;
+    string other = 4;
+  }
+  // When the run ended, on the clock the host and plugin share. Always set,
+  // and never the zero timestamp.
+  google.protobuf.Timestamp ended_at = 5;
+}
+
+message Completed {
+  // The run's answer.
+  string answer = 1;
+}
+
+message RunFailed {}
+
+// No case reads as `other`.
+message CancelCause {
+  oneof kind {
+    CancelDeadline deadline = 1;
+    CancelShutdown shutdown = 2;
+    string other = 3;
+  }
+}
+
+message CancelDeadline {}
+
+message CancelShutdown {}
+
+// A run to start. A field left unset keeps the host's default.
+message RunDescription {
+  string prompt = 1;
+  // The turns before the prompt, oldest first.
+  repeated ChatTurn history = 2;
+  // Context for this run alone, placed before the prompt.
+  optional string run_prompt = 3;
+  // Fields on the run's span, each key under `{name}.`.
+  repeated KeyValue trace_fields = 4;
+  // The data the run's scope begins with, through the plugin's own
+  // `ToolsService.BeginRun`, before the run starts.
+  optional bytes scope_data = 5;
+}
+
+message ChatTurn {
+  ChatRole role = 1;
+  string text = 2;
+}
+
+enum ChatRole {
+  // Refused.
+  CHAT_ROLE_UNSPECIFIED = 0;
+  CHAT_ROLE_USER = 1;
+  CHAT_ROLE_ASSISTANT = 2;
+}
+

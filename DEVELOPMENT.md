@@ -54,6 +54,7 @@ aura/
 │   ├── aura-config/         # TOML parser and config loader
 │   ├── aura-events/         # Shared SSE event types (lightweight, no agent deps)
 │   ├── aura-plugin/         # Plugin API: the traits plugins implement and the host API
+│   ├── aura-plugin-proto/   # The aura.plugin.v1 gRPC contract, its spec set and generated code
 │   ├── aura-telemetry/      # Anonymous CLI telemetry (see https://docs.mezmo.com/aura/telemetry)
 │   ├── aura-telemetry-derive/ # Derive macros for aura-telemetry
 │   ├── aura-test-utils/     # Shared testing utilities

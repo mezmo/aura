@@ -1,0 +1,56 @@
+// inbox.proto of aura.plugin.v1 holds `InboxService`, the host's inbox,
+// which queues an ingress's messages for `AnswererService`. See
+// spec/execution.md, Inbox and answerer.
+
+syntax = "proto3";
+
+package aura.plugin.v1;
+
+import "google/protobuf/empty.proto";
+
+option csharp_namespace = "Mezmo.Aura.Plugin.V1";
+option java_multiple_files = true;
+option java_outer_classname = "InboxProto";
+option java_package = "com.mezmo.aura.plugin.v1";
+
+service InboxService {
+  // Takes a place in the line of the session `rest` gives and queues the
+  // message there. A reply with no case reads as `SubmitError.unavailable`.
+  rpc Submit(InboxServiceSubmitRequest) returns (InboxServiceSubmitResponse);
+}
+
+message InboxServiceSubmitRequest {
+  string rest = 1;
+  bytes message = 2;
+}
+
+message InboxServiceSubmitResponse {
+  oneof reply {
+    google.protobuf.Empty submitted = 1;
+    SubmitError error = 2;
+  }
+}
+
+// No case reads as `unavailable`.
+message SubmitError {
+  oneof kind {
+    SubmitShuttingDown shutting_down = 1;
+    // The session's line is full.
+    ConversationFull conversation_full = 2;
+    // The message is past its limit, so a repeat cannot help.
+    SubmitTooLarge too_large = 3;
+    // Any other refusal, such as an entry whose `Configured` set no inbox, a
+    // host without its handle, or a submit in a setup call.
+    SubmitUnavailable unavailable = 4;
+  }
+}
+
+message SubmitShuttingDown {}
+
+message ConversationFull {}
+
+message SubmitTooLarge {}
+
+message SubmitUnavailable {
+  string message = 1;
+}

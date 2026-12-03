@@ -67,13 +67,16 @@ COPY crates/aura-cli/Cargo.toml     crates/aura-cli/Cargo.toml
 COPY crates/aura-config/Cargo.toml  crates/aura-config/Cargo.toml
 COPY crates/aura-events/Cargo.toml  crates/aura-events/Cargo.toml
 COPY crates/aura-plugin/Cargo.toml  crates/aura-plugin/Cargo.toml
+COPY crates/aura-plugin-proto/Cargo.toml crates/aura-plugin-proto/Cargo.toml
 COPY crates/aura-telemetry/Cargo.toml crates/aura-telemetry/Cargo.toml
 COPY crates/aura-telemetry-derive/Cargo.toml crates/aura-telemetry-derive/Cargo.toml
 COPY crates/aura-test-utils/Cargo.toml crates/aura-test-utils/Cargo.toml
 COPY crates/aura-web-server/Cargo.toml crates/aura-web-server/Cargo.toml
+# Build scripts, so the cook builds their build-dependencies.
+COPY crates/aura-plugin-proto/build.rs crates/aura-plugin-proto/build.rs
 COPY crates/workspace-hack/Cargo.toml crates/workspace-hack/build.rs crates/workspace-hack/
 # cargo chef needs a target file for every workspace manifest.
-RUN for crate in aura aura-cli aura-config aura-events aura-plugin aura-telemetry aura-telemetry-derive aura-test-utils aura-web-server workspace-hack; do \
+RUN for crate in aura aura-cli aura-config aura-events aura-plugin aura-plugin-proto aura-telemetry aura-telemetry-derive aura-test-utils aura-web-server workspace-hack; do \
       mkdir -p "crates/$crate/src" && \
       printf 'pub fn _chef_stub() {}\n' > "crates/$crate/src/lib.rs"; \
     done && \
@@ -224,17 +227,23 @@ COPY --from=sccache-dl /usr/local/bin/sccache /usr/local/bin/sccache
 # pins from .makefiles/rust.mk, the source of truth.
 ARG NEXTEST_VERSION=0.9.133
 ARG GRCOV_VERSION=v0.10.7
+ARG BUF_VERSION=v1.75.0
 RUN <<EOR
   set -e
   curl -fsSL -o /tmp/nextest.tar.gz "https://get.nexte.st/${NEXTEST_VERSION}/linux"
   tar -xzf /tmp/nextest.tar.gz -C /usr/local/cargo/bin
   curl -fsSL -o /tmp/grcov.tar.bz2 "https://github.com/mozilla/grcov/releases/download/${GRCOV_VERSION}/grcov-x86_64-unknown-linux-gnu.tar.bz2"
   tar -xjf /tmp/grcov.tar.bz2 -C /usr/local/cargo/bin
+  curl -fsSL -o /usr/local/cargo/bin/buf "https://github.com/bufbuild/buf/releases/download/${BUF_VERSION}/buf-Linux-x86_64"
   rm -f /tmp/nextest.tar.gz /tmp/grcov.tar.bz2
-  chmod +x /usr/local/cargo/bin/cargo-nextest /usr/local/cargo/bin/grcov
+  chmod +x /usr/local/cargo/bin/cargo-nextest /usr/local/cargo/bin/grcov /usr/local/cargo/bin/buf
   cargo nextest --version
   grcov --version
+  buf --version
 EOR
+
+# aura-plugin-proto's contract tests run buf lint through it.
+ENV BUF=/usr/local/cargo/bin/buf
 
 ### 007 Test
 # Keep this setup in sync with runner.

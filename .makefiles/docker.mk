@@ -118,7 +118,7 @@ build-images: | $(REPORT_DIR) ## Build server+test images via buildx with an S3 
 		} | tee -a "$$log"; \
 	}; \
 	build_target test test-amd64 "$${AURA_TEST_IMAGE}" \
-		"--build-arg NEXTEST_VERSION=$(NEXTEST_VERSION) --build-arg GRCOV_VERSION=$(GRCOV_VERSION)"; \
+		"--build-arg NEXTEST_VERSION=$(NEXTEST_VERSION) --build-arg GRCOV_VERSION=$(GRCOV_VERSION) --build-arg BUF_VERSION=$(BUF_VERSION)"; \
 	build_target server-ci server-amd64 "$${AURA_SERVER_IMAGE}" "" min; \
 	docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' \
 		| grep -F -e "$${AURA_SERVER_IMAGE}" -e "$${AURA_TEST_IMAGE}" || true

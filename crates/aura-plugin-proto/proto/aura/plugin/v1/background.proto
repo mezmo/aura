@@ -1,0 +1,38 @@
+// background.proto of aura.plugin.v1 holds `BackgroundService`, the
+// plugin's background work. See spec/execution.md, Background work.
+
+syntax = "proto3";
+
+package aura.plugin.v1;
+
+import "aura/plugin/v1/types.proto";
+import "google/protobuf/empty.proto";
+
+option csharp_namespace = "Mezmo.Aura.Plugin.V1";
+option java_multiple_files = true;
+option java_outer_classname = "BackgroundProto";
+option java_package = "com.mezmo.aura.plugin.v1";
+
+// A plugin that serves this service implements `Run`.
+service BackgroundService {
+  // Runs the work once per process until the host sends `stop`, which the
+  // plugin answers with `done`.
+  rpc Run(stream BackgroundServiceRunRequest)
+      returns (BackgroundServiceRunResponse);
+}
+
+message BackgroundServiceRunRequest {
+  oneof part {
+    BackgroundStop stop = 1;
+  }
+}
+
+// The server's shutdown has begun.
+message BackgroundStop {}
+
+message BackgroundServiceRunResponse {
+  oneof reply {
+    google.protobuf.Empty done = 1;
+    PluginError error = 2;
+  }
+}

@@ -1,0 +1,72 @@
+// answerer.proto of aura.plugin.v1 holds `AnswererService`, which an ingress
+// serves to answer the messages the host's inbox queued. See
+// spec/execution.md, Inbox and answerer.
+
+syntax = "proto3";
+
+package aura.plugin.v1;
+
+import "aura/plugin/v1/runs.proto";
+import "google/protobuf/duration.proto";
+import "google/protobuf/empty.proto";
+
+option csharp_namespace = "Mezmo.Aura.Plugin.V1";
+option java_multiple_files = true;
+option java_outer_classname = "AnswererProto";
+option java_package = "com.mezmo.aura.plugin.v1";
+
+// A plugin that serves this service implements both RPCs.
+service AnswererService {
+  // Describes the run that answers the message, or skips it. A failed call
+  // runs once more, so its side effects must be safe to repeat.
+  rpc Prepare(AnswererServicePrepareRequest)
+      returns (AnswererServicePrepareResponse);
+  // Hands the plugin the message's run, or why it did not start, once. The
+  // call holds the session's turn and the answer slot until it returns.
+  rpc Deliver(AnswererServiceDeliverRequest)
+      returns (AnswererServiceDeliverResponse);
+}
+
+message InboxMessage {
+  // What `InboxService.Submit` queued.
+  bytes body = 1;
+  // The id the message's run takes, minted at submit.
+  string run_id = 2;
+}
+
+message AnswererServicePrepareRequest {
+  InboxMessage message = 1;
+}
+
+message AnswererServicePrepareResponse {
+  oneof reply {
+    RunDescription run = 1;
+    Skip skip = 2;
+  }
+}
+
+// Skips the message, which then never reaches `Deliver`.
+message Skip {}
+
+message AnswererServiceDeliverRequest {
+  InboxMessage message = 1;
+  Delivery delivery = 2;
+  // How long the call may go on past its run's `RunOutcome.ended_at`. Unset
+  // when the delivery hands no started run, and zero means the call ends
+  // with its run.
+  google.protobuf.Duration after_run_end = 3;
+}
+
+message AnswererServiceDeliverResponse {}
+
+// How the message's run, `InboxMessage.run_id`, reaches the `Deliver` call,
+// or why it did not start.
+message Delivery {
+  oneof kind {
+    google.protobuf.Empty started = 1;
+    DeliveryRefused refused = 2;
+  }
+}
+
+// The host did not start the message's run.
+message DeliveryRefused {}
