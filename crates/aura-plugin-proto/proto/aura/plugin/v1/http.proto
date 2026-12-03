@@ -1,0 +1,92 @@
+// http.proto of aura.plugin.v1 holds `HttpHandlerService`, which serves the
+// plugin's routes. See spec/execution.md, Routes.
+
+syntax = "proto3";
+
+package aura.plugin.v1;
+
+import "google/protobuf/duration.proto";
+import "google/protobuf/empty.proto";
+
+option csharp_namespace = "Mezmo.Aura.Plugin.V1";
+option java_multiple_files = true;
+option java_outer_classname = "HttpProto";
+option java_package = "com.mezmo.aura.plugin.v1";
+
+// A plugin that serves this service implements both RPCs.
+service HttpHandlerService {
+  // The plugin's routes, read once after `Start`.
+  rpc Routes(HttpHandlerServiceRoutesRequest)
+      returns (HttpHandlerServiceRoutesResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  // Serves one request to one of the routes, once per request and never
+  // retried.
+  rpc Handle(stream HttpHandlerServiceHandleRequest)
+      returns (stream HttpHandlerServiceHandleResponse);
+}
+
+message HttpHandlerServiceRoutesRequest {}
+
+message HttpHandlerServiceRoutesResponse {
+  repeated RouteSpec routes = 1;
+}
+
+message RouteSpec {
+  Method method = 1;
+  // Segments of `[A-Za-z0-9._~-]` joined by `/`, below the entry's route
+  // prefix, with no leading or trailing `/`.
+  string path = 2;
+}
+
+enum Method {
+  // Refused.
+  METHOD_UNSPECIFIED = 0;
+  METHOD_POST = 2;
+}
+
+message HttpHeader {
+  string name = 1;
+  bytes value = 2;
+}
+
+message HttpHandlerServiceHandleRequest {
+  oneof part {
+    RequestHead head = 1;
+    // A chunk of the request's body.
+    bytes body = 2;
+    // The request's body is whole.
+    google.protobuf.Empty end = 3;
+  }
+}
+
+message RequestHead {
+  Method method = 1;
+  // The path the client sent.
+  string path_with_query = 2;
+  // Lowercase names and raw values, one entry per value.
+  repeated HttpHeader headers = 4;
+  // What is left of the time to send the whole response. Always set, and
+  // zero means the response is already late.
+  google.protobuf.Duration respond_within = 7;
+  // How long the call may go on once the host has the response's head.
+  // Always set, and positive.
+  google.protobuf.Duration after_head = 8;
+}
+
+message HttpHandlerServiceHandleResponse {
+  oneof part {
+    ResponseHead head = 1;
+    // A chunk of the response's body.
+    bytes body = 2;
+    // The response's body is whole.
+    google.protobuf.Empty end = 3;
+  }
+}
+
+message ResponseHead {
+  // 100 to 999.
+  uint32 status = 1;
+  // Sent in this order.
+  repeated HttpHeader headers = 2;
+}

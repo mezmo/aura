@@ -67,13 +67,14 @@ COPY crates/aura-cli/Cargo.toml     crates/aura-cli/Cargo.toml
 COPY crates/aura-config/Cargo.toml  crates/aura-config/Cargo.toml
 COPY crates/aura-events/Cargo.toml  crates/aura-events/Cargo.toml
 COPY crates/aura-plugin/Cargo.toml  crates/aura-plugin/Cargo.toml
+COPY crates/aura-plugin-proto/Cargo.toml crates/aura-plugin-proto/Cargo.toml
 COPY crates/aura-telemetry/Cargo.toml crates/aura-telemetry/Cargo.toml
 COPY crates/aura-telemetry-derive/Cargo.toml crates/aura-telemetry-derive/Cargo.toml
 COPY crates/aura-test-utils/Cargo.toml crates/aura-test-utils/Cargo.toml
 COPY crates/aura-web-server/Cargo.toml crates/aura-web-server/Cargo.toml
 COPY crates/workspace-hack/Cargo.toml crates/workspace-hack/build.rs crates/workspace-hack/
 # cargo chef needs a target file for every workspace manifest.
-RUN for crate in aura aura-cli aura-config aura-events aura-plugin aura-telemetry aura-telemetry-derive aura-test-utils aura-web-server workspace-hack; do \
+RUN for crate in aura aura-cli aura-config aura-events aura-plugin aura-plugin-proto aura-telemetry aura-telemetry-derive aura-test-utils aura-web-server workspace-hack; do \
       mkdir -p "crates/$crate/src" && \
       printf 'pub fn _chef_stub() {}\n' > "crates/$crate/src/lib.rs"; \
     done && \
@@ -97,6 +98,8 @@ USER 1000:1000
 COPY --from=planner /usr/src/app/recipe.json recipe.json
 ENV RUSTFLAGS="--allow=warnings -Cinstrument-coverage"
 ENV CARGO_TARGET_DIR=/usr/src/app/target
+# uid 1000 has no home for buf-tools' default cache.
+ENV BUF_RS_CACHE_DIR=/usr/src/app/target/buf-rs-cache
 # The --check cook gives clippy its metadata-only dependency builds, so CI
 # lint compiles only the workspace crates. cargo metadata (which nextest
 # runs) wants every lockfile package, optional ones included; fetching them

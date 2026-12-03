@@ -1,0 +1,154 @@
+// inbox.proto of aura.plugin.v1 holds `InboxService`, the host's inbox,
+// which queues an ingress's messages for `AnswererService`. See
+// spec/execution.md, Inbox and answerer.
+
+syntax = "proto3";
+
+package aura.plugin.v1;
+
+import "aura/plugin/v1/types.proto";
+import "google/protobuf/duration.proto";
+import "google/protobuf/empty.proto";
+
+option csharp_namespace = "Mezmo.Aura.Plugin.V1";
+option java_multiple_files = true;
+option java_outer_classname = "InboxProto";
+option java_package = "com.mezmo.aura.plugin.v1";
+
+service InboxService {
+  // Takes a place in the line of the session `rest` gives. A reply with no
+  // case reads as `ReserveError.unavailable`.
+  rpc Reserve(InboxServiceReserveRequest) returns (InboxServiceReserveResponse);
+  // Hands the message to the inbox. Success spends the reservation, and the
+  // host lets go of its handle, while a failure keeps the place. A reply with no case reads as
+  // `SubmitError.failed`.
+  rpc Submit(InboxServiceSubmitRequest) returns (InboxServiceSubmitResponse);
+  // Submits once per `key` across the entry's pods, by claiming `key` in the
+  // entry's key-value namespace. A reply with no case reads as
+  // `SubmitError.failed`, which keeps the place.
+  rpc SubmitOnce(InboxServiceSubmitOnceRequest)
+      returns (InboxServiceSubmitOnceResponse);
+  // Gives up a place no submit has spent.
+  rpc ReleaseReservation(InboxServiceReleaseReservationRequest)
+      returns (InboxServiceReleaseReservationResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+  // Records the checkpoint of the message the current answerer call serves.
+  // A reply with no case reads as `StoreError.invalid`.
+  rpc Checkpoint(InboxServiceCheckpointRequest)
+      returns (InboxServiceCheckpointResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+}
+
+// A place in a session's line.
+message ReservationHandle {
+  uint64 id = 1;
+}
+
+message InboxServiceReserveRequest {
+  string rest = 1;
+}
+
+message InboxServiceReserveResponse {
+  oneof reply {
+    Reservation reservation = 1;
+    ReserveError error = 2;
+  }
+}
+
+message Reservation {
+  ReservationHandle handle = 1;
+  // Whether another of the session's messages was held when it reserved. A
+  // host that cannot rule that out sends true.
+  bool behind = 3;
+}
+
+// No case reads as `unavailable`.
+message ReserveError {
+  oneof kind {
+    ReserveShuttingDown shutting_down = 1;
+    // The session's line is full.
+    ConversationFull conversation_full = 2;
+    // Any other refusal, such as an entry whose `Configured` set no inbox, a
+    // host without its handle, or a reserve in a setup call.
+    ReserveUnavailable unavailable = 3;
+  }
+}
+
+message ReserveShuttingDown {}
+
+message ConversationFull {}
+
+message ReserveUnavailable {
+  string message = 1;
+}
+
+message InboxServiceSubmitRequest {
+  ReservationHandle reservation = 1;
+  bytes message = 2;
+}
+
+message InboxServiceSubmitResponse {
+  oneof reply {
+    google.protobuf.Empty submitted = 1;
+    SubmitError error = 2;
+  }
+}
+
+message InboxServiceSubmitOnceRequest {
+  ReservationHandle reservation = 1;
+  bytes message = 2;
+  string key = 3;
+  // How long the claim on `key` holds. Unset reads as zero, which is below
+  // the TTL floor, so the submit fails with `store` and keeps the place.
+  google.protobuf.Duration ttl = 4;
+}
+
+message InboxServiceSubmitOnceResponse {
+  oneof reply {
+    // False when another reservation held `key`, which spends this one.
+    bool submitted = 1;
+    SubmitError error = 2;
+  }
+}
+
+// No case reads as `failed`.
+message SubmitError {
+  oneof kind {
+    // The message is past its limit, so a repeat cannot help.
+    SubmitTooLarge too_large = 1;
+    // The key-value store failed, so nothing was sent.
+    StoreError store = 2;
+    // Any other failure, such as a reservation a `SubmitOnce` in progress
+    // holds.
+    SubmitFailed failed = 3;
+  }
+}
+
+message SubmitTooLarge {}
+
+message SubmitFailed {
+  string message = 1;
+}
+
+message InboxServiceReleaseReservationRequest {
+  ReservationHandle reservation = 1;
+}
+
+message InboxServiceReleaseReservationResponse {}
+
+message InboxServiceCheckpointRequest {
+  bytes data = 1;
+}
+
+message InboxServiceCheckpointResponse {
+  oneof reply {
+    google.protobuf.Empty recorded = 1;
+    StoreError error = 2;
+    // The call came in no answerer call.
+    NotInAnswerer not_in_answerer = 3;
+  }
+}
+
+message NotInAnswerer {}

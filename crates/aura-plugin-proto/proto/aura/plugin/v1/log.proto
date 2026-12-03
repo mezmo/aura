@@ -1,0 +1,66 @@
+// log.proto of aura.plugin.v1 holds `LogService`, which places the plugin's
+// lines and spans in the host's log and trace from the process's start. See
+// spec/services.md, Logging.
+
+syntax = "proto3";
+
+package aura.plugin.v1;
+
+import "aura/plugin/v1/types.proto";
+
+option csharp_namespace = "Mezmo.Aura.Plugin.V1";
+option java_multiple_files = true;
+option java_outer_classname = "LogProto";
+option java_package = "com.mezmo.aura.plugin.v1";
+
+service LogService {
+  // Carries the plugin's lines and spans in order, on one stream the plugin
+  // keeps open for its life.
+  rpc Emit(stream LogServiceEmitRequest) returns (LogServiceEmitResponse);
+}
+
+// A severity, numbered as OpenTelemetry's `SeverityNumber` numbers the
+// lowest of its range.
+enum Level {
+  LEVEL_UNSPECIFIED = 0;
+  LEVEL_TRACE = 1;
+  LEVEL_DEBUG = 5;
+  LEVEL_INFO = 9;
+  LEVEL_WARN = 13;
+  LEVEL_ERROR = 17;
+}
+
+message LogServiceEmitRequest {
+  // The `aura-call-id` of the export call the record belongs to, or empty.
+  string call_id = 1;
+  oneof kind {
+    LogLine line = 2;
+    SpanOpen open = 3;
+    SpanClose close = 5;
+  }
+}
+
+message LogLine {
+  // Unset or unknown logs at `LEVEL_WARN` with a field saying so.
+  Level level = 1;
+  string message = 2;
+  // Each value logged as a string.
+  repeated KeyValue fields = 3;
+  // The span the line logs inside. Unset logs it inside the call's span.
+  optional uint64 span = 4;
+}
+
+message SpanOpen {
+  // The plugin's id for the span, unique on its stream and never 0.
+  uint64 id = 1;
+  // The span this one opens inside.
+  optional uint64 parent = 2;
+  string name = 3;
+  repeated KeyValue fields = 4;
+}
+
+message SpanClose {
+  uint64 span = 1;
+}
+
+message LogServiceEmitResponse {}

@@ -1,0 +1,139 @@
+// runs.proto of aura.plugin.v1 holds `RunsService`, the entry's runs. See
+// spec/execution.md, Runs.
+
+syntax = "proto3";
+
+package aura.plugin.v1;
+
+import "aura/plugin/v1/types.proto";
+import "google/protobuf/timestamp.proto";
+
+option csharp_namespace = "Mezmo.Aura.Plugin.V1";
+option java_multiple_files = true;
+option java_outer_classname = "RunsProto";
+option java_package = "com.mezmo.aura.plugin.v1";
+
+service RunsService {
+  // Streams a run's events from `offset`, setting `end` on the last
+  // message.
+  rpc Events(RunsServiceEventsRequest)
+      returns (stream RunsServiceEventsResponse);
+  // The run's outcome once it has ended. With `wait`, it first waits for the
+  // run to end. A reply with no case reads as `other`.
+  rpc Status(RunsServiceStatusRequest) returns (RunsServiceStatusResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+}
+
+message RunsServiceEventsRequest {
+  string run_id = 1;
+  // The offset of the first event to read. A run's first event is at 0.
+  uint64 offset = 2;
+}
+
+message RunsServiceEventsResponse {
+  // Oldest first.
+  repeated SessionEvent events = 1;
+  // The offset the next call passes as `offset`.
+  uint64 next = 3;
+  // Set on the last message alone.
+  oneof end {
+    RunOutcome outcome = 4;
+    RunGone gone = 5;
+    RunNotReady not_ready = 6;
+    string other = 15;
+  }
+}
+
+// The run is another entry's or pod's, ended past the follow floor, or has
+// an id that does not parse.
+message RunGone {}
+
+message RunNotReady {}
+
+// One of the run's events, as JSON of the schema `schema` names. Schema 1 is
+// the JSON of `aura_events::run::SessionEvent`, whose layout
+// spec/execution.md's "Session events" states.
+message SessionEvent {
+  uint32 schema = 1;
+  string json = 2;
+}
+
+message RunsServiceStatusRequest {
+  string run_id = 1;
+  bool wait = 2;
+}
+
+message RunsServiceStatusResponse {
+  oneof reply {
+    RunState state = 1;
+    RunGone gone = 2;
+    RunNotReady not_ready = 3;
+    string other = 4;
+  }
+}
+
+message RunState {
+  RunOutcome outcome = 2;
+}
+
+// How the run ended. Present means the run ended, and no case reads as
+// `other`.
+message RunOutcome {
+  oneof kind {
+    Completed completed = 1;
+    CancelCause cancelled = 2;
+    RunFailed failed = 4;
+    string other = 5;
+  }
+  // When the run ended, on the clock the host and plugin share. Always set,
+  // and never the zero timestamp.
+  google.protobuf.Timestamp ended_at = 6;
+}
+
+message Completed {
+  // The run's answer.
+  string answer = 1;
+}
+
+message RunFailed {}
+
+// No case reads as `other`.
+message CancelCause {
+  oneof kind {
+    CancelDeadline deadline = 1;
+    CancelShutdown shutdown = 4;
+    string other = 5;
+  }
+}
+
+message CancelDeadline {}
+
+message CancelShutdown {}
+
+// A run to start. A field left unset keeps the host's default.
+message RunDescription {
+  string prompt = 1;
+  // The turns before the prompt, oldest first.
+  repeated ChatTurn history = 2;
+  // Context for this run alone, placed before the prompt.
+  optional string run_prompt = 3;
+  // Fields on the run's span, each key under `{name}.`.
+  repeated KeyValue trace_fields = 4;
+  // The data the run's scope begins with, through the plugin's own
+  // `ToolsService.BeginRun`, before the run starts.
+  optional bytes scope_data = 7;
+}
+
+message ChatTurn {
+  ChatRole role = 1;
+  string text = 2;
+}
+
+enum ChatRole {
+  // Refused.
+  CHAT_ROLE_UNSPECIFIED = 0;
+  CHAT_ROLE_USER = 1;
+  CHAT_ROLE_ASSISTANT = 2;
+}
+

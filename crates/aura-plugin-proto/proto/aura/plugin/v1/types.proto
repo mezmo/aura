@@ -1,0 +1,64 @@
+// types.proto of aura.plugin.v1 holds the messages several services share.
+// See spec/protocol.md.
+
+syntax = "proto3";
+
+package aura.plugin.v1;
+
+import "google/protobuf/duration.proto";
+
+option csharp_namespace = "Mezmo.Aura.Plugin.V1";
+option java_multiple_files = true;
+option java_outer_classname = "TypesProto";
+option java_package = "com.mezmo.aura.plugin.v1";
+
+// Why a store call failed. The case is the retry decision. No case reads as
+// `invalid`.
+message StoreError {
+  oneof kind {
+    // Repeating the call cannot help.
+    StoreInvalid invalid = 1;
+    // Repeating the call may help, in this export call or a later one.
+    StoreUnavailable unavailable = 2;
+  }
+}
+
+message StoreInvalid {
+  // For people and logs.
+  string message = 1;
+}
+
+message StoreUnavailable {
+  // For people and logs.
+  string message = 1;
+}
+
+// Why an export call failed, as the plugin judges whether a repeat can help.
+// Each RPC says what its caller does with each case. No case reads as
+// `failed`.
+message PluginError {
+  oneof kind {
+    // A repeat cannot help.
+    PermanentError failed = 1;
+    // A repeat may help, after `retry_after`.
+    TransientError transient = 2;
+  }
+}
+
+message PermanentError {
+  // For people and logs.
+  string message = 1;
+}
+
+message TransientError {
+  // For people and logs.
+  string message = 1;
+  // The wait the plugin asks for. Unset, zero and negative leave it to the
+  // caller.
+  google.protobuf.Duration retry_after = 2;
+}
+
+message KeyValue {
+  string key = 1;
+  string value = 2;
+}
