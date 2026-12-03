@@ -506,6 +506,9 @@ pub trait Host: Send + Sync {
     /// only through those turns, and the run replays no skills an earlier run
     /// of the session loaded. The returned [`RunHandle`] follows the run.
     ///
+    /// The run takes [`RunDescription::run_id`], or an id the host mints.
+    /// Each id names one run, so a starter mints a fresh one for every start.
+    ///
     /// The server's streaming timeout, `--streaming-timeout-secs`, bounds
     /// the run. The host sets each [`RunDescription::trace_fields`] pair on
     /// the run's `agent.stream` span under the key `{plugin name}.{key}`, and
@@ -526,7 +529,8 @@ pub trait Host: Send + Sync {
     /// - [`StartError::Failed`] refuses a session outside
     ///   `{plugin name}:{identity}:`, every run of an agent with a `[hitl]`
     ///   block, since a plugin run has nobody to approve a gated tool, a run
-    ///   whose `begin_run` failed, and a run the runtime cannot start.
+    ///   whose `begin_run` failed, a [`RunDescription::run_id`] that names a
+    ///   run the runtime still holds, and a run the runtime cannot start.
     ///
     /// # Cancellation
     ///
@@ -544,9 +548,11 @@ pub trait Host: Send + Sync {
     /// The run ends `Cancelled` for [`CancelCause::External`] with
     /// `reason`. The host counts a run as this instance's from the moment the
     /// runtime takes it, before [`start_run`](Self::start_run) returns, until
-    /// its outcome is known. Returns `false` for a run another instance
-    /// started, a run this pod does not hold, and a run whose stream has
-    /// ended, which keeps the ending it earned.
+    /// its outcome is known. A start still waiting under a
+    /// [`RunDescription::run_id`] holds nothing, so this returns `false` for
+    /// that id until the runtime takes the run. Returns `false` for a run
+    /// another instance started, a run this pod does not hold, and a run
+    /// whose stream has ended, which keeps the ending it earned.
     fn cancel_run(&self, run: RunId, reason: Option<String>) -> bool;
 
     /// Runs `task` in a `plugin.task` span.

@@ -488,7 +488,7 @@ impl Shared {
         turn: &SessionTurn,
         run: RunDescription,
     ) -> Result<RunHandle, StartError> {
-        let run_id = RunId::mint();
+        let run_id = run.run_id.unwrap_or_else(RunId::mint);
         let session = turn.session().id();
         let prefix = instance.session_prefix();
         let refused = if !session.as_str().starts_with(&prefix) {
@@ -514,6 +514,7 @@ impl Shared {
             run_prompt,
             scope,
             trace_fields,
+            run_id: _,
         } = run;
         let plugin_run = self
             .begin_runs(
@@ -596,6 +597,9 @@ impl Shared {
             };
             return Err(refused);
         }
+        // Nothing from here to the return awaits, so a caller that drops
+        // this future once the runtime has taken the run never leaves it
+        // started unawares.
         let held = instance.hold_run(run_id);
         tracing::info!(
             run.id = %run_id,

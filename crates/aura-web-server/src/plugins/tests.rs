@@ -2165,6 +2165,131 @@ async fn turns_go_in_arrival_order_and_a_start_waits_out_a_live_run() {
     assert!(h.runtime.settled(&ours).await.is_some());
 }
 
+#[tokio::test]
+async fn a_run_takes_the_id_its_description_names() {
+    let configs = vec![agent(
+        "a",
+        vec![entry(None, serde_json::json!({"background": "hold"}))],
+    )];
+    let h = start(configs).await.unwrap();
+    eventually("the background work ran", || h.log.count("background") == 1).await;
+    let host = h.log.host();
+    let session = host.session("C1");
+    let turn = host.await_turn(&session).await.unwrap();
+    let run_id = RunId::mint();
+    let described = RunDescription {
+        run_id: Some(run_id),
+        ..RunDescription::new("q")
+    };
+
+    let handle = host.start_run(&turn, described).await.unwrap();
+
+    assert_eq!(handle.run_id(), run_id);
+    let outcome = handle.outcome().await;
+    assert!(
+        matches!(outcome, RunOutcome::Completed { .. }),
+        "{outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_start_under_an_id_the_runtime_still_holds_is_refused_and_leaves_that_run_alone() {
+    let configs = vec![agent(
+        "a",
+        vec![entry(None, serde_json::json!({"background": "hold"}))],
+    )];
+    let h = start_over(configs.clone(), stalled_runtime(&configs))
+        .await
+        .unwrap();
+    eventually("the background work ran", || h.log.count("background") == 1).await;
+    let host = h.log.host();
+    let run_id = RunId::mint();
+    let described = || RunDescription {
+        run_id: Some(run_id),
+        ..RunDescription::new("q")
+    };
+    let first = host.await_turn(&host.session("C1")).await.unwrap();
+    let handle = host.start_run(&first, described()).await.unwrap();
+
+    let second = host.await_turn(&host.session("C2")).await.unwrap();
+    let message = match host.start_run(&second, described()).await {
+        Err(StartError::Failed { message }) => message,
+        Err(other) => panic!("the start was refused otherwise: {other:?}"),
+        Ok(_) => panic!("the start under a held id was not refused"),
+    };
+
+    assert!(message.contains(&run_id.to_string()), "{message}");
+    assert!(h.runtime.activity(&run_id).is_some());
+    assert!(host.cancel_run(run_id, None));
+    assert_eq!(
+        handle.outcome().await,
+        RunOutcome::Cancelled {
+            cause: CancelCause::External
+        }
+    );
+}
+
+/// A start still waiting out a live run gives its instance no hold on the id
+/// it names, so another instance's run under that id stays out of reach.
+#[tokio::test]
+async fn a_waiting_start_cannot_cancel_a_run_under_the_id_it_names() {
+    let configs = vec![agent(
+        "a",
+        vec![
+            entry(Some("p1"), serde_json::json!({"background": "hold"})),
+            entry(Some("p2"), serde_json::json!({"background": "hold"})),
+        ],
+    )];
+    let h = start_over(configs.clone(), stalled_runtime(&configs))
+        .await
+        .unwrap();
+    eventually("the background work ran", || h.log.count("background") == 2).await;
+    let first = h.log.hosts_of("background p1").pop().unwrap();
+    let second = h.log.hosts_of("background p2").pop().unwrap();
+    let run_id = RunId::mint();
+    let described = move || RunDescription {
+        run_id: Some(run_id),
+        ..RunDescription::new("q")
+    };
+
+    let waiting_on = second.session("C1");
+    let live = h
+        .runtime
+        .start(aura::StartRun {
+            target: RunTarget::Session(waiting_on.id().clone()),
+            ..aura::StartRun::new("from http")
+        })
+        .await
+        .unwrap();
+    let waiting = {
+        let second = Arc::clone(&second);
+        tokio::spawn(async move {
+            let turn = second.await_turn(&waiting_on).await.unwrap();
+            second
+                .start_run(&turn, described())
+                .await
+                .map(|run| run.run_id())
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!waiting.is_finished(), "the start waits out the live run");
+    let turn = first.await_turn(&first.session("C1")).await.unwrap();
+    let handle = first.start_run(&turn, described()).await.unwrap();
+
+    assert!(!second.cancel_run(run_id, None), "a start still waiting");
+    assert!(h.runtime.activity(&run_id).is_some());
+
+    waiting.abort();
+    assert!(h.runtime.cancel(&live, CancelCause::External, None));
+    assert!(first.cancel_run(run_id, None));
+    assert_eq!(
+        handle.outcome().await,
+        RunOutcome::Cancelled {
+            cause: CancelCause::External
+        }
+    );
+}
+
 /// A plugin may wrap `await_turn` in a timeout, so a waiter dropped midway
 /// must leave the line, and shutdown ends a waiter at once while the turn it
 /// waits for is still held.
