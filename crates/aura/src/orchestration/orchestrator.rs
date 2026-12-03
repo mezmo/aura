@@ -66,6 +66,7 @@ use super::tools::RoutingToolSet;
 use super::tools::{InspectToolParamsTool, ListToolsTool, ReadArtifactTool, WriteArtifactTool};
 
 use super::config::OrchestrationConfig;
+use super::emitter::Emitter;
 use super::park::{
     ParkGuard, ParkedTaskRecord, ParkedTaskRecords, RecordedDecisions, ResumeContext,
     TaskContinuation,
@@ -73,8 +74,8 @@ use super::park::{
 use super::persistence::ExecutionPersistence;
 use super::types::{
     BlockedCell, CellOutcome, FailedTaskRecord, FailureCategory, FailureSummary, IterationContext,
-    IterationOutcome, IterationTimings, ParkSnapshot, PendingCall, Plan, PlanningResponse,
-    TaskState, TaskStatus,
+    IterationOutcome, IterationTimings, KEPT_OUTPUT_HEADING, ParkSnapshot, PendingCall, Plan,
+    PlanningResponse, Task, TaskState, TaskStatus, truncate_kept_output,
 };
 
 // ============================================================================
@@ -109,11 +110,23 @@ struct TaskExecutionResult {
 #[allow(clippy::large_enum_variant)]
 enum TaskOutcome {
     Completed(TaskExecutionResult),
+    /// A timeout cut the worker before it called `submit_result`.
+    TimedOut {
+        /// The timeout reason and the worker's partial output.
+        message: String,
+    },
     /// The worker parked gated calls and its snapshot was captured.
     Blocked {
         pending: Vec<PendingCall>,
         attempt: usize,
         snapshot: ParkSnapshot,
+    },
+    /// A task failure with output from an earlier attempt.
+    FailedWithOutput {
+        /// The failure.
+        error: String,
+        /// The earlier attempt's output.
+        output: String,
     },
 }
 
@@ -290,6 +303,43 @@ pub(super) fn spawn_timeout_watcher(
     })
 }
 
+/// A worker's build context: the coordinator's, under the worker's own name
+/// when it is a named one. Rig stamps the name on turn spans as
+/// `gen_ai.agent.name`, where any name is fine; the metrics label the
+/// worker by the name [`worker_label`] gives it, so a name the config never
+/// declared labels no series (`AgentBuildContext::agent_labels`). A task
+/// without a specialised worker runs on the config's own agent and keeps
+/// its name and labels.
+fn worker_context(
+    base: &AgentBuildContext,
+    worker_name: Option<&str>,
+    workers: &std::collections::HashMap<String, super::config::WorkerConfig>,
+) -> AgentBuildContext {
+    let mut context = base.clone();
+    if let Some(name) = worker_name {
+        context.agent.name = name.to_owned();
+        context.worker = Some(worker_label(workers, Some(name), &base.config_agent).to_owned());
+    }
+    context
+}
+
+/// The `aura.worker` label of a task: the worker's name when `workers`
+/// declares it, `base` for a task without a specialised worker, which runs
+/// on the config's own agent under that agent's name, and `unknown` for any
+/// other name. A plan's worker name is the planner's own text, so a name
+/// the config never declared is kept out of the label set.
+fn worker_label<'a>(
+    workers: &'a std::collections::HashMap<String, super::config::WorkerConfig>,
+    worker_name: Option<&'a str>,
+    base: &'a str,
+) -> &'a str {
+    match worker_name {
+        None => base,
+        Some(name) if workers.contains_key(name) => name,
+        Some(_) => "unknown",
+    }
+}
+
 /// Extract task_id from a tool_call_id string.
 ///
 /// Tool call IDs follow the format: `task{id}_{toolname}_{counter}`
@@ -304,10 +354,7 @@ fn extract_task_id(tool_call_id: &str) -> Option<usize> {
 /// Names the worker an event came from, so the payload does not have to carry
 /// attribution the envelope already holds.
 fn by_worker(worker_id: &str, payload: AgentEventPayload) -> AgentEvent {
-    AgentEvent::new(
-        aura_events::EmittingAgent::worker(worker_id, None, aura_events::COORDINATOR_AGENT_ID),
-        payload,
-    )
+    AgentEvent::new(aura_events::EmittingAgent::orchestrated(worker_id), payload)
 }
 
 fn by_coordinator(payload: AgentEventPayload) -> AgentEvent {
@@ -339,42 +386,30 @@ fn tool_event_to_orchestrator_event(event: crate::tool_call_observer::ToolEvent)
             tool_initiator_id,
             result,
             duration_ms,
-        } => {
-            let success = result.is_success();
-            let result_str = match result {
-                crate::tool_call_observer::ToolOutcome::Success(content) => content,
-                crate::tool_call_observer::ToolOutcome::Error { message, .. } => message,
-            };
-            by_worker(
-                &tool_initiator_id,
-                AgentEventPayload::ToolComplete {
-                    task_id: extract_task_id(&tool_call_id),
-                    tool_call_id: tool_call_id.into(),
-                    tool_name: tool_name.into(),
-                    duration_ms,
-                    outcome: outcome_of(success, result_str),
-                },
-            )
-        }
+        } => by_worker(
+            &tool_initiator_id,
+            AgentEventPayload::ToolComplete {
+                task_id: extract_task_id(&tool_call_id),
+                tool_call_id: tool_call_id.into(),
+                tool_name: tool_name.into(),
+                duration_ms,
+                outcome: result,
+            },
+        ),
     }
 }
 
-/// The schema distinguishes success from failure by variant; the observer
-/// reports one string either way.
 fn outcome_of(success: bool, message: String) -> aura_events::agent::ToolOutcome {
     if success {
-        aura_events::agent::ToolOutcome::Success { result: message }
+        aura_events::agent::ToolOutcome::Success {
+            result: message,
+            format: aura_events::agent::ResultFormat::Text,
+        }
     } else {
         aura_events::agent::ToolOutcome::Failure { error: message }
     }
 }
 
-/// Forward a `ToolStart` event for a non-MCP tool the worker
-/// `ObserverWrapper` does not cover: skills, orchestration operations, and
-/// scratchpad tools when enabled (see [`scratchpad::should_forward_tool_event`]).
-/// Records the start instant so the completion can report a duration. No-op
-/// without an event channel. Used by both `stream_and_forward` (workers) and
-/// `stream_and_collect` (coordinator) so skill use surfaces in both roles.
 /// What a forwarded internal tool call needs from its start to report a
 /// completion.
 struct InternalToolStart {
@@ -383,8 +418,14 @@ struct InternalToolStart {
     worker_id: String,
 }
 
+/// Forward a `ToolStart` event for a non-MCP tool the worker
+/// `ObserverWrapper` does not cover: skills, orchestration operations, and
+/// scratchpad tools when enabled (see [`scratchpad::should_forward_tool_event`]).
+/// Records the start instant so the completion can report a duration. No-op
+/// without an emitter. Used by both `stream_and_forward` (workers) and
+/// `stream_and_collect` (coordinator) so skill use surfaces in both roles.
 async fn forward_internal_tool_started(
-    event_tx: Option<&tokio::sync::mpsc::Sender<Result<StreamItem, StreamError>>>,
+    emitter: Option<&Emitter>,
     task_id: Option<usize>,
     worker_id: &str,
     tool_call_id: &str,
@@ -392,7 +433,7 @@ async fn forward_internal_tool_started(
     raw_arguments: &str,
     starts: &mut std::collections::HashMap<String, InternalToolStart>,
 ) {
-    let Some(tx) = event_tx else { return };
+    let Some(emitter) = emitter else { return };
     let tool_call_id = tool_call_id.to_string();
     starts.insert(
         tool_call_id.clone(),
@@ -405,8 +446,8 @@ async fn forward_internal_tool_started(
     let mut arguments =
         serde_json::from_str(raw_arguments).unwrap_or_else(|_| serde_json::json!({}));
     redact_internal_tool_arguments(tool_name, &mut arguments);
-    let _ = tx
-        .send(Ok(StreamItem::AgentEvent(Box::new(by_worker(
+    emitter
+        .emit(by_worker(
             worker_id,
             AgentEventPayload::ToolStart {
                 task_id,
@@ -415,7 +456,7 @@ async fn forward_internal_tool_started(
                 arguments: Some(arguments),
                 progress_token: None,
             },
-        )))))
+        ))
         .await;
 }
 
@@ -440,41 +481,45 @@ fn redact_internal_tool_arguments(tool_name: &str, arguments: &mut serde_json::V
 /// tracked this call, so it is safe to invoke on every tool result: MCP results
 /// (tracked by `ObserverWrapper`, not here) are left untouched.
 async fn forward_internal_tool_completed(
-    event_tx: Option<&tokio::sync::mpsc::Sender<Result<StreamItem, StreamError>>>,
+    emitter: Option<&Emitter>,
     task_id: Option<usize>,
-    tool_call_id: &str,
-    result: &str,
+    result: &crate::provider_agent::ToolResult,
     starts: &mut std::collections::HashMap<String, InternalToolStart>,
 ) {
-    let Some(start) = starts.remove(tool_call_id) else {
+    let Some(start) = starts.remove(&result.id) else {
         return;
     };
-    let Some(tx) = event_tx else { return };
-    let success = matches!(
-        crate::tool_error_detection::detect_tool_error(result),
-        crate::tool_error_detection::ToolResultStatus::Success
-    );
-    let _ = tx
-        .send(Ok(StreamItem::AgentEvent(Box::new(by_worker(
+    let Some(emitter) = emitter else { return };
+    let outcome = match result.failure() {
+        Some(error) => aura_events::agent::ToolOutcome::Failure {
+            error: error.to_string(),
+        },
+        None => aura_events::agent::ToolOutcome::Success {
+            result: result.result.clone(),
+            format: result.format(),
+        },
+    };
+    emitter
+        .emit(by_worker(
             &start.worker_id,
             AgentEventPayload::ToolComplete {
                 task_id,
-                tool_call_id: tool_call_id.into(),
+                tool_call_id: result.id.clone().into(),
                 tool_name: start.tool_name.into(),
                 duration_ms: start.at.elapsed().as_millis() as u64,
-                outcome: outcome_of(success, result.to_string()),
+                outcome,
             },
-        )))))
+        ))
         .await;
 }
 
 /// Spawn a task that forwards tool call events to the SSE stream.
 ///
 /// Listens on the observer's broadcast channel and converts `ToolEvent`s
-/// to `AgentEventPayload`s, sending them through the event channel.
+/// to `AgentEventPayload`s, sending them through `emitter`.
 pub(super) fn spawn_tool_event_forwarder(
     observer: &ToolCallObserver,
-    event_tx: tokio::sync::mpsc::Sender<Result<StreamItem, StreamError>>,
+    emitter: Emitter,
     cancel_token: CancellationToken,
 ) {
     let mut tool_rx = observer.subscribe();
@@ -485,8 +530,7 @@ pub(super) fn spawn_tool_event_forwarder(
                 result = tool_rx.recv() => {
                     match result {
                         Ok(tool_event) => {
-                            let orch_event = tool_event_to_orchestrator_event(tool_event);
-                            let _ = event_tx.send(Ok(StreamItem::AgentEvent(Box::new(orch_event)))).await;
+                            emitter.emit(tool_event_to_orchestrator_event(tool_event)).await;
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                             tracing::warn!("Tool observer lagged by {} events", n);
@@ -573,7 +617,7 @@ struct StreamCallParams<'a> {
     prompt: &'a str,
     history: Vec<rig::completion::Message>,
     phase: &'a str,
-    event_tx: Option<&'a tokio::sync::mpsc::Sender<Result<StreamItem, StreamError>>>,
+    emitter: Option<&'a Emitter>,
     context_agent: Option<&'a str>,
     /// Tokens of the call's whole input: prompt and history.
     input_tokens: Option<usize>,
@@ -649,6 +693,128 @@ struct ForwardedRun {
     last_turn: rig::completion::Usage,
 }
 
+/// How one agent loop's stream ended.
+enum ForwardOutcome {
+    Finished(ForwardedRun),
+    TimedOut {
+        reason: String,
+        /// Text and tool results streamed before the cut.
+        partial: String,
+        /// Provider-reported usage of the last turn before the cut.
+        last_turn: Option<rig::completion::Usage>,
+    },
+}
+
+/// The per-call budget of one agent loop: its end and its length.
+#[derive(Clone, Copy)]
+struct CallDeadline {
+    at: tokio::time::Instant,
+    secs: u64,
+}
+
+impl CallDeadline {
+    /// `None` when `secs` is 0, which disables the budget.
+    fn after(secs: u64) -> Option<Self> {
+        (secs > 0).then(|| Self {
+            at: tokio::time::Instant::now() + Duration::from_secs(secs),
+            secs,
+        })
+    }
+
+    fn reason(&self, phase: &str) -> String {
+        tracing::warn!(
+            "{phase} timed out after {}s (per_call_timeout_secs={})",
+            self.secs,
+            self.secs
+        );
+        format!("{phase} timed out after {}s", self.secs)
+    }
+}
+
+/// Resolves with `deadline` once it passes; pending forever without one.
+async fn call_expired(deadline: Option<CallDeadline>) -> CallDeadline {
+    match deadline {
+        Some(d) => {
+            tokio::time::sleep_until(d.at).await;
+            d
+        }
+        None => std::future::pending().await,
+    }
+}
+
+/// Tool call names and results one agent loop has streamed.
+struct PartialOutput {
+    tool_names: std::collections::HashMap<String, String>,
+    tool_results: Vec<String>,
+    result_cap: usize,
+}
+
+impl PartialOutput {
+    fn new(result_cap: usize) -> Self {
+        Self {
+            tool_names: std::collections::HashMap::new(),
+            tool_results: Vec::new(),
+            result_cap,
+        }
+    }
+
+    /// Note a call's name, or keep a result as `name: result`, cut to
+    /// `result_cap` bytes so a large result does not crowd out the rest.
+    fn observe(&mut self, item: &Result<StreamItem, StreamError>) {
+        use crate::provider_agent::{StreamedAssistantContent, StreamedUserContent};
+        match item {
+            Ok(StreamItem::StreamAssistantItem(StreamedAssistantContent::ToolCall(tc))) => {
+                self.tool_names.insert(tc.id.clone(), tc.name.clone());
+            }
+            Ok(StreamItem::StreamUserItem(StreamedUserContent::ToolResult(tr))) => {
+                let name = self.tool_names.get(&tr.id).map_or("tool", String::as_str);
+                let (result, cut) = safe_truncate(&tr.result, self.result_cap);
+                let suffix = if cut { " [truncated]" } else { "" };
+                self.tool_results.push(format!("{name}: {result}{suffix}"));
+            }
+            _ => {}
+        }
+    }
+
+    /// The streamed `text` and kept tool results; empty when there are none.
+    fn render(&self, text: &str) -> String {
+        let mut out = text.trim().to_string();
+        if !self.tool_results.is_empty() {
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str("Tool results so far:");
+            for r in &self.tool_results {
+                out.push_str("\n- ");
+                out.push_str(r);
+            }
+        }
+        out
+    }
+}
+
+/// The failure text of a timed-out worker: the reason, then any partial output.
+fn timed_out_message(reason: &str, partial: &str) -> String {
+    if partial.is_empty() {
+        format!("{reason} before any output")
+    } else {
+        format!("{reason} before calling submit_result. Partial output so far:\n{partial}")
+    }
+}
+
+/// A task's preview in the run manifest: its summary, or the start of its
+/// result or kept output.
+fn result_preview(task: &Task) -> Option<String> {
+    let text = match &task.state {
+        TaskState::Complete { result } => Some(result),
+        _ => task.kept_output.as_ref(),
+    };
+    task.structured_output
+        .as_ref()
+        .map(|s| s.summary.clone())
+        .or_else(|| text.map(|t| safe_truncate(t, 200).0.to_string()))
+}
+
 const EMPTY_WORKER_RESULT: &str = "The worker produced no output and did not call submit_result.";
 
 /// The failure text for a worker that finished without calling `submit_result`.
@@ -707,9 +873,9 @@ impl Orchestrator {
         // Initialize MCP manager (shared across coordinator and all workers via Arc)
         let mcp_manager = if let Some(ref mcp_config) = agent_build_context.mcp {
             tracing::info!("Orchestrator: initializing MCP connections");
-            Some(Arc::new(
-                McpManager::initialize_from_config(mcp_config).await?,
-            ))
+            let manager = McpManager::initialize_from_config(mcp_config).await?;
+            manager.record_connection_metrics(&agent_build_context.config_agent);
+            Some(Arc::new(manager))
         } else {
             None
         };
@@ -784,16 +950,19 @@ impl Orchestrator {
 
     /// The tools a worker executes itself beside its MCP tools: `wait_for`
     /// when an MCP manager exists, plus fresh instances of the run's own
-    /// tools. Called once per worker built.
-    fn worker_own_tools(&self) -> Vec<Box<dyn rig::tool::ToolDyn>> {
+    /// tools. Called once per worker built, with that worker's labels.
+    fn worker_own_tools(
+        &self,
+        worker: &crate::metrics::AgentLabels,
+    ) -> Vec<Box<dyn rig::tool::ToolDyn>> {
         let mut tools: Vec<Box<dyn rig::tool::ToolDyn>> = self
             .mcp_manager
             .as_ref()
             .map(|mcp| {
-                vec![
-                    Box::new(super::tools::wait_for::WaitForTool::new(Arc::clone(mcp)))
-                        as Box<dyn rig::tool::ToolDyn>,
-                ]
+                vec![Box::new(super::tools::wait_for::WaitForTool::new(
+                    worker,
+                    Arc::clone(mcp),
+                )) as Box<dyn rig::tool::ToolDyn>]
             })
             .unwrap_or_default();
         tools.extend((self.run_tools)());
@@ -896,15 +1065,9 @@ impl Orchestrator {
         ));
 
         // Create a modified config for workers with extension fields
-        let mut worker_build_context = self.agent_build_context.clone();
+        let mut worker_build_context =
+            worker_context(&self.agent_build_context, worker_name, &self.config.workers);
         let worker_cfg = worker_name.and_then(|name| self.config.workers.get(name));
-
-        // Named workers report their own agent name (Rig stamps it on turn
-        // spans as `gen_ai.agent.name`); the generic worker keeps the base
-        // agent's name.
-        if let Some(name) = worker_name {
-            worker_build_context.agent.name = name.to_string();
-        }
 
         // Resolve per-worker LLM override (falls back to [agent.llm] when absent)
         if let Some(override_llm) = worker_cfg.and_then(|w| w.llm.as_ref()) {
@@ -987,6 +1150,7 @@ impl Orchestrator {
                 };
 
                 let build = scratchpad::build_scratchpad(scratchpad::ScratchpadBuildInputs {
+                    agent: worker_build_context.agent_labels(),
                     sp_cfg,
                     storage_dir: &iter_dir,
                     read_root: Some(&read_root),
@@ -1015,6 +1179,7 @@ impl Orchestrator {
             let initial_used = self.worker_fixed_overhead(worker_cfg, &*token_counter);
             scratchpad_budget = Some(
                 scratchpad::ContextBudget::new(
+                    &worker_build_context.agent_labels(),
                     window as usize,
                     scratchpad::ScratchpadConfig::default().context_safety_margin,
                     initial_used,
@@ -1116,7 +1281,8 @@ impl Orchestrator {
                 scope.clone(),
                 worker_build_context.agent.name.clone(),
                 worker_build_context.instance_id.clone(),
-            );
+            )
+            .metered_as(worker_build_context.agent_labels());
             // The park arm needs the store-bearing route; webhook deployments
             // keep the live decision path.
             if let (
@@ -1130,7 +1296,9 @@ impl Orchestrator {
             if let Some(recorded) = recorded {
                 gate = gate.with_recorded_decisions(Arc::clone(recorded));
             }
-            layers.insert(0, Arc::new(WrapperLayer(Arc::new(gate))));
+            let gate_layer: Arc<dyn ToolMiddleware> = Arc::new(WrapperLayer(Arc::new(gate)));
+            layers.insert(0, Arc::clone(&gate_layer));
+            worker_build_context.hitl_gate_layer = Some(gate_layer);
             worker_build_context.hitl_request_approval_tool = Some(
                 crate::hitl::RequestApprovalTool::new(
                     hitl.route.clone(),
@@ -1138,6 +1306,7 @@ impl Orchestrator {
                     worker_build_context.agent.name.clone(),
                     worker_build_context.instance_id.clone(),
                 )
+                .metered_as(worker_build_context.agent_labels())
                 .with_gated_patterns(hitl.patterns.clone()),
             );
         }
@@ -1276,6 +1445,7 @@ impl Orchestrator {
             hitl_approval_tool: None,
             inner: provider_agent,
             model: model_name,
+            agent_labels: worker_build_context.agent_labels(),
             max_depth: resolved_depth,
             mcp_manager: self.mcp_manager.clone(),
             fallback_tool_parsing: false,
@@ -1298,7 +1468,8 @@ impl Orchestrator {
         // skill invocations are never rehydrated into the session — recording
         // them would leak task-scoped loads across turns. Their runs record
         // none; the coordinator's run records the request's.
-        let agent = prepared.begin_run_within(&self.orchestration_run(), None)?;
+        let mut agent = prepared.begin_run_within(&self.orchestration_run(), None)?;
+        agent.count_calls_in(self.usage_state.clone());
 
         Ok(AgentWithPreamble {
             agent,
@@ -1410,6 +1581,10 @@ impl Orchestrator {
     /// Split from [`Self::stream_and_forward`] so tests can drive the arms with
     /// a scripted stream; every exit path here must record turns through
     /// [`TurnTally::record`].
+    ///
+    /// The inactivity window and `call_deadline` both cut the loop the same
+    /// way: [`ForwardOutcome::TimedOut`] with the text and tool results
+    /// streamed so far, each result cut to `tool_result_cap` bytes.
     #[allow(clippy::too_many_arguments)]
     async fn drive_forward_loop(
         mut stream: std::pin::Pin<
@@ -1417,12 +1592,14 @@ impl Orchestrator {
         >,
         usage_state: &crate::UsageState,
         inactivity_secs: u64,
+        call_deadline: Option<CallDeadline>,
+        tool_result_cap: usize,
         scratchpad_budget: Option<&scratchpad::ContextBudget>,
         phase: &str,
-        event_tx: Option<&tokio::sync::mpsc::Sender<Result<StreamItem, StreamError>>>,
+        emitter: Option<&Emitter>,
         stream_context: Option<StreamContext<'_>>,
         decision_ready: impl Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>,
-    ) -> Result<ForwardedRun, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<ForwardOutcome, Box<dyn std::error::Error + Send + Sync>> {
         use crate::provider_agent::{
             CompletionResponse, StreamedAssistantContent, StreamedUserContent,
         };
@@ -1442,6 +1619,7 @@ impl Orchestrator {
         // only IDs we started get completed, so MCP tools (covered by
         // ObserverWrapper) are never double-emitted.
         let mut internal_tool_starts: HashMap<String, InternalToolStart> = HashMap::new();
+        let mut partial = PartialOutput::new(tool_result_cap);
 
         // Two guarded phases per iteration, so the body (its sends and the
         // decision-ready branch's inner `next()`) runs under the deadline
@@ -1455,17 +1633,17 @@ impl Orchestrator {
         let mut deadline = crate::inactivity::InactivityDeadline::new_disarmed(
             Duration::from_secs(inactivity_secs),
         );
-        loop {
+        let cut = loop {
             let item = tokio::select! {
                 biased;
-                _ = deadline.expired() => {
-                    return Err(deadline.stall_error(phase));
-                }
+                _ = deadline.expired() => break Some(deadline.stall_error(phase).to_string()),
+                d = call_expired(call_deadline) => break Some(d.reason(phase)),
                 item = stream.next() => item,
             };
             let Some(item) = item else {
-                break;
+                break None;
             };
+            partial.observe(&item);
             let liveness = liveness_of(&item);
             match liveness {
                 // `touch` is ignored while suspended, so a finished tool
@@ -1481,25 +1659,25 @@ impl Orchestrator {
                     Ok(StreamItem::StreamAssistantItem(
                         StreamedAssistantContent::ReasoningDelta { delta, .. },
                     )) => {
-                        if let Some(tx) = event_tx {
+                        if let Some(emitter) = emitter {
                             if let Some(ref ctx) = stream_context {
-                                let _ = tx
-                                    .send(Ok(StreamItem::AgentEvent(Box::new(by_worker(
+                                emitter
+                                    .emit(by_worker(
                                         ctx.worker_id,
                                         AgentEventPayload::Reasoning {
                                             task_id: Some(ctx.task_id),
                                             content: delta,
                                         },
-                                    )))))
+                                    ))
                                     .await;
                             } else {
-                                let _ = tx
-                                    .send(Ok(StreamItem::StreamAssistantItem(
+                                emitter
+                                    .emit_item(StreamItem::StreamAssistantItem(
                                         StreamedAssistantContent::ReasoningDelta {
                                             delta,
                                             id: None,
                                         },
-                                    )))
+                                    ))
                                     .await;
                             }
                         }
@@ -1524,7 +1702,7 @@ impl Orchestrator {
                             None => (None, CONVERSATION_AGENT_ID),
                         };
                         forward_internal_tool_started(
-                            event_tx,
+                            emitter,
                             task_id,
                             worker_id,
                             &tc.id,
@@ -1569,10 +1747,9 @@ impl Orchestrator {
                         // in a dedicated arm) keeps the decision short-circuit intact
                         // for tools like submit_result.
                         forward_internal_tool_completed(
-                            event_tx,
+                            emitter,
                             stream_context.as_ref().map(|w| w.task_id),
-                            &tr.id,
-                            &tr.result,
+                            tr,
                             &mut internal_tool_starts,
                         )
                         .await;
@@ -1598,26 +1775,32 @@ impl Orchestrator {
             };
             let step = tokio::select! {
                 biased;
-                _ = deadline.expired() => {
-                    return Err(deadline.stall_error(phase));
-                }
+                _ = deadline.expired() => break Some(deadline.stall_error(phase).to_string()),
+                d = call_expired(call_deadline) => break Some(d.reason(phase)),
                 step = body => step?,
             };
             if matches!(step, LoopStep::End) {
-                break;
+                break None;
             }
             if matches!(liveness, Liveness::ToolStarted) {
                 deadline.suspend();
             }
-        }
+        };
 
-        Ok(ForwardedRun {
+        if let Some(reason) = cut {
+            return Ok(ForwardOutcome::TimedOut {
+                reason,
+                partial: partial.render(&content),
+                last_turn: tally.first.map(|_| tally.last),
+            });
+        }
+        Ok(ForwardOutcome::Finished(ForwardedRun {
             response: CompletionResponse {
                 content,
                 usage: final_total.unwrap_or(tally.total),
             },
             last_turn: tally.last,
-        })
+        }))
     }
 
     /// Stream a full ReAct chat, forwarding reasoning events and collecting the final response.
@@ -1627,13 +1810,14 @@ impl Orchestrator {
     ///
     /// Key behaviors:
     /// - Uses `agent.stream_chat()` which respects the agent's configured `max_depth`
-    /// - Forwards `ReasoningDelta`/`Reasoning` items through `event_tx`
+    /// - Forwards `ReasoningDelta`/`Reasoning` items through the emitter
     /// - No early-exit — runs the complete ReAct loop
-    /// - Timeout wrapping via `per_call_timeout_secs`
+    /// - `per_call_timeout_secs` bounds the stream open and the loop, one
+    ///   instant for both; a cut loop returns [`ForwardOutcome::TimedOut`]
     ///
     /// `park_key` routes a park-mode worker through the hook-carrying stream
     /// so the park-aware hook runs; the hook's own deadline is disabled because
-    /// the per-call wrap below is the single wall-clock authority.
+    /// the per-call deadline here is the single wall-clock authority.
     async fn stream_and_forward(
         &self,
         agent: &Agent,
@@ -1641,17 +1825,17 @@ impl Orchestrator {
         stream_context: Option<StreamContext<'_>>,
         decision_ready: impl Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>,
         park_key: Option<&str>,
-    ) -> Result<ForwardedRun, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<ForwardOutcome, Box<dyn std::error::Error + Send + Sync>> {
         let StreamCallParams {
             prompt,
             history,
             phase,
-            event_tx,
+            emitter,
             ..
         } = params;
-        let timeout_secs = self.config.per_call_timeout_secs();
-        let stream_future = async {
-            let stream = match park_key {
+        let call_deadline = CallDeadline::after(self.config.per_call_timeout_secs());
+        let open = async {
+            match park_key {
                 Some(key) => agent
                     .stream_chat_with_timeout(
                         prompt,
@@ -1662,40 +1846,34 @@ impl Orchestrator {
                     .await
                     .into_events(),
                 None => agent.stream_chat(prompt, history).await,
-            };
-            Self::drive_forward_loop(
-                stream,
-                &self.usage_state,
-                self.config.stream_inactivity_timeout_secs(),
-                agent.scratchpad_budget(),
-                phase,
-                event_tx,
-                stream_context,
-                decision_ready,
-            )
-            .await
-        };
-
-        if timeout_secs == 0 {
-            stream_future.await
-        } else {
-            match tokio::time::timeout(Duration::from_secs(timeout_secs), stream_future).await {
-                Ok(result) => result,
-                Err(_elapsed) => {
-                    tracing::warn!(
-                        "{} timed out after {}s (per_call_timeout_secs={})",
-                        phase,
-                        timeout_secs,
-                        timeout_secs,
-                    );
-                    Err(format!(
-                        "{} timed out after {}s — the LLM provider did not respond in time",
-                        phase, timeout_secs
-                    )
-                    .into())
-                }
             }
-        }
+        };
+        let stream = match call_deadline {
+            Some(d) => match tokio::time::timeout_at(d.at, open).await {
+                Ok(stream) => stream,
+                Err(_elapsed) => {
+                    return Ok(ForwardOutcome::TimedOut {
+                        reason: d.reason(phase),
+                        partial: String::new(),
+                        last_turn: None,
+                    });
+                }
+            },
+            None => open.await,
+        };
+        Self::drive_forward_loop(
+            stream,
+            &self.usage_state,
+            self.config.stream_inactivity_timeout_secs(),
+            call_deadline,
+            self.config.result_summary_length(),
+            agent.scratchpad_budget(),
+            phase,
+            emitter,
+            stream_context,
+            decision_ready,
+        )
+        .await
     }
 
     /// Stream a coordinator call with early exit and optional reasoning forwarding.
@@ -1706,7 +1884,7 @@ impl Orchestrator {
     /// Key behaviors:
     /// - Opens the stream depth-capped at the agent's resolved turn depth
     ///   (`[agent].turn_depth`; rig safety net, but early exit is the primary guard)
-    /// - Forwards `ReasoningDelta`/`Reasoning` items through `event_tx` when provided
+    /// - Forwards `ReasoningDelta`/`Reasoning` items through the emitter when provided
     /// - Short-circuits after first `ToolResult` when `decision_ready()` returns true
     /// - Falls back to normal completion for text-only responses
     ///
@@ -1730,7 +1908,7 @@ impl Orchestrator {
             prompt,
             history,
             phase,
-            event_tx,
+            emitter,
             context_agent,
             input_tokens,
         } = params;
@@ -1789,18 +1967,18 @@ impl Orchestrator {
                         Ok(StreamItem::StreamAssistantItem(
                             ref sa @ StreamedAssistantContent::ReasoningDelta { .. },
                         )) => {
-                            if let Some(tx) = event_tx {
-                                let _ = tx
-                                    .send(Ok(StreamItem::StreamAssistantItem(sa.clone())))
+                            if let Some(emitter) = emitter {
+                                emitter
+                                    .emit_item(StreamItem::StreamAssistantItem(sa.clone()))
                                     .await;
                             }
                         }
                         Ok(StreamItem::StreamAssistantItem(
                             ref sa @ StreamedAssistantContent::Reasoning(_),
                         )) => {
-                            if let Some(tx) = event_tx {
-                                let _ = tx
-                                    .send(Ok(StreamItem::StreamAssistantItem(sa.clone())))
+                            if let Some(emitter) = emitter {
+                                emitter
+                                    .emit_item(StreamItem::StreamAssistantItem(sa.clone()))
                                     .await;
                             }
                         }
@@ -1814,7 +1992,7 @@ impl Orchestrator {
                         ) =>
                         {
                             forward_internal_tool_started(
-                                event_tx,
+                                emitter,
                                 None,
                                 CONVERSATION_AGENT_ID,
                                 &tc.id,
@@ -1827,10 +2005,9 @@ impl Orchestrator {
                         // Tool result — check decision, short-circuit (fixes ReAct loop waste)
                         Ok(StreamItem::StreamUserItem(StreamedUserContent::ToolResult(ref tr))) => {
                             forward_internal_tool_completed(
-                                event_tx,
+                                emitter,
                                 None,
-                                &tr.id,
-                                &tr.result,
+                                tr,
                                 &mut internal_tool_starts,
                             )
                             .await;
@@ -1919,16 +2096,17 @@ impl Orchestrator {
             // the call's first inner turn: later inner turns add the tool
             // results the coordinator pulled in on the way to its decision
             // (skill bodies, prior-run listings), which is scratch too.
-            if let (Some(tx), Some(agent_id), Some(first)) = (event_tx, context_agent, tally.first)
+            if let (Some(emitter), Some(agent_id), Some(first)) =
+                (emitter, context_agent, tally.first)
                 && first.input_tokens > 0
             {
-                let _ = tx
-                    .send(Ok(StreamItem::ContextUsage {
+                emitter
+                    .emit_item(StreamItem::ContextUsage {
                         agent_id: agent_id.to_string(),
                         context_tokens: first.input_tokens,
                         response_tokens: first.output_tokens,
                         context_window: agent.context_window,
-                    }))
+                    })
                     .await;
             }
 
@@ -2002,6 +2180,33 @@ impl Orchestrator {
         format!("Current time: {timestamp}\n\n{base}")
     }
 
+    /// One worker task's outcome and wall-clock, in the metrics, under the
+    /// label [`worker_label`] gives the task's worker.
+    fn record_task_metric(&self, worker_name: Option<&str>, outcome: &str, duration_ms: u64) {
+        crate::metrics::record_task(
+            &self.agent_build_context.config_agent,
+            worker_label(
+                &self.config.workers,
+                worker_name,
+                &self.agent_build_context.config_agent,
+            ),
+            outcome,
+            std::time::Duration::from_millis(duration_ms),
+        );
+    }
+
+    /// One routing decision, in the metrics. A post-execute call that fails
+    /// before it routes records its own decision where it is handled.
+    fn record_routing_metric(&self, response: &PlanningResponse) {
+        use crate::metrics::decision;
+        let decision = match response {
+            PlanningResponse::Direct { .. } => decision::DIRECT_ANSWER,
+            PlanningResponse::Clarification { .. } => decision::CLARIFICATION,
+            PlanningResponse::StepsPlan { .. } => decision::ORCHESTRATED,
+        };
+        crate::metrics::record_routing_decision(&self.agent_build_context.config_agent, decision);
+    }
+
     /// Stream a planning call with transient-provider retry and backoff.
     ///
     /// Clears the routing decision before each call so the decision-ready
@@ -2040,7 +2245,7 @@ impl Orchestrator {
                         prompt: params.prompt,
                         history: params.history.clone(),
                         phase: params.phase,
-                        event_tx: params.event_tx,
+                        emitter: params.emitter,
                         context_agent: params.context_agent,
                         input_tokens: params.input_tokens,
                     },
@@ -2122,7 +2327,7 @@ impl Orchestrator {
         coordinator_state: &mut CoordinatorState,
         previous: Option<&IterationContext>,
         phase_index: usize,
-        event_tx: Option<&tokio::sync::mpsc::Sender<Result<StreamItem, StreamError>>>,
+        emitter: Option<&Emitter>,
     ) -> Result<(PlanningResponse, String, String), StreamError> {
         let max_correction_attempts = self.config.max_plan_parse_retries;
 
@@ -2199,7 +2404,7 @@ impl Orchestrator {
                         prompt: &prompt,
                         history: full_history,
                         phase: "Planning",
-                        event_tx,
+                        emitter,
                         // Only a request's first planning call sees the
                         // persistent conversation — the chat history plus the
                         // planning prompt — so its occupancy is the
@@ -2749,6 +2954,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
     /// Shared helper that eliminates per-provider duplication in `create_coordinator`.
     #[allow(clippy::too_many_arguments)]
     fn build_agent_with_tools<M: rig::completion::CompletionModel + Send + Sync>(
+        agent: &crate::metrics::AgentLabels,
         completion_model: M,
         preamble: &str,
         temperature: Option<f64>,
@@ -2771,7 +2977,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
         if let Some(max) = max_tokens {
             builder = builder.max_tokens(max);
         }
-        let mut state = BuilderState::Initial(builder);
+        let mut state = BuilderState::new(agent, builder);
         if let Some(list_tools) = tools.list_tools {
             state = state.add_tool(list_tools);
         }
@@ -2858,6 +3064,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
             .filter(|sp| sp.enabled && sp.coordinator);
         let Some(sp_cfg) = sp_cfg else {
             let budget = scratchpad::ContextBudget::new(
+                &self.agent_build_context.agent_labels(),
                 window as usize,
                 scratchpad::ScratchpadConfig::default().context_safety_margin,
                 0,
@@ -2882,6 +3089,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
             (run_dir, read_root)
         };
         let build = scratchpad::build_scratchpad(scratchpad::ScratchpadBuildInputs {
+            agent: self.agent_build_context.agent_labels(),
             sp_cfg,
             storage_dir: &run_dir,
             read_root: Some(&read_root),
@@ -3094,6 +3302,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
         let prepared = Arc::new(PreparedAgent {
             inner: provider_agent,
             model: model_name,
+            agent_labels: self.agent_build_context.agent_labels(),
             max_depth,
             mcp_manager: None, // Coordinator doesn't have MCP tools
             fallback_tool_parsing: false,
@@ -3114,10 +3323,11 @@ Assign tasks to the worker whose tools best match the required operations."#,
             run,
             active: Default::default(),
         });
-        let agent = prepared.begin_run_within(
+        let mut agent = prepared.begin_run_within(
             &self.orchestration_run(),
             self.agent_build_context.skill_recorder.clone(),
         )?;
+        agent.count_calls_in(self.usage_state.clone());
 
         Ok(AgentWithPreamble {
             agent,
@@ -3170,6 +3380,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     });
                 }
                 Ok(ProviderAgent::OpenAI(Self::build_agent_with_tools(
+                    &self.agent_build_context.agent_labels(),
                     cm,
                     preamble,
                     temperature,
@@ -3200,6 +3411,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     cm = cm.with_prompt_caching();
                 }
                 Ok(ProviderAgent::Anthropic(Self::build_agent_with_tools(
+                    &self.agent_build_context.agent_labels(),
                     cm,
                     preamble,
                     temperature,
@@ -3238,6 +3450,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     cm = cm.with_prompt_caching();
                 }
                 Ok(ProviderAgent::Bedrock(Self::build_agent_with_tools(
+                    &self.agent_build_context.agent_labels(),
                     cm,
                     preamble,
                     temperature,
@@ -3264,6 +3477,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     .map_err(|e| format!("Failed to build Gemini coordinator: {}", e))?
                     .completion_model(model);
                 Ok(ProviderAgent::Gemini(Self::build_agent_with_tools(
+                    &self.agent_build_context.agent_labels(),
                     cm,
                     preamble,
                     temperature,
@@ -3285,6 +3499,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     .map_err(|e| format!("Failed to build Ollama coordinator: {}", e))?
                     .completion_model(model);
                 Ok(ProviderAgent::Ollama(Self::build_agent_with_tools(
+                    &self.agent_build_context.agent_labels(),
                     cm,
                     preamble,
                     temperature,
@@ -3311,6 +3526,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     .map_err(|e| format!("Failed to build OpenRouter coordinator: {}", e))?
                     .completion_model(model);
                 Ok(ProviderAgent::OpenRouter(Self::build_agent_with_tools(
+                    &self.agent_build_context.agent_labels(),
                     cm,
                     preamble,
                     temperature,
@@ -3341,7 +3557,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
         let shared_mcp: Option<Arc<McpManager>> = self.mcp_manager.clone();
 
         // Box<dyn ToolDyn> is not Clone, so each provider arm constructs its own instance.
-        let wait_for_tools = || self.worker_own_tools();
+        let wait_for_tools = || self.worker_own_tools(&worker_build_context.agent_labels());
 
         // Test-only model injection (park/reify rig): a queued override builds
         // this worker from a scripted model. The override's extra tools go
@@ -3361,7 +3577,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
             builder = builder.name(&worker_build_context.agent.name);
             builder = builder.provider_name(llm_provider).model_name(llm_model);
             builder = builder.preamble(preamble);
-            let mut state = BuilderState::Initial(builder);
+            let mut state = BuilderState::new(&worker_build_context.agent_labels(), builder);
             for tool in worker_override.extra_tools {
                 let shim = DynToolAsTool::new(tool);
                 match (
@@ -3440,7 +3656,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 if let Some(max) = worker_build_context.llm.max_tokens() {
                     builder = builder.max_tokens(max);
                 }
-                let state = BuilderState::Initial(builder);
+                let state = BuilderState::new(&worker_build_context.agent_labels(), builder);
                 let state = PreparedAgent::add_all_tools(
                     state,
                     worker_build_context,
@@ -3484,7 +3700,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 if let Some(params) = additional_params {
                     builder = builder.additional_params(params.clone());
                 }
-                let state = BuilderState::Initial(builder);
+                let state = BuilderState::new(&worker_build_context.agent_labels(), builder);
                 let state = PreparedAgent::add_all_tools(
                     state,
                     worker_build_context,
@@ -3536,7 +3752,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 if let Some(params) = additional_params {
                     builder = builder.additional_params(params.clone());
                 }
-                let state = BuilderState::Initial(builder);
+                let state = BuilderState::new(&worker_build_context.agent_labels(), builder);
                 let state = PreparedAgent::add_all_tools(
                     state,
                     worker_build_context,
@@ -3573,7 +3789,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 if let Some(params) = additional_params {
                     builder = builder.additional_params(params.clone());
                 }
-                let state = BuilderState::Initial(builder);
+                let state = BuilderState::new(&worker_build_context.agent_labels(), builder);
                 let state = PreparedAgent::add_all_tools(
                     state,
                     worker_build_context,
@@ -3609,7 +3825,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     builder = builder.additional_params(params.clone());
                 }
 
-                let state = BuilderState::Initial(builder);
+                let state = BuilderState::new(&worker_build_context.agent_labels(), builder);
                 let state = PreparedAgent::add_all_tools(
                     state,
                     worker_build_context,
@@ -3649,7 +3865,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 if let Some(params) = additional_params {
                     builder = builder.additional_params(params.clone());
                 }
-                let state = BuilderState::Initial(builder);
+                let state = BuilderState::new(&worker_build_context.agent_labels(), builder);
                 let state = PreparedAgent::add_all_tools(
                     state,
                     worker_build_context,
@@ -3676,7 +3892,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
     async fn execute(
         &self,
         plan: &mut Plan,
-        event_tx: &tokio::sync::mpsc::Sender<Result<StreamItem, StreamError>>,
+        emitter: &Emitter,
     ) -> Result<(u64, ParkedTaskRecords), StreamError> {
         use futures::StreamExt;
         use futures::stream::FuturesUnordered;
@@ -3730,17 +3946,20 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 if let Some(task) = plan.get_task_mut(*task_id) {
                     task.start();
                 }
-                let _ = event_tx
-                    .send(Ok(StreamItem::AgentEvent(Box::new(by_worker(
+                emitter
+                    .emit(by_worker(
                         &worker_name.clone().unwrap_or(self.orchestrator_id.clone()),
                         AgentEventPayload::TaskStarted {
                             task_id: *task_id,
                             description: task_desc.clone(),
                             orchestrator_id: self.orchestrator_id.clone(),
                         },
-                    )))))
+                    ))
                     .await;
             }
+
+            // Clone the handle before any worker future exists.
+            let wave_persistence = self.persistence.lock().await.clone();
 
             // Execute all ready tasks in parallel using FuturesUnordered
             let mut futures: FuturesUnordered<_> = ready_tasks
@@ -3754,7 +3973,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                             worker_name: worker_name.as_deref(),
                         };
                         let result = self
-                            .execute_task(task_id, &params, Some(event_tx), None, None)
+                            .execute_task(task_id, &params, Some(emitter), None, None)
                             .await;
                         let duration_ms = start_time.elapsed().as_millis() as u64;
                         (task_id, result, duration_ms, worker_name, task_desc)
@@ -3771,6 +3990,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     Ok(TaskOutcome::Completed(exec_result)) => {
                         let final_result = self
                             .maybe_create_artifact(
+                                &wave_persistence,
                                 task_id,
                                 worker_name.as_deref(),
                                 exec_result.result,
@@ -3778,6 +3998,11 @@ Assign tasks to the worker whose tools best match the required operations."#,
                             .await;
                         let result_for_event = final_result.clone();
                         let success = exec_result.structured_output.is_some();
+                        self.record_task_metric(
+                            worker_name.as_deref(),
+                            if success { "completed" } else { "soft_failure" },
+                            duration_ms,
+                        );
                         if let Some(t) = plan.get_task_mut(task_id) {
                             if success {
                                 t.complete(final_result);
@@ -3789,8 +4014,8 @@ Assign tasks to the worker whose tools best match the required operations."#,
                             }
                             t.structured_output = exec_result.structured_output;
                         }
-                        let _ = event_tx
-                            .send(Ok(StreamItem::AgentEvent(Box::new(by_worker(
+                        emitter
+                            .emit(by_worker(
                                 &worker_name.clone().unwrap_or(self.orchestrator_id.clone()),
                                 AgentEventPayload::TaskCompleted {
                                     task_id,
@@ -3798,7 +4023,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                                     orchestrator_id: self.orchestrator_id.clone(),
                                     outcome: outcome_of(success, result_for_event),
                                 },
-                            )))))
+                            ))
                             .await;
                         if success {
                             tracing::info!("Task {} completed in {}ms", task_id, duration_ms);
@@ -3810,6 +4035,77 @@ Assign tasks to the worker whose tools best match the required operations."#,
                             );
                         }
                     }
+                    // The partial output goes through the artifact flow
+                    // like a result, but the task fails as a timeout.
+                    Ok(TaskOutcome::TimedOut { message }) => {
+                        self.record_task_metric(
+                            worker_name.as_deref(),
+                            "agent_timeout",
+                            duration_ms,
+                        );
+                        let final_result = self
+                            .maybe_create_artifact(
+                                &wave_persistence,
+                                task_id,
+                                worker_name.as_deref(),
+                                message,
+                            )
+                            .await;
+                        if let Some(t) = plan.get_task_mut(task_id) {
+                            t.fail(final_result.clone(), FailureCategory::AgentTimeout);
+                        }
+                        emitter
+                            .emit(by_worker(
+                                &worker_name.clone().unwrap_or(self.orchestrator_id.clone()),
+                                AgentEventPayload::TaskCompleted {
+                                    task_id,
+                                    duration_ms,
+                                    orchestrator_id: self.orchestrator_id.clone(),
+                                    outcome: outcome_of(false, final_result),
+                                },
+                            ))
+                            .await;
+                        tracing::warn!("Task {} timed out after {}ms", task_id, duration_ms);
+                    }
+                    // The category comes from the error alone, since the output
+                    // is worker text that can quote a provider error. The output
+                    // is kept apart from the error, so code that rewrites the
+                    // error still keeps the output.
+                    Ok(TaskOutcome::FailedWithOutput { error, output }) => {
+                        self.record_task_metric(worker_name.as_deref(), "failed", duration_ms);
+                        let category = Self::categorize_failure_error(&error);
+                        let output = self
+                            .maybe_create_artifact(
+                                &wave_persistence,
+                                task_id,
+                                worker_name.as_deref(),
+                                output,
+                            )
+                            .await;
+                        let message = format!("{error}\n{KEPT_OUTPUT_HEADING}\n{output}");
+                        if let Some(t) = plan.get_task_mut(task_id) {
+                            t.fail(error.clone(), category);
+                            t.kept_output = Some(output);
+                        }
+                        emitter
+                            .emit(by_worker(
+                                &worker_name.clone().unwrap_or(self.orchestrator_id.clone()),
+                                AgentEventPayload::TaskCompleted {
+                                    task_id,
+                                    duration_ms,
+                                    orchestrator_id: self.orchestrator_id.clone(),
+                                    outcome: outcome_of(false, message),
+                                },
+                            ))
+                            .await;
+                        tracing::warn!(
+                            "Task {} failed after {}ms ({}), keeping an earlier attempt's output: {}",
+                            task_id,
+                            duration_ms,
+                            category,
+                            error
+                        );
+                    }
                     Ok(TaskOutcome::Blocked {
                         pending,
                         attempt,
@@ -3817,10 +4113,11 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     }) => {
                         // The task awaits human decisions: no artifact, no
                         // completion event; one blocked event per parked call.
+                        self.record_task_metric(worker_name.as_deref(), "blocked", duration_ms);
                         let worker_id = worker_name.clone().unwrap_or(self.orchestrator_id.clone());
                         for call in &pending {
-                            let _ = event_tx
-                                .send(Ok(StreamItem::AgentEvent(Box::new(by_worker(
+                            emitter
+                                .emit(by_worker(
                                     &worker_id,
                                     AgentEventPayload::TaskBlocked {
                                         task_id,
@@ -3829,7 +4126,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                                         decision_id: call.decision_id.to_string(),
                                         tool_name: call.tool_name.clone().into(),
                                     },
-                                )))))
+                                ))
                                 .await;
                         }
                         if let Some(t) = plan.get_task_mut(task_id) {
@@ -3846,11 +4143,12 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     Err(e) => {
                         let err_str = e.to_string();
                         let category = Self::categorize_failure_error(&err_str);
+                        self.record_task_metric(worker_name.as_deref(), "failed", duration_ms);
                         if let Some(t) = plan.get_task_mut(task_id) {
                             t.fail(err_str.clone(), category);
                         }
-                        let _ = event_tx
-                            .send(Ok(StreamItem::AgentEvent(Box::new(by_worker(
+                        emitter
+                            .emit(by_worker(
                                 &worker_name.clone().unwrap_or(self.orchestrator_id.clone()),
                                 AgentEventPayload::TaskCompleted {
                                     task_id,
@@ -3858,7 +4156,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                                     orchestrator_id: self.orchestrator_id.clone(),
                                     outcome: outcome_of(false, err_str.clone()),
                                 },
-                            )))))
+                            ))
                             .await;
                         let worker_label = worker_name.as_deref().unwrap_or("generic");
                         let (task_preview, _) = safe_truncate(&task_desc, 100);
@@ -3893,6 +4191,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     iteration,
                     worker: t.worker.clone(),
                     category: *category,
+                    kept_output: t.kept_output.clone(),
                 }),
                 _ => None,
             })
@@ -3900,9 +4199,15 @@ Assign tasks to the worker whose tools best match the required operations."#,
     }
 
     /// If result exceeds artifact threshold, write full result to artifact file
-    /// and return a summary. Otherwise return the original result unchanged.
+    /// and return a summary. Otherwise, or with persistence disabled, return
+    /// the original result unchanged.
+    ///
+    /// Writes through `persistence`, a clone of the shared handle, and never
+    /// takes the shared mutex: the wave loop calls this while worker futures it
+    /// is not polling may hold or be queued for that mutex.
     async fn maybe_create_artifact(
         &self,
+        persistence: &ExecutionPersistence,
         task_id: usize,
         worker_name: Option<&str>,
         result: String,
@@ -3913,7 +4218,9 @@ Assign tasks to the worker whose tools best match the required operations."#,
         }
 
         let summary_len = self.config.result_summary_length();
-        let persistence = self.persistence.lock().await;
+        if !persistence.is_enabled() {
+            return result;
+        }
         let iteration = persistence.current_iteration();
 
         match persistence
@@ -4014,7 +4321,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
         &self,
         task_id: usize,
         params: &TaskExecutionParams<'_>,
-        event_tx: Option<&tokio::sync::mpsc::Sender<Result<StreamItem, StreamError>>>,
+        emitter: Option<&Emitter>,
         continuation: Option<&TaskContinuation>,
         resume: Option<&ResumeContext>,
     ) -> Result<TaskOutcome, StreamError> {
@@ -4028,7 +4335,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
         // so the live prompt-building and retry loop below do not apply.
         if let (Some(continuation), Some(resume)) = (continuation, resume) {
             return self
-                .resume_task(task_id, *worker_name, continuation, resume, event_tx)
+                .resume_task(task_id, *worker_name, continuation, resume, emitter)
                 .await;
         }
         if continuation.is_some() != resume.is_some() {
@@ -4162,7 +4469,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                         prompt: &prompt,
                         history,
                         phase: "Worker task",
-                        event_tx,
+                        emitter,
                         context_agent: None,
                         input_tokens: None,
                     },
@@ -4205,12 +4512,17 @@ Assign tasks to the worker whose tools best match the required operations."#,
                         // The stream ended before the hook could snapshot: the
                         // gated action never ran and cannot resume from a
                         // conversation nobody captured, so cancel the decisions
-                        // and fail the task.
+                        // and fail the task. An earlier attempt's output would
+                        // hide the cancelled action from the coordinator.
+                        last_raw_response.clear();
                         self.cancel_parked_approvals(task_id, *worker_name, &pending)
                             .await;
                         let underlying = match stream_result.as_ref() {
                             Err(e) => format!(" Underlying error: {e}"),
-                            Ok(_) => String::new(),
+                            Ok(ForwardOutcome::TimedOut { reason, .. }) => {
+                                format!(" Underlying error: {reason}")
+                            }
+                            Ok(ForwardOutcome::Finished(_)) => String::new(),
                         };
                         stream_result = Err(format!(
                             "Worker stream ended before the parked approval snapshot \
@@ -4225,34 +4537,63 @@ Assign tasks to the worker whose tools best match the required operations."#,
             }
 
             // Emit per-agent ScratchpadUsage event if this worker used scratchpad.
-            if let (Some(budget), Some(tx)) = (worker.scratchpad_budget(), event_tx) {
+            if let (Some(budget), Some(emitter)) = (worker.scratchpad_budget(), emitter) {
                 let agent_id = worker_name
                     .map(|n| n.to_string())
                     .unwrap_or_else(|| self.orchestrator_id.clone());
                 if let Some(event) = crate::builder::scratchpad_usage_event(budget, &agent_id) {
-                    let _ = tx.send(Ok(event)).await;
+                    emitter.emit_item(event).await;
                 }
             }
 
             // Emit this agent's context-window occupancy from its final
-            // response turn — provider-reported, no local tokenizer.
-            if let (Ok(run), Some(tx)) = (&stream_result, event_tx) {
+            // response turn — provider-reported, no local tokenizer. A
+            // timed-out run reports its last turn before the cut, if any.
+            let last_turn = match &stream_result {
+                Ok(ForwardOutcome::Finished(run)) => Some(run.last_turn),
+                Ok(ForwardOutcome::TimedOut { last_turn, .. }) => *last_turn,
+                Err(_) => None,
+            };
+            if let (Some(last_turn), Some(emitter)) = (last_turn, emitter) {
                 let agent_id = worker_name
                     .map(|n| n.to_string())
                     .unwrap_or_else(|| self.orchestrator_id.clone());
-                let _ = tx
-                    .send(Ok(StreamItem::ContextUsage {
+                emitter
+                    .emit_item(StreamItem::ContextUsage {
                         agent_id,
-                        context_tokens: run.last_turn.input_tokens,
-                        response_tokens: run.last_turn.output_tokens,
+                        context_tokens: last_turn.input_tokens,
+                        response_tokens: last_turn.output_tokens,
                         context_window: worker.context_window,
-                    }))
+                    })
                     .await;
             }
 
+            let submitted = submit_result_decision.lock().await.is_some();
             // Detect context overflow and other errors — don't retry hard errors
             let result = match stream_result {
-                Ok(r) => Ok(r.response.content),
+                Ok(ForwardOutcome::Finished(r)) => Ok(r.response.content),
+                // A timeout after submit_result does not undo the result.
+                Ok(ForwardOutcome::TimedOut { .. }) if submitted => Ok(String::new()),
+                // A timeout is not retried: the task fails with what the
+                // worker streamed before the cut.
+                Ok(ForwardOutcome::TimedOut {
+                    reason, partial, ..
+                }) => {
+                    let message = timed_out_message(&reason, &partial);
+                    let duration_ms = start_time.elapsed().as_millis() as u64;
+                    let error: StreamError = message.clone().into();
+                    self.persist_worker_execution(
+                        task_id,
+                        task_description,
+                        attempt,
+                        duration_ms,
+                        Err(error.as_ref()),
+                        None,
+                        &prompt,
+                    )
+                    .await;
+                    return Ok(TaskOutcome::TimedOut { message });
+                }
                 Err(e) if is_context_overflow_error(e.as_ref()) => {
                     let suggestion = context_overflow_suggestion("worker");
                     Err(format!(
@@ -4267,8 +4608,12 @@ Assign tasks to the worker whose tools best match the required operations."#,
             // Check escalation flag (duplicate call loop)
             let result: Result<String, StreamError> = match result {
                 Ok(worker_output) if escalation_flag.load(std::sync::atomic::Ordering::SeqCst) => {
+                    // The artifact below is named per task, so writing an
+                    // earlier attempt's output would replace this attempt's.
+                    last_raw_response.clear();
+                    let persistence = self.persistence.lock().await.clone();
                     let processed = self
-                        .maybe_create_artifact(task_id, *worker_name, worker_output)
+                        .maybe_create_artifact(&persistence, task_id, *worker_name, worker_output)
                         .await;
                     Err(format!("Worker blocked by duplicate call loop.\n{processed}").into())
                 }
@@ -4320,8 +4665,17 @@ Assign tasks to the worker whose tools best match the required operations."#,
                                 &prompt,
                             )
                             .await;
+                            // A blank retry must not replace the first
+                            // attempt's answer (mezmo/aura#897).
+                            let result = if raw_response.trim().is_empty()
+                                && !last_raw_response.trim().is_empty()
+                            {
+                                last_raw_response
+                            } else {
+                                raw_response
+                            };
                             return Ok(TaskOutcome::Completed(TaskExecutionResult {
-                                result: raw_response,
+                                result,
                                 structured_output: None,
                             }));
                         }
@@ -4331,6 +4685,20 @@ Assign tasks to the worker whose tools best match the required operations."#,
                                 attempt,
                                 task_id
                             );
+                            // Record this attempt's output now: if the retry
+                            // dies on a hard error, it is what the task keeps,
+                            // and the run directory should hold it.
+                            let duration_ms = start_time.elapsed().as_millis() as u64;
+                            self.record_worker_execution(
+                                task_id,
+                                task_description,
+                                attempt,
+                                duration_ms,
+                                Ok(&raw_response),
+                                None,
+                                &prompt,
+                            )
+                            .await;
                             last_raw_response = raw_response;
                             continue;
                         }
@@ -4356,11 +4724,21 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 &base_worker_prompt,
             )
             .await;
-            Err(format!(
+            let error = format!(
                 "Worker failed task {} after {} attempts: {}",
                 task_id, actual_attempts, e
-            )
-            .into())
+            );
+            // An earlier attempt finished with output but no submit_result,
+            // and its retry died on a hard error. The failure stays the
+            // retry's, so a provider error still reads as one, and the output
+            // goes with it (mezmo/aura#594).
+            if !last_raw_response.trim().is_empty() {
+                return Ok(TaskOutcome::FailedWithOutput {
+                    error,
+                    output: last_raw_response,
+                });
+            }
+            Err(error.into())
         } else {
             // Should not reach here — final attempt should have returned above
             self.persist_worker_execution(
@@ -4395,7 +4773,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
         worker_name: Option<&str>,
         continuation: &TaskContinuation,
         resume: &ResumeContext,
-        event_tx: Option<&tokio::sync::mpsc::Sender<Result<StreamItem, StreamError>>>,
+        emitter: Option<&Emitter>,
     ) -> Result<TaskOutcome, StreamError> {
         let attempt = continuation.attempt;
         let Some(park) = self.worker_park(task_id, attempt) else {
@@ -4460,7 +4838,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
         let srd = submit_result_decision.clone();
         let park_registration =
             crate::streaming_request_hook::ParkCellRegistration::new(&park.key, park.cell.clone());
-        let stream = worker
+        let run = worker
             .inner
             .stream_chat_message_with_timeout(
                 current_prompt,
@@ -4471,15 +4849,22 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 worker.scratchpad_budget().cloned(),
                 worker.client_tool_names.clone(),
             )
-            .await
+            .await;
+        let progress = run.usage().call_progress();
+        let stream = run
+            .map_stream(|stream| {
+                worker.meter_turn_usage(stream, Some(self.usage_state.clone()), Some(progress))
+            })
             .into_events();
         let stream_result = Self::drive_forward_loop(
             stream,
             &self.usage_state,
             self.config.stream_inactivity_timeout_secs(),
+            None,
+            self.config.result_summary_length(),
             worker.scratchpad_budget(),
             "Worker resume",
-            event_tx,
+            emitter,
             worker_name.map(|name| StreamContext {
                 task_id,
                 worker_id: name,
@@ -4511,7 +4896,10 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     .await;
                 let underlying = match stream_result.as_ref() {
                     Err(e) => format!(" Underlying error: {e}"),
-                    Ok(_) => String::new(),
+                    Ok(ForwardOutcome::TimedOut { reason, .. }) => {
+                        format!(" Underlying error: {reason}")
+                    }
+                    Ok(ForwardOutcome::Finished(_)) => String::new(),
                 };
                 return Err(format!(
                     "Worker resume stream ended before the parked approval snapshot \
@@ -4524,13 +4912,24 @@ Assign tasks to the worker whose tools best match the required operations."#,
             CellOutcome::Normal => {}
         }
 
+        let structured = submit_result_decision.lock().await.take();
         let raw_response = match stream_result {
-            Ok(run) => run.response.content,
+            Ok(ForwardOutcome::Finished(run)) => run.response.content,
+            // A timeout after submit_result does not undo the result.
+            Ok(ForwardOutcome::TimedOut { .. }) if structured.is_some() => String::new(),
+            // Like an error, a timeout returns before the consumed
+            // decisions leave the store.
+            Ok(ForwardOutcome::TimedOut {
+                reason, partial, ..
+            }) => {
+                return Ok(TaskOutcome::TimedOut {
+                    message: timed_out_message(&reason, &partial),
+                });
+            }
             Err(e) => {
                 return Err(format!("Worker resume failed for task {task_id}: {e}").into());
             }
         };
-        let structured = submit_result_decision.lock().await.take();
         let (result, structured_output) = match structured {
             Some(output) => (
                 output.result,
@@ -4557,9 +4956,40 @@ Assign tasks to the worker whose tools best match the required operations."#,
         }))
     }
 
-    /// Persist a single worker execution attempt to the persistence store.
+    /// Persist a task's final worker execution attempt and set the worker
+    /// span's status from its result.
     #[allow(clippy::too_many_arguments)]
     async fn persist_worker_execution(
+        &self,
+        task_id: usize,
+        task_description: &str,
+        attempt: usize,
+        duration_ms: u64,
+        result: Result<&str, &(dyn std::error::Error + Send + Sync)>,
+        structured_output: Option<&super::types::StructuredTaskOutput>,
+        worker_prompt: &str,
+    ) {
+        self.record_worker_execution(
+            task_id,
+            task_description,
+            attempt,
+            duration_ms,
+            result,
+            structured_output,
+            worker_prompt,
+        )
+        .await;
+
+        let span = tracing::Span::current();
+        match result {
+            Ok(_) => crate::logging::set_span_ok(&span),
+            Err(e) => crate::logging::set_span_error(&span, e.to_string()),
+        }
+    }
+
+    /// Write one worker execution attempt to the persistence store.
+    #[allow(clippy::too_many_arguments)]
+    async fn record_worker_execution(
         &self,
         task_id: usize,
         task_description: &str,
@@ -4602,14 +5032,6 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 tracing::warn!("Failed to persist task execution: {}", e);
             }
         }
-
-        {
-            let span = tracing::Span::current();
-            match result {
-                Ok(_) => crate::logging::set_span_ok(&span),
-                Err(e) => crate::logging::set_span_error(&span, e.to_string()),
-            }
-        }
     }
 
     /// Build a summary of task execution statuses for replan context.
@@ -4629,7 +5051,12 @@ Assign tasks to the worker whose tools best match the required operations."#,
                         let (truncated, was_truncated) =
                             safe_truncate(error, self.config.result_summary_length());
                         let suffix = if was_truncated { " [truncated]" } else { "" };
-                        format!("✗ failed: {}{}", truncated, suffix)
+                        let kept = t.kept_output.as_deref().map_or(String::new(), |output| {
+                            let output =
+                                truncate_kept_output(output, self.config.result_summary_length());
+                            format!("\n  {KEPT_OUTPUT_HEADING} {output}")
+                        });
+                        format!("✗ failed: {}{}{}", truncated, suffix, kept)
                     }
                     TaskState::Pending => {
                         let blocked_by = t.dependencies.iter().any(|dep_id| {
@@ -4770,14 +5197,10 @@ Assign tasks to the worker whose tools best match the required operations."#,
         })
     }
 
-    /// Send an orchestrator event through the stream channel.
-    async fn emit_event(
-        event_tx: &tokio::sync::mpsc::Sender<Result<StreamItem, StreamError>>,
-        event: AgentEventPayload,
-    ) {
-        let _ = event_tx
-            .send(Ok(StreamItem::AgentEvent(Box::new(by_coordinator(event)))))
-            .await;
+    /// Sends `event` as the coordinator's, on both the run's item stream and
+    /// its event channel.
+    async fn emit_event(emitter: &Emitter, event: AgentEventPayload) {
+        emitter.emit(by_coordinator(event)).await;
     }
 
     /// Emit a ReplanStarted event and build the iteration context for the next cycle.
@@ -4786,7 +5209,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
     /// failure-driven). Callers handle path-specific pre-work (e.g. IterationComplete
     /// events, persistence writes) before calling this.
     async fn trigger_replan(
-        event_tx: &tokio::sync::mpsc::Sender<Result<StreamItem, StreamError>>,
+        emitter: &Emitter,
         iteration: usize,
         trigger: &str,
         plan: Plan,
@@ -4794,7 +5217,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
         failure_history: &[FailedTaskRecord],
     ) -> (Option<IterationContext>, Plan) {
         Self::emit_event(
-            event_tx,
+            emitter,
             AgentEventPayload::ReplanStarted {
                 iteration: iteration + 1,
                 trigger: trigger.to_string(),
@@ -4838,7 +5261,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
         &self,
         query: &str,
         chat_history: Vec<rig::completion::Message>,
-        event_tx: tokio::sync::mpsc::Sender<Result<StreamItem, StreamError>>,
+        emitter: &Emitter,
     ) -> Result<String, StreamError> {
         let span = tracing::Span::current();
         let (goal_preview, _) = safe_truncate(query, 200);
@@ -4888,11 +5311,11 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 &mut coordinator_state,
                 None,
                 0,
-                Some(&event_tx),
+                Some(emitter),
             )
             .await?;
         let initial_planning_ms = planning_start.elapsed().as_millis() as u64;
-        let usage_tx = event_tx.clone();
+        self.record_routing_metric(&response);
 
         let result = match response {
             PlanningResponse::Direct {
@@ -4902,7 +5325,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
             } => {
                 span.record("orchestration.routing", "direct");
                 Self::emit_event(
-                    &event_tx,
+                    emitter,
                     AgentEventPayload::DirectAnswer {
                         response: response.clone(),
                         routing_rationale,
@@ -4920,7 +5343,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
             } => {
                 span.record("orchestration.routing", "clarification");
                 Self::emit_event(
-                    &event_tx,
+                    emitter,
                     AgentEventPayload::ClarificationNeeded {
                         question: question.clone(),
                         options,
@@ -4937,7 +5360,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 let plan = response.into_plan().expect("StepsPlan always converts");
 
                 Self::emit_event(
-                    &event_tx,
+                    emitter,
                     AgentEventPayload::PlanCreated {
                         goal: plan.goal.clone(),
                         tasks: plan.tasks.iter().map(|t| t.description.clone()).collect(),
@@ -4953,7 +5376,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     plan,
                     chat_history,
                     &mut coordinator_state,
-                    event_tx,
+                    emitter,
                     orchestration_start,
                     initial_planning_ms,
                 )
@@ -4970,7 +5393,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 crate::builder::scratchpad_usage_event(budget, CONVERSATION_AGENT_ID)
             })
         {
-            let _ = usage_tx.send(Ok(event)).await;
+            emitter.emit_item(event).await;
         }
 
         match &result {
@@ -4997,7 +5420,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
         initial_plan: Plan,
         chat_history: Vec<rig::completion::Message>,
         coordinator_state: &mut CoordinatorState,
-        event_tx: tokio::sync::mpsc::Sender<Result<StreamItem, StreamError>>,
+        emitter: &Emitter,
         orchestration_start: Instant,
         initial_planning_ms: u64,
     ) -> Result<String, StreamError> {
@@ -5021,14 +5444,20 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     &chat_history,
                     coordinator_state,
                     previous_context.as_ref(),
-                    &event_tx,
+                    emitter,
                     orchestration_start,
                     planning_ms,
                     &mut failure_history,
                 )
                 .await?
             {
-                IterationOutcome::FinalResult(s) => break s,
+                IterationOutcome::FinalResult(s) => {
+                    crate::metrics::record_planning_cycles(
+                        &self.agent_build_context.config_agent,
+                        iteration as u64,
+                    );
+                    break s;
+                }
                 IterationOutcome::Continue {
                     new_plan,
                     previous_context: pc,
@@ -5067,7 +5496,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
         chat_history: &[rig::completion::Message],
         coordinator_state: &mut CoordinatorState,
         previous_context: Option<&IterationContext>,
-        event_tx: &tokio::sync::mpsc::Sender<Result<StreamItem, StreamError>>,
+        emitter: &Emitter,
         orchestration_start: Instant,
         planning_ms: u64,
         failure_history: &mut Vec<FailedTaskRecord>,
@@ -5105,7 +5534,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
         // ----------------------------------------------------------------
         // EXECUTE: Run workers on tasks (parallel when possible)
         // ----------------------------------------------------------------
-        let (task_compute_ms, park_records) = match self.execute(&mut plan, event_tx).await {
+        let (task_compute_ms, park_records) = match self.execute(&mut plan, emitter).await {
             Ok(result) => result,
             Err(e) => {
                 self.write_run_manifest(&plan, iteration, None).await;
@@ -5164,7 +5593,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     failure_history.as_slice(),
                     &plan,
                     &park_records,
-                    event_tx,
+                    emitter,
                 )
                 .await;
             let tool_traces = self.load_tool_traces_for_plan(&plan).await;
@@ -5245,9 +5674,33 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     this_iteration_failures.len(),
                     summary
                 );
+                if let Some(kept) = Self::build_kept_output_results(&plan) {
+                    let note = kept.lines().next().unwrap_or_default().to_string();
+                    let tool_traces = self.load_tool_traces_for_plan(&plan).await;
+                    let timings = Self::iteration_timings(
+                        &tool_traces,
+                        planning_ms,
+                        execution_start,
+                        task_compute_ms,
+                    );
+                    Self::emit_event(
+                        emitter,
+                        AgentEventPayload::IterationComplete {
+                            iteration,
+                            will_replan: false,
+                            reasoning: note,
+                            gaps: vec![],
+                            timings,
+                        },
+                    )
+                    .await;
+                    self.write_run_manifest(&plan, iteration, Some(timings))
+                        .await;
+                    return Ok(IterationOutcome::FinalResult(kept));
+                }
                 self.write_run_manifest(&plan, iteration, None).await;
                 return Err(format!(
-                    "Provider error: all tasks failed due to provider issues (not retryable via replan):\n{}",
+                    "Provider error: all tasks failed due to provider issues, so the run stopped without a replan:\n{}",
                     summary
                 ).into());
             }
@@ -5297,7 +5750,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
             failure_history.clone(),
             tool_traces,
         );
-        Self::emit_event(event_tx, AgentEventPayload::Synthesizing { iteration }).await;
+        Self::emit_event(emitter, AgentEventPayload::Synthesizing { iteration }).await;
         let decision_start = Instant::now();
         let routing = self
             .plan_with_routing(
@@ -5306,10 +5759,13 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 coordinator_state,
                 Some(&post_execute_ctx),
                 1,
-                Some(event_tx),
+                Some(emitter),
             )
             .await;
 
+        if let Ok((response, _, _)) = &routing {
+            self.record_routing_metric(response);
+        }
         let decision_elapsed = decision_start.elapsed();
         let decision_latency = decision_elapsed.as_secs_f64();
         // The continuation decision call doubles as the planning step for the
@@ -5331,7 +5787,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 tracing::Span::current()
                     .record("orchestration.post_execute_decision", "respond_directly");
                 Self::emit_event(
-                    event_tx,
+                    emitter,
                     AgentEventPayload::DirectAnswer {
                         response: response.clone(),
                         routing_rationale,
@@ -5339,7 +5795,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 )
                 .await;
                 Self::emit_event(
-                    event_tx,
+                    emitter,
                     AgentEventPayload::IterationComplete {
                         iteration,
                         will_replan: false,
@@ -5379,7 +5835,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     "request_clarification",
                 );
                 Self::emit_event(
-                    event_tx,
+                    emitter,
                     AgentEventPayload::ClarificationNeeded {
                         question: question.clone(),
                         options,
@@ -5388,7 +5844,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 )
                 .await;
                 Self::emit_event(
-                    event_tx,
+                    emitter,
                     AgentEventPayload::IterationComplete {
                         iteration,
                         will_replan: false,
@@ -5438,7 +5894,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     );
                     let raw = Self::build_raw_task_results(&plan, detail);
                     Self::emit_event(
-                        event_tx,
+                        emitter,
                         AgentEventPayload::IterationComplete {
                             iteration,
                             will_replan: false,
@@ -5465,7 +5921,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 };
 
                 Self::emit_event(
-                    event_tx,
+                    emitter,
                     AgentEventPayload::PlanCreated {
                         goal: new_plan.goal.clone(),
                         tasks: new_plan
@@ -5480,7 +5936,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 )
                 .await;
                 Self::emit_event(
-                    event_tx,
+                    emitter,
                     AgentEventPayload::IterationComplete {
                         iteration,
                         will_replan: true,
@@ -5500,7 +5956,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 }
 
                 let (new_previous_context, _) = Self::trigger_replan(
-                    event_tx,
+                    emitter,
                     iteration,
                     "post_execute_create_plan",
                     plan,
@@ -5533,22 +5989,33 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     .record("orchestration.post_execute_decision", "coordinator_error");
                 let err_str = e.to_string();
                 let category = Self::categorize_failure_error(&err_str);
-                let note = match category {
-                    FailureCategory::AgentTimeout => {
-                        format!("Post-execute coordinator call timed out: {}", err_str)
-                    }
-                    FailureCategory::DepthExhausted => {
+                let (decision, note) = match category {
+                    FailureCategory::AgentTimeout => (
+                        crate::metrics::decision::COORDINATOR_TIMEOUT,
+                        format!("Post-execute coordinator call timed out: {}", err_str),
+                    ),
+                    FailureCategory::DepthExhausted => (
+                        crate::metrics::decision::COORDINATOR_TURN_BUDGET_EXHAUSTED,
                         format!(
                             "Post-execute coordinator exhausted its turn budget without routing: {}",
                             err_str
-                        )
-                    }
-                    _ => format!("Post-execute coordinator call failed: {}", err_str),
+                        ),
+                    ),
+                    _ => (
+                        crate::metrics::decision::COORDINATOR_ERROR,
+                        format!("Post-execute coordinator call failed: {}", err_str),
+                    ),
                 };
+                // The run ends `ok` with the raw task results, so this routing
+                // decision is what the metrics keep of the failed call.
+                crate::metrics::record_routing_decision(
+                    &self.agent_build_context.config_agent,
+                    decision,
+                );
                 tracing::warn!("{}", note);
                 let raw = Self::build_raw_task_results(&plan, &note);
                 Self::emit_event(
-                    event_tx,
+                    emitter,
                     AgentEventPayload::IterationComplete {
                         iteration,
                         will_replan: false,
@@ -5563,6 +6030,40 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 Ok(IterationOutcome::FinalResult(raw))
             }
         }
+    }
+
+    /// The kept output of a run that failed on provider errors, or None if
+    /// no task kept any. The cause appears as failure categories and only the
+    /// output is quoted: the errors hold the provider's raw response, which
+    /// clients don't see on this path.
+    fn build_kept_output_results(plan: &Plan) -> Option<String> {
+        let kept: Vec<String> = plan
+            .tasks
+            .iter()
+            .filter_map(|t| {
+                t.kept_output
+                    .as_ref()
+                    .map(|output| format!("## Task {}: {}\n\n{}\n\n", t.id, t.description, output))
+            })
+            .collect();
+        if kept.is_empty() {
+            return None;
+        }
+        let mut causes: Vec<String> = plan
+            .tasks
+            .iter()
+            .filter_map(|t| match &t.state {
+                TaskState::Failed { category, .. } => Some(category.to_string()),
+                _ => None,
+            })
+            .collect();
+        causes.sort();
+        causes.dedup();
+        Some(format!(
+            "Provider error ({}): the run stopped without a replan. {KEPT_OUTPUT_HEADING}\n\n{}",
+            causes.join(", "),
+            kept.concat()
+        ))
     }
 
     /// Format the plan's per-task results as a Markdown string prefixed with
@@ -5595,6 +6096,9 @@ Assign tasks to the worker whose tools best match the required operations."#,
                         "## Task {}: {}\n\nFailed: {}\n\n",
                         t.id, t.description, error
                     ));
+                    if let Some(output) = &t.kept_output {
+                        out.push_str(&format!("{KEPT_OUTPUT_HEADING}\n\n{output}\n\n"));
+                    }
                 }
                 TaskState::Pending | TaskState::Running | TaskState::AwaitingApproval { .. } => {
                     out.push_str(&format!(
@@ -5668,7 +6172,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
         failure_history: &[FailedTaskRecord],
         plan: &Plan,
         park_records: &ParkedTaskRecords,
-        event_tx: &tokio::sync::mpsc::Sender<Result<StreamItem, StreamError>>,
+        emitter: &Emitter,
     ) -> Result<String, StreamError> {
         let Some(hitl) = self.agent_build_context.hitl.clone() else {
             return Err("run parked without a HITL policy configured".into());
@@ -5726,7 +6230,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     guard.mark_published();
                 }
                 Self::emit_event(
-                    event_tx,
+                    emitter,
                     AgentEventPayload::RunParked {
                         run_id: run_id.clone(),
                         decision_ids: commit
@@ -5803,7 +6307,6 @@ Assign tasks to the worker whose tools best match the required operations."#,
         use super::persistence::{
             ArtifactEntry, ErrorContext, RunManifest, RunStatus, TaskSummary,
         };
-        use crate::string_utils::safe_truncate;
 
         let persistence = self.persistence.lock().await;
 
@@ -5863,16 +6366,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 description: t.description.clone(),
                 status: TaskStatus::from(&t.state),
                 worker: t.worker.clone(),
-                result_preview: t
-                    .structured_output
-                    .as_ref()
-                    .map(|s| s.summary.clone())
-                    .or_else(|| match &t.state {
-                        TaskState::Complete { result } => {
-                            Some(safe_truncate(result, 200).0.to_string())
-                        }
-                        _ => None,
-                    }),
+                result_preview: result_preview(t),
                 confidence: t
                     .structured_output
                     .as_ref()
@@ -6048,7 +6542,7 @@ fn park_verdict_lines(plan: &Plan) -> Vec<String> {
 }
 
 /// Check if an error indicates a MaxDepthError from rig's ReAct loop.
-fn is_max_depth_error(error: &(dyn std::error::Error + Send + Sync)) -> bool {
+pub(crate) fn is_max_depth_error(error: &(dyn std::error::Error + Send + Sync)) -> bool {
     let msg = error.to_string();
     msg.contains("MaxDepthError") || msg.contains("reached limit")
 }
@@ -6057,7 +6551,7 @@ fn is_max_depth_error(error: &(dyn std::error::Error + Send + Sync)) -> bool {
 ///
 /// True when the error indicates context window overflow. Delegates to
 /// `categorize_failure_error` so classification stays in one place.
-fn is_context_overflow_error(error: &dyn std::error::Error) -> bool {
+pub(crate) fn is_context_overflow_error(error: &dyn std::error::Error) -> bool {
     matches!(
         Orchestrator::categorize_failure_error(&error.to_string()),
         FailureCategory::ContextOverflow
@@ -6098,6 +6592,147 @@ fn context_overflow_suggestion(phase: &str) -> String {
 mod tests {
     use super::*;
 
+    /// A named worker is labelled beside its config; a task without one
+    /// runs on the config's own agent, labelled as that agent is declared.
+    /// A worker the plan names but the config never declared keeps the
+    /// plan's name on its spans and is labelled `unknown`.
+    #[test]
+    fn a_worker_s_context_labels_it_as_the_metrics_declare_it() {
+        use crate::metrics::AgentLabels;
+        let base = AgentBuildContext {
+            config_agent: "declared".to_owned(),
+            agent: crate::config::AgentSettings {
+                name: "Declared Agent".to_owned(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let workers = declared_workers(&["scout"]);
+        assert_eq!(
+            worker_context(&base, Some("scout"), &workers).agent_labels(),
+            AgentLabels::new("declared", "scout")
+        );
+        let invented = worker_context(&base, Some("sc0ut"), &workers);
+        assert_eq!(invented.agent.name, "sc0ut");
+        assert_eq!(
+            invented.agent_labels(),
+            AgentLabels::new("declared", "unknown")
+        );
+        assert_eq!(
+            worker_context(&base, None, &workers).agent_labels(),
+            AgentLabels::main("declared")
+        );
+    }
+
+    /// Worker declarations by name, with nothing else set.
+    fn declared_workers(
+        names: &[&str],
+    ) -> std::collections::HashMap<String, super::super::config::WorkerConfig> {
+        names
+            .iter()
+            .map(|name| {
+                (
+                    (*name).to_owned(),
+                    super::super::config::WorkerConfig {
+                        description: "looks".to_owned(),
+                        preamble: "look".to_owned(),
+                        mcp_filter: None,
+                        vector_stores: vec![],
+                        turn_depth: None,
+                        llm: None,
+                        scratchpad: None,
+                        skills: None,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_task_is_labelled_by_a_declared_worker_or_not_at_all() {
+        let workers = declared_workers(&["scout"]);
+        assert_eq!(worker_label(&workers, None, "main"), "main");
+        assert_eq!(worker_label(&workers, Some("scout"), "main"), "scout");
+        assert_eq!(worker_label(&workers, Some("sc0ut"), "main"), "unknown");
+    }
+
+    /// Returns an emitter and the receiver of its item stream. The stream
+    /// holds up to `capacity` items, and nobody observes the run's event
+    /// channel.
+    fn unobserved_emitter(
+        capacity: usize,
+    ) -> (
+        Emitter,
+        tokio::sync::mpsc::Receiver<Result<StreamItem, StreamError>>,
+    ) {
+        let (items, received) = tokio::sync::mpsc::channel(capacity);
+        let run = RunContext::detached(aura_events::RunId::mint());
+        (Emitter::new(items, run), received)
+    }
+
+    mod internal_tool_completions {
+        use super::super::{InternalToolStart, forward_internal_tool_completed};
+        use crate::provider_agent::{StreamItem, ToolResult, ToolResultKind};
+        use aura_events::agent::{AgentEventPayload, ToolOutcome};
+
+        async fn outcome_of(result: &str, kind: ToolResultKind) -> ToolOutcome {
+            let (emitter, mut rx) = super::unobserved_emitter(4);
+            let mut starts = std::collections::HashMap::from([(
+                "call_1".to_string(),
+                InternalToolStart {
+                    at: std::time::Instant::now(),
+                    tool_name: "load_skill".into(),
+                    worker_id: "sre".into(),
+                },
+            )]);
+            let result = ToolResult {
+                id: "call_1".into(),
+                call_id: None,
+                result: result.into(),
+                kind,
+            };
+            forward_internal_tool_completed(Some(&emitter), Some(0), &result, &mut starts).await;
+            match rx.recv().await {
+                Some(Ok(StreamItem::AgentEvent(event))) => match event.payload {
+                    AgentEventPayload::ToolComplete { outcome, .. } => outcome,
+                    other => panic!("expected a ToolComplete, got {other:?}"),
+                },
+                _ => panic!("expected an agent event"),
+            }
+        }
+
+        #[tokio::test]
+        async fn an_error_completes_as_a_failure_without_rigs_wrapping() {
+            let outcome = outcome_of(
+                "Toolset error: ToolCallError: JsonError: missing field `skill`",
+                ToolResultKind::Error,
+            )
+            .await;
+            assert!(
+                matches!(&outcome, ToolOutcome::Failure { error } if error == "JsonError: missing field `skill`"),
+                "{outcome:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn output_completes_as_a_success_with_its_text() {
+            let outcome = outcome_of("Step 1\nStep 2", ToolResultKind::Text).await;
+            assert!(
+                matches!(&outcome, ToolOutcome::Success { result, .. } if result == "Step 1\nStep 2"),
+                "{outcome:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn output_that_reads_like_a_failure_completes_as_a_success() {
+            let outcome = outcome_of("Tool not found: kubectl in PATH", ToolResultKind::Text).await;
+            assert!(
+                matches!(outcome, ToolOutcome::Success { .. }),
+                "{outcome:?}"
+            );
+        }
+    }
+
     /// Set the context window on whichever provider `llm` is.
     pub(super) fn set_context_window(llm: &mut crate::config::LlmConfig, window: u64) {
         use crate::config::LlmConfig;
@@ -6117,6 +6752,7 @@ mod tests {
     /// for.
     #[tokio::test]
     async fn a_plain_worker_budget_starts_from_the_fixed_overhead() {
+        let _serial = WORKER_OVERRIDE_LOCK.lock().await;
         let temp = tempfile::TempDir::new().unwrap();
         let mut build_context = crate::config::AgentBuildContext {
             memory_dir: Some(temp.path().join("memory").to_string_lossy().into_owned()),
@@ -6377,6 +7013,7 @@ mod tests {
                     id: id.to_string(),
                     call_id: Some(id.to_string()),
                     result: "ok".to_string(),
+                    kind: crate::provider_agent::ToolResultKind::Text,
                 },
             ),
         ))
@@ -6397,10 +7034,12 @@ mod tests {
         usage_state: &crate::UsageState,
         decision_ready: impl Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>,
     ) -> ForwardedRun {
-        Orchestrator::drive_forward_loop(
+        let outcome = Orchestrator::drive_forward_loop(
             scripted(items),
             usage_state,
             0,
+            None,
+            2000,
             None,
             "test",
             None,
@@ -6408,7 +7047,120 @@ mod tests {
             decision_ready,
         )
         .await
-        .expect("scripted stream should drive to completion")
+        .expect("scripted stream should drive to completion");
+        let ForwardOutcome::Finished(run) = outcome else {
+            panic!("a loop with no deadline cannot time out");
+        };
+        run
+    }
+
+    fn text_item(text: &str) -> Result<StreamItem, StreamError> {
+        Ok(StreamItem::StreamAssistantItem(
+            crate::provider_agent::StreamedAssistantContent::Text(text.into()),
+        ))
+    }
+
+    fn tool_call(id: &str, name: &str) -> Result<StreamItem, StreamError> {
+        Ok(StreamItem::StreamAssistantItem(
+            crate::provider_agent::StreamedAssistantContent::ToolCall(
+                crate::provider_agent::ToolCall {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    arguments: "{}".to_string(),
+                },
+            ),
+        ))
+    }
+
+    /// Drive `items`, then a stream that never ends, until a deadline cuts it.
+    async fn drive_until_cut(
+        items: Vec<Result<StreamItem, StreamError>>,
+        inactivity_secs: u64,
+        call_deadline: Option<CallDeadline>,
+    ) -> (String, String, Option<rig::completion::Usage>) {
+        use futures::StreamExt;
+        let usage_state = crate::UsageState::new();
+        let stream = scripted(items).chain(futures::stream::pending());
+        let outcome = Orchestrator::drive_forward_loop(
+            Box::pin(stream),
+            &usage_state,
+            inactivity_secs,
+            call_deadline,
+            2000,
+            None,
+            "Worker task",
+            None,
+            None,
+            never_ready(),
+        )
+        .await
+        .expect("a cut loop is not an error");
+        match outcome {
+            ForwardOutcome::TimedOut {
+                reason,
+                partial,
+                last_turn,
+            } => (reason, partial, last_turn),
+            ForwardOutcome::Finished(_) => panic!("the pending stream must be cut"),
+        }
+    }
+
+    /// The per-call deadline cuts the loop and hands back the text, each
+    /// tool result under its call's name, and the last turn's usage.
+    #[tokio::test(start_paused = true)]
+    async fn test_call_deadline_returns_the_partial_output() {
+        let (reason, partial, last_turn) = drive_until_cut(
+            vec![
+                text_item("checked the pool"),
+                turn(100, 20),
+                tool_call("t1", "lookup"),
+                tool_result("t1"),
+            ],
+            0,
+            CallDeadline::after(7),
+        )
+        .await;
+        assert_eq!(reason, "Worker task timed out after 7s");
+        assert_eq!(last_turn.map(|u| u.input_tokens), Some(100));
+        let text = timed_out_message(&reason, &partial);
+        assert!(
+            text.starts_with("Worker task timed out after 7s before calling submit_result"),
+            "{text}"
+        );
+        assert!(text.contains("checked the pool"), "{text}");
+        assert!(
+            text.ends_with("Tool results so far:\n- lookup: ok"),
+            "{text}"
+        );
+    }
+
+    /// The inactivity window cuts the loop the same way, keeping what
+    /// streamed before the silence.
+    #[tokio::test(start_paused = true)]
+    async fn test_inactivity_stall_returns_the_partial_output() {
+        let (reason, partial, last_turn) = drive_until_cut(
+            vec![text_item("checked the pool")],
+            5,
+            CallDeadline::after(60),
+        )
+        .await;
+        assert!(
+            reason.contains(crate::inactivity::STALL_MESSAGE),
+            "{reason}"
+        );
+        assert_eq!(partial, "checked the pool");
+        assert_eq!(last_turn, None);
+    }
+
+    /// A cut before any item says so instead of listing nothing.
+    #[tokio::test(start_paused = true)]
+    async fn test_cut_before_any_output_names_no_partial_output() {
+        let (reason, partial, _) = drive_until_cut(vec![], 0, CallDeadline::after(7)).await;
+        assert_eq!(partial, "");
+        assert_eq!(
+            timed_out_message(&reason, &partial),
+            "Worker task timed out after 7s before any output"
+        );
     }
 
     /// Turn figures are Bedrock invocation-log records for one `arithmetic`
@@ -7288,6 +8040,7 @@ mod tests {
             iteration: 1,
             worker: None,
             category,
+            kept_output: None,
         }
     }
 
@@ -7675,6 +8428,7 @@ mod tests {
                 id: "t1".into(),
                 call_id: None,
                 result: String::new(),
+                kind: crate::provider_agent::ToolResultKind::Text,
             }),
         ));
         assert!(matches!(liveness_of(&tool_result), Liveness::ToolFinished));
@@ -8010,8 +8764,8 @@ mod tests {
         plan.get_task_mut(0).unwrap().complete("ok");
         mark_awaiting(&mut plan, 1, vec![parked_call("kubectl_apply")]);
 
-        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(32);
-        let (compute_ms, park_records) = orchestrator.execute(&mut plan, &event_tx).await.unwrap();
+        let (emitter, mut event_rx) = unobserved_emitter(32);
+        let (compute_ms, park_records) = orchestrator.execute(&mut plan, &emitter).await.unwrap();
 
         assert_eq!(compute_ms, 0, "no worker ran");
         assert!(
@@ -8063,7 +8817,11 @@ mod tests {
         let mut orchestrator = Orchestrator::new(AgentBuildContext::default())
             .await
             .unwrap();
-        assert!(orchestrator.worker_own_tools().is_empty());
+        assert!(
+            orchestrator
+                .worker_own_tools(&crate::metrics::AgentLabels::main("worker"))
+                .is_empty()
+        );
 
         let built = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = Arc::clone(&built);
@@ -8071,8 +8829,8 @@ mod tests {
             counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             vec![Box::new(Marker) as Box<dyn rig::tool::ToolDyn>]
         });
-        let first = orchestrator.worker_own_tools();
-        let second = orchestrator.worker_own_tools();
+        let first = orchestrator.worker_own_tools(&crate::metrics::AgentLabels::main("worker"));
+        let second = orchestrator.worker_own_tools(&crate::metrics::AgentLabels::main("worker"));
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].name(), Marker::NAME);
         assert_eq!(second[0].name(), Marker::NAME);
@@ -8392,7 +9150,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (orchestrator, store, registry, run_id) = park_orchestrator(dir.path()).await;
         let (plan, records, pending) = awaiting_plan_with_parked_calls(&registry, &run_id).await;
-        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(32);
+        let (emitter, mut event_rx) = unobserved_emitter(32);
 
         let chat_history = vec![rig::completion::Message::user("deploy the service")];
         let message = orchestrator
@@ -8406,7 +9164,7 @@ mod tests {
                 &[],
                 &plan,
                 &records,
-                &event_tx,
+                &emitter,
             )
             .await
             .expect("the park commit succeeds");
@@ -8484,7 +9242,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(32);
+        let (emitter, mut event_rx) = unobserved_emitter(32);
         let chat_history = vec![rig::completion::Message::user("deploy the service")];
         let before = chrono::Utc::now();
 
@@ -8499,7 +9257,7 @@ mod tests {
                 &[],
                 &plan,
                 &records,
-                &event_tx,
+                &emitter,
             )
             .await
             .expect("the park commit succeeds");
@@ -8557,7 +9315,7 @@ mod tests {
         let session_root = dir.path().join("park-sess");
         set_mode(&session_root, 0o555);
 
-        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(32);
+        let (emitter, mut event_rx) = unobserved_emitter(32);
         let chat_history = vec![rig::completion::Message::user("deploy the service")];
         let result = crate::run_context::with_run(
             Arc::clone(&run),
@@ -8571,7 +9329,7 @@ mod tests {
                 &[],
                 &plan,
                 &records,
-                &event_tx,
+                &emitter,
             ),
         )
         .await;
@@ -8658,7 +9416,7 @@ mod tests {
         let session_root = dir.path().join("park-sess");
         set_mode(&session_root, 0o555);
 
-        let (event_tx, _event_rx) = tokio::sync::mpsc::channel(32);
+        let (emitter, _event_rx) = unobserved_emitter(32);
         let chat_history = vec![rig::completion::Message::user("deploy the service")];
         let result = crate::run_context::with_run(
             Arc::clone(&run),
@@ -8672,7 +9430,7 @@ mod tests {
                 &[],
                 &plan,
                 &records,
-                &event_tx,
+                &emitter,
             ),
         )
         .await;
@@ -8736,7 +9494,7 @@ mod tests {
         let (run, mut events) = crate::run_context::RunContext::channel(this_run);
         crate::run_context::with_run(Arc::clone(&run), arm_guard(&orchestrator, &plan)).await;
 
-        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(32);
+        let (emitter, mut event_rx) = unobserved_emitter(32);
         let chat_history = vec![rig::completion::Message::user("deploy the service")];
         let result = crate::run_context::with_run(
             Arc::clone(&run),
@@ -8750,7 +9508,7 @@ mod tests {
                 &[],
                 &plan,
                 &records,
-                &event_tx,
+                &emitter,
             ),
         )
         .await;
@@ -8971,6 +9729,80 @@ mod tests {
         );
     }
 
+    /// The gate `create_worker` builds reaches a worker's native run tools.
+    /// Nothing here sets `hitl_gate_layer`, so this fails if `create_worker`
+    /// stops wiring the layer. The run tool takes the gated name, and the
+    /// scripted model calls it on the loop's final turn, as in the depth
+    /// exhaustion test below, so the parked call is cancelled with the task.
+    #[tokio::test]
+    async fn a_worker_run_tool_named_by_hitl_parks_instead_of_running() {
+        let _serial = WORKER_OVERRIDE_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut orchestrator, store, _registry, request_id) =
+            override_park_orchestrator(dir.path(), 1).await;
+        let (run, mut events) =
+            crate::run_context::RunContext::channel(request_id.parse().expect("a run id"));
+
+        let run_tool_invocations: Arc<std::sync::Mutex<Vec<test_rig::ToolInvocation>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        orchestrator.run_tools = Arc::new({
+            let invocations = Arc::clone(&run_tool_invocations);
+            move || {
+                vec![
+                    Box::new(test_rig::RecordingTool::new(Arc::clone(&invocations)))
+                        as Box<dyn rig::tool::ToolDyn>,
+                ]
+            }
+        });
+        let setup_tool = Box::new(
+            test_rig::RecordingTool::new(Arc::new(std::sync::Mutex::new(Vec::new())))
+                .with_name("setup_tool"),
+        ) as Box<dyn rig::tool::ToolDyn>;
+        test_rig::install_worker_overrides(vec![WorkerOverride {
+            model: test_rig::ScriptedCompletionModel::new(vec![
+                ScriptedTurn::tool_calls(vec![ScriptedToolCall::new(
+                    "call_s0",
+                    "setup_tool",
+                    serde_json::json!({"step": 1}),
+                )]),
+                ScriptedTurn::tool_calls(vec![ScriptedToolCall::new(
+                    "call_s1",
+                    "setup_tool",
+                    serde_json::json!({"step": 2}),
+                )]),
+                ScriptedTurn::tool_calls(vec![
+                    ScriptedToolCall::new(
+                        "call_2",
+                        test_rig::ECHO_TOOL_NAME,
+                        serde_json::json!({"namespace": "prod"}),
+                    )
+                    .with_call_id("call_id_2"),
+                ]),
+            ]),
+            extra_tools: vec![setup_tool],
+        }]);
+
+        let mut plan = Plan::new("Deploy");
+        plan.add_task(Task::new(0, "Gated apply", "r").with_worker("operations"));
+        let params = TaskExecutionParams {
+            task_description: "apply the manifest",
+            task_context: &None,
+            worker_name: Some("operations"),
+        };
+        let (emitter, _event_rx) = unobserved_emitter(32);
+        let result = crate::run_context::with_run(
+            Arc::clone(&run),
+            orchestrator.execute_task(0, &params, Some(&emitter), None, None),
+        )
+        .await;
+
+        assert_orphaned(result, &store, &mut events, 1, "MaxDepthError").await;
+        assert!(
+            run_tool_invocations.lock().unwrap().is_empty(),
+            "the gated run tool must never have run"
+        );
+    }
+
     /// Depth exhaustion: the scripted model parks a gated call on the loop's
     /// final turn, so the stream ends at the depth break before the next
     /// `on_completion_call` could snapshot. The task fails and every parked
@@ -9016,12 +9848,12 @@ mod tests {
             task_context: &None,
             worker_name: Some("operations"),
         };
-        let (event_tx, _event_rx) = tokio::sync::mpsc::channel(32);
+        let (emitter, _event_rx) = unobserved_emitter(32);
         // The orchestrator's own body runs inside the run; these call it
         // directly, so the scope is established here instead.
         let result = crate::run_context::with_run(
             Arc::clone(&run),
-            orchestrator.execute_task(0, &params, Some(&event_tx), None, None),
+            orchestrator.execute_task(0, &params, Some(&emitter), None, None),
         )
         .await;
 
@@ -9061,12 +9893,12 @@ mod tests {
             task_context: &None,
             worker_name: Some("operations"),
         };
-        let (event_tx, _event_rx) = tokio::sync::mpsc::channel(32);
+        let (emitter, _event_rx) = unobserved_emitter(32);
         // The orchestrator's own body runs inside the run; these call it
         // directly, so the scope is established here instead.
         let result = crate::run_context::with_run(
             Arc::clone(&run),
-            orchestrator.execute_task(0, &params, Some(&event_tx), None, None),
+            orchestrator.execute_task(0, &params, Some(&emitter), None, None),
         )
         .await;
 
@@ -9081,6 +9913,1043 @@ mod tests {
         assert!(
             gated_invocations.lock().unwrap().is_empty(),
             "the parked call must never have reached the inner tool"
+        );
+    }
+
+    // ====================================================================
+    // Worker timeouts through execute: a cut worker fails as agent_timeout
+    // and keeps what it streamed.
+    // ====================================================================
+
+    /// What a cut worker's run left behind.
+    struct CutRun {
+        state: TaskState,
+        requests: usize,
+        events: tokio::sync::mpsc::Receiver<Result<StreamItem, StreamError>>,
+        #[cfg(feature = "otel")]
+        usage: crate::UsageState,
+        /// The inference histogram's samples the run added under the
+        /// worker's labels.
+        #[cfg(feature = "otel")]
+        inference_samples: u64,
+    }
+
+    /// A worker that streams text and one echo result, then makes `last`
+    /// its second turn. Holds the override lock for the run.
+    async fn run_cut_worker(
+        timeouts: crate::orchestration::TimeoutsConfig,
+        result_summary_length: usize,
+        last: ScriptedTurn,
+    ) -> CutRun {
+        let _serial = WORKER_OVERRIDE_LOCK.lock().await;
+        #[cfg(feature = "otel")]
+        let inference_samples_before = cut_worker_inference_samples();
+        let dir = tempfile::tempdir().unwrap();
+        let workers = std::collections::HashMap::from([(
+            "operations".to_string(),
+            crate::orchestration::WorkerConfig {
+                description: "Runs the scripted tools".to_string(),
+                preamble: "You inspect the pool.".to_string(),
+                mcp_filter: Some(vec![]),
+                vector_stores: vec![],
+                turn_depth: None,
+                llm: None,
+                scratchpad: None,
+                skills: None,
+            },
+        )]);
+        let build_context = AgentBuildContext {
+            config_agent: CUT_WORKER_CONFIG.to_owned(),
+            memory_dir: Some(dir.path().to_string_lossy().into_owned()),
+            orchestration: Some(OrchestrationConfig {
+                enabled: true,
+                workers,
+                timeouts,
+                artifacts: crate::orchestration::ArtifactsConfig {
+                    result_summary_length,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..AgentBuildContext::default()
+        };
+        let orchestrator = Orchestrator::new(build_context).await.unwrap();
+
+        let model = test_rig::ScriptedCompletionModel::new(vec![
+            ScriptedTurn::tool_calls(vec![ScriptedToolCall::new(
+                "call_0",
+                test_rig::ECHO_TOOL_NAME,
+                serde_json::json!({"pool": "web"}),
+            )])
+            .with_text("checked the pool"),
+            last,
+        ]);
+        let echo = test_rig::RecordingTool::new(Arc::default());
+        // Never released: a call to it hangs until the task is cut.
+        let slow = test_rig::RecordingTool::new(Arc::default())
+            .with_name("slow_tool")
+            .with_stall(test_rig::StallHook::new());
+        test_rig::install_worker_overrides(vec![WorkerOverride {
+            model: model.clone(),
+            extra_tools: vec![Box::new(echo), Box::new(slow)],
+        }]);
+
+        let mut plan = Plan::new("Inspect");
+        plan.add_task(Task::new(0, "Inspect the pool", "r").with_worker("operations"));
+        let (emitter, event_rx) = unobserved_emitter(256);
+        orchestrator.execute(&mut plan, &emitter).await.unwrap();
+        let requests = model.requests().lock().unwrap().len();
+        CutRun {
+            state: plan.tasks[0].state.clone(),
+            requests,
+            events: event_rx,
+            #[cfg(feature = "otel")]
+            usage: orchestrator.usage_state.clone(),
+            #[cfg(feature = "otel")]
+            inference_samples: cut_worker_inference_samples() - inference_samples_before,
+        }
+    }
+
+    /// The config agent of [`run_cut_worker`]'s runs, which no other test
+    /// labels its metrics with.
+    const CUT_WORKER_CONFIG: &str = "cut-worker";
+
+    /// The inference histogram's sample count under the cut worker's labels,
+    /// read from the process's registry, which the test that reads the count
+    /// initialises; a test that does not reads nothing.
+    #[cfg(feature = "otel")]
+    fn cut_worker_inference_samples() -> u64 {
+        let config = format!(r#"aura_agent="{CUT_WORKER_CONFIG}""#);
+        crate::metrics::render_prometheus()
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| {
+                line.starts_with("gen_ai_client_inference_duration_seconds_count{")
+                    && line.contains(&config)
+                    && line.contains(r#"gen_ai_agent_name="operations""#)
+            })
+            .map(|line| line.rsplit(' ').next().unwrap().parse::<u64>().unwrap())
+            .sum()
+    }
+
+    /// A worker call the per-call deadline cuts while the provider is still
+    /// streaming is one of the run's `inference_calls`, as it is one sample
+    /// of the inference histogram (`abandoned`): the worker's meter counts
+    /// in the run's usage state, so the two agree on every call.
+    #[cfg(feature = "otel")]
+    #[tokio::test(start_paused = true)]
+    async fn a_cut_worker_call_is_one_of_the_run_s_inference_calls() {
+        crate::metrics::init(false).unwrap();
+        let run = run_cut_worker(
+            timeouts(5, 0),
+            2000,
+            ScriptedTurn::text_then_stall("thinking"),
+        )
+        .await;
+        timed_out_failure(&run.state);
+        assert_eq!(run.requests, 2);
+        assert_eq!(run.usage.llm_turns(), 2, "the tool turn and the cut call");
+        assert_eq!(run.inference_samples, 2);
+    }
+
+    fn timeouts(per_call: u64, inactivity: u64) -> crate::orchestration::TimeoutsConfig {
+        crate::orchestration::TimeoutsConfig {
+            per_call_timeout_secs: per_call,
+            stream_inactivity_timeout_secs: inactivity,
+        }
+    }
+
+    /// The failure a cut task records.
+    fn timed_out_failure(state: &TaskState) -> &str {
+        match state {
+            TaskState::Failed { error, category } => {
+                assert_eq!(*category, FailureCategory::AgentTimeout, "{error}");
+                error
+            }
+            other => panic!("the cut task must fail, got {other:?}"),
+        }
+    }
+
+    /// `per_call_timeout_secs` cuts a worker whose tool hangs: one attempt,
+    /// failed as agent_timeout, with the text and the named tool result it
+    /// streamed, and its last turn still reported as context usage.
+    #[tokio::test(start_paused = true)]
+    async fn per_call_timeout_fails_the_task_as_agent_timeout() {
+        let CutRun {
+            state,
+            requests,
+            mut events,
+            ..
+        } = run_cut_worker(
+            timeouts(5, 0),
+            2000,
+            ScriptedTurn::tool_calls(vec![ScriptedToolCall::new(
+                "call_1",
+                "slow_tool",
+                serde_json::json!({}),
+            )]),
+        )
+        .await;
+
+        let error = timed_out_failure(&state);
+        assert_eq!(requests, 2, "one attempt: no retry turn");
+        assert!(error.contains("timed out after 5s"), "{error}");
+        assert!(error.contains("checked the pool"), "{error}");
+        let tool_line = format!("- echo_tool: {}", test_rig::ECHO_TOOL_RESULT);
+        assert!(
+            error.ends_with(&format!("Tool results so far:\n{tool_line}")),
+            "{error}"
+        );
+        let mut context_usage = None;
+        while let Ok(item) = events.try_recv() {
+            if let Ok(StreamItem::ContextUsage {
+                agent_id,
+                context_tokens,
+                ..
+            }) = item
+            {
+                context_usage = Some((agent_id, context_tokens));
+            }
+        }
+        assert_eq!(context_usage, Some(("operations".to_string(), 10)));
+    }
+
+    /// The inactivity window cuts a provider gone silent mid-turn: failed as
+    /// agent_timeout, keeping the text of both turns and the tool result.
+    #[tokio::test(start_paused = true)]
+    async fn inactivity_stall_keeps_the_partial_output() {
+        let CutRun {
+            state, requests, ..
+        } = run_cut_worker(
+            timeouts(60, 5),
+            2000,
+            ScriptedTurn::text_then_stall("found two idle nodes"),
+        )
+        .await;
+
+        let error = timed_out_failure(&state);
+        assert_eq!(requests, 2, "one attempt: no retry turn");
+        assert!(error.contains(crate::inactivity::STALL_MESSAGE), "{error}");
+        assert!(error.contains("checked the pool"), "{error}");
+        assert!(error.contains("found two idle nodes"), "{error}");
+        let tool_line = format!("- echo_tool: {}", test_rig::ECHO_TOOL_RESULT);
+        assert!(error.contains(&tool_line), "{error}");
+    }
+
+    // ====================================================================
+    // A retry that dies on a hard error keeps the earlier attempt's output
+    // (mezmo/aura#594).
+    // ====================================================================
+
+    async fn retry_orchestrator(
+        memory_dir: &std::path::Path,
+        config: OrchestrationConfig,
+    ) -> Orchestrator {
+        let workers = std::collections::HashMap::from([(
+            "operations".to_string(),
+            crate::orchestration::WorkerConfig {
+                description: "Inspects the pool".to_string(),
+                preamble: "You inspect the pool.".to_string(),
+                mcp_filter: Some(vec![]),
+                vector_stores: vec![],
+                turn_depth: None,
+                llm: None,
+                scratchpad: None,
+                skills: None,
+            },
+        )]);
+        let build_context = AgentBuildContext {
+            memory_dir: Some(memory_dir.to_string_lossy().into_owned()),
+            orchestration: Some(OrchestrationConfig {
+                enabled: true,
+                workers,
+                ..config
+            }),
+            ..AgentBuildContext::default()
+        };
+        Orchestrator::new(build_context).await.unwrap()
+    }
+
+    struct RetryRun {
+        plan: Plan,
+        /// Every `task-0.attempt-1.response.txt` under the memory dir.
+        responses: Vec<String>,
+        /// Every `task-0-*-result.txt` artifact under the memory dir.
+        artifacts: Vec<String>,
+        /// Every `task-0.attempt-2.response.txt` and
+        /// `task-0.attempt-2.result.json` under the memory dir.
+        retry_records: Vec<String>,
+    }
+
+    /// Runs one task through its first attempt, which answers `first` without
+    /// calling submit_result, and a retry scripted by `retry`.
+    async fn run_retry(
+        first: &str,
+        retry: Vec<ScriptedTurn>,
+        config: OrchestrationConfig,
+    ) -> RetryRun {
+        let _serial = WORKER_OVERRIDE_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let orchestrator = retry_orchestrator(dir.path(), config).await;
+
+        let retry_tool = Box::new(test_rig::RecordingTool::new(Arc::new(
+            std::sync::Mutex::new(Vec::new()),
+        ))) as Box<dyn rig::tool::ToolDyn>;
+        test_rig::install_worker_overrides(vec![
+            WorkerOverride {
+                model: test_rig::ScriptedCompletionModel::new(vec![ScriptedTurn::text(first)]),
+                extra_tools: vec![],
+            },
+            WorkerOverride {
+                model: test_rig::ScriptedCompletionModel::new(retry),
+                extra_tools: vec![retry_tool],
+            },
+        ]);
+
+        let mut plan = Plan::new("Inspect");
+        plan.add_task(Task::new(0, "Inspect the pool", "r").with_worker("operations"));
+        let (emitter, _event_rx) = unobserved_emitter(256);
+        orchestrator.execute(&mut plan, &emitter).await.unwrap();
+
+        // Skips symlinks: the run directory is also reachable as `latest`.
+        fn find(dir: &std::path::Path, run: &mut RetryRun) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_symlink() {
+                    continue;
+                }
+                if path.is_dir() {
+                    find(&path, run);
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == "task-0.attempt-1.response.txt" {
+                    run.responses.push(std::fs::read_to_string(&path).unwrap());
+                } else if name == "task-0.attempt-2.response.txt"
+                    || name == "task-0.attempt-2.result.json"
+                {
+                    run.retry_records
+                        .push(std::fs::read_to_string(&path).unwrap());
+                } else if name.starts_with("task-0-") && name.ends_with("-result.txt") {
+                    run.artifacts.push(std::fs::read_to_string(&path).unwrap());
+                }
+            }
+        }
+        let mut run = RetryRun {
+            plan,
+            responses: Vec::new(),
+            artifacts: Vec::new(),
+            retry_records: Vec::new(),
+        };
+        find(dir.path(), &mut run);
+        run
+    }
+
+    fn artifact_threshold(result_artifact_threshold: usize) -> OrchestrationConfig {
+        OrchestrationConfig {
+            artifacts: aura_config::ArtifactsConfig {
+                result_artifact_threshold,
+                ..Default::default()
+            },
+            ..OrchestrationConfig::default()
+        }
+    }
+
+    fn failed(plan: &Plan) -> (&str, FailureCategory) {
+        match &plan.tasks[0].state {
+            TaskState::Failed { error, category } => (error, *category),
+            other => panic!("the task must fail, got {other:?}"),
+        }
+    }
+
+    /// The first attempt's answer survives its retry failing, beside the
+    /// retry's own error. The run directory holds it as attempt 1.
+    #[tokio::test]
+    async fn a_hard_error_on_the_retry_keeps_the_first_attempts_output() {
+        let run = run_retry(
+            "found two idle nodes",
+            vec![],
+            OrchestrationConfig::default(),
+        )
+        .await;
+
+        let (error, category) = failed(&run.plan);
+        assert_eq!(category, FailureCategory::AgentError, "{error}");
+        assert!(error.contains("after 2 attempts"), "{error}");
+        assert!(!error.contains("found two idle nodes"), "{error}");
+        assert_eq!(
+            run.plan.tasks[0].kept_output.as_deref(),
+            Some("found two idle nodes")
+        );
+        assert_eq!(
+            run.responses.len(),
+            1,
+            "attempt 1's response is persisted once"
+        );
+        assert!(
+            run.responses[0].contains("found two idle nodes"),
+            "{}",
+            run.responses[0]
+        );
+    }
+
+    /// A provider failure on the retry stays one, so the wave still takes the
+    /// provider short-circuit, and the first attempt's answer goes with it.
+    #[tokio::test]
+    async fn a_provider_error_on_the_retry_keeps_its_category_and_the_output() {
+        let run = run_retry(
+            "found two idle nodes",
+            vec![ScriptedTurn::provider_error(
+                "Invalid status code 401 Unauthorized",
+            )],
+            OrchestrationConfig::default(),
+        )
+        .await;
+
+        let (error, category) = failed(&run.plan);
+        assert_eq!(category, FailureCategory::ProviderAuthError, "{error}");
+        assert_eq!(
+            run.plan.tasks[0].kept_output.as_deref(),
+            Some("found two idle nodes")
+        );
+        assert!(Orchestrator::should_short_circuit_provider_errors(
+            &Orchestrator::collect_iteration_failures(&run.plan, 1),
+            run.plan.completed_count(),
+        ));
+    }
+
+    /// The first attempt's text can quote a provider error without changing
+    /// what the task failed on.
+    #[tokio::test]
+    async fn quoted_provider_text_in_the_output_does_not_set_the_category() {
+        let run = run_retry(
+            "the logs show 401 Unauthorized",
+            vec![],
+            OrchestrationConfig::default(),
+        )
+        .await;
+
+        let (error, category) = failed(&run.plan);
+        assert_eq!(category, FailureCategory::AgentError, "{error}");
+        assert_eq!(
+            run.plan.tasks[0].kept_output.as_deref(),
+            Some("the logs show 401 Unauthorized")
+        );
+    }
+
+    /// #594's own failure: one task, and a retry the provider refuses. The
+    /// provider short-circuit fires, and the first attempt's output still
+    /// reaches the client, without the provider's response body.
+    #[tokio::test]
+    async fn the_provider_short_circuit_returns_kept_output() {
+        const PROVIDER_ERROR: &str =
+            r#"Invalid status code 401 Unauthorized with message: {"request_id":"req_011secret"}"#;
+        let _serial = WORKER_OVERRIDE_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (orchestrator, _store, _registry, request_id) =
+            override_park_orchestrator(dir.path(), 4).await;
+        test_rig::install_worker_overrides(vec![
+            WorkerOverride {
+                model: test_rig::ScriptedCompletionModel::new(vec![ScriptedTurn::text(
+                    "found two idle nodes",
+                )]),
+                extra_tools: vec![],
+            },
+            WorkerOverride {
+                model: test_rig::ScriptedCompletionModel::new(vec![ScriptedTurn::provider_error(
+                    PROVIDER_ERROR,
+                )]),
+                extra_tools: vec![],
+            },
+        ]);
+
+        let mut plan = Plan::new("Inspect");
+        plan.add_task(Task::new(0, "Inspect the pool", "r").with_worker("operations"));
+        let (run, _events) =
+            crate::run_context::RunContext::channel(request_id.parse().expect("a run id"));
+        let routing_toolset = RoutingToolSet::new();
+        let routing_decision = routing_toolset.decision.clone();
+        let coordinator = orchestrator
+            .create_coordinator(routing_toolset, true)
+            .await
+            .expect("the coordinator builds without a provider call");
+        let mut coordinator_state = CoordinatorState {
+            agent: coordinator.agent,
+            preamble: coordinator.preamble,
+            conversation: Vec::new(),
+            routing_decision,
+            chat_history_tokens: None,
+        };
+        let (emitter, _event_rx) = unobserved_emitter(256);
+        let mut failure_history = Vec::new();
+        let outcome = crate::run_context::with_run(
+            Arc::clone(&run),
+            orchestrator.run_iteration(
+                1,
+                "inspect the pool",
+                plan,
+                &[],
+                &mut coordinator_state,
+                None,
+                &emitter,
+                Instant::now(),
+                0,
+                &mut failure_history,
+            ),
+        )
+        .await;
+
+        let Ok(IterationOutcome::FinalResult(raw)) = outcome else {
+            panic!("kept output must end the run as a result, not an error");
+        };
+        assert!(
+            raw.starts_with("Provider error (provider_auth_error):"),
+            "{raw}"
+        );
+        assert!(raw.contains("found two idle nodes"), "{raw}");
+        assert!(!raw.contains("req_011secret"), "{raw}");
+    }
+
+    /// The run manifest previews kept output, which the session context shows
+    /// on later turns.
+    #[test]
+    fn a_failed_tasks_preview_is_its_kept_output() {
+        let mut task = Task::new(0, "Inspect the pool", "r");
+        task.fail("401", FailureCategory::ProviderAuthError);
+        assert_eq!(result_preview(&task), None);
+
+        task.kept_output = Some("found two idle nodes".to_string());
+        assert_eq!(
+            result_preview(&task).as_deref(),
+            Some("found two idle nodes")
+        );
+    }
+
+    /// The kept-output result names each cause once, including a task that
+    /// kept nothing.
+    #[test]
+    fn kept_output_results_name_each_failure_category_once() {
+        let mut plan = Plan::new("Inspect");
+        for (id, category) in [
+            (0, FailureCategory::ProviderOverloaded),
+            (1, FailureCategory::ProviderAuthError),
+            (2, FailureCategory::ProviderOverloaded),
+        ] {
+            let mut task = Task::new(id, "Inspect the pool", "r");
+            task.fail("refused", category);
+            plan.add_task(task);
+        }
+        plan.get_task_mut(0).unwrap().kept_output = Some("found two idle nodes".to_string());
+
+        let kept = Orchestrator::build_kept_output_results(&plan).unwrap();
+
+        assert!(
+            kept.starts_with("Provider error (provider_auth_error, provider_overloaded):"),
+            "{kept}"
+        );
+    }
+
+    /// A task's kept output reaches the failure history.
+    #[test]
+    fn failure_history_records_kept_output() {
+        let mut plan = Plan::new("Inspect");
+        let mut task = Task::new(0, "Inspect the pool", "r");
+        task.fail("context overflow", FailureCategory::ContextOverflow);
+        task.kept_output = Some("found two idle nodes".to_string());
+        plan.add_task(task);
+
+        let records = Orchestrator::collect_iteration_failures(&plan, 1);
+
+        assert_eq!(
+            records[0].kept_output.as_deref(),
+            Some("found two idle nodes")
+        );
+    }
+
+    /// With no output kept, the provider short-circuit stays an error.
+    #[test]
+    fn no_kept_output_builds_no_results() {
+        let mut plan = Plan::new("Inspect");
+        let mut task = Task::new(0, "Inspect the pool", "r");
+        task.fail("401", FailureCategory::ProviderAuthError);
+        plan.add_task(task);
+
+        assert_eq!(Orchestrator::build_kept_output_results(&plan), None);
+    }
+
+    /// Every path that summarizes a failed task carries its kept output, even
+    /// when the error alone fills the summary length.
+    #[tokio::test]
+    async fn summaries_show_kept_output_beside_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let orchestrator = retry_orchestrator(dir.path(), OrchestrationConfig::default()).await;
+        let mut task = Task::new(0, "Inspect the pool", "r");
+        let length = orchestrator.config.result_summary_length();
+        task.fail("e".repeat(length + 1), FailureCategory::AgentError);
+        task.kept_output = Some("found two idle nodes".to_string());
+        let mut plan = Plan::new("Inspect");
+        plan.add_task(task);
+
+        let summary = orchestrator.build_execution_summary(&plan);
+        assert!(summary.contains("[truncated]"), "{summary}");
+        assert!(summary.contains("found two idle nodes"), "{summary}");
+        let raw = Orchestrator::build_raw_task_results(&plan, "note");
+        assert!(raw.contains("found two idle nodes"), "{raw}");
+    }
+
+    /// The execution summary keeps the filename of kept output saved as an
+    /// artifact, which the same cut would otherwise remove.
+    #[tokio::test]
+    async fn the_execution_summary_keeps_a_kept_outputs_artifact_filename() {
+        let dir = tempfile::tempdir().unwrap();
+        let orchestrator = retry_orchestrator(dir.path(), artifact_threshold(40)).await;
+        let length = orchestrator.config.result_summary_length();
+        let footer = "[Full result (5000 chars) saved to artifact: task-0-sre-iter-1-result.txt]";
+        let mut task = Task::new(0, "Inspect the pool", "r");
+        task.fail("context overflow", FailureCategory::ContextOverflow);
+        task.kept_output = Some(format!("{}\n\n{footer}", "f".repeat(length)));
+        let mut plan = Plan::new("Inspect");
+        plan.add_task(task);
+
+        let summary = orchestrator.build_execution_summary(&plan);
+
+        assert!(summary.contains(footer), "{summary}");
+    }
+
+    /// A retry that ends on a blank turn without submit_result must not
+    /// discard the first attempt's answer (mezmo/aura#897).
+    #[tokio::test]
+    async fn a_blank_retry_keeps_the_first_attempts_answer() {
+        let run = run_retry(
+            "found two idle nodes",
+            vec![ScriptedTurn::text("")],
+            OrchestrationConfig::default(),
+        )
+        .await;
+
+        let (error, category) = failed(&run.plan);
+        assert_eq!(category, FailureCategory::SoftFailure, "{error}");
+        assert_eq!(error, "found two idle nodes");
+        // The run directory records the retry as it came back: blank.
+        assert_eq!(run.retry_records.len(), 2, "{:?}", run.retry_records);
+        for record in &run.retry_records {
+            assert!(!record.contains("found two idle nodes"), "{record}");
+        }
+        assert!(
+            run.retry_records.iter().any(String::is_empty),
+            "{:?}",
+            run.retry_records
+        );
+    }
+
+    /// A retry with text of its own is still the task's failure text.
+    #[tokio::test]
+    async fn a_retry_with_text_keeps_its_own_text() {
+        let run = run_retry(
+            "found two idle nodes",
+            vec![ScriptedTurn::text("the retry's findings")],
+            OrchestrationConfig::default(),
+        )
+        .await;
+
+        let (error, category) = failed(&run.plan);
+        assert_eq!(category, FailureCategory::SoftFailure, "{error}");
+        assert_eq!(error, "the retry's findings");
+    }
+
+    /// Two blank attempts leave nothing to keep, so the task fails with the
+    /// empty-worker message.
+    #[tokio::test]
+    async fn two_blank_attempts_fail_as_empty() {
+        let run = run_retry(
+            "",
+            vec![ScriptedTurn::text("")],
+            OrchestrationConfig::default(),
+        )
+        .await;
+
+        let (error, category) = failed(&run.plan);
+        assert_eq!(category, FailureCategory::SoftFailure, "{error}");
+        assert_eq!(error, EMPTY_WORKER_RESULT);
+    }
+
+    /// With nothing from the first attempt to keep, the retry's hard error
+    /// fails the task alone.
+    #[tokio::test]
+    async fn a_hard_error_on_the_retry_fails_when_the_first_attempt_was_empty() {
+        let run = run_retry("", vec![], OrchestrationConfig::default()).await;
+
+        let (error, category) = failed(&run.plan);
+        assert_ne!(category, FailureCategory::SoftFailure, "{error}");
+        assert!(error.contains("after 2 attempts"), "{error}");
+        assert_eq!(run.plan.tasks[0].kept_output, None);
+    }
+
+    /// A duplicate-call loop on the retry fails on the retry's own text, which
+    /// the first attempt's output must not replace.
+    #[tokio::test]
+    async fn a_duplicate_call_loop_on_the_retry_keeps_the_retrys_text() {
+        let call = || {
+            ScriptedTurn::tool_calls(vec![ScriptedToolCall::new(
+                "call_0",
+                test_rig::ECHO_TOOL_NAME,
+                serde_json::json!({"namespace": "prod"}),
+            )])
+        };
+        let run = run_retry(
+            "found two idle nodes",
+            vec![
+                call(),
+                call(),
+                call(),
+                ScriptedTurn::text("the retry's findings"),
+            ],
+            OrchestrationConfig {
+                duplicate_call_nudge_threshold: 1,
+                duplicate_call_block_threshold: 2,
+                ..OrchestrationConfig::default()
+            },
+        )
+        .await;
+
+        let (error, category) = failed(&run.plan);
+        assert_eq!(category, FailureCategory::LoopDetected, "{error}");
+        assert!(error.contains("the retry's findings"), "{error}");
+        assert_eq!(run.plan.tasks[0].kept_output, None);
+    }
+
+    /// A first attempt too long to inline goes through the artifact flow, and
+    /// the failure points at it.
+    #[tokio::test]
+    async fn a_long_first_attempt_is_kept_as_an_artifact() {
+        let first = "found two idle nodes. ".repeat(20);
+        let run = run_retry(&first, vec![], artifact_threshold(40)).await;
+
+        let (error, category) = failed(&run.plan);
+        assert_eq!(category, FailureCategory::AgentError, "{error}");
+        let kept = run.plan.tasks[0].kept_output.as_deref().unwrap_or_default();
+        assert!(kept.contains("saved to artifact"), "{kept}");
+        assert_eq!(run.artifacts, vec![first]);
+    }
+
+    /// Over the artifact threshold both attempts would write the same file, so
+    /// the retry's output must be the one that stays there.
+    #[tokio::test]
+    async fn a_duplicate_call_loop_on_the_retry_keeps_the_retrys_artifact() {
+        let call = || {
+            ScriptedTurn::tool_calls(vec![ScriptedToolCall::new(
+                "call_0",
+                test_rig::ECHO_TOOL_NAME,
+                serde_json::json!({"namespace": "prod"}),
+            )])
+        };
+        let retry_text = "the retry's findings. ".repeat(20);
+        let run = run_retry(
+            &"found two idle nodes. ".repeat(20),
+            vec![call(), call(), call(), ScriptedTurn::text(&retry_text)],
+            OrchestrationConfig {
+                duplicate_call_nudge_threshold: 1,
+                duplicate_call_block_threshold: 2,
+                ..artifact_threshold(40)
+            },
+        )
+        .await;
+
+        let (error, category) = failed(&run.plan);
+        assert_eq!(category, FailureCategory::LoopDetected, "{error}");
+        assert_eq!(run.artifacts, vec![retry_text]);
+    }
+
+    /// A retry that parks a gated call and loses its stream before the
+    /// snapshot fails on the cancelled approval, so the coordinator learns a
+    /// gated action was requested. The first attempt's text does not replace
+    /// that.
+    #[tokio::test]
+    async fn an_orphaned_approval_on_the_retry_fails_the_task() {
+        let _serial = WORKER_OVERRIDE_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (orchestrator, _store, _registry, request_id) =
+            override_park_orchestrator(dir.path(), 4).await;
+        let (run, _events) =
+            crate::run_context::RunContext::channel(request_id.parse().expect("a run id"));
+
+        let gated_tool = Box::new(test_rig::RecordingTool::new(Arc::new(
+            std::sync::Mutex::new(Vec::new()),
+        ))) as Box<dyn rig::tool::ToolDyn>;
+        test_rig::install_worker_overrides(vec![
+            WorkerOverride {
+                model: test_rig::ScriptedCompletionModel::new(vec![ScriptedTurn::text(
+                    "found two idle nodes",
+                )]),
+                extra_tools: vec![],
+            },
+            WorkerOverride {
+                model: test_rig::ScriptedCompletionModel::new(vec![
+                    ScriptedTurn::tool_calls_then_stream_failure(vec![
+                        ScriptedToolCall::new(
+                            "call_0",
+                            test_rig::ECHO_TOOL_NAME,
+                            serde_json::json!({"namespace": "prod"}),
+                        )
+                        .with_call_id("call_id_0"),
+                    ]),
+                ]),
+                extra_tools: vec![gated_tool],
+            },
+        ]);
+
+        let params = TaskExecutionParams {
+            task_description: "apply the manifest",
+            task_context: &None,
+            worker_name: Some("operations"),
+        };
+        let (emitter, _event_rx) = unobserved_emitter(32);
+        let result = crate::run_context::with_run(
+            Arc::clone(&run),
+            orchestrator.execute_task(0, &params, Some(&emitter), None, None),
+        )
+        .await;
+
+        let message = match result {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("the task must fail on the cancelled approval"),
+        };
+        assert!(
+            message.contains("pending approval(s) cancelled"),
+            "{message}"
+        );
+        assert!(!message.contains("found two idle nodes"), "{message}");
+    }
+
+    /// Recording a retried attempt leaves the worker span's status alone: a
+    /// worker cancelled during its retry does not export as finished.
+    #[cfg(feature = "otel")]
+    #[tokio::test]
+    async fn a_worker_cancelled_during_its_retry_does_not_export_as_ok() {
+        use opentelemetry::trace::{Status, TracerProvider as _};
+        use opentelemetry_sdk::trace::TracerProvider;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let _serial = WORKER_OVERRIDE_LOCK.lock().await;
+        let captured = crate::test_span_capture::CapturedSpans::default();
+        let provider = TracerProvider::builder()
+            .with_simple_exporter(captured.clone())
+            .build();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::registry()
+                .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test"))),
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let orchestrator = retry_orchestrator(dir.path(), OrchestrationConfig::default()).await;
+        let second = test_rig::ScriptedCompletionModel::new(vec![ScriptedTurn::text_then_stall(
+            "still working",
+        )]);
+        let requests = second.requests();
+        test_rig::install_worker_overrides(vec![
+            WorkerOverride {
+                model: test_rig::ScriptedCompletionModel::new(vec![ScriptedTurn::text(
+                    "found two idle nodes",
+                )]),
+                extra_tools: vec![],
+            },
+            WorkerOverride {
+                model: second,
+                extra_tools: vec![],
+            },
+        ]);
+
+        let params = TaskExecutionParams {
+            task_description: "Inspect the pool",
+            task_context: &None,
+            worker_name: Some("operations"),
+        };
+        let (emitter, _event_rx) = unobserved_emitter(256);
+        let cancelled = tokio::time::timeout(Duration::from_secs(5), async {
+            let task = orchestrator.execute_task(0, &params, Some(&emitter), None, None);
+            tokio::pin!(task);
+            loop {
+                tokio::select! {
+                    _ = &mut task => panic!("the retry must stall until it is cancelled"),
+                    () = tokio::time::sleep(Duration::from_millis(10)) => {
+                        if !requests.lock().unwrap().is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        assert!(cancelled.is_ok(), "the retry never started");
+
+        let spans = captured.spans();
+        let worker = spans
+            .iter()
+            .find(|span| span.name == "orchestration.worker")
+            .expect("the worker span was never exported");
+        assert_eq!(worker.status, Status::Unset);
+    }
+
+    /// Each kept tool result is capped at `result_summary_length`.
+    #[tokio::test(start_paused = true)]
+    async fn partial_output_caps_each_tool_result() {
+        let CutRun { state, .. } = run_cut_worker(
+            timeouts(5, 0),
+            7,
+            ScriptedTurn::tool_calls(vec![ScriptedToolCall::new(
+                "call_1",
+                "slow_tool",
+                serde_json::json!({}),
+            )]),
+        )
+        .await;
+
+        // Seven bytes of `applied successfully` keep `applied`.
+        let error = timed_out_failure(&state);
+        assert!(
+            error.ends_with("- echo_tool: applied [truncated]"),
+            "{error}"
+        );
+    }
+
+    // ====================================================================
+    // Both streams: what the orchestrator emits reaches the item stream
+    // and the run's channel.
+    // ====================================================================
+
+    /// The `type` tag an event's payload is serialized with.
+    fn payload_kind(payload: &AgentEventPayload) -> String {
+        serde_json::to_value(payload).expect("a payload serializes")["type"]
+            .as_str()
+            .expect("a payload is tagged with its kind")
+            .to_owned()
+    }
+
+    /// Runs one scripted worker task through `execute`, with the tool-event
+    /// forwarder started the way `factory.rs` starts it. Every event the run
+    /// produces appears once on the item stream and once on the run's
+    /// channel, and the two copies of each agent event are equal.
+    #[tokio::test]
+    async fn a_scripted_run_emits_each_event_to_both_streams_once() {
+        let _serial = WORKER_OVERRIDE_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let workers = std::collections::HashMap::from([(
+            "operations".to_string(),
+            crate::orchestration::WorkerConfig {
+                description: "Runs the scripted tool".to_string(),
+                preamble: "You inspect the pool.".to_string(),
+                mcp_filter: Some(vec![]),
+                vector_stores: vec![],
+                turn_depth: None,
+                llm: None,
+                scratchpad: None,
+                skills: None,
+            },
+        )]);
+        let orchestrator = Orchestrator::new(AgentBuildContext {
+            memory_dir: Some(dir.path().to_string_lossy().into_owned()),
+            orchestration: Some(OrchestrationConfig {
+                enabled: true,
+                workers,
+                ..Default::default()
+            }),
+            ..AgentBuildContext::default()
+        })
+        .await
+        .unwrap();
+        test_rig::install_worker_overrides(vec![WorkerOverride {
+            model: test_rig::ScriptedCompletionModel::new(vec![
+                ScriptedTurn::tool_calls(vec![ScriptedToolCall::new(
+                    "call_0",
+                    test_rig::ECHO_TOOL_NAME,
+                    serde_json::json!({"pool": "web"}),
+                )]),
+                ScriptedTurn::text("the pool is healthy"),
+            ]),
+            extra_tools: vec![Box::new(test_rig::RecordingTool::new(Arc::default()))],
+        }]);
+
+        let (run, mut channel) = RunContext::channel(aura_events::RunId::mint());
+        let (items, mut item_stream) = tokio::sync::mpsc::channel(256);
+        spawn_tool_event_forwarder(
+            &orchestrator.tool_call_observer,
+            Emitter::new(items.clone(), Arc::clone(&run)),
+            CancellationToken::new(),
+        );
+        let emitter = Emitter::new(items, Arc::clone(&run));
+        let mut plan = Plan::new("Inspect");
+        plan.add_task(Task::new(0, "Inspect the pool", "r").with_worker("operations"));
+        crate::run_context::with_run(Arc::clone(&run), orchestrator.execute(&mut plan, &emitter))
+            .await
+            .unwrap();
+
+        // Dropping the orchestrator closes the observer, which stops the
+        // forwarder. The item stream ends once both emitters are dropped.
+        drop(emitter);
+        drop(orchestrator);
+        let mut sent = Vec::new();
+        while let Some(item) = tokio::time::timeout(Duration::from_secs(5), item_stream.recv())
+            .await
+            .expect("the item stream ends once both emitters are gone")
+        {
+            sent.push(item.expect("the run sends no errors"));
+        }
+        let received: Vec<AgentEvent> = std::iter::from_fn(|| channel.try_recv().ok()).collect();
+
+        let mut sent_kinds: Vec<(String, String)> = sent
+            .iter()
+            .filter_map(|item| match item {
+                StreamItem::AgentEvent(event) => {
+                    Some((payload_kind(&event.payload), event.agent.agent_id.clone()))
+                }
+                StreamItem::ContextUsage { agent_id, .. } => {
+                    Some(("context_usage".to_owned(), agent_id.clone()))
+                }
+                StreamItem::ScratchpadUsage { agent_id, .. } => {
+                    Some(("scratchpad_usage".to_owned(), agent_id.clone()))
+                }
+                StreamItem::McpStatus(_) => Some(("mcp_status".to_owned(), String::new())),
+                _ => None,
+            })
+            .collect();
+        let mut received_kinds: Vec<(String, String)> = received
+            .iter()
+            .map(|event| (payload_kind(&event.payload), event.agent.agent_id.clone()))
+            .collect();
+        sent_kinds.sort();
+        received_kinds.sort();
+        let expected: Vec<(String, String)> = [
+            "context_usage",
+            "task_completed",
+            "task_started",
+            "tool_complete",
+            "tool_start",
+        ]
+        .into_iter()
+        .map(|kind| (kind.to_owned(), "operations".to_owned()))
+        .collect();
+        assert_eq!(sent_kinds, expected, "the item stream: {sent:?}");
+        assert_eq!(received_kinds, expected, "the run's channel: {received:?}");
+
+        let as_json =
+            |event: &AgentEvent| serde_json::to_string(event).expect("an event serializes");
+        let mut sent_events: Vec<String> = sent
+            .iter()
+            .filter_map(|item| match item {
+                StreamItem::AgentEvent(event) => Some(as_json(event)),
+                _ => None,
+            })
+            .collect();
+        let mut received_events: Vec<String> = received
+            .iter()
+            .filter(|event| !matches!(event.payload, AgentEventPayload::ContextUsage { .. }))
+            .map(as_json)
+            .collect();
+        sent_events.sort();
+        received_events.sort();
+        assert_eq!(
+            sent_events, received_events,
+            "an agent event's two copies are the same event"
         );
     }
 
@@ -9100,7 +10969,8 @@ mod tests {
     /// denial arm in `gate.rs` verbatim.
     fn denial_feedback_wire(reason: &str) -> String {
         serde_json::to_string(&format!(
-            "Tool call blocked by human approval denial: {reason}. Do not execute this action."
+            "{}{reason}. Do not execute this action.",
+            crate::hitl::DENIAL_PREFIX
         ))
         .expect("a plain string serializes")
     }
@@ -9220,7 +11090,7 @@ mod tests {
         let (registry, _store) = file_store_registry(&dir.path().join("approvals"));
         let (orchestrator, _run_id) =
             file_backed_park_orchestrator(&registry, dir.path(), "park-ends-run").await;
-        let (event_tx, _event_rx) = tokio::sync::mpsc::channel(64);
+        let (emitter, _event_rx) = unobserved_emitter(64);
 
         let (park_model, _invocations) = gated_worker_override(vec![
             ScriptedTurn::tool_calls(vec![ScriptedToolCall::new(
@@ -9233,7 +11103,7 @@ mod tests {
 
         let mut plan = Plan::new("Deploy");
         plan.add_task(Task::new(0, "Gated apply", "r").with_worker("operations"));
-        orchestrator.execute(&mut plan, &event_tx).await.unwrap();
+        orchestrator.execute(&mut plan, &emitter).await.unwrap();
 
         assert!(matches!(
             plan.tasks[0].state,
@@ -9267,7 +11137,7 @@ mod tests {
         let (registry, store) = file_store_registry(&dir.path().join("approvals"));
         let (orchestrator, run_id) =
             file_backed_park_orchestrator(&registry, dir.path(), "loop-sess").await;
-        let (event_tx, _event_rx) = tokio::sync::mpsc::channel(64);
+        let (emitter, _event_rx) = unobserved_emitter(64);
 
         let (park_model, park_invocations) =
             gated_worker_override(vec![ScriptedTurn::tool_calls(vec![ScriptedToolCall::new(
@@ -9279,7 +11149,7 @@ mod tests {
 
         let mut plan = Plan::new("Deploy");
         plan.add_task(Task::new(0, "Gated apply", "r").with_worker("operations"));
-        let (_compute_ms, park_records) = orchestrator.execute(&mut plan, &event_tx).await.unwrap();
+        let (_compute_ms, park_records) = orchestrator.execute(&mut plan, &emitter).await.unwrap();
         let TaskState::AwaitingApproval { pending } = &plan.tasks[0].state else {
             unreachable!("the fixture task is awaiting")
         };
@@ -9299,7 +11169,7 @@ mod tests {
                 &[],
                 &plan,
                 &park_records,
-                &event_tx,
+                &emitter,
             )
             .await
             .expect("the park commit succeeds");
@@ -9365,12 +11235,12 @@ mod tests {
             task_context: &None,
             worker_name: Some("operations"),
         };
-        let (event_tx2, _event_rx2) = tokio::sync::mpsc::channel(64);
+        let (emitter2, _event_rx2) = unobserved_emitter(64);
         let outcome = orchestrator2
             .execute_task(
                 0,
                 &params,
-                Some(&event_tx2),
+                Some(&emitter2),
                 Some(&continuation),
                 Some(&resume_ctx),
             )
@@ -9735,6 +11605,64 @@ mod coordinator_artifact_tests {
 
     fn big_artifact() -> String {
         (0..20_000).map(|i| format!("log line {i}\n")).collect()
+    }
+
+    /// With no `memory_dir` there is no artifact to hold the rest of a long
+    /// result, so none of it is cut.
+    #[tokio::test]
+    async fn a_long_result_stays_whole_without_a_memory_dir() {
+        let orchestrator = Orchestrator::new(AgentBuildContext::default())
+            .await
+            .unwrap();
+        let result = big_artifact();
+
+        let persistence = orchestrator.persistence.lock().await.clone();
+        let kept = orchestrator
+            .maybe_create_artifact(&persistence, 0, Some("files"), result.clone())
+            .await;
+
+        assert_eq!(kept, result);
+    }
+
+    #[tokio::test]
+    async fn a_long_result_is_cut_once_an_artifact_holds_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let orchestrator = orchestrator(temp.path(), None, None).await;
+        let result = big_artifact();
+
+        let persistence = orchestrator.persistence.lock().await.clone();
+        let kept = orchestrator
+            .maybe_create_artifact(&persistence, 0, Some("files"), result.clone())
+            .await;
+
+        assert!(kept.len() < result.len());
+        assert!(
+            kept.ends_with("saved to artifact: task-0-files-iter-1-result.txt]"),
+            "{}",
+            &kept[kept.len() - 80..]
+        );
+    }
+
+    /// The wave loop writes a finished task's artifact while another worker
+    /// can hold the shared persistence mutex across a file write, unpolled on
+    /// the same task. The artifact write must not wait on that mutex
+    /// (mezmo/aura#896).
+    #[tokio::test]
+    async fn a_result_artifact_is_written_while_a_worker_holds_the_persistence_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let orchestrator = orchestrator(temp.path(), None, None).await;
+        let snapshot = orchestrator.persistence.lock().await.clone();
+
+        let held = orchestrator.persistence.lock().await;
+        let kept = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            orchestrator.maybe_create_artifact(&snapshot, 1, Some("files"), big_artifact()),
+        )
+        .await
+        .expect("the artifact write waited on the persistence lock");
+        drop(held);
+
+        assert!(kept.contains("saved to artifact:"), "{kept}");
     }
 
     /// The coordinator's artifact tools with their run bound, as

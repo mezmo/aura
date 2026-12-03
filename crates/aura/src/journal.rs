@@ -126,6 +126,12 @@ impl SessionJournal {
         SequenceNumber::try_from(self.latest.load(Ordering::Acquire)).ok()
     }
 
+    /// Whether a conflicting append has fenced the journal. A fenced journal
+    /// refuses every append.
+    pub fn is_fenced(&self) -> bool {
+        self.fenced.get().is_some()
+    }
+
     /// The one append path for the session's events, whose numbers the store
     /// mints. `run_id` is the run the event belongs to, or `None` for an event
     /// of the session itself.
@@ -243,7 +249,7 @@ impl SessionJournal {
             let mut fill_to = joined_at;
             // A live event that arrived past a stretch the broadcast dropped,
             // delivered once the stretch has been read from the store.
-            let mut held: Option<Arc<SessionEvent>> = None;
+            let mut early_event: Option<Arc<SessionEvent>> = None;
 
             loop {
                 if let Some(to) = fill_to.take() {
@@ -278,15 +284,15 @@ impl SessionJournal {
                         }
                         from = expected;
                     }
-                    // What the store lacked up to `to` is missed. A held event
-                    // says so as it is delivered; without one, say it now
+                    // What the store lacked up to `to` is missed. An early
+                    // event says so as it is delivered; without one, say it now
                     // rather than at the next live event, which may never come.
-                    if held.is_none() && expected <= to {
+                    if early_event.is_none() && expected <= to {
                         yield JournalItem::Gap { resumed_at: to.next() };
                         expected = to.next();
                     }
                 }
-                if let Some(event) = held.take() {
+                if let Some(event) = early_event.take() {
                     if let Some(gap) = advance(&mut expected, event.seq) {
                         yield gap;
                     }
@@ -303,7 +309,7 @@ impl SessionJournal {
                             SequenceNumber::try_from(event.seq.get() - 1)
                                 .expect("a number past the expected one is past the first"),
                         );
-                        held = Some(event);
+                        early_event = Some(event);
                     }
                     Ok(event) => {
                         expected = event.seq.next();
@@ -746,11 +752,11 @@ mod tests {
         assert!(!next, "nothing reads the run's channel any more");
     }
 
-    /// `tee_content` copies what the agent says onto the run's channel for a
-    /// consumer built on the run's events. The drain is that consumer, so a
-    /// late observer reads the words and not only the tool calls.
+    /// `tee_run_events` copies what the agent says onto the run's channel.
+    /// The drain reads that channel into the journal, so a late observer
+    /// reads the agent's words and not only its tool calls.
     #[tokio::test]
-    async fn the_drain_records_what_tee_content_copies() {
+    async fn the_drain_records_what_the_copy_puts_on_the_channel() {
         use crate::provider_agent::{FinalResponseInfo, StreamItem, StreamedAssistantContent};
 
         let journal = journal().await;
@@ -776,7 +782,7 @@ mod tests {
         ];
         // Consuming the teed stream drops the run with it, which closes the
         // channel the drain reads.
-        let passed = crate::streaming::tee_content(
+        let passed = crate::streaming::tee_run_events(
             context,
             aura_events::EmittingAgent::single_agent(),
             futures::stream::iter(items),

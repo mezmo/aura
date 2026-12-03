@@ -186,6 +186,11 @@ impl ScratchpadMiddleware {
                 }
 
                 budget.record_intercepted(token_count);
+                crate::metrics::record_scratchpad_intercept(
+                    budget.agent(),
+                    &ctx.tool_name,
+                    token_count as u64,
+                );
 
                 tracing::debug!(
                     "Scratchpad: intercepted {} output (~{} tokens) → {} ({} companions)",
@@ -225,19 +230,25 @@ impl ToolMiddleware for ScratchpadMiddleware {
     /// it (see `intercept`). Tool
     /// errors must reach the LLM inline so it can react, and oversized
     /// errors are bounded upstream at the tool-result source
-    /// (`mcp_response::bound_error_content`), so passing them through here
+    /// (`crate::mcp::response::bound_error_content`), so passing them through here
     /// cannot flood the context. Exact-name lookup against
     /// `scratchpad_tools`, which `scratchpad::scratchpad_tool_map` resolves
     /// from the per-server glob patterns when the agent is prepared.
     async fn call(&self, req: ToolRequest, next: Next<'_>) -> Result<ToolReply, CallFailure> {
         let ctx = Arc::clone(&req.ctx);
         match next.run(req).await? {
-            ToolReply::Tool { output, outcome } if !outcome.is_error() => {
+            ToolReply::Tool {
+                output,
+                is_error: false,
+            } => {
                 let output = match self.scratchpad_tools.get(&ctx.tool_name) {
                     Some(&min_tokens) => self.intercept(&ctx, output, min_tokens).await,
                     None => output,
                 };
-                Ok(ToolReply::Tool { output, outcome })
+                Ok(ToolReply::Tool {
+                    output,
+                    is_error: false,
+                })
             }
             reply => Ok(reply),
         }
@@ -320,7 +331,13 @@ mod tests {
         let tools = HashMap::from([("list_pipelines".to_string(), 10)]);
 
         let counter = TiktokenCounter::default_counter();
-        let budget = ContextBudget::new(128_000, 0.20, 0, std::sync::Arc::new(counter));
+        let budget = ContextBudget::new(
+            &crate::metrics::AgentLabels::main("test"),
+            128_000,
+            0.20,
+            0,
+            std::sync::Arc::new(counter),
+        );
         let wrapper = ScratchpadMiddleware::new(
             tools,
             storage.clone(),
@@ -364,7 +381,13 @@ mod tests {
 
         let tools = HashMap::from([("echo_large".to_string(), 10)]);
         let counter = TiktokenCounter::default_counter();
-        let budget = ContextBudget::new(128_000, 0.20, 0, std::sync::Arc::new(counter));
+        let budget = ContextBudget::new(
+            &crate::metrics::AgentLabels::main("test"),
+            128_000,
+            0.20,
+            0,
+            std::sync::Arc::new(counter),
+        );
         let wrapper =
             ScratchpadMiddleware::new(tools, storage, Arc::new(BoundRun::pinned_budget(budget)));
 
@@ -394,7 +417,13 @@ mod tests {
         let tools = HashMap::from([("search_knowledge_base".to_string(), 10)]);
 
         let counter = TiktokenCounter::default_counter();
-        let budget = ContextBudget::new(128_000, 0.20, 0, std::sync::Arc::new(counter));
+        let budget = ContextBudget::new(
+            &crate::metrics::AgentLabels::main("test"),
+            128_000,
+            0.20,
+            0,
+            std::sync::Arc::new(counter),
+        );
         let wrapper = ScratchpadMiddleware::new(
             tools,
             storage.clone(),
@@ -446,7 +475,13 @@ mod tests {
 
         let tools = HashMap::from([("execute_range_query".to_string(), 10)]);
         let counter = TiktokenCounter::default_counter();
-        let budget = ContextBudget::new(128_000, 0.20, 0, std::sync::Arc::new(counter));
+        let budget = ContextBudget::new(
+            &crate::metrics::AgentLabels::main("test"),
+            128_000,
+            0.20,
+            0,
+            std::sync::Arc::new(counter),
+        );
         let wrapper = ScratchpadMiddleware::new(
             tools,
             storage.clone(),
@@ -503,7 +538,13 @@ mod tests {
         let tools = HashMap::from([("search_knowledge_base".to_string(), 1000)]);
 
         let counter = TiktokenCounter::default_counter();
-        let budget = ContextBudget::new(128_000, 0.20, 0, std::sync::Arc::new(counter));
+        let budget = ContextBudget::new(
+            &crate::metrics::AgentLabels::main("test"),
+            128_000,
+            0.20,
+            0,
+            std::sync::Arc::new(counter),
+        );
         let wrapper = ScratchpadMiddleware::new(
             tools,
             storage.clone(),
@@ -543,7 +584,13 @@ mod tests {
         let tools = HashMap::from([("search_knowledge_base".to_string(), 100)]);
 
         let counter = TiktokenCounter::default_counter();
-        let budget = ContextBudget::new(128_000, 0.20, 0, std::sync::Arc::new(counter));
+        let budget = ContextBudget::new(
+            &crate::metrics::AgentLabels::main("test"),
+            128_000,
+            0.20,
+            0,
+            std::sync::Arc::new(counter),
+        );
         let wrapper =
             ScratchpadMiddleware::new(tools, storage, Arc::new(BoundRun::pinned_budget(budget)));
 
@@ -570,7 +617,13 @@ mod tests {
         let tools = HashMap::from([("search_knowledge_base".to_string(), 10)]);
 
         let counter = TiktokenCounter::default_counter();
-        let budget = ContextBudget::new(128_000, 0.20, 0, std::sync::Arc::new(counter));
+        let budget = ContextBudget::new(
+            &crate::metrics::AgentLabels::main("test"),
+            128_000,
+            0.20,
+            0,
+            std::sync::Arc::new(counter),
+        );
         let wrapper = ScratchpadMiddleware::new(
             tools,
             storage.clone(),
@@ -610,7 +663,13 @@ mod tests {
 
         // Set threshold to exactly the token count — should be intercepted (>=)
         let tools = HashMap::from([("tool_at_boundary".to_string(), exact_tokens)]);
-        let budget = ContextBudget::new(128_000, 0.20, 0, Arc::new(counter));
+        let budget = ContextBudget::new(
+            &crate::metrics::AgentLabels::main("test"),
+            128_000,
+            0.20,
+            0,
+            Arc::new(counter),
+        );
         let wrapper = ScratchpadMiddleware::new(
             tools,
             storage.clone(),
@@ -632,7 +691,13 @@ mod tests {
         // Now test one token below threshold — should pass through
         let tools_above = HashMap::from([("tool_at_boundary".to_string(), exact_tokens + 1)]);
         let counter2 = TiktokenCounter::default_counter();
-        let budget2 = ContextBudget::new(128_000, 0.20, 0, Arc::new(counter2));
+        let budget2 = ContextBudget::new(
+            &crate::metrics::AgentLabels::main("test"),
+            128_000,
+            0.20,
+            0,
+            Arc::new(counter2),
+        );
         let wrapper2 = ScratchpadMiddleware::new(
             tools_above,
             storage,
@@ -662,7 +727,13 @@ mod tests {
             .collect::<String>();
         let expected_tokens = counter.count_tokens(&content);
 
-        let budget = ContextBudget::new(128_000, 0.20, 0, Arc::new(counter));
+        let budget = ContextBudget::new(
+            &crate::metrics::AgentLabels::main("test"),
+            128_000,
+            0.20,
+            0,
+            Arc::new(counter),
+        );
         let wrapper = ScratchpadMiddleware::new(
             tools,
             storage,
@@ -702,7 +773,13 @@ mod tests {
 
         let tools = HashMap::from([("failing_tool".to_string(), 10)]);
         let counter = TiktokenCounter::default_counter();
-        let budget = ContextBudget::new(128_000, 0.20, 0, Arc::new(counter));
+        let budget = ContextBudget::new(
+            &crate::metrics::AgentLabels::main("test"),
+            128_000,
+            0.20,
+            0,
+            Arc::new(counter),
+        );
         let wrapper = ScratchpadMiddleware::new(
             tools,
             storage,
@@ -758,7 +835,13 @@ mod tests {
 
         let tools = HashMap::from([("nested_call".to_string(), 10)]);
         let counter = TiktokenCounter::default_counter();
-        let budget = ContextBudget::new(128_000, 0.20, 0, std::sync::Arc::new(counter));
+        let budget = ContextBudget::new(
+            &crate::metrics::AgentLabels::main("test"),
+            128_000,
+            0.20,
+            0,
+            std::sync::Arc::new(counter),
+        );
         let wrapper = ScratchpadMiddleware::new(
             tools,
             storage.clone(),
@@ -824,7 +907,13 @@ mod tests {
         let tools = HashMap::from([("analyze_logs".to_string(), 10)]);
 
         let counter = TiktokenCounter::default_counter();
-        let budget = ContextBudget::new(128_000, 0.20, 0, std::sync::Arc::new(counter));
+        let budget = ContextBudget::new(
+            &crate::metrics::AgentLabels::main("test"),
+            128_000,
+            0.20,
+            0,
+            std::sync::Arc::new(counter),
+        );
         let wrapper = ScratchpadMiddleware::new(
             tools,
             storage.clone(),

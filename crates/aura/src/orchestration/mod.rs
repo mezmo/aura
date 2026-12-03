@@ -48,11 +48,13 @@
 
 mod config;
 mod duplicate_call_guard;
+pub(crate) mod emitter;
 mod factory;
 #[cfg(test)]
 mod frame_validation_tests;
 mod observer_wrapper;
 mod orchestrator;
+pub(crate) use orchestrator::{is_context_overflow_error, is_max_depth_error};
 mod overview;
 mod park;
 mod persistence;
@@ -93,7 +95,7 @@ pub(crate) use park::{CallKey, ParkGuard, RecordedDecisions, run_owner_id};
 // wraps the rig's scripted agent type.
 pub use prompt_constants::{context, fields, sections};
 #[cfg(test)]
-pub(crate) use test_rig::{ScriptedAgent, ScriptedCompletionModel, ScriptedTurn};
+pub(crate) use test_rig::{ScriptedAgent, ScriptedCompletionModel, ScriptedToolCall, ScriptedTurn};
 pub use types::{
     BlockedCell, CellOutcome, ParkSnapshot, PendingCall, PersistenceRunId, Plan, PlanningResponse,
     StepInput, StructuredTaskOutput, Task, TaskIdentity, TaskJson, TaskState, TaskStatus,

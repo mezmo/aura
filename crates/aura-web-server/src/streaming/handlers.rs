@@ -24,10 +24,11 @@ use tokio_util::sync::CancellationToken;
 use super::types::{
     CHUNK_OBJECT, ChatCompletionChunk, ChatCompletionChunkChoice, ChatCompletionChunkDelta,
     FINISH_REASON_LENGTH, FINISH_REASON_STOP, FINISH_REASON_TOOL_CALLS, FUNCTION_TYPE,
-    FunctionCallChunk, MessageRole, StreamConfig, ToolCallChunk, ToolResultMode, ToolResultStatus,
-    TurnContext, TurnState, detect_tool_error, format_sse_chunk, truncate_result,
+    FunctionCallChunk, MessageRole, StreamConfig, ToolCallChunk, ToolResultMode, TurnContext,
+    TurnState, format_sse_chunk, truncate_result,
 };
 use aura::stream_events::{AuraStreamEvent, CorrelationContext};
+use aura::tool_error_detection::is_tool_denial;
 use aura::{
     EventContext, OrchestrationStreamEvent, PASSTHROUGH_MARKER, ResponseContent, StreamError,
     StreamItem, StreamedAssistantContent, StreamedUserContent, StreamingAgent, ToolCall,
@@ -73,6 +74,19 @@ pub enum StreamTermination {
     Timeout,
     /// Server shutdown (SIGTERM/SIGINT)
     Shutdown,
+}
+
+impl StreamTermination {
+    /// `error.type` for the run metric; `None` for a normal end.
+    pub fn error_type(&self) -> Option<&'static str> {
+        match self {
+            Self::Complete => None,
+            Self::StreamError(_) => Some("stream_error"),
+            Self::Disconnected => Some("client_disconnect"),
+            Self::Timeout => Some("timeout"),
+            Self::Shutdown => Some("shutdown"),
+        }
+    }
 }
 
 /// User-facing message when context overflow is detected.
@@ -425,7 +439,7 @@ fn resolve_billed_usage(
 ///
 /// `custom_events` gates the tool telemetry only. Approvals are protocol, and
 /// a client that never sees one cannot answer it, so the run stalls.
-fn run_event_sse(
+pub(super) fn run_event_sse(
     event: aura_events::agent::AgentEvent,
     correlation: CorrelationContext,
     custom_events: bool,
@@ -463,6 +477,11 @@ fn run_event_sse(
             agent,
             correlation,
         )),
+
+        // An orchestrated agent's tool start also arrives on the item
+        // stream, which renders it as an orchestration frame. A frame here
+        // as well would show the call starting twice.
+        Payload::ToolStart { .. } if !agent.is_single_agent() => None,
 
         Payload::ToolStart {
             tool_call_id,
@@ -728,38 +747,46 @@ fn process_stream_next(
                 return NextItemResult::End(vec![]);
             }
 
-            tracing::error!("Stream error: {}", error_str);
-
-            // Capture for OTel span recording after loop ends
-            state.stream_error = Some(error_str.clone());
-
-            // Context overflow: provide actionable guidance
-            if is_context_overflow_error(&error_str) {
-                tracing::info!("Context overflow detected");
-                state.accumulated_content.push_str(CONTEXT_OVERFLOW_MESSAGE);
-                let chunk = build_text_chunk(ctx, CONTEXT_OVERFLOW_MESSAGE, state.is_first_chunk);
-                if let Ok(bytes) = format_sse_chunk(&chunk) {
-                    return NextItemResult::End(vec![bytes]);
-                }
-            } else {
-                let user_message = build_provider_error_message(
-                    &ctx.model_str,
-                    &error_str,
-                    config.debug_provider_errors,
-                );
-                state.accumulated_content.push_str(&user_message);
-                let chunk = build_text_chunk(ctx, &user_message, state.is_first_chunk);
-                if let Ok(bytes) = format_sse_chunk(&chunk) {
-                    return NextItemResult::End(vec![bytes]);
-                }
-            }
-            NextItemResult::End(vec![])
+            NextItemResult::End(handle_stream_error(config, ctx, state, &error_str))
         }
         None => {
             tracing::info!("Stream ended normally");
             NextItemResult::End(vec![])
         }
     }
+}
+
+/// Handle a run's error, returning the text the client reads in place of
+/// the rest of the answer.
+pub(super) fn handle_stream_error(
+    config: &StreamConfig,
+    ctx: &TurnContext,
+    state: &mut TurnState,
+    error_str: &str,
+) -> Vec<Bytes> {
+    tracing::error!("Stream error: {}", error_str);
+
+    // Capture for OTel span recording
+    state.stream_error = Some(error_str.to_owned());
+
+    // Context overflow: provide actionable guidance
+    if is_context_overflow_error(error_str) {
+        tracing::info!("Context overflow detected");
+        state.accumulated_content.push_str(CONTEXT_OVERFLOW_MESSAGE);
+        let chunk = build_text_chunk(ctx, CONTEXT_OVERFLOW_MESSAGE, state.is_first_chunk);
+        if let Ok(bytes) = format_sse_chunk(&chunk) {
+            return vec![bytes];
+        }
+    } else {
+        let user_message =
+            build_provider_error_message(&ctx.model_str, error_str, config.debug_provider_errors);
+        state.accumulated_content.push_str(&user_message);
+        let chunk = build_text_chunk(ctx, &user_message, state.is_first_chunk);
+        if let Ok(bytes) = format_sse_chunk(&chunk) {
+            return vec![bytes];
+        }
+    }
+    vec![]
 }
 
 /// Handle a single stream item, returning bytes to send.
@@ -912,7 +939,11 @@ fn handle_user_item(
 }
 
 /// Handle a text delta.
-fn handle_text_delta(ctx: &TurnContext, state: &mut TurnState, text: String) -> Vec<Bytes> {
+pub(super) fn handle_text_delta(
+    ctx: &TurnContext,
+    state: &mut TurnState,
+    text: String,
+) -> Vec<Bytes> {
     // Prepend newlines if resuming text after tool execution
     let content = if state.needs_separator {
         state.needs_separator = false;
@@ -957,7 +988,7 @@ fn handle_text_delta(ctx: &TurnContext, state: &mut TurnState, text: String) -> 
 }
 
 /// Handle a tool call.
-fn handle_tool_call(
+pub(super) fn handle_tool_call(
     config: &StreamConfig,
     ctx: &TurnContext,
     state: &mut TurnState,
@@ -1040,12 +1071,31 @@ fn handle_tool_call(
     output
 }
 
-/// Handle a tool result.
+/// How long a tool call took.
+pub(super) enum ToolDuration {
+    /// The time since the call's chunk was built.
+    SinceCall,
+    /// The duration the run reported, in milliseconds.
+    Reported(u64),
+}
+
+/// Handle a tool result, timing it from when its call's chunk was built.
 fn handle_tool_result(
     config: &StreamConfig,
     ctx: &TurnContext,
     state: &mut TurnState,
     tool_result: &ToolResult,
+) -> Vec<Bytes> {
+    handle_timed_tool_result(config, ctx, state, tool_result, ToolDuration::SinceCall)
+}
+
+/// Handle a tool result whose `aura.tool_complete` reports `duration`.
+pub(super) fn handle_timed_tool_result(
+    config: &StreamConfig,
+    ctx: &TurnContext,
+    state: &mut TurnState,
+    tool_result: &ToolResult,
+    duration: ToolDuration,
 ) -> Vec<Bytes> {
     tracing::info!(
         "Streaming tool result for call: {} (call_id: {:?})",
@@ -1089,11 +1139,13 @@ fn handle_tool_result(
 
     // Emit aura.tool_complete custom event (if enabled)
     if config.emit_custom_events {
-        let duration_ms = state
-            .tool_start_times
-            .remove(&tool_result.id)
-            .map(|start| start.elapsed().as_millis() as u64)
-            .unwrap_or(0);
+        let since_call = state.tool_start_times.remove(&tool_result.id);
+        let duration_ms = match duration {
+            ToolDuration::SinceCall => since_call
+                .map(|start| start.elapsed().as_millis() as u64)
+                .unwrap_or(0),
+            ToolDuration::Reported(duration_ms) => duration_ms,
+        };
 
         let tool_name = state
             .tool_call_map
@@ -1101,46 +1153,38 @@ fn handle_tool_result(
             .map(|(name, _)| name.clone())
             .unwrap_or_else(|| "unknown".to_string());
 
-        // Aura's ToolResult has result as a plain String
-        // Try to unescape JSON-quoted strings for error detection
-        let result_text = serde_json::from_str::<String>(&tool_result.result)
-            .unwrap_or_else(|_| tool_result.result.clone());
-
         tracing::debug!(
-            "Tool '{}' result_text (first 200 chars): {}",
+            "Tool '{}' result (first 200 chars): {}",
             tool_name,
-            truncate_result(&result_text, 200)
+            truncate_result(&tool_result.result, 200)
         );
 
-        let status = detect_tool_error(&result_text);
-        let event = match status {
-            ToolResultStatus::Error(ref err) => {
-                tracing::warn!(
-                    "Tool '{}' returned error: {} - {}",
-                    tool_name,
-                    err.error_type(),
-                    err.message()
-                );
-                AuraStreamEvent::tool_complete_failure(
-                    &tool_result.id,
-                    &tool_name,
-                    duration_ms,
-                    err.full_message(),
-                    ctx.emitting_agent.clone(),
-                    ctx.correlation.clone(),
-                )
+        let event = if let Some(error) = tool_result.failure() {
+            let error_preview = truncate_result(error, 200);
+            if is_tool_denial(error) {
+                tracing::info!("Tool '{}' was denied: {}", tool_name, error_preview);
+            } else {
+                tracing::warn!("Tool '{}' returned error: {}", tool_name, error_preview);
             }
-            ToolResultStatus::Success => {
-                let truncated_result = truncate_result(&result_text, config.tool_result_max_length);
-                AuraStreamEvent::tool_complete_success(
-                    &tool_result.id,
-                    &tool_name,
-                    duration_ms,
-                    &truncated_result,
-                    ctx.emitting_agent.clone(),
-                    ctx.correlation.clone(),
-                )
-            }
+            AuraStreamEvent::tool_complete_failure(
+                &tool_result.id,
+                &tool_name,
+                duration_ms,
+                truncate_result(error, config.tool_result_max_length),
+                ctx.emitting_agent.clone(),
+                ctx.correlation.clone(),
+            )
+        } else {
+            let truncated_result =
+                truncate_result(&tool_result.result, config.tool_result_max_length);
+            AuraStreamEvent::tool_complete_success(
+                &tool_result.id,
+                &tool_name,
+                duration_ms,
+                &truncated_result,
+                ctx.emitting_agent.clone(),
+                ctx.correlation.clone(),
+            )
         };
 
         output.push(Bytes::from(event.format_sse()));
@@ -1162,8 +1206,18 @@ fn handle_tool_result(
                 original_index
             );
 
-            // Truncate the result string directly
-            let content_str = truncate_result(&tool_result.result, config.tool_result_max_length);
+            // OpenWebUI appends this to the call's empty arguments and reads
+            // the whole as JSON. JSON output goes out as it is; text, an
+            // error, and JSON cut short go out as a JSON string.
+            let text = match tool_result.kind {
+                aura::ToolResultKind::Error => tool_result.failure().unwrap_or(&tool_result.result),
+                aura::ToolResultKind::Text | aura::ToolResultKind::Json => &tool_result.result,
+            };
+            let truncated = truncate_result(text, config.tool_result_max_length);
+            let content_str = match tool_result.kind {
+                aura::ToolResultKind::Json if truncated == text => truncated,
+                _ => serde_json::Value::String(truncated).to_string(),
+            };
 
             let chunk = ChatCompletionChunk {
                 id: ctx.completion_id.clone(),
@@ -1206,7 +1260,11 @@ fn handle_tool_result(
 }
 
 /// Handle reasoning content.
-fn handle_reasoning(config: &StreamConfig, ctx: &TurnContext, reasoning: String) -> Vec<Bytes> {
+pub(super) fn handle_reasoning(
+    config: &StreamConfig,
+    ctx: &TurnContext,
+    reasoning: String,
+) -> Vec<Bytes> {
     tracing::debug!("Received reasoning during streaming");
 
     if config.emit_custom_events && config.emit_reasoning {
@@ -1230,7 +1288,7 @@ fn maybe_truncate(s: &str, max_len: usize) -> Option<String> {
     }
 }
 
-fn handle_orchestrator_event(
+pub(super) fn handle_orchestrator_event(
     config: &StreamConfig,
     ctx: &TurnContext,
     event: &AgentEvent,
@@ -1330,9 +1388,10 @@ fn handle_orchestrator_event(
             orchestrator_id,
             outcome,
         } => {
-            let (success, result) = match outcome {
-                aura_events::agent::ToolOutcome::Success { result } => (true, result),
+            let (success, result): (bool, &str) = match outcome {
+                aura_events::agent::ToolOutcome::Success { result, .. } => (true, result),
                 aura_events::agent::ToolOutcome::Failure { error } => (false, error),
+                aura_events::agent::ToolOutcome::Unknown => (false, ""),
             };
             tracing::debug!(
                 "Orchestrator: task {} completed (success={}) in {}ms",
@@ -1473,9 +1532,10 @@ fn handle_orchestrator_event(
             outcome,
             ..
         } => {
-            let (success, result) = match outcome {
-                aura_events::agent::ToolOutcome::Success { result } => (true, result),
+            let (success, result): (bool, &str) = match outcome {
+                aura_events::agent::ToolOutcome::Success { result, .. } => (true, result),
                 aura_events::agent::ToolOutcome::Failure { error } => (false, error),
+                aura_events::agent::ToolOutcome::Unknown => (false, ""),
             };
             tracing::debug!(
                 "Orchestrator: task {:?} tool call completed - {} (success={}) in {}ms",
@@ -1570,7 +1630,11 @@ fn truncate_error_detail(detail: &str) -> String {
     format!("{truncated}…")
 }
 
-fn build_text_chunk(ctx: &TurnContext, content: &str, is_first: bool) -> ChatCompletionChunk {
+pub(super) fn build_text_chunk(
+    ctx: &TurnContext,
+    content: &str,
+    is_first: bool,
+) -> ChatCompletionChunk {
     ChatCompletionChunk {
         id: ctx.completion_id.clone(),
         object: CHUNK_OBJECT.to_string(),
@@ -1594,7 +1658,7 @@ fn build_text_chunk(ctx: &TurnContext, content: &str, is_first: bool) -> ChatCom
 }
 
 /// Build the final chunk with finish_reason.
-fn build_final_chunk(ctx: &TurnContext, state: &TurnState) -> Vec<Bytes> {
+pub(super) fn build_final_chunk(ctx: &TurnContext, state: &TurnState) -> Vec<Bytes> {
     let finish_reason = if state.has_passthrough_tool_calls {
         // The LLM invoked a client-side tool — tell the client to execute it
         // and follow up. Takes precedence over `length` because the request
@@ -1770,6 +1834,46 @@ mod tests {
             assert!(run_event_sse(event, correlation(), false).is_none());
         }
 
+        fn tool_start(agent: EmittingAgent, task_id: Option<usize>) -> AgentEvent {
+            AgentEvent::new(
+                agent,
+                AgentEventPayload::ToolStart {
+                    tool_call_id: "call_1".into(),
+                    tool_name: "search_logs".into(),
+                    progress_token: None,
+                    arguments: Some(serde_json::json!({"query": "errors"})),
+                    task_id,
+                },
+            )
+        }
+
+        /// An orchestrated agent's tool start reaches the client through the
+        /// item stream. Its copy on the run's channel gets no frame here, so
+        /// the client does not see the call start twice. This covers workers
+        /// and the coordinator's own calls, which carry the agent id `main`
+        /// with the coordinator as parent. A single agent's tool start does
+        /// get a frame here.
+        #[test]
+        fn only_a_single_agents_tool_start_has_a_frame() {
+            let worker = tool_start(EmittingAgent::orchestrated("log_worker"), Some(0));
+            let coordinator_call = tool_start(
+                EmittingAgent::worker(
+                    aura_events::CONVERSATION_AGENT_ID,
+                    None,
+                    aura_events::COORDINATOR_AGENT_ID,
+                ),
+                None,
+            );
+            let single = tool_start(EmittingAgent::single_agent(), None);
+
+            assert!(run_event_sse(worker, correlation(), true).is_none());
+            assert!(run_event_sse(coordinator_call, correlation(), true).is_none());
+            let frame = run_event_sse(single, correlation(), true)
+                .expect("a single agent's tool start has a frame")
+                .format_sse();
+            assert!(frame.contains(r#""tool_id":"call_1""#), "got: {frame}");
+        }
+
         /// Content reaches consumers on the `StreamItem` stream, so the
         /// projection must not also put it on the wire as a side channel.
         #[test]
@@ -1787,6 +1891,17 @@ mod tests {
     use aura_events::Progress;
     use aura_events::event_names;
 
+    fn test_turn_ctx() -> TurnContext {
+        TurnContext {
+            completion_id: "test-123".to_string(),
+            model_str: "gpt-4".to_string(),
+            created_timestamp: 1234567890,
+            max_tokens: None,
+            emitting_agent: aura::stream_events::EmittingAgent::single_agent(),
+            correlation: CorrelationContext::new("test-session", None),
+        }
+    }
+
     /// Verify handle_tool_call does NOT emit aura.tool_requested events directly.
     /// The aura.tool_requested event is emitted via StreamingRequestHook → tool_event_rx channel
     /// to avoid duplication and maintain proper correlation with tool_call_id via FIFO queue.
@@ -1802,14 +1917,7 @@ mod tests {
             debug_provider_errors: false,
         };
 
-        let ctx = TurnContext {
-            completion_id: "test-123".to_string(),
-            model_str: "gpt-4".to_string(),
-            created_timestamp: 1234567890,
-            max_tokens: None,
-            emitting_agent: aura::stream_events::EmittingAgent::single_agent(),
-            correlation: CorrelationContext::new("test-session", None),
-        };
+        let ctx = test_turn_ctx();
 
         let mut state = TurnState::new();
 
@@ -1860,14 +1968,7 @@ mod tests {
         use aura_events::agent::{AgentEvent, AgentEventPayload, ToolOutcome};
 
         let config = StreamConfig::new(true, false, ToolResultMode::None, 0);
-        let ctx = TurnContext {
-            completion_id: "test-123".to_string(),
-            model_str: "gpt-4".to_string(),
-            created_timestamp: 1234567890,
-            max_tokens: None,
-            emitting_agent: aura::stream_events::EmittingAgent::single_agent(),
-            correlation: CorrelationContext::new("test-session", None),
-        };
+        let ctx = test_turn_ctx();
         let worker = aura_events::EmittingAgent::worker("log-analyst", None, "coordinator");
 
         let started = AgentEvent::new(
@@ -1889,6 +1990,7 @@ mod tests {
                 duration_ms: 42,
                 outcome: ToolOutcome::Success {
                     result: "ok".to_string(),
+                    format: aura_events::agent::ResultFormat::Text,
                 },
             },
         );
@@ -1908,17 +2010,121 @@ mod tests {
         }
     }
 
+    /// The `arguments` of the result delta OpenWebUI mode sends for `result`.
+    fn openwebui_result_arguments(
+        result: &str,
+        kind: aura::ToolResultKind,
+        max_length: usize,
+    ) -> String {
+        let config = StreamConfig::new(false, false, ToolResultMode::OpenWebUI, max_length);
+        let ctx = test_turn_ctx();
+        let mut state = TurnState::new();
+        state
+            .tool_call_map
+            .insert("call_1".to_string(), ("mock_tool".to_string(), 0));
+        let tool_result = ToolResult {
+            id: "call_1".to_string(),
+            call_id: None,
+            result: result.to_string(),
+            kind,
+        };
+
+        let output: String = handle_tool_result(&config, &ctx, &mut state, &tool_result)
+            .iter()
+            .filter_map(|b| std::str::from_utf8(b).ok())
+            .collect();
+        let data = output
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .expect("a tool_calls chunk");
+        let chunk: serde_json::Value = serde_json::from_str(data).unwrap();
+        chunk["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"]
+            .as_str()
+            .expect("string arguments")
+            .to_string()
+    }
+
+    #[test]
+    fn openwebui_result_arguments_are_a_json_string_of_text_and_errors() {
+        use aura::ToolResultKind::{Error, Json, Text};
+
+        let long = "x".repeat(1500);
+        let long_json = format!(r#"{{"log": "{long}"}}"#);
+        let cases = [
+            (
+                "a short result",
+                "Mock tool executed successfully: hi",
+                Text,
+                0,
+            ),
+            (
+                "a result with quotes and newlines",
+                "line \"one\"\nline two",
+                Text,
+                0,
+            ),
+            ("a truncated result", long.as_str(), Text, 1000),
+            ("JSON cut short", long_json.as_str(), Json, 1000),
+        ];
+
+        for (label, result, kind, max_length) in cases {
+            let arguments = openwebui_result_arguments(result, kind, max_length);
+            let decoded: String = serde_json::from_str(&arguments).unwrap_or_else(|e| {
+                panic!("{label}: arguments must be a JSON string ({e}): {arguments}")
+            });
+            assert_eq!(decoded, truncate_result(result, max_length), "{label}");
+        }
+
+        let arguments = openwebui_result_arguments("Toolset error: ToolCallError: boom", Error, 0);
+        assert_eq!(
+            arguments, r#""boom""#,
+            "an error goes out without rig's wrapping"
+        );
+    }
+
+    #[test]
+    fn openwebui_result_arguments_carry_json_output_as_it_is() {
+        let output = r#"{"ok":true,"channel":"C123"}"#;
+        assert_eq!(
+            openwebui_result_arguments(output, aura::ToolResultKind::Json, 0),
+            output
+        );
+    }
+
+    #[test]
+    fn a_hitl_denial_reports_success_false() {
+        let config = StreamConfig::new(true, false, ToolResultMode::Aura, 0);
+        let ctx = test_turn_ctx();
+        let mut state = TurnState::new();
+        state
+            .tool_call_map
+            .insert("call_2".to_string(), ("echo".to_string(), 0));
+        let denial = "Tool call blocked by human approval denial: scripted denial. Do not execute this action.";
+        let tool_result = ToolResult {
+            id: "call_2".to_string(),
+            call_id: None,
+            result: denial.to_string(),
+            kind: aura::ToolResultKind::Text,
+        };
+
+        let output: String = handle_tool_result(&config, &ctx, &mut state, &tool_result)
+            .iter()
+            .filter_map(|b| std::str::from_utf8(b).ok())
+            .collect();
+        let data = output
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .expect("an aura.tool_complete frame");
+        let frame: serde_json::Value = serde_json::from_str(data).unwrap();
+
+        assert_eq!(frame["success"], false, "{frame}");
+        assert_eq!(frame["error"], denial, "{frame}");
+    }
+
     #[test]
     fn test_handle_tool_result_reports_mcp_error_as_failure() {
         let config = StreamConfig::new(true, false, ToolResultMode::Aura, 0);
-        let ctx = TurnContext {
-            completion_id: "test-123".to_string(),
-            model_str: "gpt-4".to_string(),
-            created_timestamp: 1234567890,
-            max_tokens: None,
-            emitting_agent: aura::stream_events::EmittingAgent::single_agent(),
-            correlation: CorrelationContext::new("test-session", None),
-        };
+        let ctx = test_turn_ctx();
 
         let mut state = TurnState::new();
         state
@@ -1929,6 +2135,7 @@ mod tests {
             id: "call_abc123".to_string(),
             call_id: None,
             result: "Tool returned an error: 401 Unauthorized".to_string(),
+            kind: aura::ToolResultKind::Text,
         };
 
         let output: String = handle_tool_result(&config, &ctx, &mut state, &tool_result)
@@ -2591,6 +2798,7 @@ mod tests {
                                     id: "t1".into(),
                                     call_id: None,
                                     result: "ok".into(),
+                                    kind: aura::ToolResultKind::Text,
                                 }),
                             )),
                             2,
@@ -2635,6 +2843,7 @@ mod tests {
                                     id: "t1".into(),
                                     call_id: None,
                                     result: "ok".into(),
+                                    kind: aura::ToolResultKind::Text,
                                 }),
                             )),
                             2,
@@ -2993,6 +3202,7 @@ mod tests {
                         tool_call_id: ToolCallId::new(TOOL_ID),
                         tool_name: ToolName::new(TOOL_NAME),
                         arguments: json!({ "path": "/mock" }),
+                        unparsed_arguments: None,
                     }))
                     .await
                     .expect("tool event channel open");
@@ -3110,7 +3320,7 @@ mod tests {
             let events = run_with(|s| {
                 tool_turn(
                     s,
-                    items::tool_result(TOOL_ID, "Tool execution failed: Connection refused"),
+                    items::tool_error(TOOL_ID, "Tool execution failed: Connection refused"),
                 )
             })
             .await;
@@ -3119,11 +3329,35 @@ mod tests {
             assert_eq!(complete.len(), 1, "expected one aura.tool_complete");
             let json = payload(complete[0]);
             assert_eq!(json["success"], false);
-            assert_eq!(json["error"], "ExecutionError: Connection refused");
+            assert_eq!(json["error"], "Tool execution failed: Connection refused");
             assert!(
                 json.get("result").is_none(),
                 "failed tool_complete must not carry a result"
             );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn tool_complete_reports_a_rig_wrapped_tool_err_as_a_failure_without_the_wrapping() {
+            let error = "Toolset error: ToolCallError: ToolCallError: Connection refused";
+            let events = run_with(|s| tool_turn(s, items::tool_error(TOOL_ID, error))).await;
+
+            let complete = events_by_type(&events, event_names::TOOL_COMPLETE);
+            assert_eq!(complete.len(), 1, "expected one aura.tool_complete");
+            let json = payload(complete[0]);
+            assert_eq!(json["success"], false);
+            assert_eq!(json["error"], "Connection refused");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn tool_complete_reports_output_that_reads_like_a_failure_as_a_success() {
+            let output = "Tool execution failed: disk full on node-3 (12:04:11)";
+            let events = run_with(|s| tool_turn(s, items::tool_result(TOOL_ID, output))).await;
+
+            let complete = events_by_type(&events, event_names::TOOL_COMPLETE);
+            assert_eq!(complete.len(), 1, "expected one aura.tool_complete");
+            let json = payload(complete[0]);
+            assert_eq!(json["success"], true);
+            assert_eq!(json["result"], output);
         }
 
         #[tokio::test(start_paused = true)]

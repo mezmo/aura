@@ -88,6 +88,10 @@ pub(crate) struct ScriptedTurn {
     /// stream without another `on_completion_call`, which is the
     /// provider-error orphan window.
     stream_failed: bool,
+    /// The turn stalls after its text: a provider gone silent mid-stream.
+    stalled: bool,
+    /// The provider error a failed stream carries.
+    failure: Option<String>,
 }
 
 impl ScriptedTurn {
@@ -95,8 +99,16 @@ impl ScriptedTurn {
     pub(crate) fn text(text: impl Into<String>) -> Self {
         Self {
             text: Some(text.into()),
-            tool_calls: Vec::new(),
-            stream_failed: false,
+            ..Self::default()
+        }
+    }
+
+    /// A turn that streams `text` and then goes silent without ending.
+    pub(crate) fn text_then_stall(text: impl Into<String>) -> Self {
+        Self {
+            text: Some(text.into()),
+            stalled: true,
+            ..Self::default()
         }
     }
 
@@ -104,9 +116,8 @@ impl ScriptedTurn {
     /// next turn).
     pub(crate) fn tool_calls(calls: Vec<ScriptedToolCall>) -> Self {
         Self {
-            text: None,
             tool_calls: calls,
-            stream_failed: false,
+            ..Self::default()
         }
     }
 
@@ -116,14 +127,23 @@ impl ScriptedTurn {
     /// run (the pinned loop's mid-turn error break).
     pub(crate) fn tool_calls_then_stream_failure(calls: Vec<ScriptedToolCall>) -> Self {
         Self {
-            text: None,
             tool_calls: calls,
             stream_failed: true,
+            ..Self::default()
+        }
+    }
+
+    /// A turn whose provider stream fails at once with `message`, as a
+    /// provider refuses a request.
+    pub(crate) fn provider_error(message: impl Into<String>) -> Self {
+        Self {
+            stream_failed: true,
+            failure: Some(message.into()),
+            ..Self::default()
         }
     }
 
     /// Attach text alongside this turn's tool calls.
-    #[allow(dead_code)] // reserved: text+tool-call turn scripts, not yet consumed
     pub(crate) fn with_text(mut self, text: impl Into<String>) -> Self {
         self.text = Some(text.into());
         self
@@ -235,12 +255,22 @@ impl ScriptedCompletionModel {
         }
         if turn.stream_failed {
             items.push(Err(CompletionError::ProviderError(
-                "scripted model: provider stream failed mid-turn".to_string(),
+                turn.failure.clone().unwrap_or_else(|| {
+                    "scripted model: provider stream failed mid-turn".to_string()
+                }),
             )));
-        } else {
+        } else if !turn.stalled {
             items.push(Ok(RawStreamingChoice::FinalResponse(ScriptedFinalResponse)));
         }
-        StreamingCompletionResponse::stream(Box::pin(futures::stream::iter(items)))
+        let items = futures::stream::iter(items);
+        if turn.stalled {
+            // Hold the stream open after the text, with no FinalResponse,
+            // so the turn never finishes.
+            return StreamingCompletionResponse::stream(Box::pin(
+                items.chain(futures::stream::pending()),
+            ));
+        }
+        StreamingCompletionResponse::stream(Box::pin(items))
     }
 
     fn turn_choice(turn: &ScriptedTurn) -> rig::OneOrMany<AssistantContent> {
@@ -488,6 +518,10 @@ impl rig::tool::Tool for RecordingTool {
     type Args = FreeformArgs;
     type Output = String;
 
+    fn name(&self) -> String {
+        self.registered_name.clone()
+    }
+
     async fn definition(&self, _prompt: String) -> rig::completion::ToolDefinition {
         rig::completion::ToolDefinition {
             name: self.name(),
@@ -563,11 +597,16 @@ fn worker_rig_inner(turns: Vec<ScriptedTurn>, stalled: bool) -> WorkerRig {
     if stalled {
         tool = tool.with_stall(stall.clone());
     }
-    let agent = rig::agent::AgentBuilder::new(model.clone())
-        .name("rig-worker")
-        .preamble("test worker preamble")
-        .tool(tool)
-        .build();
+    // The tool goes in the way every agent's tools do, so the rig keeps
+    // whatever `BuilderState` puts around them.
+    let agent = crate::provider_agent::BuilderState::new(
+        &crate::metrics::AgentLabels::main("rig-worker"),
+        rig::agent::AgentBuilder::new(model.clone())
+            .name("rig-worker")
+            .preamble("test worker preamble"),
+    )
+    .add_tool(tool)
+    .build();
     WorkerRig {
         agent,
         model,
@@ -768,6 +807,8 @@ pub(crate) async fn park_orchestrator_in(
 /// final result text survived.
 #[tokio::test]
 async fn smoke_scripted_worker_ungated_tool_round_trip() {
+    #[cfg(feature = "otel")]
+    crate::metrics::init(false).expect("metrics init");
     let rig = worker_rig(vec![
         ScriptedTurn::tool_calls(vec![
             ScriptedToolCall::new(
@@ -833,6 +874,17 @@ async fn smoke_scripted_worker_ungated_tool_round_trip() {
     // turn's usage — inert otherwise: no blocked cell was registered, so the
     // stream ran to completion instead of parking.
     assert_eq!(run.usage_state.get_final_usage(), (10, 5, 15));
+
+    // A worker's tool call reaches the tool-execution metric: the hookless
+    // worker stream is exactly the path the hook-timed version missed.
+    #[cfg(feature = "otel")]
+    {
+        let text = crate::metrics::render_prometheus().expect("render");
+        let needle = format!(
+            "gen_ai_execute_tool_duration_seconds_count{{aura_agent=\"rig-worker\",gen_ai_agent_name=\"rig-worker\",gen_ai_tool_name=\"{ECHO_TOOL_NAME}\"}}"
+        );
+        assert!(text.contains(&needle), "missing {needle} in:\n{text}");
+    }
 }
 
 /// The provider-error trigger commit 3's dual-trigger orphan coverage needs:

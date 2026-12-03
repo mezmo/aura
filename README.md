@@ -1,8 +1,10 @@
 <div align="center">
   <h1>AURA</h1>
   <p><strong>AURA is a production-tested SRE agent platform you can deploy in minutes.</strong></p>
-  <img src="https://res.cloudinary.com/dmoknxebz/image/upload/v1785777937/github-header-aura-20260803.webp" alt="AURA investigating an incident from the terminal" width="720">
-  <p><em>In this demo, AURA investigates a payment failure by correlating Mezmo traces and logs, Prometheus latency, and Kubernetes deployment history. Three specialist agents identify an N+1 regression introduced by productcatalogservice 1.13.2, recommend rolling back to 1.13.1, and provide recovery checks and engineering follow-up.</em></p>
+  <a href="https://www.youtube.com/watch?v=TERHoRzT8cE">
+    <img src="docs/images/incident-flow.png" alt="Watch AURA investigate a failure, propose a fix, and verify recovery after human approval" width="720">
+  </a>
+  <p><a href="https://www.youtube.com/watch?v=TERHoRzT8cE">▶ Watch the AURA demo on YouTube</a></p>
   <p>
     <a href="#quick-start"><strong>Quick Start</strong></a> ·
     <a href="#integrations"><strong>Integrations</strong></a> ·

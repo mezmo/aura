@@ -5,16 +5,15 @@ use crate::a2a::{
     legacy_jsonrpc_router,
 };
 use crate::handlers;
+use crate::metrics;
 use crate::session_store::{SessionStore, build_session_store};
 use crate::streaming::ToolResultMode;
-use crate::types::{ActiveRequestTracker, AppState, ErrorDetail, ErrorResponse};
+use crate::types::{ActiveRequestTracker, AppState};
 use aura::instance_id::instance_id as compute_instance_id;
 use aura_config::load_config;
-use axum::Json;
 use axum::extract::{Request, State};
-use axum::http::StatusCode;
 use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use axum::{
     Router, middleware,
     routing::{get, post},
@@ -93,6 +92,18 @@ pub struct ServerArgs {
     )]
     pub aura_emit_reasoning: bool,
 
+    /// Serve chat completions from the agent runtime. When off, each request
+    /// builds and runs its own agent.
+    /// Accepts the canonical boolean vocabulary (1/0, true/false, yes/no, on/off, t/f, y/n).
+    #[arg(
+        long,
+        env = "AURA_RUNTIME_CHAT_COMPLETIONS",
+        default_value = "false",
+        action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new(),
+    )]
+    pub runtime_chat_completions: bool,
+
     /// Dev-only: surface the raw upstream provider error to clients on failure.
     /// Leave OFF for public-facing deployments — provider error bodies can echo
     /// request content. When off, clients get a generic message; the raw error
@@ -135,6 +146,28 @@ pub struct ServerArgs {
     /// latency.
     #[arg(long, env = "STREAM_INACTIVITY_TIMEOUT_SECS", default_value = "0")]
     pub stream_inactivity_timeout_secs: u64,
+
+    /// Serve `/metrics` on this address instead of the API port, for
+    /// deployments where the API port is public, with a `/health` beside it
+    /// that answers 503 through a drain as the API port's does. Example:
+    /// `0.0.0.0:9464`. When unset, `/metrics` is served on the API port.
+    #[arg(long, env = "AURA_METRICS_LISTEN")]
+    pub metrics_listen: Option<std::net::SocketAddr>,
+
+    /// Push metrics over OTLP as well, when an OTLP endpoint is configured
+    /// (`OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`,
+    /// as the OTLP spec resolves them). Set false when that endpoint takes
+    /// traces only (Phoenix, for one), which otherwise fails an export every
+    /// interval. `/metrics` is served either way.
+    /// Accepts the canonical boolean vocabulary (1/0, true/false, yes/no, on/off, t/f, y/n).
+    #[arg(
+        long,
+        env = "AURA_METRICS_OTLP",
+        default_value = "true",
+        action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new(),
+    )]
+    pub metrics_otlp: bool,
 
     /// Graceful shutdown timeout in seconds.
     /// On SIGTERM/SIGINT, new requests are rejected immediately (503), but in-flight
@@ -239,22 +272,13 @@ fn advertised_base_url(server_url: Option<&str>, host: &str, port: u16) -> Strin
 }
 
 /// Middleware that rejects new requests with 503 when shutdown_token is cancelled.
-async fn shutdown_guard(
+pub(crate) async fn shutdown_guard(
     State(state): State<Arc<AppState>>,
     request: Request,
     next: Next,
 ) -> Response {
     if state.shutdown_token.is_cancelled() {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(ErrorResponse {
-                error: ErrorDetail {
-                    message: "Server is shutting down".to_string(),
-                    error_type: "service_unavailable".to_string(),
-                },
-            }),
-        )
-            .into_response();
+        return handlers::shutting_down_response();
     }
     next.run(request).await
 }
@@ -349,7 +373,9 @@ fn hitl_route_vs_server_window_warning(
 /// Serve until SIGINT/SIGTERM, then drain in-flight streams and flush spans.
 pub async fn serve(args: ServerArgs) -> std::io::Result<()> {
     let result = run(args).await;
-    aura::logging::shutdown_tracer().await;
+    // Independent exporters with a bound each; a stalled one does not hold
+    // the other's flush.
+    tokio::join!(aura::metrics::shutdown(), aura::logging::shutdown_tracer());
     result
 }
 
@@ -362,6 +388,16 @@ async fn run(args: ServerArgs) -> std::io::Result<()> {
 
     // Initialize logging using shared module
     aura::logging::init_logging(args.debug, args.verbose, "aura_web_server");
+    // Before any agent is built: instruments bind to the provider that is
+    // global when they are first used, and MCP connection status is
+    // recorded as agents come up.
+    match aura::metrics::init(args.metrics_otlp) {
+        Ok(()) => {}
+        Err(aura::metrics::MetricsError::Disabled) => {
+            warn!("built without the `otel` feature: /metrics is not served")
+        }
+        Err(e) => warn!("metrics disabled: {e}"),
+    }
 
     info!("Starting Aura Web Server v{}", env!("CARGO_PKG_VERSION"));
     info!("Loading configuration from: {}", args.config);
@@ -386,6 +422,7 @@ async fn run(args: ServerArgs) -> std::io::Result<()> {
             id, provider, model, iid
         );
         warn_timeout_relationships(id, config, &args);
+        aura::metrics::declare_config(config);
     }
 
     // Tool-name collisions are a config fault the request path can only warn
@@ -399,6 +436,7 @@ async fn run(args: ServerArgs) -> std::io::Result<()> {
         let id = config.agent.alias.as_deref().unwrap_or(&config.agent.name);
         match aura::McpManager::initialize_from_config(mcp_config).await {
             Ok(manager) => {
+                manager.record_connection_metrics(config.agent_id());
                 for line in manager.collision_report() {
                     warn!("agent '{}': {}", id, line);
                 }
@@ -459,6 +497,14 @@ async fn run(args: ServerArgs) -> std::io::Result<()> {
         )));
     }
     info!("Session store backend: {}", session_store.backend());
+    info!(
+        "Chat completions path: {}",
+        if args.runtime_chat_completions {
+            "runtime (AURA_RUNTIME_CHAT_COMPLETIONS=true)"
+        } else {
+            "request-bound"
+        }
+    );
 
     // HITL webhook HMAC (AURA_HITL_WEBHOOK_SECRET*): fail startup loud on a
     // misconfiguration instead of silently serving unsigned, unverified
@@ -514,11 +560,22 @@ async fn run(args: ServerArgs) -> std::io::Result<()> {
         }
     }
 
+    let pending_approvals =
+        aura::hitl::PendingApprovals::with_backend(session_store.approvals(), session_store.bus());
+    let runtime = crate::types::build_runtime(
+        &configs_arc,
+        args.default_agent.clone(),
+        &pending_approvals,
+        ingress_hmac.clone(),
+        &session_store,
+    );
     let app_state = Arc::new(AppState {
+        runtime,
         configs: configs_arc,
         tool_result_mode: args.tool_result_mode,
         tool_result_max_length: args.tool_result_max_length,
         streaming_buffer_size: args.streaming_buffer_size,
+        runtime_chat_completions: args.runtime_chat_completions,
         aura_custom_events: args.aura_custom_events,
         aura_emit_reasoning: args.aura_emit_reasoning,
         debug_provider_errors: args.debug_provider_errors,
@@ -531,10 +588,7 @@ async fn run(args: ServerArgs) -> std::io::Result<()> {
         default_agent: args.default_agent.clone(),
         additional_tools: Arc::new(Vec::new),
         slack_api: slack_api.clone(),
-        pending_approvals: aura::hitl::PendingApprovals::with_backend(
-            session_store.approvals(),
-            session_store.bus(),
-        ),
+        pending_approvals,
         hitl_webhook_hmac: ingress_hmac.clone(),
         session_store: session_store.clone(),
     });
@@ -614,6 +668,24 @@ async fn run(args: ServerArgs) -> std::io::Result<()> {
         app
     };
 
+    // Scrape routes are merged after the shutdown guard's layer so a
+    // draining server stays scrapable; `--metrics-listen` moves them to
+    // their own port and off the API port entirely.
+    let exit_token = CancellationToken::new();
+    let app = if aura::metrics::is_available() {
+        match args.metrics_listen {
+            None => app.merge(metrics::router()),
+            Some(addr) => {
+                metrics::listener(addr, app_state.clone(), exit_token.clone()).await?;
+                app
+            }
+        }
+    } else {
+        app
+    };
+    // Last, so every mounted route (A2A included) reports its duration.
+    let app = app.layer(middleware::from_fn(metrics::record_request));
+
     let listener = tokio::net::TcpListener::bind(format!("{}:{}", args.host, args.port)).await?;
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
@@ -624,6 +696,7 @@ async fn run(args: ServerArgs) -> std::io::Result<()> {
         let shutdown_token = shutdown_token.clone();
         let stream_shutdown_token = stream_shutdown_token.clone();
         let active_requests = active_requests.clone();
+        let runtime = Arc::clone(&app_state.runtime);
         async move {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {
@@ -634,27 +707,29 @@ async fn run(args: ServerArgs) -> std::io::Result<()> {
                 }
             }
 
-            // Phase 1: reject new requests (middleware returns 503)
+            // Phase 1: reject new requests (middleware returns 503) and let
+            // the runtime's runs and the tracked requests end on their own.
             let mut clean_shutdown = false;
             shutdown_token.cancel();
             info!("Allowing {shutdown_timeout:?} for in-flight requests to complete");
-            if timeout(shutdown_timeout, active_requests.wait_for_drain())
-                .await
-                .is_ok()
-            {
+            let finished =
+                futures_util::future::join(runtime.idle(), active_requests.wait_for_drain());
+            if timeout(shutdown_timeout, finished).await.is_ok() {
                 clean_shutdown = true;
             }
 
-            // Phase 2: terminate remaining streams ([DONE] → MCP cleanup)
+            // Phase 2: terminate the remaining streams ([DONE] → MCP cleanup).
+            // Tracked requests stop through the stream shutdown token, and
+            // the runtime's runs through its drain.
             if !clean_shutdown {
                 info!("Grace period expired, terminating remaining streams");
                 stream_shutdown_token.cancel();
-                if timeout(Duration::from_secs(5), active_requests.wait_for_drain())
-                    .await
-                    .is_ok()
-                {
-                    clean_shutdown = true;
-                }
+                let grace = Duration::from_secs(5);
+                let ((), drained) = tokio::join!(
+                    runtime.drain(grace),
+                    timeout(grace, active_requests.wait_for_drain()),
+                );
+                clean_shutdown = drained.is_ok();
             }
 
             // Phase 3: hard-stop any request task that ignored the
@@ -673,6 +748,7 @@ async fn run(args: ServerArgs) -> std::io::Result<()> {
             }
 
             info!(clean_shutdown, unaborted_tasks, "shutdown complete");
+            exit_token.cancel();
             let _ = shutdown_tx.send(());
         }
     });
@@ -735,6 +811,27 @@ mod parse_args_tests {
         );
         assert_eq!(args.config, "agents.toml");
         assert_eq!(args.port, 9999);
+    }
+
+    #[test]
+    fn metrics_flags_default_to_the_api_port_and_otlp_push() {
+        let args = parse_args(["aura"], "aura", "aura webserver");
+        assert!(args.metrics_listen.is_none());
+        assert!(args.metrics_otlp);
+
+        let args = parse_args(
+            [
+                "aura",
+                "--metrics-listen",
+                "0.0.0.0:9464",
+                "--metrics-otlp",
+                "off",
+            ],
+            "aura",
+            "aura webserver",
+        );
+        assert_eq!(args.metrics_listen.map(|a| a.port()), Some(9464));
+        assert!(!args.metrics_otlp);
     }
 
     #[test]

@@ -15,6 +15,7 @@ use crate::config::{AgentBuildContext, RunId};
 use crate::provider_agent::{StreamError, StreamItem};
 use crate::streaming::StreamingAgent;
 
+use super::emitter::Emitter;
 use super::orchestrator::{
     Orchestrator, STREAM_CHUNK_SIZE, spawn_timeout_watcher, spawn_tool_event_forwarder,
 };
@@ -34,7 +35,7 @@ pub struct OrchestratorFactory {
 /// A run's cancellation, and the signal that its task ended.
 struct RunTokens {
     cancel: CancellationToken,
-    finished: Option<CancellationToken>,
+    finished: CancellationToken,
 }
 
 /// The response an orchestrated run finishes with.
@@ -112,13 +113,17 @@ impl OrchestratorFactory {
         let RunTokens { cancel, finished } = tokens;
         let cancel_token_clone = cancel.clone();
         // Marks the run finished on every exit path, which is what lets the
-        // timeout watcher stop rather than sleeping out its full duration. It is
-        // not the run's cancel token: a run that finished was not cancelled.
-        let done_guard = finished.map(CancellationToken::drop_guard);
+        // timeout watcher stop rather than sleeping out its full duration, and
+        // what the run's reader waits on before recording the run. It is not
+        // the run's cancel token: a run that finished was not cancelled.
+        let done_guard = finished.drop_guard();
         // Capture parent span so child spans nest correctly in tracing.
         let parent_span = tracing::Span::current();
         tokio::spawn(tracing::Instrument::instrument(
             crate::run_context::with_run(std::sync::Arc::clone(&run), async move {
+                // Declared first so it drops last: the task's streams, and
+                // what their meters record on the way out, go before the
+                // run is marked finished.
                 let _done_guard = done_guard;
                 let mut orchestrator = match Orchestrator::new(agent_build_context).await {
                     Ok(o) => o,
@@ -132,6 +137,7 @@ impl OrchestratorFactory {
                 orchestrator.usage_state = usage_state.clone();
                 orchestrator.outer_budget = outer_budget;
                 orchestrator.run_tools = run_tools;
+                let emitter = Emitter::new(event_tx.clone(), std::sync::Arc::clone(&run));
 
                 // Surface per-server connection status so degraded/unavailable
                 // MCP servers are visible in orchestration mode too (workers
@@ -147,31 +153,36 @@ impl OrchestratorFactory {
                         .await;
                     let snapshot = mcp_manager.server_status_snapshot();
                     if !snapshot.is_empty() {
-                        let _ = event_tx.send(Ok(StreamItem::McpStatus(snapshot))).await;
+                        emitter.emit_item(StreamItem::McpStatus(snapshot)).await;
                     }
                 }
 
                 // Forward tool call events from workers to SSE stream
                 spawn_tool_event_forwarder(
                     &orchestrator.tool_call_observer,
-                    event_tx.clone(),
+                    emitter.clone(),
                     cancel_token_clone.clone(),
                 );
 
                 tokio::select! {
-                    result = orchestrator.run_orchestration(&query, chat_history, event_tx.clone()) => {
+                    result = orchestrator.run_orchestration(&query, chat_history, &emitter) => {
                         match result {
                             Ok(final_result) => {
                                 for chunk in final_result.chars().collect::<Vec<_>>().chunks(STREAM_CHUNK_SIZE) {
                                     let text: String = chunk.iter().collect();
-                                    let _ = event_tx.send(Ok(StreamItem::StreamAssistantItem(
-                                        crate::provider_agent::StreamedAssistantContent::Text(text)
-                                    ))).await;
+                                    emitter
+                                        .emit_item(StreamItem::StreamAssistantItem(
+                                            crate::provider_agent::StreamedAssistantContent::Text(text),
+                                        ))
+                                        .await;
                                 }
 
-                                let _ = event_tx.send(Ok(StreamItem::Final(
-                                    final_response(final_result, &usage_state)
-                                ))).await;
+                                emitter
+                                    .emit_item(StreamItem::Final(final_response(
+                                        final_result,
+                                        &usage_state,
+                                    )))
+                                    .await;
                             }
                             Err(e) => {
                                 let _ = event_tx.send(Err(e)).await;
@@ -234,12 +245,12 @@ impl StreamingAgent for OrchestratorFactory {
         if let Err(refused) = self.stream_claim.claim(run_id, request_id) {
             return crate::streaming::AgentRun::refused(refused);
         }
+        let attendance = options.attendance();
         let (timeout, cancel) = options.into_parts();
         let cancel_token = cancel.unwrap_or_default();
 
-        // Only a watcher observes this, so an unbounded run needs none.
-        let finished = timeout.map(|timeout| {
-            let finished = CancellationToken::new();
+        let finished = CancellationToken::new();
+        if let Some(timeout) = timeout {
             // Fire-and-forget: self-terminates when the run ends or the timeout fires.
             let _watcher_handle = spawn_timeout_watcher(
                 timeout,
@@ -247,8 +258,7 @@ impl StreamingAgent for OrchestratorFactory {
                 finished.clone(),
                 run_id.to_string(),
             );
-            finished
-        });
+        }
 
         // Share one UsageState between the inner orchestrator (writer) and the
         // streaming handler (reader) so aura.usage reflects the aggregate of
@@ -256,27 +266,26 @@ impl StreamingAgent for OrchestratorFactory {
         let usage_state = crate::UsageState::new();
         let (run, run_events) =
             crate::run_context::RunContext::channel_on(run_id, cancel_token.clone());
+        // Set before the orchestration is spawned, since each worker's tools
+        // read attendance through a child of this context.
+        run.attend(attendance);
+        let context = std::sync::Arc::clone(&run);
         let stream = self.spawn_orchestration_stream(
             query.to_string(),
             chat_history,
             RunTokens {
                 cancel: cancel_token.clone(),
-                finished,
+                finished: finished.clone(),
             },
-            std::sync::Arc::clone(&run),
+            run,
             usage_state.clone(),
             timeout,
         );
 
-        // The answer an orchestrated run produces is the coordinator's, so it
-        // is attributed there rather than to any worker that fed it.
-        let stream = Box::pin(crate::streaming::tee_content(
-            run,
-            aura_events::EmittingAgent::coordinator(),
-            stream,
-        ));
-
-        crate::streaming::AgentRun::new(stream, cancel_token, usage_state).observed_by(run_events)
+        crate::streaming::AgentRun::new(stream, cancel_token, usage_state)
+            .observed_by(run_events)
+            .within(context)
+            .ending_with(finished)
     }
 
     async fn cancel_and_close_mcp(&self, _request_id: &str, _reason: &str) -> usize {
@@ -372,5 +381,29 @@ mod tests {
                 .cache_usage
                 .is_none()
         );
+    }
+
+    /// The factory writes the run's starting attendance onto the run's
+    /// context and hands that context over with the run, before any of the
+    /// orchestration runs.
+    #[tokio::test]
+    async fn a_factory_hands_over_its_runs_context_with_its_attendance() {
+        let factory = OrchestratorFactory::new(AgentBuildContext::default());
+        let attended = crate::run_context::Attendance {
+            present: true,
+            claimed: true,
+        };
+        let run = factory
+            .stream(
+                "q",
+                Vec::new(),
+                crate::streaming::RunOptions::default().attended(attended),
+                &factory.run_id().to_string(),
+            )
+            .await;
+        let context = run
+            .run_context()
+            .expect("the factory hands over its run's context");
+        assert_eq!(context.attendance(), attended);
     }
 }

@@ -29,6 +29,7 @@ use crate::{
     a2a::{LEGACY_PROTOCOL_VERSION, SharedTaskStore},
     types::{ActiveRequestGuard, AppState},
 };
+use aura::metrics::{AgentRole, Ingress, RunMeasure};
 
 const PLAIN_TEXT: &str = "text/plain";
 
@@ -243,6 +244,8 @@ impl AgentExecutor for AuraAgentExecutor {
         let pending_approvals = self.app_state.pending_approvals.clone();
         let hitl_hmac = self.app_state.hitl_webhook_hmac.clone();
         let run_tools = self.app_state.run_tools(&config);
+        let agent_name = config.agent_id().to_owned();
+        let orchestration = config.orchestration_enabled();
         let mut append_tracker: HashMap<(String, String, String), bool> = HashMap::new();
 
         // The run is polled inside this span, so its log lines, the agent's
@@ -341,6 +344,7 @@ impl AgentExecutor for AuraAgentExecutor {
 
             // A2A tasks have their own lifetime, so the run is unbounded here and
             // ends on cancelTask or shutdown.
+            let started = tokio::time::Instant::now();
             let run = agent
                 .stream(
                     &text,
@@ -350,6 +354,8 @@ impl AgentExecutor for AuraAgentExecutor {
                     &request_id,
                 )
                 .await;
+            let usage = run.usage().clone();
+            let work_end = run.work_end();
             let mut stream = run.into_events();
 
             // RAII guard: drop on any generator exit (loop break, early return, panic,
@@ -357,9 +363,12 @@ impl AgentExecutor for AuraAgentExecutor {
             // increment/decrement pair that previously raced with cancel() — a fast
             // cancel before this line, or a cancel mid-loop followed by natural
             // loop-exit cleanup, could double-decrement and wrap the counter.
-            let _request_guard = ActiveRequestGuard::new(active_request_tracker);
+            let _request_guard = ActiveRequestGuard::new(active_request_tracker, Ingress::A2a);
 
-            let mut success = true; // assume everything is successful
+            // The stream's error, whose failed status ends the execution:
+            // a2a-server drops the stream after a terminal status, so the
+            // run is recorded before it is yielded.
+            let mut failure: Option<String> = None;
 
             let mut reasoning_num = 0;
             // Read after the loop, because a token cancelled once the stream has
@@ -541,20 +550,44 @@ impl AgentExecutor for AuraAgentExecutor {
                     }
                     Err(e) => {
                         event!(Level::ERROR, request_id, task_id, error = e.to_string(), "stream error");
-                        yield Ok(fail_status(&task_id, &context_id, &e.to_string()));
-                        success = false;
+                        failure = Some(e.to_string());
                         break; // done processing
                     }
                 }
             }
 
             let status = post_loop_status(
-                success,
+                failure.is_none(),
                 stopped_by_cancel,
                 &stream_shutdown_token,
                 &task_cancel_state,
                 &task_id,
             );
+            let error_type = if failure.is_some() {
+                Some("stream_error")
+            } else if stopped_by_cancel && stream_shutdown_token.is_cancelled() {
+                Some("shutdown")
+            } else if stopped_by_cancel {
+                Some("cancelled")
+            } else {
+                None
+            };
+            let duration = crate::handlers::run_duration(
+                started,
+                work_end.as_ref(),
+                &stream_shutdown_token,
+            )
+            .await;
+            aura::metrics::record_run(RunMeasure {
+                agent: &agent_name,
+                ingress: Ingress::A2a,
+                role: AgentRole::Main,
+                orchestration,
+                error_type,
+                duration,
+                inference_calls: Some(usage.llm_turns()),
+                tool_calls: (!orchestration).then(|| usage.tool_calls()),
+            });
 
             // Shutdown is the one cancel the executor cleans up after itself;
             // `cancel()` drives its own.
@@ -565,6 +598,11 @@ impl AgentExecutor for AuraAgentExecutor {
             }
 
             // _request_guard drops at end of generator scope → exactly one decrement.
+
+            if let Some(failure) = failure {
+                yield Ok(fail_status(&task_id, &context_id, &failure));
+                return;
+            }
 
             if let Some(state) = status {
                 yield Ok(StreamResponse::StatusUpdate(TaskStatusUpdateEvent {
@@ -822,35 +860,16 @@ fn convert_a2a_msg_to_aura(msg: &a2a::Message) -> Option<aura::Message> {
 mod tests {
     use super::*;
     use crate::a2a::SharedTaskStore;
-    use crate::streaming::ToolResultMode;
-    use crate::types::{ActiveRequestTracker, AppState};
+    use crate::types::AppState;
     use aura_test_utils::mock_agent::MockAgent;
 
     fn make_executor(
         configs: Vec<aura_config::Config>,
         default_agent: Option<&str>,
     ) -> AuraAgentExecutor {
-        let app_state = Arc::new(AppState {
-            configs: Arc::new(configs),
-            default_agent: default_agent.map(str::to_owned),
-            tool_result_mode: ToolResultMode::default(),
-            tool_result_max_length: 0,
-            streaming_buffer_size: 0,
-            aura_custom_events: false,
-            aura_emit_reasoning: false,
-            debug_provider_errors: false,
-            streaming_timeout_secs: 0,
-            first_chunk_timeout_secs: 0,
-            stream_inactivity_timeout_secs: 0,
-            shutdown_token: tokio_util::sync::CancellationToken::new(),
-            stream_shutdown_token: tokio_util::sync::CancellationToken::new(),
-            active_requests: Arc::new(ActiveRequestTracker::default()),
-            additional_tools: Arc::new(Vec::new),
-            slack_api: None,
-            pending_approvals: aura::hitl::PendingApprovals::new(),
-            hitl_webhook_hmac: None,
-            session_store: Arc::new(crate::session_store::InMemorySessionStore::new()),
-        });
+        let app_state = Arc::new(
+            AppState::for_tests(configs).with_default_agent(default_agent.map(str::to_owned)),
+        );
         AuraAgentExecutor::new(app_state, SharedTaskStore::default())
     }
 
@@ -1135,6 +1154,60 @@ mod tests {
         assert!(line.contains("a2a.task_id=t_1"), "{line}");
         assert!(line.contains("a2a.context_id=ctx_1"), "{line}");
         assert!(line.contains("run.id="), "{line}");
+    }
+
+    /// A run that ends in a stream error is recorded as `stream_error`
+    /// before its failed status goes out, since a2a-server drops the
+    /// execution's stream at that terminal status.
+    #[cfg(feature = "otel")]
+    #[tokio::test]
+    async fn a_run_that_fails_is_recorded_before_its_failed_status() {
+        aura::metrics::init(false).unwrap();
+        let mut config = make_config("a2a-unreachable", None);
+        config.agent.llm = aura_config::LlmConfig::OpenAI {
+            api_key: "sk-test".to_owned(),
+            model: "gpt-test".to_owned(),
+            base_url: Some("http://127.0.0.1:1/v1".to_owned()),
+            max_tokens: None,
+            context_window: None,
+            reasoning_effort: None,
+            temperature: None,
+            additional_params: None,
+        };
+        let executor = make_executor(vec![config], None);
+        let ctx = ExecutorContext {
+            message: Some(Message::new(Role::User, vec![Part::text("hello")])),
+            task_id: "t_failing".to_string(),
+            stored_task: None,
+            context_id: "ctx_failing".to_string(),
+            metadata: None,
+            user: None,
+            service_params: HashMap::new(),
+            tenant: None,
+        };
+        let mut run = executor.execute(ctx);
+        let mut failed = false;
+        while let Some(item) = run.next().await {
+            if let Ok(StreamResponse::StatusUpdate(update)) = item
+                && update.status.state == TaskState::Failed
+            {
+                failed = true;
+                break;
+            }
+        }
+        assert!(failed, "the run ends with a failed status");
+        drop(run);
+
+        let text = aura::metrics::render_prometheus().unwrap();
+        assert!(
+            text.lines().any(|line| line
+                .starts_with("gen_ai_invoke_agent_duration_seconds_count{")
+                && line.contains(r#"aura_ingress="a2a""#)
+                && line.contains(r#"error_type="stream_error""#)
+                && line.contains(r#"gen_ai_agent_name="a2a-unreachable""#)
+                && line.ends_with(" 1")),
+            "{text}"
+        );
     }
 
     struct SharedWriter(Arc<std::sync::Mutex<Vec<u8>>>);

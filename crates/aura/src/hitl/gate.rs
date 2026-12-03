@@ -21,6 +21,9 @@ use crate::orchestration::{
 };
 use crate::tool_wrapper::{PreCallOutcome, ToolCallContext, ToolWrapper};
 
+/// The start of the tool result a denied call returns.
+pub(crate) const DENIAL_PREFIX: &str = "Tool call blocked by human approval denial: ";
+
 /// The placeholder tool result a parked call returns.
 const PARK_SENTINEL: &str =
     "This tool call is parked pending human approval. It has not run. Do not retry.";
@@ -59,6 +62,8 @@ pub struct HitlApprovalWrapper {
     /// consumed before the park arm; a miss while the task is strict is a
     /// resume fault, and a miss otherwise re-parks.
     recorded_decisions: Option<Arc<RecordedDecisions>>,
+    /// How the gate's metrics name the agent it guards.
+    labels: crate::metrics::AgentLabels,
 }
 
 impl HitlApprovalWrapper {
@@ -77,11 +82,20 @@ impl HitlApprovalWrapper {
             // A worker's gate is built inside its run; a single agent's is
             // built before one exists and is bound by `begin_run`.
             run: crate::run_context::BoundRun::captured(),
+            labels: crate::metrics::AgentLabels::main(&agent_name),
             agent_name,
             instance_id,
             park: None,
             recorded_decisions: None,
         }
+    }
+
+    /// Name the agent in the gate's metrics as `labels` do, which a worker
+    /// needs so its config is named beside it.
+    #[must_use]
+    pub fn metered_as(mut self, labels: crate::metrics::AgentLabels) -> Self {
+        self.labels = labels;
+        self
     }
 
     /// Names the run this gate's approvals belong to.
@@ -338,6 +352,8 @@ impl ToolWrapper for HitlApprovalWrapper {
             .unwrap_or_else(crate::request_cancellation::RequestCancelToken::unbound);
         // `DecisionRoute` emits the lifecycle itself; the scope is how those
         // events find the run, since rig calls this off it.
+        let pending = crate::metrics::hitl_pending(&self.labels);
+        let asked = std::time::Instant::now();
         let decision = match run {
             Some(run) => {
                 crate::run_context::with_run(run, self.route.decide_for_gate(request, &cancel))
@@ -345,7 +361,26 @@ impl ToolWrapper for HitlApprovalWrapper {
             }
             None => self.route.decide_for_gate(request, &cancel).await,
         };
+        drop(pending);
+        crate::metrics::record_hitl_decision(
+            &self.labels,
+            decision_metric_label(&decision),
+            asked.elapsed(),
+        );
         approval_result_to_pre_call(decision)
+    }
+}
+
+/// `aura.decision` of a live-route decision for the HITL metrics. Parked
+/// approvals (the orchestration park arm) resolve on resume and are not
+/// measured here.
+fn decision_metric_label(result: &Result<GateDecision, ApprovalError>) -> &'static str {
+    match result {
+        Ok(GateDecision::Approved { .. }) => "approved",
+        Ok(GateDecision::Denied { .. }) => "denied",
+        Ok(GateDecision::TimedOut { .. }) => "timeout",
+        Ok(GateDecision::Cancelled(_)) => "cancelled",
+        Err(_) => "error",
     }
 }
 
@@ -357,7 +392,7 @@ fn approval_result_to_pre_call(
         Ok(GateDecision::Approved { overrides }) => Ok(PreCallOutcome::Proceed { overrides }),
         Ok(GateDecision::Denied { reason }) => Ok(PreCallOutcome::ShortCircuit {
             output: format!(
-                "Tool call blocked by human approval denial: {}. Do not execute this action.",
+                "{DENIAL_PREFIX}{}. Do not execute this action.",
                 reason.unwrap_or_else(|| "no reason provided".to_string())
             ),
         }),
@@ -497,10 +532,10 @@ mod tests {
         );
     }
 
-    /// A denial is feedback the model can act on, not a tool error: the
-    /// mapping short-circuits the call with the denial reason.
+    /// A denial reaches the model as a short-circuited result carrying the
+    /// reason, not as an `Err`, so the model can act on it.
     #[test]
-    fn approval_result_mapping_denial_is_feedback_not_error() {
+    fn approval_result_mapping_denial_short_circuits_with_the_reason() {
         let outcome = approval_result_to_pre_call(Ok(GateDecision::Denied {
             reason: Some("too risky".to_string()),
         }))
@@ -513,6 +548,20 @@ mod tests {
                     .to_string()
             }
         )
+    }
+
+    #[test]
+    fn a_denial_is_reported_as_a_tool_error() {
+        let Ok(PreCallOutcome::ShortCircuit { output }) =
+            approval_result_to_pre_call(Ok(GateDecision::Denied { reason: None }))
+        else {
+            panic!("a denial must short-circuit");
+        };
+
+        assert!(
+            crate::tool_error_detection::is_reported_error(&output),
+            "{output}"
+        );
     }
 
     // ====================================================================
@@ -1366,5 +1415,34 @@ mod tests {
                 "an ungated call must not be correlated to any approval",
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod decision_metric_label_tests {
+    use super::*;
+
+    #[test]
+    fn every_gate_outcome_has_a_label() {
+        assert_eq!(
+            decision_metric_label(&Ok(GateDecision::Approved { overrides: None })),
+            "approved"
+        );
+        assert_eq!(
+            decision_metric_label(&Ok(GateDecision::Denied { reason: None })),
+            "denied"
+        );
+        assert_eq!(
+            decision_metric_label(&Ok(GateDecision::TimedOut {
+                waited: std::time::Duration::from_secs(1)
+            })),
+            "timeout"
+        );
+        assert_eq!(
+            decision_metric_label(&Ok(GateDecision::Cancelled(
+                super::super::decision::CancelReason::ClientDisconnected
+            ))),
+            "cancelled"
+        );
     }
 }

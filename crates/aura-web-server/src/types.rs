@@ -1,3 +1,4 @@
+use aura::metrics::Ingress;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -85,17 +86,44 @@ impl ActiveRequestTracker {
 /// produces exactly one decrement.
 pub struct ActiveRequestGuard {
     tracker: Arc<ActiveRequestTracker>,
+    ingress: Option<Ingress>,
 }
 
 impl ActiveRequestGuard {
-    pub fn new(tracker: Arc<ActiveRequestTracker>) -> Self {
+    /// A request that is a run from the start: tracked for the drain and
+    /// counted in `aura.runs.active` under `ingress`.
+    pub fn new(tracker: Arc<ActiveRequestTracker>, ingress: Ingress) -> Self {
+        let mut guard = Self::waiting(tracker);
+        guard.started(ingress);
+        guard
+    }
+
+    /// A request the drain waits for that is not a run yet, such as a
+    /// message queued for an answer slot. [`started`](Self::started) makes
+    /// it one.
+    pub fn waiting(tracker: Arc<ActiveRequestTracker>) -> Self {
         tracker.increment();
-        Self { tracker }
+        Self {
+            tracker,
+            ingress: None,
+        }
+    }
+
+    /// Counts the request in `aura.runs.active` under `ingress` from now
+    /// until the guard drops. A second call changes nothing.
+    pub fn started(&mut self, ingress: Ingress) {
+        if self.ingress.is_none() {
+            aura::metrics::runs_active_add(ingress, 1);
+            self.ingress = Some(ingress);
+        }
     }
 }
 
 impl Drop for ActiveRequestGuard {
     fn drop(&mut self) {
+        if let Some(ingress) = self.ingress {
+            aura::metrics::runs_active_add(ingress, -1);
+        }
         self.tracker.decrement();
     }
 }
@@ -138,6 +166,84 @@ pub struct AppState {
     pub hitl_webhook_hmac: Option<aura::hitl::WebhookHmac>,
     /// The session-state backend.
     pub session_store: Arc<dyn SessionStore>,
+    /// The runtime that owns this process's sessions and their runs.
+    pub runtime: Arc<aura::runtime::AgentRuntime>,
+    /// Whether chat completions are served from the runtime
+    /// (`AURA_RUNTIME_CHAT_COMPLETIONS`) or by the request-bound path.
+    pub runtime_chat_completions: bool,
+}
+
+/// Builds the runtime for a server or a standalone CLI from its loaded
+/// configs and session store. The runtime prepares agents through
+/// `RigBuilderPreparer`, and keeps runs, journals and skill invocations in
+/// the session store.
+pub fn build_runtime(
+    configs: &Arc<Vec<aura_config::Config>>,
+    default_agent: Option<String>,
+    pending_approvals: &aura::hitl::PendingApprovals,
+    hitl_webhook_hmac: Option<aura::hitl::WebhookHmac>,
+    session_store: &Arc<dyn SessionStore>,
+) -> Arc<aura::runtime::AgentRuntime> {
+    let preparer =
+        aura::runtime::RigBuilderPreparer::new(Arc::clone(configs), pending_approvals.clone())
+            .with_default_agent(default_agent)
+            .with_hitl_hmac(hitl_webhook_hmac);
+    let stores = aura::runtime::RuntimeStores {
+        runs: session_store.runs(),
+        journals: session_store.journals(),
+        skills: session_store.skills(),
+    };
+    Arc::new(aura::runtime::AgentRuntime::new(preparer, stores))
+}
+
+#[cfg(test)]
+impl AppState {
+    /// A state for tests over `configs`. It has an in-memory session store
+    /// and approvals, every setting off or zero, and no default agent. Its
+    /// runtime comes from `build_runtime`, as the server's does.
+    pub(crate) fn for_tests(configs: Vec<aura_config::Config>) -> Self {
+        let configs = Arc::new(configs);
+        let pending_approvals = aura::hitl::PendingApprovals::new();
+        let session_store: Arc<dyn SessionStore> =
+            Arc::new(crate::session_store::InMemorySessionStore::new());
+        Self {
+            runtime: build_runtime(&configs, None, &pending_approvals, None, &session_store),
+            runtime_chat_completions: false,
+            configs,
+            tool_result_mode: ToolResultMode::None,
+            tool_result_max_length: 0,
+            streaming_buffer_size: 32,
+            aura_custom_events: false,
+            aura_emit_reasoning: false,
+            debug_provider_errors: false,
+            streaming_timeout_secs: 0,
+            first_chunk_timeout_secs: 0,
+            stream_inactivity_timeout_secs: 0,
+            shutdown_token: CancellationToken::new(),
+            stream_shutdown_token: CancellationToken::new(),
+            active_requests: Arc::new(ActiveRequestTracker::new()),
+            default_agent: None,
+            additional_tools: Arc::new(Vec::new),
+            slack_api: None,
+            pending_approvals,
+            hitl_webhook_hmac: None,
+            session_store,
+        }
+    }
+
+    /// The same state with `default_agent` as its default agent. The runtime
+    /// is rebuilt so it uses the same default.
+    pub(crate) fn with_default_agent(mut self, default_agent: Option<String>) -> Self {
+        self.runtime = build_runtime(
+            &self.configs,
+            default_agent.clone(),
+            &self.pending_approvals,
+            self.hitl_webhook_hmac.clone(),
+            &self.session_store,
+        );
+        self.default_agent = default_agent;
+        self
+    }
 }
 
 impl AppState {
@@ -281,9 +387,8 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub user: Option<String>,
 
-    /// Client-side tool definitions. Per-agent opt-in via
-    /// `[agent].enable_client_tools` and `[orchestration.worker.<name>].enable_client_tools`
-    /// in TOML; tools are filtered with the matching `client_tool_filter`.
+    /// The client-side tool definitions the client offers. `prepare_request`
+    /// decides which of them the agent gets.
     #[serde(default)]
     pub tools: Option<Vec<ClientToolDefinition>>,
 }

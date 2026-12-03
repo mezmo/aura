@@ -35,6 +35,8 @@ pub struct RequestApprovalTool {
     gated_patterns: Arc<[GlobPattern]>,
     /// Names of the registered tools the config gate wraps and a pattern matches.
     gated_tools: Arc<[String]>,
+    /// How the tool's metrics name the agent that calls it.
+    labels: crate::metrics::AgentLabels,
 }
 
 impl RequestApprovalTool {
@@ -51,11 +53,20 @@ impl RequestApprovalTool {
             // A worker's tool is built inside its run; a single agent's is built
             // before one exists and is bound by `begin_run`.
             run: Arc::new(crate::run_context::BoundRun::captured()),
+            labels: crate::metrics::AgentLabels::main(&agent_name),
             agent_name,
             instance_id,
             gated_patterns: Arc::from([]),
             gated_tools: Arc::from([]),
         }
+    }
+
+    /// Name the agent in the tool's metrics as `labels` do, which a worker
+    /// needs so its config is named beside it.
+    #[must_use]
+    pub fn metered_as(mut self, labels: crate::metrics::AgentLabels) -> Self {
+        self.labels = labels;
+        self
     }
 
     /// Names the patterns the config gate enforces, which
@@ -69,14 +80,14 @@ impl RequestApprovalTool {
     /// Keeps the `(namespace, name)` tools a gated pattern matches, by the
     /// rule the config gate uses (`HitlApprovalWrapper::matched_pattern`).
     ///
-    /// Callers pass only tools registered behind the config gate's wrapper.
-    /// The gate wraps MCP tools alone (native tools are not gated yet,
-    /// mezmo/aura#764), and a native tool that matched a pattern here would
-    /// tell the agent to skip approval for a call that never prompts.
+    /// Callers pass only tools registered behind the config gate: MCP tools
+    /// with their namespace, native tools with none. A tool listed here
+    /// that the gate did not wrap would tell the agent to skip approval for
+    /// a call that never prompts.
     #[must_use]
     pub fn with_gated_tools<'a>(
         mut self,
-        tools: impl IntoIterator<Item = (&'a str, &'a str)>,
+        tools: impl IntoIterator<Item = (Option<&'a str>, &'a str)>,
     ) -> Self {
         self.gated_tools = tools
             .into_iter()
@@ -85,7 +96,7 @@ impl RequestApprovalTool {
                     && self
                         .gated_patterns
                         .iter()
-                        .any(|p| p.matches(Some(namespace), name))
+                        .any(|p| p.matches(*namespace, name))
             })
             .map(|(_, name)| name.to_string())
             .collect();
@@ -172,6 +183,18 @@ fn approval_outcome_to_tool_result(
         Err(e) => Err(ToolError::ToolCallError(
             format!("Approval request failed: {e}. You may try again or notify the user.").into(),
         )),
+    }
+}
+
+/// `aura.decision` of an approval outcome, with the values the config
+/// gate's live arm records.
+fn outcome_metric_label(result: &Result<ApprovalOutcome, ApprovalError>) -> &'static str {
+    match result {
+        Ok(ApprovalOutcome::Decided(ApprovalDecision::Approved)) => "approved",
+        Ok(ApprovalOutcome::Decided(ApprovalDecision::Denied { .. })) => "denied",
+        Ok(ApprovalOutcome::TimedOut { .. }) => "timeout",
+        Ok(ApprovalOutcome::Cancelled(_)) => "cancelled",
+        Err(_) => "error",
     }
 }
 
@@ -304,12 +327,20 @@ impl Tool for RequestApprovalTool {
             .unwrap_or_else(crate::request_cancellation::RequestCancelToken::unbound);
         // `DecisionRoute` emits the lifecycle itself; the scope is how those
         // events find the run, since rig calls this off it.
+        let pending = crate::metrics::hitl_pending(&self.labels);
+        let asked = std::time::Instant::now();
         let decided = match run {
             Some(run) => {
                 crate::run_context::with_run(run, self.route.decide(request, &cancel)).await
             }
             None => self.route.decide(request, &cancel).await,
         };
+        drop(pending);
+        crate::metrics::record_hitl_decision(
+            &self.labels,
+            outcome_metric_label(&decided),
+            asked.elapsed(),
+        );
         approval_outcome_to_tool_result(decided, &args.action_description)
     }
 }
@@ -525,11 +556,12 @@ mod tests {
 
     #[tokio::test]
     async fn definition_names_only_the_gated_tools_it_is_given() {
-        // `slack_post_message` is native, so the builder never passes it in:
-        // a wildcard pattern must not put it, or the pattern itself, in the list.
+        // Only the tools passed in are named: a wildcard pattern must not add
+        // a tool the caller did not pass (`slack_post_message` here), or the
+        // pattern itself.
         let tool = tool_for_definition()
             .with_gated_patterns(Arc::from([GlobPattern::from("*")]))
-            .with_gated_tools([("mezmo", "search_logs")]);
+            .with_gated_tools([(Some("mezmo"), "search_logs")]);
         let description = tool.definition(String::new()).await.description;
         assert!(
             description.contains("first: `search_logs`."),
@@ -544,9 +576,9 @@ mod tests {
         let tool = tool_for_definition()
             .with_gated_patterns(Arc::from([GlobPattern::from("github:*")]))
             .with_gated_tools([
-                ("github", "create_issue"),
-                ("mezmo", "search_logs"),
-                ("github", RequestApprovalTool::NAME),
+                (Some("github"), "create_issue"),
+                (Some("mezmo"), "search_logs"),
+                (Some("github"), RequestApprovalTool::NAME),
             ]);
         let description = tool.definition(String::new()).await.description;
         assert!(
@@ -555,11 +587,126 @@ mod tests {
         );
     }
 
+    /// A native tool carries no namespace, as the gate sees it: a bare
+    /// pattern lists it, and a namespace-scoped one does not.
+    #[tokio::test]
+    async fn definition_lists_a_native_tool_only_under_a_bare_pattern() {
+        let bare = tool_for_definition()
+            .with_gated_patterns(Arc::from([GlobPattern::from("slack_*")]))
+            .with_gated_tools([(None, "slack_post_message")]);
+        let description = bare.definition(String::new()).await.description;
+        assert!(
+            description.contains("first: `slack_post_message`."),
+            "{description}"
+        );
+
+        let scoped = tool_for_definition()
+            .with_gated_patterns(Arc::from([GlobPattern::from("*:slack_*")]))
+            .with_gated_tools([(None, "slack_post_message")]);
+        let description = scoped.definition(String::new()).await.description;
+        assert!(!description.contains("slack_post_message"), "{description}");
+    }
+
+    /// A live `request_approval` counts as pending while it waits and records
+    /// its decision, as the config gate's live arm does.
+    #[cfg(feature = "otel")]
+    #[tokio::test]
+    async fn a_request_is_pending_until_decided_and_its_decision_is_recorded() {
+        crate::metrics::init(false).unwrap();
+        let agent = "request-approval-metered";
+        let store: Arc<dyn ApprovalStore> = Arc::new(InMemoryApprovalStore::new());
+        let bus: Arc<dyn EventBus> = Arc::new(InMemoryEventBus::new());
+        let registry = PendingApprovals::with_backend(store, bus);
+        let route = Arc::new(DecisionRoute::Conversational {
+            registry: registry.clone(),
+            timeout: std::time::Duration::from_secs(60),
+        });
+        let tool = RequestApprovalTool::new(
+            route,
+            AgentScope::Single { session_id: None },
+            "test-agent".to_string(),
+            "test-instance-id".to_string(),
+        )
+        .metered_as(crate::metrics::AgentLabels::main(agent));
+        let args = RequestApprovalArgs {
+            action_description: "deploy".to_string(),
+            risk_rationale: "prod change".to_string(),
+            context: None,
+            tool_call_intent: None,
+        };
+
+        let (run, mut rx) = crate::run_context::RunContext::channel(aura_events::RunId::mint());
+        let call = tokio::spawn(crate::run_context::with_run(run, async move {
+            tool.call(args).await
+        }));
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("requested event should arrive")
+            .expect("event channel open");
+        let AgentEventPayload::ApprovalRequested(req) = event.payload else {
+            panic!("expected Requested event");
+        };
+        let decision_id = DecisionId::parse(&req.decision_id).expect("valid decision id");
+
+        let pending =
+            format!(r#"aura_hitl_pending{{aura_agent="{agent}",gen_ai_agent_name="{agent}"}} 1"#);
+        let text = crate::metrics::render_prometheus().expect("render");
+        assert!(text.contains(&pending), "missing `{pending}` in:\n{text}");
+
+        registry
+            .resolve(&decision_id, ApprovalDecision::Denied { reason: None })
+            .await
+            .expect("resolve");
+        call.await
+            .expect("call task did not panic")
+            .expect("denied is Ok");
+
+        let text = crate::metrics::render_prometheus().expect("render");
+        for needle in [
+            format!(r#"aura_hitl_pending{{aura_agent="{agent}",gen_ai_agent_name="{agent}"}} 0"#),
+            format!(
+                r#"aura_hitl_decision_duration_seconds_count{{aura_agent="{agent}",aura_decision="denied",gen_ai_agent_name="{agent}"}} 1"#
+            ),
+        ] {
+            assert!(text.contains(&needle), "missing `{needle}` in:\n{text}");
+        }
+    }
+
+    #[test]
+    fn every_outcome_has_the_gate_s_label() {
+        let cases = [
+            (
+                Ok(ApprovalOutcome::Decided(ApprovalDecision::Approved)),
+                "approved",
+            ),
+            (
+                Ok(ApprovalOutcome::Decided(ApprovalDecision::Denied {
+                    reason: None,
+                })),
+                "denied",
+            ),
+            (
+                Ok(ApprovalOutcome::TimedOut {
+                    waited: std::time::Duration::from_secs(1),
+                }),
+                "timeout",
+            ),
+            (
+                Ok(ApprovalOutcome::Cancelled(CancelReason::ClientDisconnected)),
+                "cancelled",
+            ),
+            (Err(ApprovalError::Transport("down".to_string())), "error"),
+        ];
+        for (outcome, label) in cases {
+            assert_eq!(outcome_metric_label(&outcome), label);
+        }
+    }
+
     #[tokio::test]
     async fn definition_omits_gated_line_when_no_tool_matches() {
         let tool = tool_for_definition()
             .with_gated_patterns(Arc::from([GlobPattern::from("github:*")]))
-            .with_gated_tools([("mezmo", "search_logs")]);
+            .with_gated_tools([(Some("mezmo"), "search_logs")]);
         let description = tool.definition(String::new()).await.description;
         assert!(
             !description.contains("already prompt for approval"),
