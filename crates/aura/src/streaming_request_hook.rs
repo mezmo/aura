@@ -3,7 +3,8 @@
 //! This hook manages the full lifecycle of streaming requests:
 //! 1. Parked approvals (park mode) - snapshot + cancel when the blocked cell is set
 //! 2. Timeout/cancellation - External cancellation signal (e.g., client disconnect)
-//! 3. Tool event emission - `aura.tool_requested`, `aura.tool_usage` events
+//! 3. Event emission - `TurnStarted` before each completion call, and the
+//!    `aura.tool_requested` and `aura.tool_usage` events
 //! 4. Usage state tracking - Token counts for billing/metrics
 //! 5. Tool ID FIFO correlation - Associates tool calls with results
 //!
@@ -46,7 +47,7 @@ use rig::completion::{CompletionModel, GetTokenUsage, Message};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
@@ -514,6 +515,8 @@ pub struct StreamingRequestHook {
     /// LLM-reported per-turn input/output tokens into the budget as ground
     /// truth so `remaining()` reflects actual context pressure.
     scratchpad_budget: Option<ContextBudget>,
+    /// Model turns this stream has begun.
+    turns: Arc<AtomicUsize>,
 }
 
 impl StreamingRequestHook {
@@ -546,6 +549,7 @@ impl StreamingRequestHook {
             request_id: request_id.into(),
             usage_state: usage_state.clone(),
             scratchpad_budget,
+            turns: Arc::default(),
         };
         (hook, cancel, usage_state)
     }
@@ -649,6 +653,13 @@ where
                 cancel_sig.cancel();
                 return;
             }
+
+            let turn = self.turns.fetch_add(1, Ordering::Relaxed) + 1;
+            emit_from_stream(
+                &self.request_id,
+                AgentEvent::single_agent(AgentEventPayload::TurnStarted { turn }),
+            )
+            .await;
             self.check_and_cancel(cancel_sig, "completion call");
         }
     }

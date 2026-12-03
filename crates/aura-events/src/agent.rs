@@ -102,6 +102,11 @@ pub enum AgentEventPayload {
         skills: Vec<String>,
     },
 
+    /// `turn` counts from 1.
+    TurnStarted {
+        turn: usize,
+    },
+
     TextDelta {
         content: String,
     },
@@ -434,6 +439,20 @@ mod tests {
             panic!("expected SkillsRehydrated");
         };
         assert_eq!(skills, vec!["deploy", "rollback"]);
+    }
+
+    #[test]
+    fn a_turn_start_survives_a_roundtrip() {
+        let json = serde_json::to_value(AgentEventPayload::TurnStarted { turn: 2 })
+            .expect("should serialize");
+        assert_eq!(json, json!({ "type": "turn_started", "turn": 2 }));
+
+        let AgentEventPayload::TurnStarted { turn } =
+            serde_json::from_value(json).expect("round-trips")
+        else {
+            panic!("expected TurnStarted");
+        };
+        assert_eq!(turn, 2);
     }
 
     #[test]

@@ -283,12 +283,18 @@ where
             } => {
                 match run_event {
                     Some(event) => {
-                        // Every run event counts as liveness, whether or not it
-                        // reaches the client. Orchestration reports worker
-                        // liveness as run events rather than stream items, and
-                        // a display setting must not decide whether a run is
-                        // alive.
-                        inactivity.touch();
+                        // Every run event but a turn's start counts as liveness,
+                        // whether or not it reaches the client. Orchestration
+                        // reports worker liveness as run events rather than
+                        // stream items, and a display setting must not decide
+                        // whether a run is alive. A turn starts before its model
+                        // call, so it says nothing of the provider.
+                        if !matches!(
+                            event.payload,
+                            AgentEventPayload::TurnStarted { .. }
+                        ) {
+                            inactivity.touch();
+                        }
                         if let Some(sse_event) =
                             run_event_sse(event, ctx.correlation.clone(), emit_custom_events)
                             && tx.send(Ok(Bytes::from(sse_event.format_sse()))).await.is_err()
@@ -531,6 +537,7 @@ pub(super) fn run_event_sse(
         // the wildcard's reach to variants this projection has never seen.
         Payload::SessionInfo { .. }
         | Payload::McpStatus { .. }
+        | Payload::TurnStarted { .. }
         | Payload::TextDelta { .. }
         | Payload::Reasoning { .. }
         | Payload::Completed { .. }
@@ -3004,6 +3011,43 @@ mod tests {
                 assert_eq!(termination, StreamTermination::Timeout);
                 assert_eq!(elapsed, 90, "custom_events={custom_events}");
             }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_turns_start_carries_no_liveness() {
+            let turn_started = |turn| {
+                aura_events::agent::AgentEvent::single_agent(
+                    aura_events::agent::AgentEventPayload::TurnStarted { turn },
+                )
+            };
+
+            let silent = futures_util::stream::pending();
+            let (termination, elapsed) = run_loop_with_events(
+                Box::pin(silent),
+                Some(Duration::from_secs(30)),
+                true,
+                move |s| async move {
+                    let _ = s._run_events_tx.send(turn_started(1)).await;
+                },
+            )
+            .await;
+            assert_eq!(termination, StreamTermination::Timeout);
+            assert_eq!(elapsed, 900, "only the safety net bounds an unarmed run");
+
+            let stalled = futures_util::stream::iter(vec![text_item("hi")])
+                .chain(futures_util::stream::pending());
+            let (termination, elapsed) = run_loop_with_events(
+                Box::pin(stalled),
+                Some(Duration::from_secs(30)),
+                true,
+                move |s| async move {
+                    tokio::time::sleep(Duration::from_secs(20)).await;
+                    let _ = s._run_events_tx.send(turn_started(2)).await;
+                },
+            )
+            .await;
+            assert_eq!(termination, StreamTermination::Timeout);
+            assert_eq!(elapsed, 30, "a turn's start must not push the deadline out");
         }
 
         #[tokio::test(start_paused = true)]
