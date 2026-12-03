@@ -504,6 +504,9 @@ pub trait Host: Send + Sync {
     /// only through those turns, and the run replays no skills an earlier run
     /// of the session loaded. The returned [`RunHandle`] follows the run.
     ///
+    /// The run takes [`RunDescription::run_id`], or an id the host mints.
+    /// Each id names one run, so a starter mints a fresh one for every start.
+    ///
     /// The server's streaming timeout, `--streaming-timeout-secs`, bounds
     /// the run. The host sets each [`RunDescription::trace_fields`] pair on
     /// the run's `agent.stream` span under the key `{plugin name}.{key}`, and
@@ -524,7 +527,8 @@ pub trait Host: Send + Sync {
     /// - [`StartError::Failed`] refuses a session outside
     ///   `{plugin name}:{identity}:`, every run of an agent with a `[hitl]`
     ///   block, since a plugin run has nobody to approve a gated tool, a run
-    ///   whose `begin_run` failed, and a run the runtime cannot start.
+    ///   whose `begin_run` failed, a [`RunDescription::run_id`] that names a
+    ///   run the runtime still holds, and a run the runtime cannot start.
     ///
     /// # Cancellation
     ///
