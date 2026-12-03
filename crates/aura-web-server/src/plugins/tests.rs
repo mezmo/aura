@@ -99,7 +99,7 @@ struct ProbeSettings {
     retry_after_secs: Option<u64>,
     /// The `retry_after` of a `flaky` start's failures, in milliseconds.
     retry_after_ms: Option<u64>,
-    /// `hold`, `fail`, `panic`, `return` or `spawn`.
+    /// `hold`, `fail`, `panic`, `return`, `fail_then_return` or `spawn`.
     background: Option<String>,
     /// Seconds each attempt of failing background work runs first, in
     /// attempt order.
@@ -230,6 +230,10 @@ impl PluginInstance for ProbeInstance {
             }
             Some("panic") => panic!("the socket loop fell over"),
             Some("return") => return Ok(()),
+            Some("fail_then_return") if attempt == 1 => {
+                return Err(PluginError::new("the socket was refused"));
+            }
+            Some("fail_then_return") => return Ok(()),
             Some("spawn") => {
                 let log = Arc::clone(&self.log);
                 host.spawn(Box::pin(async move {
@@ -1215,6 +1219,28 @@ async fn background_work_that_returns_ok_ends_and_reports_running() {
     settle().await;
     assert_eq!(h.log.count("background"), 1, "never restarted");
     assert_eq!(h.host.health()[0].status, PluginStatus::Running);
+}
+
+#[tokio::test(start_paused = true)]
+async fn background_work_that_returns_ok_after_a_failure_reports_running() {
+    let h = start(vec![agent(
+        "a",
+        vec![entry(
+            None,
+            serde_json::json!({"background": "fail_then_return"}),
+        )],
+    )])
+    .await
+    .unwrap();
+    settle().await;
+    assert_eq!(h.host.health()[0].status, PluginStatus::Degraded);
+
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    settle().await;
+    assert_eq!(h.log.count("background"), 2);
+    let row = &h.host.health()[0];
+    assert_eq!(row.status, PluginStatus::Running);
+    assert_eq!(row.reason, None);
 }
 
 #[tokio::test(start_paused = true)]

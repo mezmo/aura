@@ -447,8 +447,9 @@ impl Shared {
     /// Runs the instance's background work with `host` until it returns `Ok`
     /// or shutdown begins, restarting it with backoff and the same host each
     /// time it errs or panics, and marking the instance degraded meanwhile.
-    /// The first attempt is polled once here, so an instance with no
-    /// background work is `running` by the time startup ends.
+    /// The first attempt is
+    /// polled once here, so an instance with no background work is `running`
+    /// by the time startup ends.
     fn run_background(self: &Arc<Self>, instance: &Arc<Instance>, host: HostHandle) {
         let stop = self.shutdown.child_token();
         let attempt = {
