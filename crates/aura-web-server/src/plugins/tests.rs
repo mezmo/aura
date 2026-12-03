@@ -615,7 +615,7 @@ async fn start_mounted(
         .store
         .unwrap_or_else(|| Arc::new(InMemorySessionStore::new()));
     let records = store.records();
-    let host = PluginHost::start_with(
+    let host = PluginHost::start_with_plugins(
         ["probe", "twin"]
             .map(|name| -> Box<dyn Plugin> {
                 Box::new(Probe {
@@ -1734,6 +1734,17 @@ async fn sessions_and_state_carry_the_instance_key_or_the_entry_and_agent() {
     let keyless = h.log.hosts_of("background keyless").pop().unwrap();
 
     let agent = state::agent_uuid("a");
+    assert_eq!(h.host.instance_key("a", "probe").as_deref(), Some("A1"));
+    assert_eq!(h.host.instance_key("a", "keyless"), None);
+    assert_eq!(
+        h.host.namespace("a", "probe").as_deref(),
+        Some("plugin/probe/A1")
+    );
+    assert_eq!(
+        h.host.namespace("a", "keyless"),
+        Some(format!("plugin/probe/keyless.{agent}"))
+    );
+    assert_eq!(h.host.namespace("a", "missing"), None);
     assert_eq!(keyed.session("C1:T1").id().as_str(), "probe:A1:C1:T1");
     assert_eq!(
         keyless.session("C1").id().as_str(),

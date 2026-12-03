@@ -118,10 +118,13 @@ impl PluginHost {
         deps: HostDeps,
         routes: RouteDeps,
     ) -> Result<Self, PluginStartupError> {
-        Self::start_with(registry::plugins(), configs, deps, routes).await
+        Self::start_with_plugins(registry::plugins(), configs, deps, routes).await
     }
 
-    pub(crate) async fn start_with(
+    /// [`start`](Self::start) over `plugins` in place of the plugins
+    /// compiled into this build. The names of `plugins` are the reserved
+    /// ones.
+    pub async fn start_with_plugins(
         plugins: Vec<Box<dyn Plugin>>,
         configs: &[Config],
         deps: HostDeps,
@@ -178,6 +181,28 @@ impl PluginHost {
         self.shared
             .iter()
             .flat_map(|shared| shared.instances.iter())
+    }
+
+    fn instance(&self, agent: &str, id: &str) -> Option<&Arc<Instance>> {
+        self.instances()
+            .find(|instance| instance.agent.id == agent && instance.id == id)
+    }
+
+    /// The instance key that entry `id` of `agent` returned from `start`.
+    /// Its routes mount under `/plugins/{name}/{instance key}/`.
+    pub fn instance_key(&self, agent: &str, id: &str) -> Option<String> {
+        self.instance(agent, id)?
+            .instance_key
+            .get()?
+            .as_ref()
+            .map(|key| key.as_str().to_owned())
+    }
+
+    /// The namespace that holds the records and bus topics of entry `id` of
+    /// `agent`. Its key-value entries are records in `{namespace}/kv`.
+    pub fn namespace(&self, agent: &str, id: &str) -> Option<String> {
+        let instance = self.instance(agent, id)?;
+        Some(state::namespace(&instance.name, &instance.identity()))
     }
 
     /// Every instance's status, hidden agents included.
