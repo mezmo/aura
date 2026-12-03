@@ -76,6 +76,22 @@ pub(crate) struct Shared {
     routes: OnceLock<routes::RouteTable>,
 }
 
+/// Drops every instance at once. An instance's drop may block until what it
+/// runs has stopped, as a gRPC instance waits for its process, so dropping
+/// them one after another would add their stop times together. The route
+/// table goes first, since it holds the routed instances too.
+impl Drop for Shared {
+    fn drop(&mut self) {
+        drop(self.routes.take());
+        let instances = std::mem::take(&mut self.instances);
+        std::thread::scope(|scope| {
+            for instance in instances {
+                scope.spawn(move || drop(instance));
+            }
+        });
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct PluginStartupError(String);
