@@ -13,8 +13,8 @@ use aura_config::{AgentConfig, Config, PluginConfig, PluginId, PluginSettings};
 use aura_events::run::{CancelCause, LifecycleEvent, SessionEventPayload};
 use aura_events::{EmittingAgent, PluginStatus};
 use aura_plugin::{
-    Audience, ChatTurn, HostHandle, HttpMethod, HttpRequest, HttpResponse, Plugin, PluginEntry,
-    PluginError, PluginInstance, PluginSession, RecordPage, ReportedStatus, RouteSpec,
+    Audience, ChatTurn, HostHandle, HttpMethod, HttpRequest, HttpResponse, InstanceName, Plugin,
+    PluginEntry, PluginError, PluginInstance, PluginSession, RecordPage, ReportedStatus, RouteSpec,
     RunDescription, RunId, RunInfo, RunOrigin, RunOutcome, RunScope, SessionId, StartError,
     Started, ToolCall, ToolFailure, ToolSpec,
 };
@@ -112,9 +112,13 @@ struct ProbeSettings {
     begin: Option<String>,
     guidance: Option<String>,
     /// The synchronous calls that panic: `configure`, `tool_catalog`,
-    /// `guidance` and `routes`.
+    /// `name`, `guidance` and `routes`.
     panics: Vec<String>,
     routes: Vec<ProbeRoute>,
+    /// A name of the instance's own.
+    name: Option<String>,
+    /// The code the instance runs under `name`.
+    code: Option<String>,
 }
 
 /// A route the probe declares. What `handle_http` does depends on the first
@@ -139,6 +143,7 @@ impl ProbeSettings {
 struct ProbeInstance {
     id: String,
     settings: ProbeSettings,
+    name: Option<InstanceName>,
     log: Arc<Log>,
 }
 
@@ -152,9 +157,15 @@ impl Plugin for Probe {
         let settings: ProbeSettings = serde_json::from_value(entry.settings)
             .map_err(|error| PluginError::new(error.to_string()))?;
         settings.panics("configure");
+        let name = settings
+            .name
+            .clone()
+            .map(|name| InstanceName::new(name, settings.code.clone().unwrap_or_default()))
+            .transpose()?;
         Ok(Box::new(ProbeInstance {
             id: entry.id,
             settings,
+            name,
             log: Arc::clone(&self.log),
         }))
     }
@@ -252,6 +263,11 @@ impl PluginInstance for ProbeInstance {
             })
         })
         .collect()
+    }
+
+    fn name(&self) -> Option<InstanceName> {
+        self.settings.panics("name");
+        self.name.clone()
     }
 
     fn routes(&self) -> Vec<RouteSpec> {
@@ -912,6 +928,143 @@ async fn instances_of_different_plugins_may_share_a_key_and_an_entry_id() {
                 .all(|row| row.status == PluginStatus::Running)
         );
     }
+}
+
+#[tokio::test]
+async fn an_instance_serves_under_a_name_of_its_own() {
+    let store: Arc<dyn SessionStore> = Arc::new(InMemorySessionStore::new());
+    let configs = vec![agent(
+        "a",
+        vec![entry(
+            None,
+            serde_json::json!({
+                "background": "hold",
+                "key": "A1",
+                "name": "acme.bot",
+                "code": "sha256:1",
+                "routes": [{"method": "POST", "path": "hello"}],
+            }),
+        )],
+    )];
+    let (runtime, _) = answering_runtime(&configs);
+    let mounting = Mounting {
+        store: Some(Arc::clone(&store)),
+        ..Mounting::default()
+    };
+    let h = start_mounted(configs, runtime, mounting).await.unwrap();
+    eventually("the background work ran", || h.log.count("background") == 1).await;
+    let host = h.log.host();
+
+    assert_eq!(host.session("C1").id().as_str(), "acme.bot:A1:C1");
+    host.kv()
+        .put("k", b"named".to_vec(), Duration::from_secs(3600))
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .records()
+            .get("plugin/acme.bot/A1/kv", "k")
+            .await
+            .unwrap(),
+        Some(b"named".to_vec())
+    );
+    let [row] = h.host.health().try_into().unwrap();
+    assert_eq!(
+        (row.id.as_str(), row.plugin.as_str()),
+        ("probe", "acme.bot")
+    );
+    let [overview] = h.host.overviews("a").try_into().unwrap();
+    assert_eq!(overview.plugin, "acme.bot");
+
+    let named = call(
+        h.host.api_router(),
+        "POST",
+        "/plugins/acme.bot/A1/hello",
+        Vec::new(),
+    );
+    assert_eq!(named.await.0, axum::http::StatusCode::OK);
+    let plain = call(
+        h.host.api_router(),
+        "POST",
+        "/plugins/probe/A1/hello",
+        Vec::new(),
+    );
+    assert_eq!(plain.await.0, axum::http::StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_chat_session_under_any_instances_name_is_reserved() {
+    let named = serde_json::json!({"name": "acme.bot", "code": "sha256:1"});
+    let h = start(vec![agent("a", vec![entry(None, named)])])
+        .await
+        .unwrap();
+
+    for (session_id, prefix) in [
+        ("acme.bot:A1:C1", Some("acme.bot:")),
+        ("acme.bot:", Some("acme.bot:")),
+        ("probe:A1:C1", Some("probe:")),
+        ("twin:A1", Some("twin:")),
+        ("acme.botany:A1", None),
+        ("acme.bot", Some("acme.bot:")),
+    ] {
+        assert_eq!(
+            h.host.reserved_prefix(&session(session_id)).as_deref(),
+            prefix,
+            "{session_id}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn instances_under_one_name_must_run_one_code() {
+    let named =
+        |code: &str, key: &str| serde_json::json!({"name": "acme.bot", "code": code, "key": key});
+
+    let error = error_of(
+        start(vec![
+            agent("a", vec![entry(Some("bot"), named("sha256:1", "A1"))]),
+            agent("b", vec![entry(Some("hook"), named("sha256:2", "A2"))]),
+        ])
+        .await,
+    );
+    assert_eq!(
+        error,
+        "plugins `bot` on agent 'a' and `hook` on agent 'b' run different code under the name \
+         `acme.bot`; run one build under each name"
+    );
+
+    let h = start(vec![
+        agent("a", vec![entry(Some("bot"), named("sha256:1", "A1"))]),
+        agent("b", vec![entry(Some("bot"), named("sha256:1", "A2"))]),
+    ])
+    .await
+    .unwrap();
+    assert!(
+        h.host
+            .health()
+            .iter()
+            .all(|row| row.status == PluginStatus::Running && row.plugin == "acme.bot")
+    );
+
+    let error = error_of(
+        start(vec![
+            agent("a", vec![entry(Some("bot"), named("sha256:1", "A1"))]),
+            agent("b", vec![entry(Some("bot"), named("sha256:1", "A1"))]),
+        ])
+        .await,
+    );
+    assert_eq!(
+        error,
+        "plugins `bot` on agent 'a' and `bot` on agent 'b' both serve the app with instance \
+         key `A1`"
+    );
+
+    let bare = entry(None, serde_json::json!({"name": "probe"}));
+    let error = error_of(start(vec![agent("a", vec![bare])]).await);
+    assert!(
+        error.contains("the name `probe` is not two parts"),
+        "{error}"
+    );
 }
 
 #[tokio::test]
@@ -2782,6 +2935,31 @@ mod traces {
     }
 
     #[tokio::test]
+    async fn a_named_instances_run_puts_its_trace_fields_under_its_name() {
+        let (captured, _capturing) = capture_spans();
+        let named = serde_json::json!({"background": "hold", "name": "acme.bot"});
+        let h = start(vec![agent("a", vec![entry(None, named)])])
+            .await
+            .unwrap();
+        eventually("the background work ran", || h.log.count("background") == 1).await;
+        let host = h.log.host();
+        let turn = host.await_turn(&host.session("C1")).await.unwrap();
+        let mut run = RunDescription::new("where is it?");
+        run.trace_fields = vec![("channel".to_owned(), "C1".to_owned())];
+
+        host.start_run(&turn, run).await.unwrap().outcome().await;
+        drop(turn);
+        eventually("the run's root closed", || {
+            captured.contains("agent.stream")
+        })
+        .await;
+
+        let [root] = exported(&captured, "agent.stream").try_into().unwrap();
+        assert_eq!(field(&root, "acme.bot.channel"), Some("C1"));
+        assert_eq!(field(&root, "plugin.fields"), Some("acme.bot.channel=C1"));
+    }
+
+    #[tokio::test]
     async fn a_plugin_run_roots_its_own_trace_with_its_id_and_trace_fields() {
         let (captured, _capturing) = capture_spans();
         let h = start(vec![agent(
@@ -3214,6 +3392,7 @@ async fn a_run_of_an_agent_with_hitl_is_refused_before_any_scope_begins() {
     let h = start(vec![gated]).await.unwrap();
     eventually("the background work ran", || h.log.count("background") == 1).await;
     let host = h.log.host();
+    assert!(host.agent().has_hitl);
     let turn = host.await_turn(&host.session("C1")).await.unwrap();
 
     let refused = host
@@ -3908,7 +4087,7 @@ fn every_ending_maps_to_an_outcome() {
 fn reserved_prefixes_are_the_compiled_plugins() {
     let host = PluginHost {
         shared: None,
-        compiled: vec!["notify", "relay"],
+        reserved: vec!["notify".to_owned(), "relay".to_owned()],
     };
     assert_eq!(
         host.reserved_prefix(&session("notify:A1:C1")).as_deref(),

@@ -135,10 +135,10 @@ impl BusBackend for SessionStoreBus {
     }
 }
 
-/// An instance's namespace, `plugin/{plugin name}/{identity}`, with the
+/// An instance's namespace, `plugin/{name}/{identity}`, with the name and
 /// identity its sessions carry.
-pub(crate) fn namespace(plugin: &str, identity: &str) -> String {
-    format!("plugin/{plugin}/{identity}")
+pub(crate) fn namespace(name: &str, identity: &str) -> String {
+    format!("plugin/{name}/{identity}")
 }
 
 /// The record namespace of an instance's key-value entries, `{namespace}/kv`,

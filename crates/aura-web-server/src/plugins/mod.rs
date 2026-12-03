@@ -57,8 +57,9 @@ pub struct HostDeps {
 
 pub struct PluginHost {
     shared: Option<Arc<Shared>>,
-    /// The name of every plugin compiled into this build.
-    compiled: Vec<&'static str>,
+    /// The name of every plugin compiled into this build and of every
+    /// instance.
+    reserved: Vec<String>,
 }
 
 pub(crate) struct Shared {
@@ -84,7 +85,8 @@ pub struct PluginStartupError(String);
 pub struct PluginHealth {
     pub agent: String,
     pub id: String,
-    pub plugin: &'static str,
+    /// The name the instance serves under.
+    pub plugin: String,
     pub status: PluginStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -95,19 +97,20 @@ impl PluginHost {
     pub fn none() -> Self {
         Self {
             shared: None,
-            compiled: registry::plugins()
+            reserved: registry::plugins()
                 .iter()
-                .map(|plugin| plugin.name())
+                .map(|plugin| plugin.name().to_owned())
                 .collect(),
         }
     }
 
     /// Builds an instance for every `[[plugins]]` entry of `configs` and
     /// starts them. Startup fails for an unknown plugin, invalid settings, a
-    /// panic in `configure` or `tool_catalog`, two entries of
-    /// one agent registering one tool name, two instances of one plugin
-    /// that return one instance key, a failed `start`, and routes the host
-    /// cannot mount, such as a path declared twice. The routes mount on
+    /// panic in `configure`, `tool_catalog` or `name`, two
+    /// entries of one agent registering one tool name, two instances that
+    /// name themselves alike but run different code, two instances under one
+    /// name that return one instance key, a failed `start`, and routes the
+    /// host cannot mount, such as a path declared twice. The routes mount on
     /// [`api_router`](Self::api_router) and
     /// [`plugin_router`](Self::plugin_router).
     pub async fn start(
@@ -140,9 +143,18 @@ impl PluginHost {
             routes: OnceLock::new(),
         });
         shared.start_instances().await?;
+        let mut reserved: Vec<String> = plugins
+            .iter()
+            .map(|plugin| plugin.name().to_owned())
+            .collect();
+        for instance in &shared.instances {
+            if !reserved.contains(&instance.name) {
+                reserved.push(instance.name.clone());
+            }
+        }
         Ok(Self {
             shared: Some(shared),
-            compiled: plugins.iter().map(|plugin| plugin.name()).collect(),
+            reserved,
         })
     }
 
@@ -176,7 +188,7 @@ impl PluginHost {
                 PluginHealth {
                     agent: instance.agent.id.clone(),
                     id: instance.id.to_string(),
-                    plugin: instance.plugin,
+                    plugin: instance.name.clone(),
                     status,
                     reason,
                 }
@@ -192,7 +204,7 @@ impl PluginHost {
                 let (status, reason) = instance.status();
                 PluginOverview {
                     id: instance.id.to_string(),
-                    plugin: instance.plugin.to_owned(),
+                    plugin: instance.name.clone(),
                     status,
                     reason,
                 }
@@ -225,10 +237,10 @@ impl PluginHost {
         }
     }
 
-    /// Whether `session` starts with the reserved prefix of a plugin compiled
-    /// into this build, whichever agent enables it. The prefix is returned.
+    /// The reserved prefix of a compiled plugin or an instance's own name
+    /// that reserves `session`, as `reserves` decides.
     pub fn reserved_prefix(&self, session: &SessionId) -> Option<String> {
-        self.compiled
+        self.reserved
             .iter()
             .map(|name| format!("{name}:"))
             .find(|prefix| reserves(prefix, session))
@@ -252,6 +264,7 @@ fn configure(
     configs: &[Config],
 ) -> Result<Vec<Arc<Instance>>, PluginStartupError> {
     let mut instances = Vec::new();
+    let mut named: HashMap<String, Arc<Instance>> = HashMap::new();
     for config in configs {
         let agent = AgentView {
             id: config.agent_id().to_owned(),
@@ -290,7 +303,22 @@ fn configure(
                     )));
                 }
             }
-            instances.push(Arc::new(instance));
+            let instance = Arc::new(instance);
+            if instance.code.is_some() {
+                let holder = named
+                    .entry(instance.name.clone())
+                    .or_insert_with(|| Arc::clone(&instance));
+                if holder.code != instance.code {
+                    return Err(startup_error(format!(
+                        "plugins {} and {} run different code under the name `{}`; run one build \
+                         under each name",
+                        label(holder),
+                        label(&instance),
+                        instance.name
+                    )));
+                }
+            }
+            instances.push(instance);
         }
     }
     Ok(instances)
@@ -300,6 +328,11 @@ fn configure(
 /// joins `[hitl]` here.
 fn may_raise_approvals(config: &Config) -> bool {
     config.hitl.is_some()
+}
+
+/// `` `{entry id}` on agent '{agent}' ``, naming `instance` in an error.
+fn label(instance: &Instance) -> String {
+    format!("`{}` on agent '{}'", instance.id, instance.agent.id)
 }
 
 /// An instance key: 1 to 128 of `[A-Za-z0-9_-]`, safe in a route path, a
@@ -339,7 +372,7 @@ impl Shared {
     /// key-value entries, records and topics come from the instance key, so
     /// it is built only once `start` has returned.
     fn host(self: &Arc<Self>, instance: &Arc<Instance>) -> HostHandle {
-        let namespace = state::namespace(instance.plugin, &instance.identity());
+        let namespace = state::namespace(&instance.name, &instance.identity());
         Arc::new(InstanceHost {
             shared: Arc::downgrade(self),
             instance: Arc::downgrade(instance),
@@ -358,7 +391,7 @@ impl Shared {
     /// retrying a transient failure within it, then checks the instance
     /// keys, gives each instance its host, reads and checks the routes, and
     /// starts background work. A failed start fails startup, and so does an
-    /// instance key outside the allowed set. Two instances of one plugin
+    /// instance key outside the allowed set. Two instances under one name
     /// with one key fail startup, since they would share one identity.
     async fn start_instances(self: &Arc<Self>) -> Result<(), PluginStartupError> {
         let started = futures_util::future::join_all(
@@ -386,8 +419,9 @@ impl Shared {
                 ))
             })?;
             if let Some(key) = &key {
-                let label = format!("`{}` on agent '{}'", instance.id, instance.agent.id);
-                if let Some(holder) = holders.insert((instance.plugin, key.clone()), label.clone())
+                let label = label(instance);
+                if let Some(holder) =
+                    holders.insert((instance.name.as_str(), key.clone()), label.clone())
                 {
                     return Err(startup_error(format!(
                         "plugins {holder} and {label} both serve the app with instance key \
@@ -502,7 +536,7 @@ struct InstanceHost {
     /// The instance's entry id.
     id: aura_config::PluginId,
     agent: AgentView,
-    /// `{plugin name}:{identity}:`.
+    /// `{name}:{identity}:`.
     session_prefix: String,
     shutdown: CancellationToken,
     tracker: Arc<ActiveRequestTracker>,

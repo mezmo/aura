@@ -27,7 +27,10 @@ pub(crate) const HANDLE_HTTP_TIMEOUT: Duration = Duration::from_secs(12);
 pub(crate) struct Instance {
     /// The entry id.
     pub(crate) id: aura_config::PluginId,
-    pub(crate) plugin: &'static str,
+    /// The name the instance serves under.
+    pub(crate) name: String,
+    /// What the instance runs under a name of its own.
+    pub(crate) code: Option<String>,
     pub(crate) agent: AgentView,
     pub(crate) inner: Box<dyn PluginInstance>,
     /// Every tool the instance can give.
@@ -53,7 +56,9 @@ impl Drop for HeldRun {
 }
 
 impl Instance {
-    /// Reads the instance's catalog once. A panic there is the error.
+    /// Reads the instance's catalog and its own name, once each. The
+    /// instance serves under `plugin`, its plugin's name, unless it gives one
+    /// of its own. A panic in either is the error.
     pub(crate) fn new(
         id: aura_config::PluginId,
         plugin: &'static str,
@@ -64,9 +69,14 @@ impl Instance {
             .into_iter()
             .map(Arc::new)
             .collect();
+        let (name, code) = match guarded_sync("name", || inner.name())? {
+            Some(own) => (own.name().to_owned(), Some(own.code().to_owned())),
+            None => (plugin.to_owned(), None),
+        };
         Ok(Self {
             id,
-            plugin,
+            name,
+            code,
             agent,
             inner,
             catalog,
@@ -113,10 +123,10 @@ impl Instance {
         }
     }
 
-    /// `{plugin name}:{identity}:`, which every session of the instance
-    /// starts with.
+    /// `{name}:{identity}:`, which every session of the instance starts
+    /// with.
     pub(crate) fn session_prefix(&self) -> String {
-        format!("{}:{}:", self.plugin, self.identity())
+        format!("{}:{}:", self.name, self.identity())
     }
 
     pub(crate) fn status(&self) -> (PluginStatus, Option<String>) {

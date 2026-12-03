@@ -769,7 +769,7 @@ pub struct AgentInfo {
 pub struct PluginOverview {
     /// The entry's id.
     pub id: String,
-    /// The plugin's name.
+    /// The name the entry serves under: its plugin's, or one of its own.
     pub plugin: String,
     pub status: PluginStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
