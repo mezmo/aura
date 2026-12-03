@@ -34,16 +34,14 @@ cross-pod. Helm wiring (§10, phase 5) is not built yet. References to existing
 aura code (file:line, module paths) are where-to-look pointers and move as the
 code does.
 
-**Journal-only SQLite backend (verified against source `ee445112`):**
-session journals are in-memory on the memory and redis backends; a
-journal-only SQLite backend behind the `session-store-sqlite` cargo
-feature (`AURA_SESSION_STORE=sqlite`, required
-`AURA_SESSION_STORE_SQLITE_PATH`) makes them restart-durable with a file-backed database.
-Explicitly setting the path to `:memory:` selects a volatile database, with
-approvals, tasks, skills, runs and the bus still in memory. Its
-adapter and design record live at
-`crates/aura-web-server/src/session_store/epoch_journal/` (`DESIGN.md`,
-`MANIFEST.md`).
+**Journal-only SQLite backend.** Session journals are in-memory on the
+memory and redis backends; a journal-only SQLite backend behind the
+`session-store-sqlite` cargo feature (`AURA_SESSION_STORE=sqlite`,
+`AURA_SESSION_STORE_SQLITE_PATH` required) makes them restart-durable
+over a file-backed database, and an explicit `:memory:` path selects a
+volatile one with every other session-store capability still in
+memory. The adapter and its design rationale live at
+`crates/aura-web-server/src/session_store/epoch_journal/` (`DESIGN.md`).
 
 **Goal of iteration 1:** make the state AURA _already has_ work across pods, so a
 load-balanced multi-replica deployment (Helm prod runs 3–10 replicas, no session

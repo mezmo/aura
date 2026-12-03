@@ -219,9 +219,7 @@ impl SessionStore for FileSessionStore {
     }
 }
 
-/// The SQLite-backed backend: session journals durable over one SQLite
-/// database file; approvals, tasks, skills, runs and the bus stay in
-/// memory.
+/// The SQLite-backed backend.
 #[cfg(feature = "session-store-sqlite")]
 pub struct SqliteSessionStore {
     approvals: Arc<InMemoryApprovalStore>,

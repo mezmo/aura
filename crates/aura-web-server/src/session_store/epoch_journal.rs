@@ -1,11 +1,8 @@
 //! SQLite-backed [`JournalStore`] over Epoch's event streams.
 //!
 //! Every session's journal is one stream in the file's single
-//! `aura-journal` category; a stored payload is a serialized
+//! `aura-journal` category. A stored payload is a serialized
 //! [`SessionEvent`] value.
-//!
-//! `epoch_journal/DESIGN.md` carries the type map and the hole
-//! inventory.
 
 use std::sync::Arc;
 
@@ -57,17 +54,12 @@ impl Event for JournalRecord {
     fn get_id(&self) {}
 }
 
-/// The journal store over one SQLite database file: every session's
-/// journal is one stream of [`JournalRecord`]s under
-/// [`JOURNAL_CATEGORY`].
+/// The journal store over one SQLite database file.
 pub struct EpochSqliteJournalStore {
     streams: SqliteEventStreams<String, JournalRecord>,
 }
 
 impl EpochSqliteJournalStore {
-    /// Open the database file at `path` and apply its pending schema
-    /// migrations, so a fresh file is ready to serve at once and a
-    /// reopened file continues its streams.
     pub async fn connect(path: &str) -> Result<Self, SessionStoreError> {
         let streams = SqliteEventStreams::<String, JournalRecord>::open(path, JOURNAL_CATEGORY)
             .await
@@ -83,13 +75,11 @@ impl EpochSqliteJournalStore {
         Ok(Self { streams })
     }
 
-    /// Backend health probe: the store's own page read held to a
-    /// head-only read, so a healthy backend answers without taking the
+    /// A healthy backend answers the probe without taking the
     /// database's write lock.
     pub async fn ping(&self) -> Result<(), SessionStoreError> {
         // `SessionId` refuses blank ids, so no journal writes under the
-        // empty key, and a zero-limit page observes the head there
-        // without reading a row or taking the write lock.
+        // empty key.
         let one = StreamSequence::new(1).expect("one is a stream position");
         self.streams
             .load_stream_page(&String::new(), one..=one, 0)
@@ -116,8 +106,7 @@ impl JournalStore for EpochSqliteJournalStore {
             });
         }
         if expected.is_some_and(|expected| expected.get() >= i64::MAX as u64) {
-            // A zero-limit page selects no rows and still observes the head,
-            // so the ceiling is judged from what the store holds rather than
+            // The ceiling is judged from the head the store holds, not
             // from the caller's expectation.
             let one = StreamSequence::new(1).expect("one is a stream position");
             let page = self.streams.load_stream_page(&key, one..=one, 0).await;
@@ -240,8 +229,7 @@ fn map_append_error(error: AppendError<SqliteStreamsError>) -> SessionStoreError
                 ),
             },
         },
-        // A lock wait or a backend fault is a retryable request failure; mapping
-        // either onto Conflict would fence a healthy journal.
+        // A lock timeout must not fence a healthy journal.
         other => SessionStoreError::Request {
             reason: other.to_string(),
         },
@@ -249,9 +237,6 @@ fn map_append_error(error: AppendError<SqliteStreamsError>) -> SessionStoreError
 }
 
 /// Translate one page-read failure into the store's error.
-///
-/// A payload that fails to parse as JSON is a decode error; every
-/// other fault is a request error.
 fn map_load_error(error: SqliteStreamsError) -> SessionStoreError {
     match error {
         SqliteStreamsError::Serialization(error) => SessionStoreError::Decode {
@@ -263,9 +248,7 @@ fn map_load_error(error: SqliteStreamsError) -> SessionStoreError {
     }
 }
 
-/// Decode one stored record into its journal entry at `seq`: a payload
-/// that decodes as a [`SessionEvent`] is that event, and one that does
-/// not is the position's undecodable entry carrying the stored JSON.
+/// Decode one stored record into its journal entry at `seq`.
 fn decode_entry(record: &JournalRecord, seq: SequenceNumber) -> JournalEntry {
     match SessionEvent::deserialize(record.payload()) {
         Ok(event) => JournalEntry::Event(Arc::new(event)),
