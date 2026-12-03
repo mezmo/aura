@@ -184,6 +184,31 @@ impl AgentRuntime {
             + Sync
             + 'static,
     {
+        Self::over_agents_with_run_tools(configs, default_agent, stores, move |config, run, _| {
+            agents(config, run)
+        })
+    }
+
+    /// As [`AgentRuntime::over_agents`], with `agents` also given the tools
+    /// plugins give the run, built as a single agent's are, so a test's agent
+    /// can call them.
+    #[cfg(feature = "test-support")]
+    pub fn over_agents_with_run_tools<F>(
+        configs: Arc<Vec<Config>>,
+        default_agent: Option<String>,
+        stores: RuntimeStores,
+        agents: F,
+    ) -> Self
+    where
+        F: Fn(
+                &Config,
+                RunId,
+                Vec<crate::builder::RunTool>,
+            ) -> Result<AgentForRun, crate::error::BuilderError>
+            + Send
+            + Sync
+            + 'static,
+    {
         let preparer = prepare::AgentFactoryPreparer::new(configs, default_agent, Box::new(agents));
         Self::with_preparer(
             Arc::new(preparer),

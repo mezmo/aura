@@ -170,11 +170,15 @@ pub struct AgentForRun {
 }
 
 /// A test's replacement for building agents from config. It is given the
-/// resolved config and the run's id, and returns the agent for the run, or
-/// the error that preparing the agent would have failed with.
+/// resolved config, the run's id and the tools plugins give the run, and
+/// returns the agent for the run, or the error that preparing the agent
+/// would have failed with.
 #[cfg(feature = "test-support")]
-pub(super) type AgentFactory =
-    Box<dyn Fn(&Config, RunId) -> Result<AgentForRun, BuilderError> + Send + Sync>;
+pub(super) type AgentFactory = Box<
+    dyn Fn(&Config, RunId, Vec<crate::builder::RunTool>) -> Result<AgentForRun, BuilderError>
+        + Send
+        + Sync,
+>;
 
 /// Serves each run the agent its factory returns, resolving agent names as
 /// [`RigBuilderPreparer`] does.
@@ -212,7 +216,8 @@ impl AgentPreparer for AgentFactoryPreparer {
         config: &Config,
         request: PrepareRequest<'_>,
     ) -> Result<PreparedForRun, BuilderError> {
-        let AgentForRun { agent, attribution } = (self.agents)(config, request.run_id)?;
+        let run_tools = (request.run_tools)();
+        let AgentForRun { agent, attribution } = (self.agents)(config, request.run_id, run_tools)?;
         Ok(PreparedForRun::Built { agent, attribution })
     }
 }
