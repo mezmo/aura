@@ -542,7 +542,7 @@ impl Shared {
             }
         };
 
-        let (span, trace_fields) = run_span(instance.plugin, &trace_fields);
+        let (span, trace_fields) = run_span(&instance.name, &trace_fields);
         let run_prompt = [run_prompt.as_deref(), plugin_run.guidance()]
             .into_iter()
             .flatten()

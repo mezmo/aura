@@ -32,7 +32,7 @@ const PREFIX: &str = "/plugins/";
 pub(super) const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) struct RouteTable {
-    /// By plugin name and instance key.
+    /// By instance name and instance key.
     prefixes: HashMap<(String, InstanceKey), Mounted>,
 }
 
@@ -117,7 +117,7 @@ impl RouteTable {
                 }
             }
             prefixes.insert(
-                (instance.plugin.to_owned(), key),
+                (instance.name.clone(), key),
                 Mounted {
                     instance: Arc::clone(instance),
                     routes,
