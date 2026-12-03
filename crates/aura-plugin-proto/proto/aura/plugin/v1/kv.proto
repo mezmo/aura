@@ -1,0 +1,71 @@
+// kv.proto of aura.plugin.v1 holds `KvService`, the entry's key-value
+// namespace, shared on every pod. Every call is a store call, and a reply
+// with no case reads as `StoreError.invalid`. See
+// spec/services.md, Stores.
+
+syntax = "proto3";
+
+package aura.plugin.v1;
+
+import "aura/plugin/v1/types.proto";
+import "google/protobuf/duration.proto";
+import "google/protobuf/empty.proto";
+
+option csharp_namespace = "Mezmo.Aura.Plugin.V1";
+option java_multiple_files = true;
+option java_outer_classname = "KvProto";
+option java_package = "com.mezmo.aura.plugin.v1";
+
+service KvService {
+  rpc Get(KvServiceGetRequest) returns (KvServiceGetResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  rpc Put(KvServicePutRequest) returns (KvServicePutResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+  // Stores the value when the key holds none. A repeat after a lost answer
+  // sees `stored` false, so a claimant stores a value it can recognize.
+  rpc PutIfAbsent(KvServicePutIfAbsentRequest)
+      returns (KvServicePutIfAbsentResponse);
+}
+
+message KvServiceGetRequest {
+  string key = 1;
+}
+
+message KvServiceGetResponse {
+  oneof reply {
+    bytes found = 1;
+    google.protobuf.Empty absent = 2;
+    StoreError error = 3;
+  }
+}
+
+message KvServicePutRequest {
+  string key = 1;
+  bytes value = 2;
+  // Unset reads as zero, which is below the TTL floor.
+  google.protobuf.Duration ttl = 3;
+}
+
+message KvServicePutResponse {
+  oneof reply {
+    google.protobuf.Empty done = 1;
+    StoreError error = 2;
+  }
+}
+
+message KvServicePutIfAbsentRequest {
+  string key = 1;
+  bytes value = 2;
+  // Unset reads as zero, which is below the TTL floor.
+  google.protobuf.Duration ttl = 3;
+}
+
+message KvServicePutIfAbsentResponse {
+  oneof reply {
+    // False when the key already held a value.
+    bool stored = 1;
+    StoreError error = 2;
+  }
+}

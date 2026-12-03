@@ -1,0 +1,152 @@
+// plugin.proto of aura.plugin.v1 holds `PluginService`, which names, sets up
+// and starts a plugin, and `HostService`, which gives the host's shutdown
+// notice and the entry's status. SPEC.md and spec/
+// are the contract's specification.
+
+syntax = "proto3";
+
+package aura.plugin.v1;
+
+import "aura/plugin/v1/types.proto";
+
+option csharp_namespace = "Mezmo.Aura.Plugin.V1";
+option java_multiple_files = true;
+option java_outer_classname = "PluginProto";
+option java_package = "com.mezmo.aura.plugin.v1";
+
+// The service every plugin serves, implementing all three RPCs. Each is a
+// setup call.
+service PluginService {
+  // The plugin's name and what it was built against, called first on every
+  // start of the process.
+  rpc Name(PluginServiceNameRequest) returns (PluginServiceNameResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  // Sets the plugin up from the entry's facts, once per start of the
+  // process.
+  rpc Configure(PluginServiceConfigureRequest)
+      returns (PluginServiceConfigureResponse);
+  // Starts the entry, once per attempt, on the first process alone.
+  rpc Start(PluginServiceStartRequest) returns (PluginServiceStartResponse);
+}
+
+// The host's own service, which every host serves.
+service HostService {
+  // Sends one message once this pod's server begins to shut down, at once if
+  // it already has. The stream ends once the host stops or lets go of the
+  // process, whatever call it came in.
+  rpc Shutdown(HostServiceShutdownRequest)
+      returns (stream HostServiceShutdownResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  // Sets the entry's status. A status set before the host's handle arrives
+  // applies once it does.
+  rpc SetStatus(HostServiceSetStatusRequest)
+      returns (HostServiceSetStatusResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+}
+
+message PluginServiceNameRequest {
+  HostInfo host = 1;
+}
+
+message HostInfo {
+  // The host's revision of `aura.plugin.v1`, at least 1.
+  uint32 revision = 1;
+  // The full names of the host's services, such as
+  // `aura.plugin.v1.KvService`.
+  repeated string serves = 2;
+}
+
+message PluginServiceNameResponse {
+  // `owner.name`.
+  string name = 1;
+  // The plugin's build, such as `1.4.2`, for logs. Up to
+  // 128 printable ASCII characters, and empty for none.
+  string version = 2;
+  // The plugin's revision of `aura.plugin.v1`, at least 1.
+  uint32 revision = 3;
+  // The full names of the services the plugin serves beside
+  // `PluginService`, such as `aura.plugin.v1.ToolsService`.
+  repeated string serves = 4;
+}
+
+message PluginServiceConfigureRequest {
+  Facts facts = 1;
+  // The state the entry's `Start` returned, once it has returned.
+  optional bytes started = 2;
+}
+
+// What the host tells a plugin about its entry, for the life of the process.
+message Facts {
+  AgentView agent = 1;
+  // The `[[plugins]]` entry's `id`.
+  string entry_id = 2;
+  // The entry's `settings.config` table as a JSON object.
+  string config_json = 3;
+  // This pod's id for the entry. A restarted pod gets a new one, and a
+  // restarted process keeps its pod's.
+  string pod_id = 5;
+}
+
+// The agent an entry is on, without its configuration or system prompt.
+message AgentView {
+  string id = 1;
+  // Whether the agent's runs may raise approvals. Unset reads as true.
+  optional bool may_raise_approvals = 5;
+}
+
+message PluginServiceConfigureResponse {
+  oneof reply {
+    Configured configured = 1;
+    PluginError error = 2;
+  }
+}
+
+message Configured {
+  // Makes the entry an ingress, whose messages `AnswererService` answers.
+  InboxLimits inbox = 1;
+}
+
+message InboxLimits {
+  // Messages answered at once, at least 1.
+  uint32 slots = 1;
+}
+
+message PluginServiceStartRequest {}
+
+message PluginServiceStartResponse {
+  oneof reply {
+    Started started = 1;
+    PluginError error = 2;
+  }
+}
+
+message Started {
+  // 1 to 128 of `[A-Za-z0-9_-]`, unique among the server's entries under
+  // this entry's name. A plugin with routes sets one.
+  optional string instance_key = 1;
+  // What every later `Configure` of the entry receives as `started`.
+  bytes state = 2;
+}
+
+message HostServiceShutdownRequest {}
+
+message HostServiceShutdownResponse {}
+
+enum ReportedStatus {
+  // Refused with `INVALID_ARGUMENT`.
+  REPORTED_STATUS_UNSPECIFIED = 0;
+  REPORTED_STATUS_RUNNING = 1;
+  REPORTED_STATUS_STANDBY = 2;
+  REPORTED_STATUS_DEGRADED = 3;
+}
+
+message HostServiceSetStatusRequest {
+  ReportedStatus status = 1;
+  // Why, for people.
+  optional string reason = 2;
+}
+
+message HostServiceSetStatusResponse {}

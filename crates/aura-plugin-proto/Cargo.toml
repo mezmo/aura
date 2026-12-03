@@ -1,0 +1,29 @@
+[package]
+name = "aura-plugin-proto"
+version.workspace = true
+edition.workspace = true
+description = "The aura.plugin gRPC contract between Aura and a plugin process"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+prost = "0.14"
+prost-types = "0.14"
+# The host enables `transport` for its Unix sockets.
+tonic = { version = "0.14", default-features = false, features = ["codegen"] }
+tonic-prost = "0.14"
+workspace-hack.workspace = true
+
+[build-dependencies]
+# The Docker build has no protoc.
+protox = "0.10"
+tonic-prost-build = "0.14"
+
+[dev-dependencies]
+prost-reflect = "0.16"
+# Compiles the contract with protoc and every generator built into it, which
+# other languages' toolchains run.
+protoc-bin-vendored = "=3.2.0"
+protox = "0.10"
