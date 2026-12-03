@@ -111,6 +111,10 @@ check-cli-http-only: $(DOCKER_ENV) ## Verify the HTTP-only (no-default-features)
 	$(RUN) cargo clippy -p aura-cli --no-default-features --all-targets -- -D warnings
 	$(RUN) cargo test -p aura-cli --no-default-features
 
+.PHONY: test-plugins
+test-plugins: $(DOCKER_ENV) ## Run the gRPC plugin's contract and host tests
+	$(RUN) cargo test -p aura-plugin-proto -p aura-plugin-grpc --all-features
+
 .PHONY: update-lockfile
 # cargo update only re-resolves Cargo.lock and never compiles, so strip any
 # sccache wrapper the CI env injects: the S3-backed cache would demand AWS

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use aura_plugin::{HttpMethod, HttpRequest, HttpResponse};
+use aura_plugin::{HttpMethod, HttpRequest, HttpResponse, RouteSpec};
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{FromRequest, Request, State};
@@ -54,7 +54,7 @@ struct RoutePath(String);
 
 impl RoutePath {
     fn parse(path: &str) -> Option<Self> {
-        is_route_path(path).then(|| Self(path.to_owned()))
+        RouteSpec::is_valid_path(path).then(|| Self(path.to_owned()))
     }
 
     fn as_str(&self) -> &str {
@@ -127,19 +127,6 @@ impl RouteTable {
 
         Ok(Self { prefixes })
     }
-}
-
-/// Whether `path` is one or more segments of `[A-Za-z0-9._~-]` joined by
-/// `/`, none of them `.` or `..`.
-fn is_route_path(path: &str) -> bool {
-    path.split('/').all(|segment| {
-        !segment.is_empty()
-            && segment != "."
-            && segment != ".."
-            && segment
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-'))
-    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -353,27 +340,4 @@ fn body_timed_out() -> Response {
         "the request body did not arrive in time",
         "request_timeout",
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn route_paths_are_unreserved_segments() {
-        for path in [
-            "messages",
-            "v1",
-            "v2.1",
-            ".well-known/probe.json",
-            "a/b~c_d-e",
-        ] {
-            assert!(is_route_path(path), "{path}");
-        }
-        for path in [
-            "", "/v1", "v1/", "a//b", "a/../b", ".", "v1:send", "a b", "{x}",
-        ] {
-            assert!(!is_route_path(path), "{path}");
-        }
-    }
 }

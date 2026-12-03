@@ -352,6 +352,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "aura-plugin-grpc"
+version = "0.2.20"
+dependencies = [
+ "async-trait",
+ "aura-config",
+ "aura-events",
+ "aura-plugin",
+ "aura-plugin-proto",
+ "backon",
+ "futures-util",
+ "hex",
+ "http 1.4.0",
+ "hyper-util",
+ "prost 0.14.3",
+ "prost-reflect",
+ "prost-types 0.14.3",
+ "protox",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tonic 0.14.6",
+ "tower 0.5.3",
+ "tracing",
+ "tracing-subscriber",
+ "workspace-hack",
+]
+
+[[package]]
 name = "aura-plugin-proto"
 version = "0.2.20"
 dependencies = [
@@ -424,6 +457,7 @@ dependencies = [
  "aura-config",
  "aura-events",
  "aura-plugin",
+ "aura-plugin-grpc",
  "aura-test-utils",
  "axum 0.8.9",
  "backon",
@@ -5133,6 +5167,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "pin-project-lite",
  "tokio",
 ]
@@ -6345,6 +6380,7 @@ dependencies = [
  "hyper-util",
  "indexmap 2.14.0",
  "libc",
+ "linux-raw-sys",
  "log",
  "memchr",
  "mime_guess",
