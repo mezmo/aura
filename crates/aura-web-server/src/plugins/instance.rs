@@ -36,12 +36,18 @@ pub(crate) struct Instance {
     pub(crate) inner: Box<dyn PluginInstance>,
     /// Every tool the instance can give.
     catalog: Vec<Arc<ToolSpec>>,
-    status: Mutex<(PluginStatus, Option<String>)>,
+    status: Mutex<Shown>,
     pub(crate) instance_key: OnceLock<Option<InstanceKey>>,
     /// The handle the instance calls its host through.
     host: OnceLock<HostHandle>,
     /// The runs this instance started that the host still follows.
     runs: Mutex<HashSet<RunId>>,
+}
+
+/// The status an instance shows, with its reason.
+struct Shown {
+    status: PluginStatus,
+    reason: Option<String>,
 }
 
 /// Keeps a run among its instance's runs.
@@ -81,7 +87,10 @@ impl Instance {
             agent,
             inner,
             catalog,
-            status: Mutex::new((PluginStatus::Starting, None)),
+            status: Mutex::new(Shown {
+                status: PluginStatus::Starting,
+                reason: None,
+            }),
             instance_key: OnceLock::new(),
             host: OnceLock::new(),
             runs: Mutex::default(),
@@ -130,16 +139,18 @@ impl Instance {
         format!("{}:{}:", self.name, self.identity())
     }
 
+    fn shown(&self) -> MutexGuard<'_, Shown> {
+        self.status.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub(crate) fn status(&self) -> (PluginStatus, Option<String>) {
-        self.status
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        let shown = self.shown();
+        (shown.status, shown.reason.clone())
     }
 
     pub(crate) fn set_status(&self, status: PluginStatus, reason: Option<String>) {
-        let mut current = self.status.lock().unwrap_or_else(PoisonError::into_inner);
-        if current.0 != status || current.1 != reason {
+        let mut shown = self.shown();
+        if shown.status != status || shown.reason != reason {
             match status {
                 PluginStatus::Degraded => tracing::warn!(
                     plugin = %self.id,
@@ -157,7 +168,7 @@ impl Instance {
                 ),
             }
         }
-        *current = (status, reason);
+        *shown = Shown { status, reason };
     }
 
     pub(crate) fn catalog(&self) -> &[Arc<ToolSpec>] {

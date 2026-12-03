@@ -313,8 +313,9 @@ pub trait PluginInstance: Send + Sync {
     /// reports the instance `degraded`, with the failure's reason, until the
     /// work reports again. Tasks an earlier attempt spawned keep running, so
     /// state that bounds them, such as an [`inbox::Inbox`], belongs on the
-    /// instance, built once. Work that retries on its own keeps running and
-    /// reports through [`Host::set_status`].
+    /// instance, built once. Work that
+    /// retries on its own keeps running and reports through
+    /// [`Host::set_status`].
     ///
     /// `stop` is cancelled when shutdown begins, and the host restarts
     /// nothing after that. The shutdown's grace period does not wait for
