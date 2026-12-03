@@ -1,5 +1,239 @@
 ## Changelog
 
+# [0.3.0](https://github.com/mezmo/aura/compare/v0.2.20...v0.3.0) (2026-12-03)
+
+
+### Bug Fixes
+
+* **builder**: apply client_tool_filter when preparing a single agent [47054e8](https://github.com/mezmo/aura/commit/47054e841cba5855333be91800b91737e12ed13a) - Atishay Kasliwal [#827](https://github.com/mezmo/aura/issues/827)
+
+* **ci**: publish integration results after test failures [00692d2](https://github.com/mezmo/aura/commit/00692d2f370e02135e272c63b77f26787b8e98c9) - Jacob Hull [#872](https://github.com/mezmo/aura/issues/872)
+
+* **ci**: publish integration results only when they exist [b0d5be0](https://github.com/mezmo/aura/commit/b0d5be062858fcf5a87395193e2770894708ca7b) - Jacob Hull [#872](https://github.com/mezmo/aura/issues/872)
+
+* classify tool errors the same way on every path [681d981](https://github.com/mezmo/aura/commit/681d9815db85977e2723bbdee992930fe36e7b50) - Jacob Hull [#746](https://github.com/mezmo/aura/issues/746)
+
+* **cli**: select sse payloads by event name [efba169](https://github.com/mezmo/aura/commit/efba1690a54d423bf9ad7e5769f49c7516223628) - Jacob Hull [#875](https://github.com/mezmo/aura/issues/875)
+
+* **config**: stop naming a removed error in the hitl warning [240bd59](https://github.com/mezmo/aura/commit/240bd5962d3b2ec81249f31d09ed8f9b02df8566) - Sven Delmas
+
+* **events**: read an unknown approval value as unknown [9846740](https://github.com/mezmo/aura/commit/984674020a48e5bbe43d360876966d4048cd1923) - Jacob Hull [#805](https://github.com/mezmo/aura/issues/805)
+
+* **events**: read an unknown MCP transport as unknown [e28bdf9](https://github.com/mezmo/aura/commit/e28bdf9b7a9453424b512ed9ea5c22b5e6cbe320) - Jacob Hull [#876](https://github.com/mezmo/aura/issues/876)
+
+* **events**: read an unknown tool outcome as unknown [4f8645c](https://github.com/mezmo/aura/commit/4f8645c89eca75d3675b55b77d1cd90674c781a1) - Jacob Hull [#805](https://github.com/mezmo/aura/issues/805)
+
+* **events**: read an unknown worker phase or routing mode as unknown [134c2eb](https://github.com/mezmo/aura/commit/134c2eb5f70ed9ed4b2d6024d2d9d0b79bc148cb) - Jacob Hull [#805](https://github.com/mezmo/aura/issues/805)
+
+* **examples**: build math-mcp from a fork with the median fix [7ca7830](https://github.com/mezmo/aura/commit/7ca78307fc9a04962a42b8a36dc3d9a0d8793e1a) - Jacob Hull [EthanHenrickson/math-mcp#9](https://github.com/EthanHenrickson/math-mcp/issues/9) [#788](https://github.com/mezmo/aura/issues/788)
+
+* **examples**: build math-mcp from upstream now that the fix is merged [41c0635](https://github.com/mezmo/aura/commit/41c0635025e999238f67b7c33ffe335e7eb77769) - Jacob Hull [EthanHenrickson/math-mcp#9](https://github.com/EthanHenrickson/math-mcp/issues/9) [#788](https://github.com/mezmo/aura/issues/788)
+
+* **examples**: patch math-mcp median sort and zero division [e2f7e84](https://github.com/mezmo/aura/commit/e2f7e849473c323fa18b1145ef43c11330d0b388) - Jacob Hull [#788](https://github.com/mezmo/aura/issues/788)
+
+* **hitl**: gate native tools behind the config gate [2f7e739](https://github.com/mezmo/aura/commit/2f7e739c73c3a0b95738ad04041e3949dee2416a) - Jacob Hull [#764](https://github.com/mezmo/aura/issues/764)
+
+* **hitl**: report a denied tool call as a failure [3a03294](https://github.com/mezmo/aura/commit/3a0329470fc8e335847c678e5dd6bd9d80cb7f16) - Jacob Hull [#735](https://github.com/mezmo/aura/issues/735)
+
+* **orchestration**: carry kept output through every record of a failure [767a5b8](https://github.com/mezmo/aura/commit/767a5b84e52e3129390001052559599f51cf8a49) - Jacob Hull [#594](https://github.com/mezmo/aura/issues/594)
+
+* **orchestration**: drop a call's raw output when it has no task context [5c0b401](https://github.com/mezmo/aura/commit/5c0b401fc6ce535c537beec474fd494a827599d9) - Jacob Hull [#837](https://github.com/mezmo/aura/issues/837)
+
+* **orchestration**: fail a timed-out worker as agent_timeout [b9674ee](https://github.com/mezmo/aura/commit/b9674ee29e72640ec4c8609d65f7177b08176e55) - Sven Delmas
+
+* **orchestration**: keep a footer the kept-output cut would split [e72cb67](https://github.com/mezmo/aura/commit/e72cb67010352374a6560e9e3b0158fedb87e31a) - Jacob Hull
+
+* **orchestration**: keep a kept output's artifact filename [0757e42](https://github.com/mezmo/aura/commit/0757e42a413860a09fd95f6c6f7a0c298ecbbbe6) - Jacob Hull [#594](https://github.com/mezmo/aura/issues/594)
+
+* **orchestration**: keep a long result without a memory_dir [a77d518](https://github.com/mezmo/aura/commit/a77d5189003031856c0f305ed0d6a6e13635ee27) - Jacob Hull [#886](https://github.com/mezmo/aura/issues/886)
+
+* **orchestration**: keep a retry's earlier output in its own field [dadcb16](https://github.com/mezmo/aura/commit/dadcb1636c44f9126a1ce87083bc7c841282a0d9) - Jacob Hull [#594](https://github.com/mezmo/aura/issues/594)
+
+* **orchestration**: keep a retry's failure beside the earlier output [f3122dc](https://github.com/mezmo/aura/commit/f3122dcaaf3ae398dc80171c13192b7a60a3c5d8) - Jacob Hull [#594](https://github.com/mezmo/aura/issues/594)
+
+* **orchestration**: keep a timed-out worker's partial output [fe1d870](https://github.com/mezmo/aura/commit/fe1d87019876c190cc6b6d747249783b552fb5eb) - Sven Delmas
+
+* **orchestration**: keep an earlier attempt's output on a hard error [b00048d](https://github.com/mezmo/aura/commit/b00048dc05efaa932f7251ba08b8161117498062) - Jacob Hull [#594](https://github.com/mezmo/aura/issues/594)
+
+* **orchestration**: keep the first attempt's answer on a blank retry [2f231c0](https://github.com/mezmo/aura/commit/2f231c0b50a69268f681e90cec5909e014559dca) - Jacob Hull [#897](https://github.com/mezmo/aura/issues/897)
+
+* **orchestration**: record a blank retry as blank in the run directory [c909b79](https://github.com/mezmo/aura/commit/c909b79b10bd2f716fe1498129af54c3c5baac28) - Jacob Hull [#897](https://github.com/mezmo/aura/issues/897)
+
+* **orchestration**: write result artifacts without the persistence lock [1e3fa58](https://github.com/mezmo/aura/commit/1e3fa5877cb3622bf552311a440097d095357103) - Jacob Hull [#896](https://github.com/mezmo/aura/issues/896)
+
+* **scripts**: poll through a posthog connection failure [a66be96](https://github.com/mezmo/aura/commit/a66be96a2d5e4e8bef478a92eab85038ce46ba5a) - Jacob Hull [#813](https://github.com/mezmo/aura/issues/813) [#814](https://github.com/mezmo/aura/issues/814) [#813](https://github.com/mezmo/aura/issues/813)
+
+* **scripts**: poll through a posthog read-back that times out [143cb1f](https://github.com/mezmo/aura/commit/143cb1f2be2f582ddc55d769b87075f8a23c1715) - Jacob Hull [#813](https://github.com/mezmo/aura/issues/813) [#814](https://github.com/mezmo/aura/issues/814)
+
+* **slack**: reset reconnect backoff after a stable connection [f364162](https://github.com/mezmo/aura/commit/f36416293ff76e7b789fd0cffe700139d27db2b9) - Jacob Hull [#905](https://github.com/mezmo/aura/issues/905)
+
+* **web-server**: borrow the result text for an unknown tool outcome [80d7b5a](https://github.com/mezmo/aura/commit/80d7b5a58fd7a93e59c2431fce925cc4185f2b86) - Jacob Hull [#805](https://github.com/mezmo/aura/issues/805)
+
+
+
+### Code Refactoring
+
+* **events**: call the caller's words for a cancel its reason [3f87f32](https://github.com/mezmo/aura/commit/3f87f323cdf3a640bf2ae3968760bde914e4f09b) - Justin Gross
+
+* **events**: name the kind of cancel its cause [900ecf9](https://github.com/mezmo/aura/commit/900ecf992967379be14f604ea55c9e48e13418b4) - Justin Gross
+
+* name values for what they are rather than held [f76caf1](https://github.com/mezmo/aura/commit/f76caf1f193189b98a33058d2cb5585405ce93f4) - Justin Gross
+
+* replace mcp call outcomes with the shared classifier [b0a0e6c](https://github.com/mezmo/aura/commit/b0a0e6cc963c736eeb65c3bf5a6ca2ec669fba6d) - Jacob Hull
+
+* report worker tool outcomes in the agent event type [22ad8e4](https://github.com/mezmo/aura/commit/22ad8e4a6e6f5b950e64cb904e43608c794af1ee) - Jacob Hull
+
+* **runtime**: keep a run's session beside its details [71d7d0a](https://github.com/mezmo/aura/commit/71d7d0aeba0540609cb69433003a3669a2233a66) - Justin Gross
+
+* **runtime**: rename first_seq and latest_seq to say event [c360ee8](https://github.com/mezmo/aura/commit/c360ee88de7f2e65ae783d82ad3474081ba825d7) - Justin Gross
+
+* **runtime**: rename landing to run session [9988269](https://github.com/mezmo/aura/commit/9988269dfc7d88c5f13c5f06feb81f53f9b123fd) - Justin Gross [#919](https://github.com/mezmo/aura/issues/919)
+
+* share the lookup of a wrapper's extracted fields [db8e47e](https://github.com/mezmo/aura/commit/db8e47ebb0c4dd3311f955752d4f94681ac793fe) - Jacob Hull
+
+
+
+### Continuous Integration
+
+* build images only after changeset checks pass [aee288a](https://github.com/mezmo/aura/commit/aee288a93fa8c2ce03735c7cdc7ffcb05ea9001a) - Dan Hable
+
+* build tests through nextest and pool coverage profiles [4ac2e34](https://github.com/mezmo/aura/commit/4ac2e342d66f306627565c0c4c107b63259c32f7) - Dan Hable
+
+* cook check deps and lint alongside the tests [98aad2d](https://github.com/mezmo/aura/commit/98aad2d1949ccb0ffeef1b6be1fd58ef9eeee295) - Dan Hable
+
+* log when the build and coverage steps start [792c39a](https://github.com/mezmo/aura/commit/792c39a174ef3482b4d73c481db7dd090e57029a) - Dan Hable [#2](https://github.com/mezmo/aura/issues/2)
+
+* pin semantic-release to 25 [174814c](https://github.com/mezmo/aura/commit/174814cbaa9001edeb604e995b5b8788a4e0a451) - Justin Gross
+
+* run build, clippy and tests in one container [033abc8](https://github.com/mezmo/aura/commit/033abc8c4d17ad5a1753ab5072ab81434d5247ab) - Dan Hable
+
+* run the release dry run alongside the test lane [3e5d549](https://github.com/mezmo/aura/commit/3e5d54916f15710af272acbc199b51e8dcaf1a04) - Dan Hable
+
+* run the web server from the test container's binary [1b049a5](https://github.com/mezmo/aura/commit/1b049a513d0a54789a5034d459e15b0084a7719f) - Dan Hable
+
+* shrink the test image and the server cache export [7addd5c](https://github.com/mezmo/aura/commit/7addd5c5a2d6d83652dcc79e6dad539706e2c3eb) - Dan Hable
+
+
+
+### Documentation
+
+* add incident flow video thumbnail [6e9ab72](https://github.com/mezmo/aura/commit/6e9ab72780b9e4fc815d288ec09fa54c99b3ac11) - Chip Johnson
+
+* add parse-don't-validate guidance to claude.md [4466f2c](https://github.com/mezmo/aura/commit/4466f2c3cf1dfb6bfc4e8f1f596c7f0e2ddfe55c) - Justin Gross
+
+* **ci**: explain the ci runner once in test-ci.yml [9eb64f5](https://github.com/mezmo/aura/commit/9eb64f574f7378b2bfccf6328f352502ce87b513) - Dan Hable
+
+* **examples**: point the math-mcp Dockerfile note at the patch [e814a73](https://github.com/mezmo/aura/commit/e814a736863750242825bab18096c26ebc801ce3) - Jacob Hull
+
+* make thumbnail video action explicit [1b03e99](https://github.com/mezmo/aura/commit/1b03e99d1e9114db2a06e106c7422e57c21e213e) - Chip Johnson
+
+* **metrics**: describe the metrics in the development guide [3ee0015](https://github.com/mezmo/aura/commit/3ee001524c46f8479f0b7576d4915a5585e72d24) - Tony Rogers [#852](https://github.com/mezmo/aura/issues/852)
+
+* **orchestration**: drop threshold wording from the prompt comments [c2ba11b](https://github.com/mezmo/aura/commit/c2ba11b8864fadedecc985c5a10d9b4af0f3c592) - Jacob Hull [#886](https://github.com/mezmo/aura/issues/886)
+
+* **orchestration**: keep the lock note on the artifact helper [5d21db7](https://github.com/mezmo/aura/commit/5d21db764b42711d7ff2bfcf7d65934426a8d9d2) - Jacob Hull
+
+* **orchestration**: move timeout comments off the types [c81c386](https://github.com/mezmo/aura/commit/c81c386931740777a695bfed1adecb320194a015) - Sven Delmas
+
+* **orchestration**: say what result_preview is, not how it is built [77ef23c](https://github.com/mezmo/aura/commit/77ef23c3696d72ee054462a2955e555d95e6a73b) - Jacob Hull [#900](https://github.com/mezmo/aura/issues/900)
+
+* **orchestration**: state only what FailedWithOutput holds [41d1589](https://github.com/mezmo/aura/commit/41d15897f9c0fb04888d4e7ff5f3a280e5ef6eb8) - Jacob Hull [#594](https://github.com/mezmo/aura/issues/594)
+
+* replace README animation with YouTube demo [81a1ef1](https://github.com/mezmo/aura/commit/81a1ef165440bdddabcb491ec0d806615f9b8890) - Chip Johnson
+
+* stop documenting client tools for orchestration [9b6ebde](https://github.com/mezmo/aura/commit/9b6ebde89f6db9d361f20f5c962791d75037f8ed) - Jacob Hull
+
+
+
+### Features
+
+* **compose**: add a prometheus and grafana overlay for local metrics [2e631a6](https://github.com/mezmo/aura/commit/2e631a67dc39d913eab1cc73009f2864412c2332) - Tony Rogers [#852](https://github.com/mezmo/aura/issues/852)
+
+* **grafana**: add overview and per-agent dashboards with a name check [4e89f6d](https://github.com/mezmo/aura/commit/4e89f6d4faeeecaaf3a9740329dd9dc66e751dfa) - Tony Rogers [#852](https://github.com/mezmo/aura/issues/852)
+
+* **helm**: wire /metrics into scrape annotations and a servicemonitor [318ca92](https://github.com/mezmo/aura/commit/318ca920fe1e252ae761efd6efdda653d68db99d) - Tony Rogers [#852](https://github.com/mezmo/aura/issues/852)
+
+* **metrics**: record orchestration routing, tasks and hitl approvals [e0acd05](https://github.com/mezmo/aura/commit/e0acd057ca4118f8b52581b35558d6192081fc8c) - Tony Rogers [#852](https://github.com/mezmo/aura/issues/852)
+
+* **metrics**: record runs, llm calls, tools, mcp and the scratchpad [9f57f3c](https://github.com/mezmo/aura/commit/9f57f3cf46520735e4524872cff994060561d0b9) - Tony Rogers [#852](https://github.com/mezmo/aura/issues/852)
+
+* **metrics**: serve opentelemetry metrics on a prometheus endpoint [a1a3172](https://github.com/mezmo/aura/commit/a1a31722a58c36f8970640970a24d602c3d7851e) - Tony Rogers [#852](https://github.com/mezmo/aura/issues/852)
+
+* **runtime**: journal everything the chat stream needs [87ef73f](https://github.com/mezmo/aura/commit/87ef73f67c738e73c2a99b0971a90d5251ae957c) - Mike Shearer
+
+* **runtime**: observers declare whether they collect, claim or attend [31acbe4](https://github.com/mezmo/aura/commit/31acbe40de19d4c63bb850216a7fc5baeada4717) - Justin Gross
+
+* **runtime**: own sessions and the run each executes [d2f2446](https://github.com/mezmo/aura/commit/d2f244614ae03428c14374b31ac07d7277ba689f) - Justin Gross
+
+* **runtime**: place a conversation's overlapping requests on lanes [cf62747](https://github.com/mezmo/aura/commit/cf6274737ba7693cdd969b58f432eca1c6c946c9) - Justin Gross
+
+* **session-store**: keep each run's facts in a run store [f31d964](https://github.com/mezmo/aura/commit/f31d9649aeb9c56172ba184091f4224e8f30ea3a) - Justin Gross
+
+* **web-server**: serve chat completions from the runtime behind a flag [1c8b453](https://github.com/mezmo/aura/commit/1c8b453f8c69057c1303176f1ae5a6ba8afa28ac) - Mike Shearer
+
+* **web-server**: start chat completions on the request's conversation [a1ef315](https://github.com/mezmo/aura/commit/a1ef31581a517897eb39fb7f3d813118691bcd68) - Justin Gross
+
+
+
+### Miscellaneous
+
+* 2026-10-30, Version 0.2.20 [skip ci] [eb6b943](https://github.com/mezmo/aura/commit/eb6b9434df5452c41799e693e96a13cc874bae0f) - Jacob Hull
+
+* Merge pull request #1011 from mezmo/nightly [1851ff8](https://github.com/mezmo/aura/commit/1851ff826045680a75b13f57c01b52940668b03a) - GitHub [#1011](https://github.com/mezmo/aura/issues/1011)
+
+* Merge pull request #1013 from mezmo/main [d6c0b63](https://github.com/mezmo/aura/commit/d6c0b633ff35dc333e1f7013be778b2030c5d7e1) - GitHub [#1013](https://github.com/mezmo/aura/issues/1013)
+
+* Merge pull request #836 from mezmo/sven/worker-timeout-partial-output [a76516c](https://github.com/mezmo/aura/commit/a76516ce8a034d210e4acb698359d8c444e18612) - GitHub [#836](https://github.com/mezmo/aura/issues/836)
+
+* Merge pull request #863 from atishay-kasliwal/fix/827-client-tool-filter [6871e1c](https://github.com/mezmo/aura/commit/6871e1c8a44d90fa21441ea73f0fe9c6a4e98761) - GitHub [#863](https://github.com/mezmo/aura/issues/863)
+
+* Merge remote-tracking branch 'origin/nightly' into sven/worker-timeout-partial-output [7269e90](https://github.com/mezmo/aura/commit/7269e9041f4f7a39abf82cd68b54833ee4d3adeb) - Sven Delmas
+
+
+
+### Performance Improvements
+
+* **orchestration**: skip progress recording with no call timeout [1106a3f](https://github.com/mezmo/aura/commit/1106a3f8e47cfd239a0129ed5e6b0ba4c26e5a1d) - Sven Delmas
+
+* unify dependency features with a cargo-hakari workspace hack [94d06b6](https://github.com/mezmo/aura/commit/94d06b6fdb46196ebc45798f9671ed9bf2b1b315) - Jacob Hull
+
+
+
+### Tests
+
+* **builder**: check client_tool_filter through prepare_agent [7c9e33e](https://github.com/mezmo/aura/commit/7c9e33e2c44f7ca41b5d5f96420e40ab3d10be99) - Atishay Kasliwal [#827](https://github.com/mezmo/aura/issues/827)
+
+* **cli**: build sse test events with the aura-events constructors [29c9a2b](https://github.com/mezmo/aura/commit/29c9a2b7e95b23026443260190a076d328945144) - Jacob Hull [#875](https://github.com/mezmo/aura/issues/875)
+
+* **hitl**: capture the header warning through a global subscriber [987517a](https://github.com/mezmo/aura/commit/987517a657db60e9951451376d803e0c2042c21e) - Mike Shearer [#906](https://github.com/mezmo/aura/issues/906)
+
+* **hitl**: cover the native-tool gate through prepare and workers [098473f](https://github.com/mezmo/aura/commit/098473f260408c8a6f058eb05f7960fd92a205e9) - Jacob Hull [#764](https://github.com/mezmo/aura/issues/764)
+
+* **orchestration**: build the no-task-context wrapper with test_wrapper [4efc3a5](https://github.com/mezmo/aura/commit/4efc3a5b723b1723b99378296955f36767927412) - Jacob Hull [#837](https://github.com/mezmo/aura/issues/837)
+
+* **orchestration**: expect a timed-out worker's tool results decoded [c48ce81](https://github.com/mezmo/aura/commit/c48ce8139d71bdbc08d7d65ed682bfccbcb7a2f4) - Justin Gross
+
+* **orchestration**: hold the persistence lock directly in a lock test [b028dc2](https://github.com/mezmo/aura/commit/b028dc27aed9e15f903da2114d22c7dad18368b5) - Mike Shearer [#896](https://github.com/mezmo/aura/issues/896)
+
+* **orchestration**: keep the stalled flag comment to its meaning [35fb5cd](https://github.com/mezmo/aura/commit/35fb5cd3aaddaa4b0b7a26062761bbcd36b0ce80) - Sven Delmas
+
+* **runtime**: pin that a run waits only on earlier observer writes [d70da6e](https://github.com/mezmo/aura/commit/d70da6ea02c7b7232c21f05e5192e7983991681c) - Justin Gross
+
+* **slack**: bound reconnect gaps by the no-reset delays [c2a819f](https://github.com/mezmo/aura/commit/c2a819fcdc21cfe04eebbc16fac04243dff94c57) - Jacob Hull [#905](https://github.com/mezmo/aura/issues/905)
+
+
+
+### **BREAKING CHANGES**
+
+* aura.tool_complete reports a failed call's error as
+the text the call produced, without the type label the web server
+added, so "ToolError: 401 Unauthorized" arrives as "Tool returned an
+error: 401 Unauthorized", and cuts it to TOOL_RESULT_MAX_LENGTH like a
+result. aura.orchestrator.tool_call_completed reports an internal
+tool's string output as its text, where it sent the JSON-quoted
+string. A client that parses the type label or unquotes the output
+must read the text as it is.
+
 ## [0.2.20](https://github.com/mezmo/aura/compare/v0.2.19...v0.2.20) (2026-10-30)
 
 
