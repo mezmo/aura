@@ -54,6 +54,7 @@ aura/
 │   ├── aura-config/         # TOML parser and config loader
 │   ├── aura-events/         # Shared SSE event types (lightweight, no agent deps)
 │   ├── aura-plugin/         # Plugin API: the traits plugins implement and the host API
+│   ├── aura-plugin-grpc/    # gRPC plugin: runs outside plugins as processes over aura.plugin
 │   ├── aura-plugin-proto/   # The aura.plugin.v1 gRPC contract, its spec set and generated code
 │   ├── aura-telemetry/      # Anonymous CLI telemetry (see https://docs.mezmo.com/aura/telemetry)
 │   ├── aura-telemetry-derive/ # Derive macros for aura-telemetry
@@ -91,6 +92,7 @@ Make targets are composed from modular includes under `.makefiles/` (rust, docke
 | `make start` / `make stop` | Start/stop the Docker Compose setup        |
 | `make hakari`          | Regenerate `crates/workspace-hack` after changing a dependency or its features |
 | `make lint-hakari`     | Fail when `crates/workspace-hack` is out of date |
+| `make test-plugins`    | Run the gRPC plugin's contract and host tests  |
 
 ### Workspace hack
 
@@ -127,6 +129,10 @@ cargo test --workspace
 Unit tests don't require any external services or API keys.
 
 Config validation is covered by `cargo test -p aura-config`, including `test_all_shipped_configs_parse`, which validates every `.toml` file in `configs/`, `examples/`, and `quickstart.toml`.
+
+### gRPC plugin tests
+
+The gRPC plugin is off by default, since `aura-web-server`'s `default` features and `aura-cli`'s `webserver` feature leave out `plugin-grpc` until the contract's first release, which `crates/aura-plugin-proto/README.md` describes. `cargo build -p aura-cli --features plugin-grpc` builds an `aura` binary with it, and `aura-web-server` has a `plugin-grpc` feature of its own. `make test-plugins` runs the contract's tests, which check the naming and shape rules of its spec set and compile the protos with protoc as well as protox, and the host's tests, which run an in-process fake plugin over real sockets.
 
 ### Integration Tests
 

@@ -26,6 +26,10 @@ webserver = ["dep:aura-web-server", "aura-web-server/otel"]
 # Redis/Valkey session-store backend for web-server mode (`AURA_SESSION_STORE=redis`).
 session-store-redis = ["webserver", "aura-web-server/session-store-redis"]
 
+# The gRPC plugin (`[[plugins]] name = "grpc"`), off by default until its
+# contract is released.
+plugin-grpc = ["webserver", "aura-web-server/plugin-grpc"]
+
 [dependencies]
 tokio = { workspace = true }
 serde = { workspace = true }

@@ -5,12 +5,22 @@
 use aura_plugin::Plugin;
 
 pub(crate) fn plugins() -> Vec<Box<dyn Plugin>> {
-    Vec::new()
+    vec![
+        #[cfg(feature = "plugin-grpc")]
+        Box::new(aura_plugin_grpc::GrpcPlugin::new()),
+    ]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_grpc_plugin_is_registered_only_when_compiled_in() {
+        let registered = plugins().iter().any(|plugin| plugin.name() == "grpc");
+
+        assert_eq!(registered, cfg!(feature = "plugin-grpc"));
+    }
 
     /// An entry without `id` uses its plugin's name as its id, so every name
     /// has to pass the id rule.
