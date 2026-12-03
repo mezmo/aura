@@ -1,14 +1,4 @@
-//! Replay acceptance for the SQLite journal backend over the public
-//! path: the factory built from the sqlite session-store
-//! configuration, the production runtime over the store it hands out,
-//! and a session whose seeded events replay exactly after the store is
-//! closed and reopened, with the runtime's own attach continuing the
-//! stream densely past the seeded terminal event.
-//!
-//! The replay oracle needs the crate's `session-store-sqlite` feature;
-//! the factory-rejection test runs without it, so only the
-//! SQLite-dependent imports and tests are gated and the file compiles
-//! in both feature states.
+//! Replay acceptance for the SQLite journal backend over the public path.
 
 #[cfg(feature = "session-store-sqlite")]
 use std::sync::Arc;
@@ -103,7 +93,7 @@ fn seed_run() -> RunId {
         .expect("a fixed well-formed run id")
 }
 
-/// The continuation's fixed run id: a new run on the same session.
+/// The continuation's run id, a second run on the same session.
 #[cfg(feature = "session-store-sqlite")]
 fn continuation_run() -> RunId {
     "0191e8c0-2222-7000-8000-000000000002"
@@ -133,8 +123,6 @@ fn usage() -> TokenUsage {
     }
 }
 
-/// One seeded run: `Started` at 1, a content delta at 2, and the
-/// `Finished` terminal at 3.
 #[cfg(feature = "session-store-sqlite")]
 fn seeded_events(session: &SessionId, run: RunId) -> Vec<SessionEvent> {
     vec![
@@ -172,9 +160,6 @@ fn seeded_events(session: &SessionId, run: RunId) -> Vec<SessionEvent> {
     ]
 }
 
-/// Whole-event equality against a fixture expectation: every field of
-/// the event under test, the store-minted position included, compares
-/// through the event's serialized form.
 #[cfg(feature = "session-store-sqlite")]
 fn assert_event(actual: &SessionEvent, expected: &SessionEvent, label: &str) {
     assert_eq!(
@@ -184,10 +169,6 @@ fn assert_event(actual: &SessionEvent, expected: &SessionEvent, label: &str) {
     );
 }
 
-/// Stores the fixture events through the store's journal handle. Each
-/// append expects the previous fixture position, so the store's own
-/// minting is compared against the fixture's dense sequence, never
-/// against an earlier append's return.
 #[cfg(feature = "session-store-sqlite")]
 async fn seed(handle: &Arc<dyn JournalStore>, session: &SessionId, events: &[SessionEvent]) {
     let mut expected = None;
@@ -211,9 +192,6 @@ async fn seed(handle: &Arc<dyn JournalStore>, session: &SessionId, events: &[Ses
     }
 }
 
-/// Reads the subscription's next item as a stored event. A gap, an
-/// entry the store cannot decode, or a stalled stream ends the oracle:
-/// every expected position must arrive as a decodable event.
 #[cfg(feature = "session-store-sqlite")]
 async fn next_event(subscription: &mut Subscription) -> Arc<SessionEvent> {
     let item = tokio::time::timeout(READ_DEADLINE, subscription.next())
@@ -229,11 +207,6 @@ async fn next_event(subscription: &mut Subscription) -> Arc<SessionEvent> {
     }
 }
 
-/// The public-path replay oracle. A factory or runtime that keeps its
-/// journals volatile replays nothing here: the reopened session would
-/// hold only the attach event at seq 1, not the seeded `Started` at
-/// the same position, and the head it leaves would refuse the
-/// continuation's append.
 #[cfg(feature = "session-store-sqlite")]
 #[tokio::test]
 async fn configured_factory_runtime_replays_after_reopen() {
@@ -241,8 +214,6 @@ async fn configured_factory_runtime_replays_after_reopen() {
     let session = session();
     let seeded = seeded_events(&session, seed_run());
 
-    // Seed through the first instance's journal handle, then drop
-    // every handle to the file.
     {
         let store = build_session_store(&sqlite_config(&dir))
             .await
@@ -274,9 +245,8 @@ async fn configured_factory_runtime_replays_after_reopen() {
         assert_event(&event, expected, "a seeded event replayed after the reopen");
     }
 
-    // The runtime appends its own attach at the stored head plus one.
-    // Its clock and observer id are the runtime's; everything else is
-    // the session's stream shape.
+    // The attach's clock and observer id are the runtime's. Everything
+    // else is the session's stream shape.
     let attached = next_event(&mut subscription).await;
     assert_eq!(
         attached.seq,
@@ -297,8 +267,8 @@ async fn configured_factory_runtime_replays_after_reopen() {
     assert_eq!(observer.kind, ObserverKind::Collecting);
     assert!(!observer.presence);
 
-    // The detach is awaited before the drain, so the stream's head is
-    // exact once the runtime lets the session go.
+    // The detach is awaited before the drain, so the head is exact once
+    // the runtime lets the session go.
     tokio::time::timeout(READ_DEADLINE, subscription.detach())
         .await
         .expect("the observer's detach never reached the session's stream");
@@ -315,13 +285,9 @@ async fn configured_factory_runtime_replays_after_reopen() {
         "the head is the seeded three plus the attach and the detach"
     );
 
-    // Every handle from the runtime's instance is gone before the
-    // file reopens.
     drop(store);
     drop(runtime);
 
-    // A third instance appends at the captured head, and the whole
-    // stream replays densely from the beginning.
     let reopened = build_session_store(&sqlite_config(&dir))
         .await
         .expect("the sqlite store reopens a third time over the same file");
@@ -425,11 +391,8 @@ async fn configured_factory_runtime_replays_after_reopen() {
     );
 }
 
-/// The feature-off factory refuses the sqlite backend structurally:
-/// the variant names the backend and the feature that would carry it,
-/// without ever opening the configured path. The path names a file
-/// nothing could open, so a body that tried the filesystem would
-/// answer a connection error instead of this refusal.
+/// The path could never open, so a factory that tried the filesystem
+/// would answer a connection error instead.
 #[cfg(not(feature = "session-store-sqlite"))]
 #[tokio::test]
 async fn feature_off_factory_refuses_the_sqlite_backend() {
