@@ -11643,45 +11643,26 @@ mod coordinator_artifact_tests {
         );
     }
 
-    /// The wave loop writes a finished task's artifact while other worker
-    /// futures sit unpolled. One of them pending on a file write with the
-    /// shared mutex held must not stall that write (mezmo/aura#896).
+    /// The wave loop writes a finished task's artifact while another worker
+    /// can hold the shared persistence mutex across a file write, unpolled on
+    /// the same task. The artifact write must not wait on that mutex
+    /// (mezmo/aura#896).
     #[tokio::test]
     async fn a_result_artifact_is_written_while_a_worker_holds_the_persistence_lock() {
-        use futures::StreamExt;
-        use futures::stream::FuturesUnordered;
-
         let temp = tempfile::tempdir().unwrap();
         let orchestrator = orchestrator(temp.path(), None, None).await;
         let snapshot = orchestrator.persistence.lock().await.clone();
 
-        type Worker<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = &'static str> + 'a>>;
-        let mut workers: FuturesUnordered<Worker<'_>> = FuturesUnordered::new();
-        workers.push(Box::pin(async {
-            orchestrator
-                .record_worker_execution(0, "task", 1, 1, Ok("output"), None, "prompt")
-                .await;
-            "holder"
-        }));
-        workers.push(Box::pin(async { "finished" }));
-
-        // Polls the holder first, which locks the mutex and pends on its
-        // first file write, then the task that finishes.
-        assert_eq!(workers.next().await, Some("finished"));
-        assert!(
-            orchestrator.persistence.try_lock().is_err(),
-            "the holder must still own the persistence lock"
-        );
-
+        let held = orchestrator.persistence.lock().await;
         let kept = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             orchestrator.maybe_create_artifact(&snapshot, 1, Some("files"), big_artifact()),
         )
         .await
         .expect("the artifact write waited on the persistence lock");
-        assert!(kept.contains("saved to artifact:"), "{kept}");
+        drop(held);
 
-        assert_eq!(workers.next().await, Some("holder"));
+        assert!(kept.contains("saved to artifact:"), "{kept}");
     }
 
     /// The coordinator's artifact tools with their run bound, as
