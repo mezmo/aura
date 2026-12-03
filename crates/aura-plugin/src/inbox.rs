@@ -323,6 +323,15 @@ impl<M: Send + Sync + 'static> Reservation<M> {
         &self.session
     }
 
+    /// Whether another of the session's messages was held when this one took
+    /// its place.
+    ///
+    /// Such a message waits for that one's turn first.
+    #[must_use]
+    pub fn behind(&self) -> bool {
+        self.place.behind
+    }
+
     /// Hands `message` to the inbox, which answers it in a task started with
     /// [`Host::spawn`](crate::Host::spawn).
     pub fn submit(self, message: M) {
@@ -451,6 +460,8 @@ struct Place {
     lines: Arc<Lines>,
     session: SessionId,
     ticket: Ticket,
+    /// Another message of the session was held when this one entered.
+    behind: bool,
 }
 
 enum Ticket {
@@ -470,6 +481,7 @@ impl Lines {
             return None;
         }
         let line = lines.entry(session.clone()).or_default();
+        let behind = line.held > 0;
         line.held += 1;
         let ticket = if line.serving {
             let (next, ticket) = oneshot::channel();
@@ -483,6 +495,7 @@ impl Lines {
             lines: Arc::clone(self),
             session: session.clone(),
             ticket,
+            behind,
         })
     }
 }
@@ -1054,6 +1067,9 @@ pub(crate) mod tests {
         let first = inbox.reserve(session.clone()).unwrap();
         let second = inbox.reserve(session.clone()).unwrap();
         assert_eq!(second.session(), &session);
+        assert!(!first.behind());
+        assert!(second.behind());
+        assert!(!inbox.reserve(host.session("b")).unwrap().behind());
         second.submit("a2");
         settle().await;
         assert!(recorder.calls().is_empty());
