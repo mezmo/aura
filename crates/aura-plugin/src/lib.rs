@@ -30,7 +30,8 @@
 //!    gets a [`PluginEntry`] with the entry's id, the [`AgentView`] of its
 //!    agent and its settings. It does no I/O, and an error fails startup.
 //! 2. Right after `configure`, the host reads
-//!    [`PluginInstance::tool_catalog`] once.
+//!    [`PluginInstance::tool_catalog`] and [`PluginInstance::name`] once
+//!    each.
 //! 3. The host calls [`PluginInstance::start`] on every instance at once,
 //!    each within [`START_TIMEOUT`]. `start`
 //!    does the instance's first I/O, such as checking its credentials with
@@ -54,6 +55,14 @@
 //! `run_background` gets, and an instance has no other stop signal. From then
 //! on [`Host::await_turn`] refuses and routes answer 503. The grace period
 //! waits for every task given to [`Host::spawn`].
+//!
+//! # Names
+//!
+//! Each instance serves under a name, its plugin's [`Plugin::name`] unless
+//! [`PluginInstance::name`] gives an [`InstanceName`] of its own. The name
+//! begins the instance's session ids, the namespace of its shared state, its
+//! route prefix and the keys of its runs' trace fields. An instance's own
+//! name has one dot and a plugin's has none, so the two never collide.
 //!
 //! # Tools and run scopes
 //!
@@ -90,9 +99,10 @@
 //! # Shared state
 //!
 //! Each instance has three stores in one namespace of its own, so no other
-//! instance reads or writes them. The namespace joins the plugin's name with
-//! the instance's identity, which its sessions carry as well: the instance
-//! key, or the entry id and agent for an instance without a key.
+//! instance reads or writes them. The namespace joins the instance's
+//! [name](crate#names) with its identity, which its sessions carry as well:
+//! the instance key, or the entry id and agent for an instance without a
+//! key.
 //!
 //! - [`Host::kv`] gives a [`PluginKv`] of small values that expire.
 //! - [`Host::records`] gives [`PluginRecords`], values that expire, which a
@@ -111,10 +121,11 @@
 //!
 //! An instance with an instance key can serve HTTP. It declares
 //! [`RouteSpec`]s in [`PluginInstance::routes`], and the server mounts them
-//! under `/plugins/{plugin name}/{instance key}/`, on the plugin listener
-//! that operators expose, or on the server's API listener when no plugin
-//! listener runs. [`PluginInstance::handle_http`] answers each request to a
-//! declared route with an [`HttpResponse`].
+//! under `/plugins/{name}/{instance key}/`, with the instance's
+//! [name](crate#names), on the plugin listener that operators expose, or on
+//! the server's API listener when no plugin listener runs.
+//! [`PluginInstance::handle_http`] answers each request to a declared route
+//! with an [`HttpResponse`].
 
 mod bus;
 mod http;
@@ -164,13 +175,12 @@ pub mod host {
 /// [`configure`](Self::configure) once for each entry that names it. See the
 /// [crate docs](crate) for an example.
 pub trait Plugin: Send + Sync + 'static {
-    /// The plugin's name in `[[plugins]]`, and the prefix of the session ids
-    /// it may start runs on.
+    /// The plugin's name in `[[plugins]]`, and the [name](crate#names) its
+    /// instances serve under unless they give one of their own.
     ///
     /// An entry without an `id` takes the name as its id, so the name is 1 to
     /// 64 of `[a-z0-9_-]`. The server reserves the session prefix
-    /// `{name}:`, so no chat client can name a plugin's session. The host puts
-    /// the keys of [`RunDescription::trace_fields`] under `{name}.`.
+    /// `{name}:`, so no chat client can name a plugin's session.
     fn name(&self) -> &'static str;
 
     /// Parses and checks one `[[plugins]]` entry, without I/O, and returns
@@ -330,7 +340,7 @@ pub trait PluginInstance: Send + Sync {
     }
 
     /// The routes this instance serves, each under
-    /// `/plugins/{plugin name}/{instance key}/`.
+    /// `/plugins/{name}/{instance key}/`.
     ///
     /// The host reads them once, after `start`, from each instance. An
     /// instance that declares any must return an instance key from `start`.
@@ -394,6 +404,18 @@ pub trait PluginInstance: Send + Sync {
         Vec::new()
     }
 
+    /// A [name](crate#names) of the instance's own, such as the name of the
+    /// outside code it runs. The default returns `None`.
+    ///
+    /// The host reads it once, right after [`Plugin::configure`]. A name
+    /// stands for one code, so startup fails for two instances whose names
+    /// match and whose [`InstanceName::code`]s differ. A plugin that returns
+    /// a name reads the entry's `name` setting as an override. A panic fails
+    /// startup.
+    fn name(&self) -> Option<InstanceName> {
+        None
+    }
+
     /// The scope that answers this run's calls to the instance's tools.
     ///
     /// A run gets a scope from each instance that gives it one of its tools,
@@ -418,6 +440,68 @@ pub trait PluginInstance: Send + Sync {
         _run: RunInfo,
     ) -> Result<Arc<dyn RunScope>, PluginError> {
         Err(PluginError::new("this plugin gives runs no tools"))
+    }
+}
+
+/// A name an instance serves under in place of its plugin's, from
+/// [`PluginInstance::name`], with the code it runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstanceName {
+    name: String,
+    code: String,
+}
+
+impl InstanceName {
+    /// The most bytes each part of a name holds.
+    pub const MAX_PART_LEN: usize = 64;
+
+    /// `name` is `owner.name`, two parts of 1 to [`MAX_PART_LEN`] of
+    /// `[a-z0-9-]` joined by one dot. `code` stands for what the instance
+    /// runs, such as a digest of its code.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`PluginError`] that quotes a `name` outside the rule.
+    ///
+    /// [`MAX_PART_LEN`]: Self::MAX_PART_LEN
+    pub fn new(name: impl Into<String>, code: impl Into<String>) -> Result<Self, PluginError> {
+        let name = name.into();
+        if !Self::is_valid(&name) {
+            return Err(PluginError::new(format!(
+                "the name `{name}` is not two parts of 1 to {} of a-z, 0-9 and `-` joined by \
+                 one dot, such as `acme.tickets`",
+                Self::MAX_PART_LEN
+            )));
+        }
+        Ok(Self {
+            name,
+            code: code.into(),
+        })
+    }
+
+    /// Whether `name` meets the rule [`new`](Self::new) checks.
+    #[must_use]
+    pub fn is_valid(name: &str) -> bool {
+        let part = |part: &str| {
+            (1..=Self::MAX_PART_LEN).contains(&part.len())
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        };
+        name.split_once('.')
+            .is_some_and(|(owner, rest)| part(owner) && part(rest))
+    }
+
+    /// The name, `owner.name`.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// What the instance runs under the name.
+    #[must_use]
+    pub fn code(&self) -> &str {
+        &self.code
     }
 }
 
@@ -466,8 +550,9 @@ pub trait Host: Send + Sync {
     /// background work fails. It logs each change.
     fn set_status(&self, status: ReportedStatus, reason: Option<String>);
 
-    /// The session `{plugin name}:{identity}:{rest}`, where `rest` names a
-    /// conversation within the instance, such as a channel and thread.
+    /// The session `{name}:{identity}:{rest}`, with the instance's
+    /// [name](crate#names), where `rest` names a conversation within the
+    /// instance, such as a channel and thread.
     ///
     /// The identity is the instance key, or for an instance without one
     /// `{entry id}.{agent uuid}`, with the v5 UUID of the agent id. The
@@ -509,8 +594,8 @@ pub trait Host: Send + Sync {
     ///
     /// The server's streaming timeout, `--streaming-timeout-secs`, bounds
     /// the run. The host sets each [`RunDescription::trace_fields`] pair on
-    /// the run's `agent.stream` span under the key `{plugin name}.{key}`, and
-    /// the run's log lines carry them.
+    /// the run's `agent.stream` span under the key `{name}.{key}`, with the
+    /// instance's [name](crate#names), and the run's log lines carry them.
     ///
     /// A run still live on the session holds the start back until the
     /// runtime has let it go, such as an earlier turn's run that is still
@@ -525,10 +610,10 @@ pub trait Host: Send + Sync {
     ///   start after shutdown begins but before the drain goes ahead, so a
     ///   message already taken up is answered within the grace period.
     /// - [`StartError::Failed`] refuses a session outside
-    ///   `{plugin name}:{identity}:`, every run of an agent with a `[hitl]`
-    ///   block, since a plugin run has nobody to approve a gated tool, a run
-    ///   whose `begin_run` failed, a [`RunDescription::run_id`] that names a
-    ///   run the runtime still holds, and a run the runtime cannot start.
+    ///   `{name}:{identity}:`, every run of an agent with a `[hitl]` block,
+    ///   since a plugin run has nobody to approve a gated tool, a run whose
+    ///   `begin_run` failed, a [`RunDescription::run_id`] that names a run
+    ///   the runtime still holds, and a run the runtime cannot start.
     ///
     /// # Cancellation
     ///
@@ -747,6 +832,37 @@ mod tests {
         assert_eq!(Arc::strong_count(&guard), 1);
     }
 
+    #[test]
+    fn an_instance_name_is_two_parts_joined_by_one_dot() {
+        for name in [
+            "acme.tickets",
+            "a.b",
+            "acme-labs.tickets-2",
+            &format!("{}.x", "o".repeat(64)),
+        ] {
+            assert!(InstanceName::is_valid(name), "{name}");
+        }
+        for name in [
+            "",
+            "tickets",
+            ".tickets",
+            "acme.",
+            "a.b.c",
+            "a..b",
+            "Acme.tickets",
+            "acme.tick_ets",
+            "acme tickets.x",
+            "acme:x.y",
+            &format!("{}.x", "o".repeat(65)),
+        ] {
+            assert!(!InstanceName::is_valid(name), "{name}");
+        }
+        let error = InstanceName::new("tickets", "c").unwrap_err();
+        assert!(error.message.contains("`tickets`"), "{error}");
+        let name = InstanceName::new("acme.tickets", "sha256:1").unwrap();
+        assert_eq!((name.name(), name.code()), ("acme.tickets", "sha256:1"));
+    }
+
     struct Bare;
 
     impl PluginInstance for Bare {}
@@ -782,6 +898,7 @@ mod tests {
         let response = Bare.handle_http(Arc::clone(&host), request).await.unwrap();
         assert_eq!(response.status, 404);
         assert!(Bare.tool_catalog().is_empty());
+        assert_eq!(Bare.name(), None);
         assert!(Bare.begin_run(host, run).await.is_err());
         assert_eq!(BareScope.guidance(), None);
     }

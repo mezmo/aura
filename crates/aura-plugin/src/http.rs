@@ -24,7 +24,8 @@ impl std::fmt::Display for HttpMethod {
 }
 
 /// One method on one path, mounted under the instance's prefix
-/// `/plugins/{plugin name}/{instance key}/`.
+/// `/plugins/{name}/{instance key}/`, with the instance's
+/// [name](crate#names).
 ///
 /// An instance returns its routes from [`PluginInstance::routes`] and answers
 /// them in [`PluginInstance::handle_http`]. A route serves on the plugin
