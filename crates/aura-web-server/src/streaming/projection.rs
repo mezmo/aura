@@ -134,14 +134,16 @@ impl SseProjector {
         }
     }
 
-    /// Projects one of the run's agent events. Every agent event shows the
-    /// run is alive, so even an event with no frame returns a pulse for the
-    /// timers. Otherwise turning custom events off would make a working run
-    /// look stalled.
+    /// Projects one of the run's agent events. Every agent event but a turn's
+    /// start shows the run is alive, so even an event with no frame returns
+    /// a pulse for the timers. Otherwise turning custom events off would make
+    /// a working run look stalled. A turn starts before its model call, so
+    /// it says nothing of the provider and leaves the timers alone.
     fn project_agent_event(&mut self, event: &AgentEvent) -> Projected {
         use AgentEventPayload as Payload;
 
         let (frames, pulse) = match &event.payload {
+            Payload::TurnStarted { .. } => return Projected::Nothing,
             Payload::SessionInfo {
                 model,
                 model_context_limit,
@@ -1663,6 +1665,21 @@ mod tests {
                 let (frames, pulse) = frames_of(&mut projector(false), event);
                 assert_eq!(pulse, Pulse::Opening);
                 assert!(frames.is_empty());
+            }
+        }
+
+        /// A turn starts before its model call, so it gives the timers
+        /// nothing, not even the first chunk.
+        #[test]
+        fn a_turns_start_moves_no_timer() {
+            for custom_events in [true, false] {
+                let mut projector = projector(custom_events);
+                let run = projector.run();
+                let started = single(AgentEventPayload::TurnStarted { turn: 1 });
+                assert!(matches!(
+                    projector.project(&agent_item(run, started)),
+                    Projected::Nothing
+                ));
             }
         }
 

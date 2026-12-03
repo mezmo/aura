@@ -27,7 +27,7 @@ use crate::config::SkillConfig;
 use crate::error::BuilderError;
 use crate::forwarded_headers::ForwardedHeaders;
 use crate::hitl::DecisionId;
-use crate::orchestration::{ScriptedCompletionModel, ScriptedTurn};
+use crate::orchestration::{ScriptedCompletionModel, ScriptedToolCall, ScriptedTurn};
 use crate::passthrough_tool::PASSTHROUGH_MARKER;
 use crate::provider_agent::{
     ProviderAgent, StreamError, StreamItem, StreamedUserContent, ToolResult, ToolResultKind,
@@ -923,6 +923,47 @@ async fn a_run_journals_its_lifecycle_around_the_agents_events() {
     assert_eq!(
         h.runtime.session_state(&SessionId::new("s1").unwrap()),
         Some(AgentState::Done)
+    );
+}
+
+/// A single agent's hook marks each model turn ahead of the turn's own
+/// events, so a reader can tell where one turn's text ends.
+#[tokio::test]
+async fn a_single_agent_journals_the_start_of_each_turn() {
+    let h = harness(TestPreparer::new(
+        &["a"],
+        vec![Prepared::Scripted(vec![
+            ScriptedTurn::tool_calls(vec![ScriptedToolCall::new(
+                "call_1",
+                "lookup",
+                serde_json::json!({}),
+            )])
+            .with_text("Checking."),
+            ScriptedTurn::text("Found it."),
+        ])],
+    ));
+
+    let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    h.ended(run).await;
+    let events = h.journal(&SessionId::new("s1").unwrap()).await;
+
+    let turns_and_text: Vec<String> = events
+        .iter()
+        .filter_map(|event| match &event.payload {
+            SessionEventPayload::Agent(AgentEvent {
+                payload: AgentEventPayload::TurnStarted { turn },
+                ..
+            }) => Some(format!("turn {turn}")),
+            SessionEventPayload::Agent(AgentEvent {
+                payload: AgentEventPayload::TextDelta { content },
+                ..
+            }) => Some(content.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        turns_and_text,
+        ["turn 1", "Checking.", "turn 2", "Found it."]
     );
 }
 
