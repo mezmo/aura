@@ -504,14 +504,21 @@ impl RunStore for GatedRunStore {
     }
 }
 
-/// A faulty run store.
+/// A run store that panics on every write of a run's ending.
 struct PanickingRunStore {
     inner: Arc<InMemoryRunStore>,
+    /// How many times the facts of a run that has ended were put.
+    ending_writes: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait]
 impl RunStore for PanickingRunStore {
+    /// Panics instead of storing the facts of a run that has ended.
     async fn put(&self, facts: &RunFacts) -> Result<(), SessionStoreError> {
+        if facts.run.status.is_terminal() {
+            self.ending_writes.fetch_add(1, Ordering::SeqCst);
+            panic!("the run store panicked while storing a run's ending");
+        }
         self.inner.put(facts).await
     }
 
@@ -2292,6 +2299,7 @@ async fn a_run_whose_final_store_write_panics_keeps_its_ending() {
         retention,
         Arc::new(PanickingRunStore {
             inner: Arc::clone(&runs),
+            ending_writes: std::sync::atomic::AtomicUsize::new(0),
         }) as Arc<dyn RunStore>,
         runs,
     );
@@ -2313,9 +2321,9 @@ async fn a_run_whose_final_store_write_panics_keeps_its_ending() {
     );
 }
 
-/// A run whose ending panics before its session is freed is marked failed
-/// in this process and retired like any ended run, so its session does not
-/// stay held.
+/// A run whose ending panics before its session is freed is marked failed,
+/// in this process and in the run store, and retired like any ended run, so
+/// its session does not stay held.
 #[tokio::test(start_paused = true)]
 async fn a_run_whose_ending_panics_before_its_session_is_freed_fails() {
     let retention = Duration::from_secs(60);
@@ -2337,10 +2345,54 @@ async fn a_run_whose_ending_panics_before_its_session_is_freed_fails() {
     let facts = h.ended(run).await;
 
     assert_eq!(facts.run.status, RunStatus::Failed);
+    assert_eq!(stored(&h, run).await.run.status, RunStatus::Failed);
     assert_eq!(h.runtime.session_state(&session), Some(AgentState::Done));
 
     tokio::time::sleep(retention + Duration::from_secs(1)).await;
     eventually("the run is let go", || h.runtime.facts(&run).is_none()).await;
+    assert_eq!(
+        h.runtime.session_state(&session),
+        None,
+        "the session goes once it holds nothing"
+    );
+}
+
+/// A run whose ending panics before its session is freed is retired like
+/// any ended run when the run store panics on its failed facts too, so its
+/// session does not stay held.
+#[tokio::test(start_paused = true)]
+async fn a_run_whose_ending_panics_is_retired_when_the_run_store_panics_too() {
+    let retention = Duration::from_secs(60);
+    let runs = Arc::new(InMemoryRunStore::new());
+    let journals = Arc::new(InMemoryJournalStore::new());
+    let run_store = Arc::new(PanickingRunStore {
+        inner: Arc::clone(&runs),
+        ending_writes: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let h = harness_with(
+        TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]),
+        retention,
+        Arc::clone(&run_store) as Arc<dyn RunStore>,
+        runs,
+        Arc::new(PanickingJournalStore {
+            inner: Arc::clone(&journals),
+        }) as Arc<dyn JournalStore>,
+        journals,
+    );
+    let session = SessionId::new("s1").unwrap();
+
+    let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    let facts = h.ended(run).await;
+
+    assert_eq!(facts.run.status, RunStatus::Failed);
+
+    tokio::time::sleep(retention + Duration::from_secs(1)).await;
+    eventually("the run is let go", || h.runtime.facts(&run).is_none()).await;
+    assert_eq!(
+        run_store.ending_writes.load(Ordering::SeqCst),
+        1,
+        "the run's failed facts were written once, and the store panicked"
+    );
     assert_eq!(
         h.runtime.session_state(&session),
         None,
