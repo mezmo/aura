@@ -137,13 +137,13 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
         .unwrap_or("no message")
 }
 
-/// Frees the session from a run whose ending panicked before `release` freed
+/// Frees the session from a run whose ending panicked before `finish_run` freed
 /// it, and marks the run failed in memory only. Nothing is written to the
 /// journal or the run store. The run counts as retained, like any other ended
 /// run, so `retire` lets it go the same way.
 ///
-/// A panic after `release` changes nothing: the run already has the ending
-/// it reached, and `release` already counted it.
+/// A panic after `finish_run` changes nothing: the run already has the ending
+/// it reached, and `finish_run` already counted it.
 fn fail_without_ending(shared: &Shared, session: &SessionRecord, record: &RunRecord) {
     let mut state = session.lock();
     if !free(shared, &mut state, record) {
@@ -856,7 +856,7 @@ async fn end(
         attributes.record_output(span, &ending, answer);
     }
     let (stamped, facts) = journal_ending(session, record, terminal, status, parked, usage).await;
-    release(shared, session, record, stamped, facts, true).await;
+    finish_run(shared, session, record, stamped, facts, true).await;
     // Drop the agent now that its run has ended. For a single agent this
     // also drops the prepared agent and closes its MCP connections.
     drop(agent);
@@ -932,7 +932,7 @@ pub(super) async fn end_abandoned(shared: &Shared, session: &SessionRecord, reco
         .unwrap_or_else(|| "the run did not stop within the shutdown grace period".to_owned());
     let (terminal, status) = cancelled(cause, Some(reason), usage);
     let (stamped, facts) = journal_ending(session, record, terminal, status, None, usage).await;
-    release(shared, session, record, stamped, facts, false).await;
+    finish_run(shared, session, record, stamped, facts, false).await;
 }
 
 /// Appends `terminal` to the session's journal, and returns the appended
@@ -991,7 +991,7 @@ async fn journal_ending(
 /// reader never sees the session free while the run still looks live, or
 /// the reverse. `retained` says whether the run is held for the retention
 /// window.
-async fn release(
+async fn finish_run(
     shared: &Shared,
     session: &SessionRecord,
     record: &RunRecord,
