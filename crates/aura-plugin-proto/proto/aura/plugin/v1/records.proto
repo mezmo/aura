@@ -1,0 +1,98 @@
+// records.proto of aura.plugin.v1 holds `RecordsService`, the entry's
+// records, shared on every pod. Every call is a store call, and a
+// reply with no case reads as `StoreError.invalid`. See
+// spec/services.md, Stores.
+
+syntax = "proto3";
+
+package aura.plugin.v1;
+
+import "aura/plugin/v1/types.proto";
+import "google/protobuf/duration.proto";
+import "google/protobuf/empty.proto";
+
+option csharp_namespace = "Mezmo.Aura.Plugin.V1";
+option java_multiple_files = true;
+option java_outer_classname = "RecordsProto";
+option java_package = "com.mezmo.aura.plugin.v1";
+
+service RecordsService {
+  // Writes the record into `group`, or none, when the stored record meets
+  // `expect`.
+  rpc Put(RecordsServicePutRequest) returns (RecordsServicePutResponse);
+  // Removes the record.
+  rpc Delete(RecordsServiceDeleteRequest)
+      returns (RecordsServiceDeleteResponse) {
+    option idempotency_level = IDEMPOTENT;
+  }
+  // A page of the records in `group` in byte order of their keys, after
+  // `after`.
+  rpc List(RecordsServiceListRequest) returns (RecordsServiceListResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+}
+
+// What a write needs the stored record to be. Unset reads as `any`, and a
+// set one with no case is refused.
+message Expect {
+  oneof kind {
+    google.protobuf.Empty any = 1;
+    google.protobuf.Empty absent = 2;
+  }
+}
+
+message RecordsServicePutRequest {
+  string key = 1;
+  bytes value = 2;
+  // Unset reads as zero, which is below the TTL floor.
+  google.protobuf.Duration ttl = 3;
+  optional string group = 4;
+  Expect expect = 5;
+}
+
+message RecordsServicePutResponse {
+  oneof reply {
+    google.protobuf.Empty written = 1;
+    Unmet unmet = 2;
+    StoreError error = 3;
+  }
+}
+
+// The stored record did not meet `expect`.
+message Unmet {}
+
+message RecordsServiceDeleteRequest {
+  string key = 1;
+}
+
+message RecordsServiceDeleteResponse {
+  oneof reply {
+    // False when no record is stored.
+    bool deleted = 1;
+    StoreError error = 2;
+  }
+}
+
+message RecordsServiceListRequest {
+  string group = 1;
+  optional string after = 2;
+  uint32 limit = 3;
+}
+
+message RecordsServiceListResponse {
+  oneof reply {
+    RecordPage page = 1;
+    StoreError error = 2;
+  }
+}
+
+message RecordPage {
+  repeated ListedRecord records = 1;
+  // The next call's `after`. The listing ends only when it is unset.
+  optional string next = 2;
+}
+
+message ListedRecord {
+  string key = 1;
+  bytes value = 2;
+}

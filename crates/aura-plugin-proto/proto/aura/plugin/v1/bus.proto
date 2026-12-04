@@ -1,0 +1,58 @@
+// bus.proto of aura.plugin.v1 holds `BusService`, the entry's best-effort
+// bus, shared on every pod. Every call is a store call. See
+// spec/services.md, Stores.
+
+syntax = "proto3";
+
+package aura.plugin.v1;
+
+import "aura/plugin/v1/types.proto";
+import "google/protobuf/empty.proto";
+
+option csharp_namespace = "Mezmo.Aura.Plugin.V1";
+option java_multiple_files = true;
+option java_outer_classname = "BusProto";
+option java_package = "com.mezmo.aura.plugin.v1";
+
+service BusService {
+  // Sends the payload to every subscription to `topic` on every pod. A
+  // reply with no case reads as `StoreError.invalid`.
+  rpc Publish(BusServicePublishRequest) returns (BusServicePublishResponse);
+  // Receives what is published on `topic` from `subscribed` on. The stream
+  // may end with `OK` at any time.
+  rpc Subscribe(BusServiceSubscribeRequest)
+      returns (stream BusServiceSubscribeResponse);
+}
+
+message BusServicePublishRequest {
+  string topic = 1;
+  bytes payload = 2;
+}
+
+message BusServicePublishResponse {
+  oneof reply {
+    google.protobuf.Empty published = 1;
+    StoreError error = 2;
+  }
+}
+
+message BusServiceSubscribeRequest {
+  string topic = 1;
+}
+
+message BusServiceSubscribeResponse {
+  oneof event {
+    // The subscription receives from here on.
+    google.protobuf.Empty subscribed = 1;
+    BusPayloads payloads = 2;
+    StoreError error = 4;
+  }
+}
+
+message BusPayloads {
+  repeated BusMessage messages = 1;
+}
+
+message BusMessage {
+  bytes payload = 1;
+}

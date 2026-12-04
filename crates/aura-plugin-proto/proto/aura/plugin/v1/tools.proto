@@ -1,0 +1,117 @@
+// tools.proto of aura.plugin.v1 holds `ToolsService`, the tools an entry
+// gives runs. See spec/execution.md, Tools.
+
+syntax = "proto3";
+
+package aura.plugin.v1;
+
+import "aura/plugin/v1/types.proto";
+import "google/protobuf/empty.proto";
+
+option csharp_namespace = "Mezmo.Aura.Plugin.V1";
+option java_multiple_files = true;
+option java_outer_classname = "ToolsProto";
+option java_package = "com.mezmo.aura.plugin.v1";
+
+// A plugin that serves this service implements all three RPCs. The host calls
+// each at most once per trigger.
+service ToolsService {
+  // The plugin's tools, read once after `Configure` on the first process.
+  rpc Catalog(ToolsServiceCatalogRequest)
+      returns (ToolsServiceCatalogResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+  // Begins a run's scope. Either error case fails it, and a reply with no
+  // case reads as `PluginError.failed`.
+  rpc BeginRun(ToolsServiceBeginRunRequest)
+      returns (ToolsServiceBeginRunResponse);
+  // One call of a tool, given its scope's state.
+  rpc CallTool(ToolsServiceCallToolRequest)
+      returns (ToolsServiceCallToolResponse);
+}
+
+message ToolsServiceCatalogRequest {}
+
+message ToolsServiceCatalogResponse {
+  repeated ToolSpec tools = 1;
+}
+
+message ToolSpec {
+  // 1 to 64 of `[A-Za-z0-9_-]`, the first a letter or `_`.
+  string name = 1;
+  string description = 2;
+  // A JSON object, the schema of the tool's arguments, which the host passes
+  // to the model unread.
+  string parameters = 3;
+  Audience audience = 4;
+}
+
+enum Audience {
+  // Refused.
+  AUDIENCE_UNSPECIFIED = 0;
+  // Runs this entry starts.
+  AUDIENCE_OWN = 1;
+  // Every other run of the agent.
+  AUDIENCE_OTHERS = 2;
+}
+
+// No case reads as `other`.
+message RunOrigin {
+  oneof kind {
+    google.protobuf.Empty chat = 1;
+    // The id of the plugin entry that started the run.
+    string plugin = 2;
+    string other = 3;
+  }
+}
+
+message RunInfo {
+  RunOrigin origin = 3;
+  // The scope data of the run description that asked for the scope.
+  optional bytes data = 4;
+}
+
+message ToolCall {
+  string name = 2;
+  // A JSON object, the model's arguments as the host parsed them.
+  string arguments = 3;
+}
+
+message ToolsServiceBeginRunRequest {
+  RunInfo run = 1;
+}
+
+message ToolsServiceBeginRunResponse {
+  oneof reply {
+    Begun begun = 1;
+    PluginError error = 2;
+  }
+}
+
+message Begun {
+  // The scope's first state.
+  bytes state = 1;
+  // Guidance the host appends to the run's prompt.
+  optional string guidance = 2;
+}
+
+message ToolsServiceCallToolRequest {
+  bytes state = 1;
+  ToolCall call = 2;
+}
+
+message ToolsServiceCallToolResponse {
+  oneof output {
+    // The call's output as JSON.
+    string json = 1;
+    ToolError error = 2;
+  }
+  // The scope's new state. Unset keeps it.
+  optional bytes state = 3;
+}
+
+// The tool's error answer, which reaches the model.
+message ToolError {
+  // Why, for the model and the log.
+  string message = 1;
+}

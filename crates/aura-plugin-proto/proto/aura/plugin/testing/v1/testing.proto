@@ -1,0 +1,69 @@
+// aura.plugin.testing.v1 keeps a plugin's outbound traffic inside a host's
+// test. It makes no compatibility promise, and no other package imports it.
+// See spec/execution.md, Testing.
+
+syntax = "proto3";
+
+package aura.plugin.testing.v1;
+
+import "google/protobuf/empty.proto";
+
+option csharp_namespace = "Mezmo.Aura.Plugin.Testing.V1";
+option java_multiple_files = true;
+option java_outer_classname = "TestingProto";
+option java_package = "com.mezmo.aura.plugin.testing.v1";
+
+// A plugin that serves this service implements `Apply`.
+service OverridesService {
+  // Sets this process's overrides, as the setup call after
+  // `PluginService.Name`. A reply with no case reads as `refused`.
+  rpc Apply(OverridesServiceApplyRequest)
+      returns (OverridesServiceApplyResponse);
+}
+
+message OverridesServiceApplyRequest {
+  Overrides overrides = 1;
+}
+
+message Overrides {
+  repeated Redirect redirects = 1;
+  repeated RequestTrap traps = 3;
+  // Certificates to trust beside the usual roots.
+  repeated TlsRoot roots = 4;
+}
+
+// Sends requests for one origin to another, keeping path, query and headers.
+message Redirect {
+  // Such as `https://login.example.com`.
+  string from_origin = 1;
+  // Such as `http://127.0.0.1:8080`.
+  string to_origin = 2;
+}
+
+message TlsRoot {
+  // A DER certificate.
+  bytes der = 1;
+}
+
+// A request that crashes the export call that sends it, once in each
+// process.
+message RequestTrap {
+  string origin = 1;
+  // The matching request that springs the trap, counting from 1.
+  uint32 nth = 2;
+  optional string path_prefix = 3;
+  // Compared without regard to case.
+  optional string method = 4;
+}
+
+message OverridesServiceApplyResponse {
+  oneof reply {
+    google.protobuf.Empty applied = 1;
+    Refused refused = 2;
+  }
+}
+
+message Refused {
+  // Why, for the test's output.
+  string message = 1;
+}

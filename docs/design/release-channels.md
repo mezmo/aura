@@ -267,6 +267,10 @@ and nightly and beta versions progress coherently from the same stable base.
 - **Prerelease package channel.** Nightly and beta publish no `.deb`/`.rpm`, since a
   prerelease in the stable Cloudsmith repository would reach `apt upgrade`. A separate
   prerelease repository would lift that restriction.
+- **Plugin contract check.** The first release whose `aura` binary compiles the gRPC
+  plugin host by default adds a `buf breaking` check against its tag, so a later change
+  to the released `aura.plugin.v1` package fails until it keeps to the contract's growth
+  rules (`crates/aura-plugin-proto/spec/compatibility.md`).
 
 ## 8. Failure recovery
 
