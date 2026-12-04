@@ -381,6 +381,71 @@ async fn a_failed_append_keeps_both_numbers_and_mints_nothing() {
 }
 
 #[tokio::test]
+async fn independent_writers_racing_one_head_commit_exactly_one_event() {
+    let (_file, path) = journal_file();
+    let first = EpochSqliteJournalStore::connect(&path).await.unwrap();
+    let second = EpochSqliteJournalStore::connect(&path).await.unwrap();
+    let session = fixture_session("sess_competing_writers");
+    append_all(&first, &session, &fixture_events(&session)).await;
+    let barrier = tokio::sync::Barrier::new(2);
+
+    let (left, right) = tokio::join!(
+        async {
+            barrier.wait().await;
+            first
+                .append(
+                    &session,
+                    Some(journal_seq(3)),
+                    Some(fixture_run()),
+                    fixture_at(4),
+                    text_delta("first writer"),
+                )
+                .await
+        },
+        async {
+            barrier.wait().await;
+            second
+                .append(
+                    &session,
+                    Some(journal_seq(3)),
+                    Some(fixture_run()),
+                    fixture_at(5),
+                    text_delta("second writer"),
+                )
+                .await
+        },
+    );
+    let (winner, loser) = match (left, right) {
+        (Ok(event), Err(error)) | (Err(error), Ok(event)) => (event, error),
+        results => panic!("expected one committed event and one conflict, got {results:?}"),
+    };
+    assert_eq!(winner.seq, journal_seq(4));
+    assert_eq!(
+        loser,
+        SessionStoreError::Conflict {
+            expected: Some(journal_seq(3)),
+            actual: Some(journal_seq(4)),
+        }
+    );
+    for store in [&first, &second] {
+        assert_eq!(store.latest(&session).await.unwrap(), Some(journal_seq(4)));
+        let entries = store
+            .read(&session, journal_seq(1), journal_seq(9), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 4);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.seq().get())
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
+        assert_envelope(stored_event(&entries[3]), &winner);
+    }
+}
+
+#[tokio::test]
 async fn sessions_number_and_read_independently() {
     let (_file, path) = journal_file();
     let store = EpochSqliteJournalStore::connect(&path)
