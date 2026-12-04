@@ -46,7 +46,7 @@ workspace-hack.workspace = true
 # (`AURA_SESSION_STORE=sqlite`); see `src/session_store/epoch_journal.rs`.
 # Default features stay off: Epoch's defaults pull esdb and redis backends
 # this server never uses.
-epoch-journal = { version = "=0.2.0-beta.1", default-features = false, features = ["sqlite"], optional = true }
+epoch-journal = { version = "=0.2.0-beta.2", default-features = false, features = ["sqlite"], optional = true }
 
 [features]
 default = ["otel"]
