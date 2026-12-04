@@ -1,0 +1,45 @@
+[package]
+name = "aura-plugin-grpc"
+version.workspace = true
+edition.workspace = true
+description = "Runs outside plugins as processes that speak the aura.plugin gRPC contract"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+# `GrpcPlugin::with_test_overrides`, which hands an entry's plugin the
+# `Overrides` of a host's tests through `OverridesService.Apply`.
+test-support = []
+
+[dependencies]
+async-trait = "0.1"
+aura-events = { path = "../aura-events" }
+aura-plugin = { path = "../aura-plugin" }
+aura-plugin-proto = { path = "../aura-plugin-proto" }
+futures-util = "0.3"
+http = { workspace = true }
+hyper-util = { version = "0.1", features = ["tokio"] }
+prost = "0.14"
+prost-types = "0.14"
+rustix = { version = "1", features = ["process"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = { workspace = true }
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tokio-util = "0.7"
+tonic = { version = "0.14", default-features = false, features = ["codegen", "router", "transport"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+tracing = "0.1"
+workspace-hack.workspace = true
+
+[dev-dependencies]
+aura-config = { path = "../aura-config" }
+aura-plugin = { path = "../aura-plugin", features = ["host"] }
+prost-reflect = "0.16"
+protox = "0.10"
+tokio = { workspace = true }
+tracing-subscriber = { workspace = true }

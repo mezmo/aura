@@ -49,6 +49,19 @@ pub struct RouteSpec {
 }
 
 impl RouteSpec {
+    /// Whether `path` meets the rule on [`path`](Self::path).
+    #[must_use]
+    pub fn is_valid_path(path: &str) -> bool {
+        path.split('/').all(|segment| {
+            !segment.is_empty()
+                && segment != "."
+                && segment != ".."
+                && segment
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-'))
+        })
+    }
+
     /// The route that answers `method` on `path`.
     pub fn new(method: HttpMethod, path: impl Into<String>) -> Self {
         Self {
@@ -181,5 +194,23 @@ mod tests {
         let printed = format!("{response:?}");
         assert!(printed.contains("body: 6 bytes"), "{printed}");
         assert!(!printed.contains("s3cret"), "{printed}");
+    }
+
+    #[test]
+    fn route_paths_are_unreserved_segments() {
+        for path in [
+            "messages",
+            "v1",
+            "v2.1",
+            ".well-known/probe.json",
+            "a/b~c_d-e",
+        ] {
+            assert!(RouteSpec::is_valid_path(path), "{path}");
+        }
+        for path in [
+            "", "/v1", "v1/", "a//b", "a/../b", ".", "v1:send", "a b", "{x}",
+        ] {
+            assert!(!RouteSpec::is_valid_path(path), "{path}");
+        }
     }
 }

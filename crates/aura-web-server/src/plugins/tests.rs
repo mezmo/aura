@@ -119,6 +119,9 @@ struct ProbeSettings {
     name: Option<String>,
     /// The code the instance runs under `name`.
     code: Option<String>,
+    /// Milliseconds the instance's drop blocks, as a drop that waits for a
+    /// process to stop does.
+    drop_ms: Option<u64>,
 }
 
 /// A route the probe declares. What `handle_http` does depends on the first
@@ -168,6 +171,14 @@ impl Plugin for Probe {
             name,
             log: Arc::clone(&self.log),
         }))
+    }
+}
+
+impl Drop for ProbeInstance {
+    fn drop(&mut self) {
+        if let Some(ms) = self.settings.drop_ms {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
     }
 }
 
@@ -4460,6 +4471,59 @@ async fn a_begin_run_refusal_names_its_reason_only_with_debug_provider_errors() 
             "runtime path {runtime_path}"
         );
     }
+}
+
+/// An instance whose drop blocks does not hold up the others' drops.
+#[tokio::test]
+async fn the_host_drops_its_instances_at_once() {
+    let slow = serde_json::json!({"drop_ms": 400});
+    let h = start(vec![agent(
+        "a",
+        vec![
+            entry(Some("one"), slow.clone()),
+            entry(Some("two"), slow.clone()),
+            entry(Some("three"), slow),
+        ],
+    )])
+    .await
+    .unwrap();
+
+    let began = std::time::Instant::now();
+    drop(h);
+
+    let took = began.elapsed();
+    assert!(took >= Duration::from_millis(400), "{took:?}");
+    assert!(took < Duration::from_millis(1000), "{took:?}");
+}
+
+/// The route table lets go of its instances before the host drops them, so
+/// instances with routes stop at once too.
+#[tokio::test]
+async fn the_host_drops_its_routed_instances_at_once() {
+    let routed = |key: &str| {
+        serde_json::json!({
+            "drop_ms": 400,
+            "key": key,
+            "routes": [{"method": "POST", "path": "hello"}],
+        })
+    };
+    let h = start(vec![agent(
+        "a",
+        vec![
+            entry(Some("one"), routed("K1")),
+            entry(Some("two"), routed("K2")),
+            entry(Some("three"), routed("K3")),
+        ],
+    )])
+    .await
+    .unwrap();
+
+    let began = std::time::Instant::now();
+    drop(h);
+
+    let took = began.elapsed();
+    assert!(took >= Duration::from_millis(400), "{took:?}");
+    assert!(took < Duration::from_millis(1000), "{took:?}");
 }
 
 /// A server host over `configs`, whose runs a rig agent builds.

@@ -1,0 +1,10 @@
+# A generated getter of an enum field reads a value the host's revision does
+# not name as the field's default, which the contract forbids in a request.
+# Read the raw `i32` with `try_from`, or with `Level::named` for a level.
+disallowed-methods = [
+    { path = "aura_plugin_proto::v1::ToolSpec::audience", reason = "refuse an audience the host does not name" },
+    { path = "aura_plugin_proto::v1::RouteSpec::method", reason = "refuse a method the host does not name" },
+    { path = "aura_plugin_proto::v1::LogLine::level", reason = "read it with Level::named" },
+    { path = "aura_plugin_proto::v1::ChatTurn::role", reason = "refuse a role the host does not name" },
+    { path = "aura_plugin_proto::v1::HostServiceSetStatusRequest::status", reason = "refuse a status the host does not name" },
+]

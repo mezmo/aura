@@ -11,6 +11,7 @@ aura = { path = "../aura" }
 aura-config = { path = "../aura-config" }
 aura-events = { path = "../aura-events" }
 aura-plugin = { path = "../aura-plugin", features = ["host"] }
+aura-plugin-grpc = { path = "../aura-plugin-grpc", optional = true }
 axum = { version = "0.8", features = ["json"] }
 http-body = "1"
 hyper-util = { version = "0.1", features = ["http1", "http2", "server-auto", "server-graceful", "service", "tokio"] }
@@ -48,6 +49,10 @@ workspace-hack.workspace = true
 [features]
 default = ["otel"]
 otel = ["aura/otel", "dep:tracing-opentelemetry", "dep:opentelemetry"]
+# The gRPC plugin (`[[plugins]] name = "grpc"`), which runs outside plugins as
+# processes that speak the `aura.plugin` gRPC contract. It stays out of
+# `default` until the contract's first release.
+plugin-grpc = ["dep:aura-plugin-grpc"]
 
 # Redis/Valkey session-store backend (`AURA_SESSION_STORE=redis`).
 # The in-memory backend is always compiled; this only gates the Redis client.
