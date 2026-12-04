@@ -1,6 +1,7 @@
 //! Pluggable cross-instance session-state capabilities: a durable store for parked
 //! HITL approvals, a per-session, per-agent skill-invocation store, a per-session
-//! event journal, a store of each run's facts, and a pub/sub event bus.
+//! event journal, a store of each run's facts, records, and a pub/sub event
+//! bus.
 //!
 //! The in-memory implementations are the default; file-backed approval and
 //! skill-invocation stores survive a process restart on a single host, and a
@@ -18,6 +19,7 @@ pub(crate) mod fault_store;
 mod file;
 mod memory;
 mod record;
+mod record_store;
 mod run_record;
 mod skill_record;
 
@@ -43,6 +45,9 @@ pub use memory::{
     InMemorySkillInvocationStore,
 };
 pub use record::{DecisionRecord, InvalidRecord, OriginRecord, ParkedApprovalRecord, ScopeRecord};
+pub use record_store::InMemoryRecordStore;
+#[cfg(any(test, feature = "test-support"))]
+pub use record_store::record_store_conformance;
 pub use run_record::{DEFAULT_RUN_LIST_LIMIT, RunDetails, RunFacts, RunFilter, RunStatus};
 pub use skill_record::{
     SKILL_INVOCATION_RECORD_VERSION, SkillInvocation, SkillInvocationRecord, SkillRecordDecodeError,
@@ -278,6 +283,53 @@ pub trait RunStore: Send + Sync {
         terminal: &SessionEvent,
         facts: &RunFacts,
     ) -> Result<(), SessionStoreError>;
+}
+
+/// A condition on the live record under a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordExpect {
+    Any,
+    /// No live record holds the key.
+    Absent,
+}
+
+/// Records that expire. Each record lives in a namespace, which holds no
+/// `:`, and belongs to at most one group of it. A record has a TTL and reads
+/// as absent once it expires.
+#[async_trait]
+pub trait RecordStore: Send + Sync {
+    /// Writes the record when the live record meets `expect`, and returns
+    /// whether it wrote. The write puts the record in `group` and takes it
+    /// out of any other.
+    async fn put(
+        &self,
+        namespace: &str,
+        key: &str,
+        value: Vec<u8>,
+        ttl: Duration,
+        group: Option<&str>,
+        expect: RecordExpect,
+    ) -> Result<bool, SessionStoreError>;
+
+    /// The value of the live record under `key`, whatever its group.
+    async fn get(&self, namespace: &str, key: &str) -> Result<Option<Vec<u8>>, SessionStoreError>;
+
+    /// Up to `limit` live records of `group`, keys and values, whose keys
+    /// come after `after`, in byte order of their keys, ending with the
+    /// first record whose value takes the page's values past `max_bytes`. A
+    /// page shorter than `limit` is the last unless it ends that way.
+    async fn list(
+        &self,
+        namespace: &str,
+        group: &str,
+        after: Option<&str>,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<(String, Vec<u8>)>, SessionStoreError>;
+
+    /// Removes the live record under `key`, takes it out of its group, and
+    /// returns whether it did.
+    async fn delete(&self, namespace: &str, key: &str) -> Result<bool, SessionStoreError>;
 }
 
 /// The payload stream returned by [`EventBus::subscribe`].

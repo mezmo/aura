@@ -1748,3 +1748,204 @@ async fn skill_record_on_another_version_is_skipped_from_list() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].invocation.label(), "alpha");
 }
+
+// ---------------------------------------------------------------------------
+// Records
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn records_meet_the_contract_and_are_shared_across_connections() {
+    use aura::session_store::RecordExpect;
+
+    let config = test_config(60);
+    let store = connect(&config).await;
+    aura::session_store::record_store_conformance(store.records().as_ref()).await;
+
+    // A second connection stands for a second instance: it lists the record
+    // the first wrote, and the first's key holds against its writes.
+    let other = connect(&config).await;
+    let namespace = format!("ns/{}", uuid::Uuid::new_v4().simple());
+    let minute = Duration::from_secs(60);
+    assert!(
+        store
+            .records()
+            .put(
+                &namespace,
+                "t1",
+                b"working".to_vec(),
+                minute,
+                Some("ctx"),
+                RecordExpect::Absent
+            )
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        other
+            .records()
+            .list(&namespace, "ctx", None, 10, usize::MAX)
+            .await
+            .unwrap(),
+        [("t1".to_owned(), b"working".to_vec())]
+    );
+    assert!(
+        !other
+            .records()
+            .put(
+                &namespace,
+                "t1",
+                b"lost".to_vec(),
+                minute,
+                Some("ctx"),
+                RecordExpect::Absent
+            )
+            .await
+            .unwrap()
+    );
+}
+
+async fn raw_connection() -> redis::aio::MultiplexedConnection {
+    let client = redis::Client::open(redis_url()).unwrap();
+    client.get_multiplexed_async_connection().await.unwrap()
+}
+
+async fn zcard(raw: &mut redis::aio::MultiplexedConnection, key: &str) -> usize {
+    redis::cmd("ZCARD").arg(key).query_async(raw).await.unwrap()
+}
+
+async fn listed_keys(
+    records: &dyn aura::session_store::RecordStore,
+    namespace: &str,
+    group: &str,
+    limit: usize,
+) -> Vec<String> {
+    records
+        .list(namespace, group, None, limit, usize::MAX)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect()
+}
+
+#[tokio::test]
+async fn writes_keep_record_indexes_to_their_live_keys() {
+    use aura::session_store::RecordExpect;
+
+    let config = test_config(60);
+    let records = connect(&config).await.records();
+    let namespace = format!("ns/{}", uuid::Uuid::new_v4().simple());
+    let put = async |key: &str, ttl| {
+        records
+            .put(
+                &namespace,
+                key,
+                b"v".to_vec(),
+                ttl,
+                Some("c1"),
+                RecordExpect::Any,
+            )
+            .await
+            .unwrap()
+    };
+
+    // The first live record keeps the indexes up while the rest expire.
+    let live: Vec<String> = (0..50).map(|i| format!("live/{i:02}")).collect();
+    let mut raw = raw_connection().await;
+    let prefix = format!("{}:rec:{namespace}:", config.key_prefix);
+    put(&live[0], Duration::from_secs(60)).await;
+    for round in 0..3 {
+        for i in 0..100 {
+            put(&format!("r{round}/{i:03}"), Duration::from_millis(20)).await;
+        }
+        let last = format!("{prefix}r:r{round}/099");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let exists: bool = redis::cmd("EXISTS")
+                    .arg(&last)
+                    .query_async(&mut raw)
+                    .await
+                    .unwrap();
+                if !exists {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the round's records expire");
+    }
+    for key in &live[1..] {
+        put(key, Duration::from_secs(60)).await;
+    }
+
+    for index in ["g:c1", "e:g:c1"] {
+        assert_eq!(
+            zcard(&mut raw, &format!("{prefix}{index}")).await,
+            live.len(),
+            "{index} holds only the live keys"
+        );
+    }
+    assert_eq!(listed_keys(&*records, &namespace, "c1", 100).await, live);
+
+    records
+        .put(
+            &namespace,
+            &live[0],
+            b"v".to_vec(),
+            Duration::from_secs(60),
+            Some("c2"),
+            RecordExpect::Any,
+        )
+        .await
+        .unwrap();
+    for (index, held) in [("g:c1", 49), ("e:g:c1", 49), ("g:c2", 1), ("e:g:c2", 1)] {
+        assert_eq!(
+            zcard(&mut raw, &format!("{prefix}{index}")).await,
+            held,
+            "a move leaves {index} with {held}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_list_reads_past_more_dead_members_than_one_script_reads() {
+    use aura::session_store::RecordExpect;
+
+    let config = test_config(60);
+    let records = connect(&config).await.records();
+    let namespace = format!("ns/{}", uuid::Uuid::new_v4().simple());
+    records
+        .put(
+            &namespace,
+            "live",
+            b"v".to_vec(),
+            Duration::from_secs(60),
+            Some("c1"),
+            RecordExpect::Absent,
+        )
+        .await
+        .unwrap();
+
+    // Members with no record, keyed ahead of the live one. Their twin scores
+    // lie in the future, so no write prunes them.
+    let mut raw = raw_connection().await;
+    let prefix = format!("{}:rec:{namespace}:", config.key_prefix);
+    for (index, score) in [("g:c1", 0_u64), ("e:g:c1", u64::MAX)] {
+        let mut zadd = redis::cmd("ZADD");
+        zadd.arg(format!("{prefix}{index}"));
+        for i in 0..1_000 {
+            zadd.arg(score).arg(format!("dead/{i:04}"));
+        }
+        zadd.query_async::<()>(&mut raw).await.unwrap();
+    }
+
+    assert_eq!(listed_keys(&*records, &namespace, "c1", 10).await, ["live"]);
+    for index in ["g:c1", "e:g:c1"] {
+        assert_eq!(
+            zcard(&mut raw, &format!("{prefix}{index}")).await,
+            1,
+            "the list pruned every dead member it read past from {index}"
+        );
+    }
+}
