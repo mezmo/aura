@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use aura_events::run::{SessionEvent, SessionEventPayload};
-use aura_events::{RunId, SequenceNumber};
+use aura_events::{RunId, SequenceNumber, SessionEventId};
 use bytes::Bytes;
 use tokio::sync::broadcast;
 
@@ -380,6 +380,7 @@ impl JournalStore for InMemoryJournalStore {
         let event = Arc::new(SessionEvent {
             session_id: session.clone(),
             run_id,
+            id: SessionEventId::mint(),
             seq,
             at,
             payload,
@@ -1198,6 +1199,35 @@ mod tests {
         assert_eq!(read_seqs(&store, "sess-b", 1, 9).await, vec![1, 2]);
     }
 
+    /// Each event the store takes gets an id of its own, and a session's ids
+    /// rise with its sequence numbers, so sorting by id gives the stream's
+    /// order.
+    #[tokio::test]
+    async fn journal_store_mints_each_event_its_own_id_rising_with_its_number() {
+        let store = InMemoryJournalStore::new();
+        let session = SessionId::new("sess-1").unwrap();
+        let mut appended_events = Vec::new();
+        for _ in 0..64 {
+            let expected = store.latest(&session).await.unwrap();
+            appended_events.push(append_expecting(&store, &session, expected).await.unwrap());
+        }
+
+        let distinct_ids: std::collections::HashSet<_> =
+            appended_events.iter().map(|event| event.id).collect();
+        assert_eq!(
+            distinct_ids.len(),
+            appended_events.len(),
+            "no two events share an id"
+        );
+
+        appended_events.sort_by_key(|event| event.id);
+        let numbers_in_id_order: Vec<u64> = appended_events
+            .iter()
+            .map(|event| event.seq.get())
+            .collect();
+        assert_eq!(numbers_in_id_order, (1..=64).collect::<Vec<_>>());
+    }
+
     /// An append expecting any number but the one the session is at is
     /// refused, whether behind it, ahead of it, or expecting an empty
     /// session, and leaves the session as it was.
@@ -1389,6 +1419,7 @@ mod tests {
         let terminal = SessionEvent {
             session_id: SessionId::new("sess-1").unwrap(),
             run_id: Some(run_id(1)),
+            id: SessionEventId::mint(),
             seq: SequenceNumber::FIRST,
             at: aura_events::Timestamp::from_unix_millis(2),
             payload: SessionEventPayload::Lifecycle(aura_events::run::LifecycleEvent::Finished {

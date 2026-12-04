@@ -211,8 +211,8 @@ async fn a_lane_holding_only_an_ended_run_is_taken_again() {
 
     assert_eq!(second.session, first.session);
     assert_eq!(
-        second.run.first_event,
-        first.run.latest_event.map(SequenceNumber::next)
+        second.run.first_event.map(|event| event.seq),
+        first.run.latest_event.map(|event| event.seq.next())
     );
 }
 
@@ -501,8 +501,8 @@ async fn a_lane_let_go_after_retention_is_reopened_with_its_sequence_continued()
     let fourth = h.ended(fourth).await;
     assert_eq!(fourth.session_id(), lane_1);
     assert_eq!(
-        fourth.run.first_event,
-        second.run.latest_event.map(SequenceNumber::next),
+        fourth.run.first_event.map(|event| event.seq),
+        second.run.latest_event.map(|event| event.seq.next()),
         "lane 1 carries on its sequence"
     );
     three.notify_one();
@@ -553,7 +553,10 @@ async fn a_fenced_idle_lane_is_reopened() {
     let third = h.ended(third).await;
     assert_eq!(third.run.status, RunStatus::Finished);
     assert_eq!(third.session_id(), home);
-    assert_eq!(third.run.first_event, Some(elsewhere.seq.next()));
+    assert_eq!(
+        third.run.first_event.map(|event| event.seq),
+        Some(elsewhere.seq.next())
+    );
 }
 
 /// A drain stops the runs on every lane, refuses later starts, and lets

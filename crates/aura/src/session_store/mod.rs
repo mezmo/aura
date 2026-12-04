@@ -196,10 +196,11 @@ impl JournalEntry {
 /// Append-only storage of each session's [`SessionEvent`]s, keyed by session.
 #[async_trait]
 pub trait JournalStore: Send + Sync {
-    /// Stores an event under `session` at the session's next sequence number,
-    /// which the store mints, and returns the event as stored. Returns once the
-    /// event is kept to this store's standard: at once in memory, on commit
-    /// elsewhere. A failed append mints nothing.
+    /// Stores an event under the given session with a new id and at the
+    /// session's next sequence number, both of which the store mints, and
+    /// returns the event as stored. Returns once the event is kept to this
+    /// store's standard: at once in memory, on commit elsewhere. A failed
+    /// append mints nothing.
     ///
     /// `expected` is the newest number the writer has seen for the session,
     /// `None` for a session it has seen nothing of. The store appends only
