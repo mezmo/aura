@@ -8,13 +8,14 @@
 mod instance;
 mod kv;
 mod registry;
+mod routes;
 mod runs;
 #[cfg(test)]
 mod tests;
 
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -24,9 +25,9 @@ use aura_config::Config;
 use aura_events::{NativeToolOverview, PluginOverview, PluginStatus};
 use aura_plugin::host::{BusBackend, KvBackend};
 use aura_plugin::{
-    AgentView, Host, HostHandle, Plugin, PluginBus, PluginEntry, PluginError, PluginKv,
-    PluginSession, ReportedStatus, RunDescription, RunHandle, SessionId, SessionTurn, ShuttingDown,
-    StartError,
+    AgentView, CancelCause, Host, HostHandle, Plugin, PluginBus, PluginEntry, PluginError,
+    PluginKv, PluginSession, ReportedStatus, RunDescription, RunHandle, RunId, START_TIMEOUT,
+    SessionId, SessionTurn, ShuttingDown, StartError,
 };
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
@@ -36,6 +37,7 @@ use tracing::Instrument;
 
 use crate::types::{ActiveRequestGuard, ActiveRequestTracker};
 use instance::Instance;
+pub use routes::RouteDeps;
 pub use runs::PluginRun;
 
 const BACKGROUND_BACKOFF: Duration = Duration::from_secs(1);
@@ -68,6 +70,8 @@ pub(crate) struct Shared {
     streaming_timeout: Option<Duration>,
     instances: Vec<Arc<Instance>>,
     turns: Arc<runs::Turns>,
+    route_deps: RouteDeps,
+    routes: OnceLock<routes::RouteTable>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -101,15 +105,23 @@ impl PluginHost {
     /// starts them. Startup fails for an unknown plugin, invalid settings, a
     /// panic in `configure` or `tool_catalog`, two entries of
     /// one agent registering one tool name, two instances of one plugin
-    /// that return one instance key, and a failed `start`.
-    pub async fn start(configs: &[Config], deps: HostDeps) -> Result<Self, PluginStartupError> {
-        Self::start_with(registry::plugins(), configs, deps).await
+    /// that return one instance key, a failed `start`, and routes the host
+    /// cannot mount, such as a path declared twice. The routes mount on
+    /// [`api_router`](Self::api_router) and
+    /// [`plugin_router`](Self::plugin_router).
+    pub async fn start(
+        configs: &[Config],
+        deps: HostDeps,
+        routes: RouteDeps,
+    ) -> Result<Self, PluginStartupError> {
+        Self::start_with(registry::plugins(), configs, deps, routes).await
     }
 
     pub(crate) async fn start_with(
         plugins: Vec<Box<dyn Plugin>>,
         configs: &[Config],
         deps: HostDeps,
+        route_deps: RouteDeps,
     ) -> Result<Self, PluginStartupError> {
         let instances = configure(&plugins, configs)?;
         let shared = Arc::new(Shared {
@@ -121,12 +133,30 @@ impl PluginHost {
             streaming_timeout: deps.streaming_timeout,
             instances,
             turns: Arc::default(),
+            route_deps,
+            routes: OnceLock::new(),
         });
         shared.start_instances().await?;
         Ok(Self {
             shared: Some(shared),
             compiled: plugins.iter().map(|plugin| plugin.name()).collect(),
         })
+    }
+
+    /// The plugin routes the API listener serves (`routes::api_router`).
+    pub fn api_router(&self) -> axum::Router {
+        match &self.shared {
+            Some(shared) => routes::api_router(shared),
+            None => axum::Router::new(),
+        }
+    }
+
+    /// The plugin listener's router (`routes::plugin_router`).
+    pub fn plugin_router(&self) -> axum::Router {
+        match &self.shared {
+            Some(shared) => routes::plugin_router(shared),
+            None => axum::Router::new(),
+        }
     }
 
     fn instances(&self) -> impl Iterator<Item = &Arc<Instance>> {
@@ -269,8 +299,8 @@ fn may_raise_approvals(config: &Config) -> bool {
     config.hitl.is_some()
 }
 
-/// An instance key: 1 to 128 of `[A-Za-z0-9_-]`, safe in a session id and a
-/// key-value name.
+/// An instance key: 1 to 128 of `[A-Za-z0-9_-]`, safe in a route path, a
+/// session id and a key-value name.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct InstanceKey(String);
 
@@ -320,17 +350,19 @@ impl Shared {
         })
     }
 
-    /// Starts every instance at once, each within
-    /// [`START_TIMEOUT`](aura_plugin::START_TIMEOUT) and retrying a transient
-    /// failure within it, then checks the instance keys, gives each instance
-    /// its host, and starts background work. A failed start fails startup,
-    /// and so does an instance key outside the allowed set. Two instances of
-    /// one plugin with one key fail startup, since they would share one
-    /// identity.
+    /// Starts every instance at once, each within [`START_TIMEOUT`] and
+    /// retrying a transient failure within it, then checks the instance
+    /// keys, gives each instance its host, reads and checks the routes, and
+    /// starts background work. A failed start fails startup, and so does an
+    /// instance key outside the allowed set. Two instances of one plugin
+    /// with one key fail startup, since they would share one identity.
     async fn start_instances(self: &Arc<Self>) -> Result<(), PluginStartupError> {
-        let started =
-            futures_util::future::join_all(self.instances.iter().map(|instance| instance.start()))
-                .await;
+        let started = futures_util::future::join_all(
+            self.instances
+                .iter()
+                .map(|instance| instance.start(START_TIMEOUT)),
+        )
+        .await;
 
         let mut holders: HashMap<(&str, InstanceKey), String> = HashMap::new();
         for (instance, started) in self.instances.iter().zip(started) {
@@ -362,6 +394,9 @@ impl Shared {
             let _ = instance.instance_key.set(key);
             instance.set_host(self.host(instance));
         }
+
+        let table = routes::RouteTable::build(&self.instances)?;
+        let _ = self.routes.set(table);
 
         for instance in &self.instances {
             if let Some(host) = instance.host() {
@@ -514,6 +549,16 @@ impl Host for InstanceHost {
             return Err(StartError::ShuttingDown);
         };
         shared.start_run(&instance, turn, run).await
+    }
+
+    /// Stops the run through the runtime for `CancelCause::External`,
+    /// once the instance is known to have started it.
+    fn cancel_run(&self, run: RunId, reason: Option<String>) -> bool {
+        let (Some(shared), Some(instance)) = (self.shared.upgrade(), self.instance.upgrade())
+        else {
+            return false;
+        };
+        instance.holds_run(&run) && shared.runtime.cancel(&run, CancelCause::External, reason)
     }
 
     fn spawn(&self, task: BoxFuture<'static, ()>) {

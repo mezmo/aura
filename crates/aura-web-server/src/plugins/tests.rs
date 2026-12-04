@@ -1,6 +1,7 @@
 //! Host tests against `probe`, a plugin whose settings script what each of
 //! its instances does and which records every call the host makes.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -10,12 +11,13 @@ use aura::runtime::{AgentForRun, AgentRuntime, RunTarget, RuntimeStores};
 use aura::session_store::{InMemoryEventBus, InMemoryRecordStore};
 use aura::streaming::{AgentRun, RunOptions};
 use aura_config::{AgentConfig, Config, PluginConfig, PluginId, PluginSettings};
-use aura_events::run::{CancelCause, LifecycleEvent};
+use aura_events::run::{CancelCause, LifecycleEvent, SessionEventPayload};
 use aura_events::{EmittingAgent, PluginStatus};
 use aura_plugin::{
-    Audience, ChatTurn, HostHandle, Plugin, PluginEntry, PluginError, PluginInstance,
-    PluginSession, ReportedStatus, RunDescription, RunId, RunInfo, RunOrigin, RunOutcome, RunScope,
-    SessionId, StartError, Started, ToolCall, ToolFailure, ToolSpec,
+    Audience, ChatTurn, HostHandle, HttpMethod, HttpRequest, HttpResponse, Plugin, PluginEntry,
+    PluginError, PluginInstance, PluginSession, ReportedStatus, RouteSpec, RunDescription, RunId,
+    RunInfo, RunOrigin, RunOutcome, RunScope, SessionId, StartError, Started, ToolCall,
+    ToolFailure, ToolSpec,
 };
 use aura_test_utils::mock_agent::{MockAgent, Step, items};
 use futures_util::StreamExt;
@@ -35,6 +37,8 @@ struct Log {
     release: CancellationToken,
     /// Releases the tool calls the probe holds.
     hold: CancellationToken,
+    /// Releases the requests the probe holds.
+    gate: CancellationToken,
 }
 
 impl Log {
@@ -85,7 +89,7 @@ struct Probe {
 #[serde(default, deny_unknown_fields)]
 struct ProbeSettings {
     key: Option<String>,
-    /// `fail`, `flaky`, `hang`, `panic` or `meet`.
+    /// `fail`, `unreachable`, `flaky`, `hang`, `panic` or `meet`.
     start: Option<String>,
     /// How many attempts a `flaky` start fails before it starts.
     #[serde(default)]
@@ -106,9 +110,21 @@ struct ProbeSettings {
     /// `fail` or `hang`.
     begin: Option<String>,
     guidance: Option<String>,
-    /// The synchronous calls that panic: `configure`, `tool_catalog` and
-    /// `guidance`.
+    /// The synchronous calls that panic: `configure`, `tool_catalog`,
+    /// `guidance` and `routes`.
     panics: Vec<String>,
+    routes: Vec<ProbeRoute>,
+}
+
+/// A route the probe declares. What `handle_http` does depends on the first
+/// segment of the request's path: `fails`, `panics`, `hangs`, `holds` until
+/// the log's gate opens, or answers a `bad-status`, a `switching` 101 or a
+/// `bad-header`. Any other path is echoed back as JSON.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProbeRoute {
+    method: String,
+    path: String,
 }
 
 impl ProbeSettings {
@@ -131,6 +147,7 @@ impl Plugin for Probe {
     }
 
     fn configure(&self, entry: PluginEntry) -> Result<Box<dyn PluginInstance>, PluginError> {
+        self.log.push(format!("configure {}", entry.id));
         let settings: ProbeSettings = serde_json::from_value(entry.settings)
             .map_err(|error| PluginError::new(error.to_string()))?;
         settings.panics("configure");
@@ -148,6 +165,7 @@ impl PluginInstance for ProbeInstance {
         self.log.push(format!("start {}", self.id));
         match self.settings.start.as_deref() {
             Some("fail") => Err(PluginError::new("the token was refused")),
+            Some("unreachable") => Err(PluginError::transient("the app did not answer")),
             Some("flaky")
                 if self.log.count(&format!("start {}", self.id)) <= self.settings.fails =>
             {
@@ -233,6 +251,66 @@ impl PluginInstance for ProbeInstance {
             })
         })
         .collect()
+    }
+
+    fn routes(&self) -> Vec<RouteSpec> {
+        self.settings.panics("routes");
+        self.log.push(format!("routes {}", self.id));
+        self.settings
+            .routes
+            .iter()
+            .map(|route| {
+                let method = match route.method.as_str() {
+                    "POST" => HttpMethod::Post,
+                    other => panic!("no method {other}"),
+                };
+                RouteSpec::new(method, route.path.clone())
+            })
+            .collect()
+    }
+
+    async fn handle_http(
+        &self,
+        host: HostHandle,
+        request: HttpRequest,
+    ) -> Result<HttpResponse, PluginError> {
+        self.log.push(format!(
+            "http {} {} {}",
+            self.id, request.method, request.path
+        ));
+        self.log.received(format!("http {}", self.id), &host);
+        let gate = self.log.gate.clone();
+        match request.path.split('/').next().unwrap_or_default() {
+            "fails" => return Err(PluginError::new("the upstream refused")),
+            "panics" => panic!("the probe panicked in handle_http"),
+            "hangs" => std::future::pending().await,
+            "holds" => gate.cancelled().await,
+            "bad-status" => return Ok(HttpResponse::status(1000)),
+            "switching" => return Ok(HttpResponse::status(101)),
+            "bad-header" => {
+                return Ok(HttpResponse {
+                    headers: vec![("bad header".to_owned(), b"x".to_vec())],
+                    ..HttpResponse::status(200)
+                });
+            }
+            _ => {}
+        }
+        let echo = serde_json::json!({
+            "plugin": self.id,
+            "method": request.method.as_str(),
+            "path": request.path,
+            "probe": request
+                .headers
+                .iter()
+                .find(|(name, _)| name == "x-probe")
+                .map(|(_, value)| String::from_utf8_lossy(value)),
+            "body": String::from_utf8_lossy(&request.body),
+        });
+        Ok(HttpResponse {
+            status: 200,
+            headers: vec![("content-type".to_owned(), b"application/json".to_vec())],
+            body: echo.to_string().into_bytes(),
+        })
     }
 
     async fn begin_run(
@@ -442,6 +520,42 @@ fn gated_runtime_over(
     ))
 }
 
+/// A runtime whose every run streams nothing until it is cancelled.
+fn until_cancelled_runtime(configs: &[Config]) -> Arc<AgentRuntime> {
+    Arc::new(AgentRuntime::over_agents(
+        Arc::new(configs.to_vec()),
+        None,
+        RuntimeStores::in_memory(),
+        |_, run| {
+            let agent = MockAgent::scripted(vec![Step::effect(|_| async {
+                let run = aura::run_context::current_run().expect("the run's context");
+                run.cancel_token().cancelled().await;
+            })])
+            .for_run(run)
+            .with_run_context();
+            Ok(AgentForRun {
+                agent: Arc::new(agent),
+                attribution: EmittingAgent::single_agent(),
+            })
+        },
+    ))
+}
+
+/// A runtime whose every run streams nothing and never notices a stop.
+fn stalled_runtime(configs: &[Config]) -> Arc<AgentRuntime> {
+    Arc::new(AgentRuntime::over_agents(
+        Arc::new(configs.to_vec()),
+        None,
+        RuntimeStores::in_memory(),
+        |_, run| {
+            Ok(AgentForRun {
+                agent: Arc::new(MockAgent::pending().for_run(run).with_run_context()),
+                attribution: EmittingAgent::single_agent(),
+            })
+        },
+    ))
+}
+
 async fn start(configs: Vec<Config>) -> Result<Harness, PluginStartupError> {
     let (runtime, run_prompts) = answering_runtime(&configs);
     let mut h = start_over(configs, runtime).await?;
@@ -453,20 +567,29 @@ async fn start_over(
     configs: Vec<Config>,
     runtime: Arc<AgentRuntime>,
 ) -> Result<Harness, PluginStartupError> {
-    start_bounded(configs, runtime, None).await
+    start_mounted(configs, runtime, Mounting::default()).await
 }
 
-/// [`start_over`] with the server's streaming timeout set to
-/// `streaming_timeout`.
-async fn start_bounded(
+/// How a test host on the server mounts routes, and the server's streaming
+/// timeout.
+#[derive(Default)]
+struct Mounting {
+    plugin_listener: bool,
+    streaming_timeout: Option<Duration>,
+}
+
+async fn start_mounted(
     configs: Vec<Config>,
     runtime: Arc<AgentRuntime>,
-    streaming_timeout: Option<Duration>,
+    mounting: Mounting,
 ) -> Result<Harness, PluginStartupError> {
     let log = Arc::new(Log::default());
     let shutdown = CancellationToken::new();
     let tracker = Arc::new(ActiveRequestTracker::new());
     let records: Arc<dyn aura::session_store::RecordStore> = Arc::new(InMemoryRecordStore::new());
+    let routes = RouteDeps {
+        plugin_listener: mounting.plugin_listener,
+    };
     let host = PluginHost::start_with(
         ["probe", "twin"]
             .map(|name| -> Box<dyn Plugin> {
@@ -483,8 +606,9 @@ async fn start_bounded(
             bus: Arc::new(InMemoryEventBus::new()),
             shutdown: shutdown.clone(),
             tracker: Arc::clone(&tracker),
-            streaming_timeout,
+            streaming_timeout: mounting.streaming_timeout,
         },
+        routes,
     )
     .await?;
     Ok(Harness {
@@ -563,13 +687,19 @@ async fn a_start_that_panics_reports_the_panic() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_start_that_hangs_times_out() {
+async fn a_start_that_hangs_times_out_after_the_servers_budget() {
+    let began = tokio::time::Instant::now();
     let error = error_of(
         start(vec![agent(
             "a",
             vec![entry(None, serde_json::json!({"start": "hang"}))],
         )])
         .await,
+    );
+    let waited = began.elapsed();
+    assert!(
+        (Duration::from_secs(60)..Duration::from_secs(61)).contains(&waited),
+        "{waited:?}"
     );
     assert_eq!(
         error,
@@ -1924,13 +2054,10 @@ async fn a_plugin_run_holds_the_shutdown_wait_until_it_ends() {
 }
 
 #[tokio::test]
-async fn a_drained_run_ends_cancelled_for_shutdown() {
+async fn the_host_logs_every_refused_start_but_one_shutdown_refused() {
     let configs = vec![agent(
         "a",
-        vec![entry(
-            None,
-            serde_json::json!({"background": "hold", "own": ["probe_search"]}),
-        )],
+        vec![entry(None, serde_json::json!({"background": "hold"}))],
     )];
     let runtime = Arc::new(AgentRuntime::over_agents(
         Arc::new(configs.clone()),
@@ -1943,6 +2070,155 @@ async fn a_drained_run_ends_cancelled_for_shutdown() {
             })
         },
     ));
+    let h = start_over(configs, runtime).await.unwrap();
+    eventually("the background work ran", || h.log.count("background") == 1).await;
+    let host = h.log.host();
+    let (captured, _capture) = capture(tracing::Level::ERROR);
+    let refusals = || captured.text().matches("plugin run refused").count();
+
+    let outside = host
+        .await_turn(&PluginSession::new(session("notify:A1:C1")))
+        .await
+        .unwrap();
+    assert!(matches!(
+        host.start_run(&outside, RunDescription::new("q")).await,
+        Err(StartError::Failed { .. })
+    ));
+    assert_eq!(refusals(), 1, "{}", captured.text());
+
+    let late = host.await_turn(&host.session("C1")).await.unwrap();
+    h.shutdown.cancel();
+    h.runtime.drain(Duration::from_secs(1)).await;
+    assert!(matches!(
+        host.start_run(&late, RunDescription::new("q")).await,
+        Err(StartError::ShuttingDown)
+    ));
+    assert_eq!(refusals(), 1, "{}", captured.text());
+}
+
+/// The run outlives `SHUTDOWN_TIMEOUT_SECS`, so only the drain after it ends
+/// the run.
+#[tokio::test(start_paused = true)]
+async fn shutdown_lets_accepted_plugin_work_finish_before_it_cancels_a_run() {
+    let configs = vec![agent(
+        "a",
+        vec![entry(None, serde_json::json!({"background": "hold"}))],
+    )];
+    let runtime = until_cancelled_runtime(&configs);
+    let h = start_over(configs, runtime).await.unwrap();
+    eventually("the background work ran", || h.log.count("background") == 1).await;
+    let host = h.log.host();
+    let turn = host.await_turn(&host.session("C1")).await.unwrap();
+    let handle = host
+        .start_run(&turn, RunDescription::new("q"))
+        .await
+        .unwrap();
+    drop(turn);
+    let run_ended = Arc::new(AtomicBool::new(false));
+    let outcome = tokio::spawn({
+        let run_ended = Arc::clone(&run_ended);
+        async move {
+            let outcome = handle.outcome().await;
+            run_ended.store(true, Ordering::SeqCst);
+            outcome
+        }
+    });
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let ended_first = Arc::new(Mutex::new(None));
+    host.spawn(Box::pin({
+        let (gate, run_ended, ended_first) = (
+            Arc::clone(&gate),
+            Arc::clone(&run_ended),
+            Arc::clone(&ended_first),
+        );
+        async move {
+            gate.notified().await;
+            *ended_first.lock().unwrap() = Some(run_ended.load(Ordering::SeqCst));
+        }
+    }));
+
+    let shutdown = tokio::spawn(
+        crate::server::Shutdown {
+            shutdown_token: h.shutdown.clone(),
+            stream_shutdown_token: CancellationToken::new(),
+            active_requests: Arc::clone(&h.tracker),
+            runtime: Arc::clone(&h.runtime),
+            grace: Duration::from_secs(30),
+        }
+        .run(),
+    );
+    settle().await;
+    assert!(
+        host.await_turn(&host.session("C2")).await.is_err(),
+        "new plugin work is refused at once"
+    );
+
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    gate.notify_one();
+    settle().await;
+    assert_eq!(
+        *ended_first.lock().unwrap(),
+        Some(false),
+        "the accepted work finished while the run was still live"
+    );
+
+    shutdown.await.unwrap();
+    assert_eq!(
+        outcome.await.unwrap(),
+        RunOutcome::Cancelled {
+            cause: CancelCause::Shutdown
+        }
+    );
+}
+
+/// A run that never notices its stop and plugin work that never ends hold
+/// every phase to its limit: `SHUTDOWN_TIMEOUT_SECS`'s default of 30 s, the
+/// drain's 5 s and the abort's 0.4 s.
+#[tokio::test(start_paused = true)]
+async fn shutdown_ends_within_its_budget_whatever_is_left_running() {
+    let configs = vec![agent(
+        "a",
+        vec![entry(None, serde_json::json!({"background": "hold"}))],
+    )];
+    let runtime = stalled_runtime(&configs);
+    let h = start_over(configs, runtime).await.unwrap();
+    eventually("the background work ran", || h.log.count("background") == 1).await;
+    let host = h.log.host();
+    let turn = host.await_turn(&host.session("C1")).await.unwrap();
+    let _handle = host
+        .start_run(&turn, RunDescription::new("q"))
+        .await
+        .unwrap();
+    host.spawn(Box::pin(std::future::pending()));
+
+    let began = tokio::time::Instant::now();
+    crate::server::Shutdown {
+        shutdown_token: h.shutdown.clone(),
+        stream_shutdown_token: CancellationToken::new(),
+        active_requests: Arc::clone(&h.tracker),
+        runtime: Arc::clone(&h.runtime),
+        grace: Duration::from_secs(30),
+    }
+    .run()
+    .await;
+    let took = began.elapsed();
+
+    assert!(
+        Duration::from_secs(35) <= took && took <= Duration::from_millis(35_400),
+        "{took:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_drained_run_ends_cancelled_for_shutdown() {
+    let configs = vec![agent(
+        "a",
+        vec![entry(
+            None,
+            serde_json::json!({"background": "hold", "own": ["probe_search"]}),
+        )],
+    )];
+    let runtime = stalled_runtime(&configs);
     let h = start_over(configs, runtime).await.unwrap();
     eventually("the background work ran", || h.log.count("background") == 1).await;
     let host = h.log.host();
@@ -2483,6 +2759,42 @@ mod traces {
         let result = field(&on, "tool.result").unwrap_or_default();
         assert!(result.contains("\"echo\":{\"q\":2}"), "{result}");
     }
+
+    #[tokio::test]
+    async fn handle_http_opens_a_plugin_call_span_that_records_no_body() {
+        let (captured, _capturing) = capture_spans();
+        let h = routed(probe_routes(), Mounting::default()).await;
+
+        let (status, _, _) = call(
+            h.host.api_router(),
+            "POST",
+            "/plugins/probe/A1/messages",
+            b"secret-body".to_vec(),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let handled = || {
+            exported(&captured, "plugin.call")
+                .into_iter()
+                .find(|span| field(span, "op") == Some("handle_http"))
+        };
+        eventually("the handle_http span closed", || handled().is_some()).await;
+
+        let span = handled().unwrap();
+        assert_eq!(field(&span, "plugin"), Some("probe"));
+        assert_eq!(field(&span, "agent"), Some("a"));
+        assert_eq!(field(&span, "openinference.span.kind"), Some("CHAIN"));
+        for span in captured.spans().iter() {
+            for kv in &span.attributes {
+                assert!(
+                    !kv.value.to_string().contains("secret-body"),
+                    "{} records the body in {}",
+                    span.name,
+                    kv.key
+                );
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -2571,6 +2883,29 @@ async fn an_own_scope_for_a_run_the_instance_gives_no_tool_adds_nothing() {
 }
 
 #[tokio::test]
+async fn a_run_asked_for_once_the_host_is_gone_is_refused_for_shutdown() {
+    let h = start(vec![agent(
+        "a",
+        vec![entry(
+            None,
+            serde_json::json!({"background": "hold", "tools": ["probe_search"]}),
+        )],
+    )])
+    .await
+    .unwrap();
+    eventually("the background work ran", || h.log.count("background") == 1).await;
+    let host = h.log.host();
+    let turn = host.await_turn(&host.session("C1")).await.unwrap();
+    let mut run = RunDescription::new("q");
+    run.scope = Some(own_scope(&h.log, None));
+    drop(h);
+
+    let refused = host.start_run(&turn, run).await.unwrap_err();
+
+    assert!(matches!(refused, StartError::ShuttingDown), "{refused:?}");
+}
+
+#[tokio::test]
 async fn a_run_of_an_agent_with_hitl_is_refused_before_any_scope_begins() {
     let (captured, _default) = capture(tracing::Level::ERROR);
     let mut gated = agent(
@@ -2616,6 +2951,227 @@ async fn a_run_of_an_agent_with_hitl_is_refused_before_any_scope_begins() {
     }
 }
 
+/// A runtime whose every run streams nothing and never ends on its own.
+fn pending_runtime(configs: &[Config]) -> Arc<AgentRuntime> {
+    Arc::new(AgentRuntime::over_agents(
+        Arc::new(configs.to_vec()),
+        None,
+        RuntimeStores::in_memory(),
+        |_, run| {
+            Ok(AgentForRun {
+                agent: Arc::new(MockAgent::pending().for_run(run).with_run_context()),
+                attribution: EmittingAgent::single_agent(),
+            })
+        },
+    ))
+}
+
+/// Reads `handle`'s events until one that `wanted` matches, and returns it.
+async fn read_until(
+    handle: &mut RunHandle,
+    wanted: impl Fn(&LifecycleEvent) -> bool,
+) -> LifecycleEvent {
+    let mut events = handle.events();
+    while let Some(event) = events.next().await {
+        if let SessionEventPayload::Lifecycle(lifecycle) = event.payload
+            && wanted(&lifecycle)
+        {
+            return lifecycle;
+        }
+    }
+    panic!("the run's events ended first");
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_run_stops_a_run_the_instance_started_as_cancelled_external() {
+    let configs = vec![agent(
+        "a",
+        vec![entry(
+            None,
+            serde_json::json!({"background": "hold", "own": ["probe_search"]}),
+        )],
+    )];
+    let h = start_over(configs.clone(), pending_runtime(&configs))
+        .await
+        .unwrap();
+    eventually("the background work ran", || h.log.count("background") == 1).await;
+    let host = h.log.host();
+    let turn = host.await_turn(&host.session("C1")).await.unwrap();
+    let mut handle = host
+        .start_run(&turn, RunDescription::new("q"))
+        .await
+        .unwrap();
+    let run_id = handle.run_id();
+    read_until(&mut handle, |event| {
+        matches!(event, LifecycleEvent::Started { .. })
+    })
+    .await;
+
+    assert!(host.cancel_run(run_id, Some("the task was withdrawn".to_owned())));
+
+    let ending = read_until(&mut handle, |event| event.ends_run()).await;
+    let LifecycleEvent::Cancelled { cause, reason, .. } = ending else {
+        panic!("the run ended {ending:?}");
+    };
+    assert_eq!(cause, CancelCause::External);
+    assert_eq!(reason.as_deref(), Some("the task was withdrawn"));
+    assert_eq!(
+        handle.outcome().await,
+        RunOutcome::Cancelled {
+            cause: CancelCause::External
+        }
+    );
+    assert!(!host.cancel_run(run_id, None), "an ended run");
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_run_refuses_a_run_the_instance_did_not_start() {
+    let configs = vec![agent(
+        "a",
+        vec![
+            entry(Some("p1"), serde_json::json!({"background": "hold"})),
+            entry(Some("p2"), serde_json::json!({"background": "hold"})),
+        ],
+    )];
+    let h = start_over(configs.clone(), pending_runtime(&configs))
+        .await
+        .unwrap();
+    eventually("the background work ran", || h.log.count("background") == 2).await;
+    let first = h.log.hosts_of("background p1").pop().unwrap();
+    let second = h.log.hosts_of("background p2").pop().unwrap();
+    let turn = first.await_turn(&first.session("C1")).await.unwrap();
+    let handle = first
+        .start_run(&turn, RunDescription::new("q"))
+        .await
+        .unwrap();
+    let run_id = handle.run_id();
+    let outside = h
+        .runtime
+        .start(aura::runtime::StartRun::new("q"))
+        .await
+        .unwrap();
+
+    assert!(!second.cancel_run(run_id, None), "another instance's run");
+    assert!(!first.cancel_run(outside, None), "a run no plugin started");
+    assert!(!first.cancel_run(RunId::mint(), None), "a run nobody holds");
+    assert!(h.runtime.activity(&run_id).is_some());
+    assert!(h.runtime.activity(&outside).is_some());
+
+    assert!(first.cancel_run(run_id, None));
+    assert_eq!(
+        handle.outcome().await,
+        RunOutcome::Cancelled {
+            cause: CancelCause::External
+        }
+    );
+    assert!(h.runtime.cancel(&outside, CancelCause::External, None));
+}
+
+/// An in-memory journal that holds each run's closing `Usage` reading,
+/// which the runtime appends after the run's stream has ended, until
+/// `release` is cancelled. `held` is notified as it starts holding one.
+#[derive(Default)]
+struct HoldingClosingReadings {
+    inner: aura::session_store::InMemoryJournalStore,
+    held: Notify,
+    release: CancellationToken,
+}
+
+#[async_trait]
+impl aura::session_store::JournalStore for HoldingClosingReadings {
+    async fn append(
+        &self,
+        session: &SessionId,
+        expected: Option<aura_events::SequenceNumber>,
+        run_id: Option<RunId>,
+        at: aura_events::Timestamp,
+        payload: SessionEventPayload,
+    ) -> Result<Arc<aura_plugin::SessionEvent>, aura::session_store::SessionStoreError> {
+        if let SessionEventPayload::Agent(event) = &payload
+            && matches!(
+                event.payload,
+                aura_events::agent::AgentEventPayload::Usage { .. }
+            )
+        {
+            self.held.notify_one();
+            self.release.cancelled().await;
+        }
+        self.inner
+            .append(session, expected, run_id, at, payload)
+            .await
+    }
+
+    async fn read(
+        &self,
+        session: &SessionId,
+        from: aura_events::SequenceNumber,
+        to: aura_events::SequenceNumber,
+        limit: usize,
+    ) -> Result<Vec<aura::session_store::JournalEntry>, aura::session_store::SessionStoreError>
+    {
+        self.inner.read(session, from, to, limit).await
+    }
+
+    async fn latest(
+        &self,
+        session: &SessionId,
+    ) -> Result<Option<aura_events::SequenceNumber>, aura::session_store::SessionStoreError> {
+        self.inner.latest(session).await
+    }
+}
+
+#[tokio::test]
+async fn cancel_run_leaves_a_run_whose_stream_has_ended_with_its_own_ending() {
+    let configs = vec![agent(
+        "a",
+        vec![entry(None, serde_json::json!({"background": "hold"}))],
+    )];
+    let journal = Arc::new(HoldingClosingReadings::default());
+    let runtime = Arc::new(AgentRuntime::over_agents(
+        Arc::new(configs.clone()),
+        None,
+        RuntimeStores {
+            journals: Arc::clone(&journal) as Arc<dyn aura::session_store::JournalStore>,
+            ..RuntimeStores::in_memory()
+        },
+        |_, run| {
+            let final_item = Ok(StreamItem::Final(aura::FinalResponseInfo {
+                content: "hi".to_owned(),
+                usage: rig::completion::Usage::new(),
+                cache_usage: None,
+            }));
+            Ok(AgentForRun {
+                agent: Arc::new(
+                    MockAgent::yielding([items::text("hi"), final_item])
+                        .for_run(run)
+                        .with_run_context(),
+                ),
+                attribution: EmittingAgent::single_agent(),
+            })
+        },
+    ));
+    let h = start_over(configs, runtime).await.unwrap();
+    eventually("the background work ran", || h.log.count("background") == 1).await;
+    let host = h.log.host();
+    let turn = host.await_turn(&host.session("C1")).await.unwrap();
+    let handle = host
+        .start_run(&turn, RunDescription::new("q"))
+        .await
+        .unwrap();
+    let run_id = handle.run_id();
+    journal.held.notified().await;
+
+    assert!(!host.cancel_run(run_id, None));
+
+    journal.release.cancel();
+    assert_eq!(
+        handle.outcome().await,
+        RunOutcome::Completed {
+            content: "hi".to_owned()
+        }
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_host_logs_each_plugin_runs_ending_once_at_its_level() {
     let (captured, _default) = capture(tracing::Level::DEBUG);
@@ -2653,9 +3209,11 @@ async fn the_host_logs_each_plugin_runs_ending_once_at_its_level() {
             })
         },
     ));
-    let h = start_bounded(configs, runtime, Some(Duration::from_millis(50)))
-        .await
-        .unwrap();
+    let mounting = Mounting {
+        streaming_timeout: Some(Duration::from_millis(50)),
+        ..Mounting::default()
+    };
+    let h = start_mounted(configs, runtime, mounting).await.unwrap();
     eventually("the background work ran", || h.log.count("background") == 1).await;
     let host = h.log.host();
 
@@ -3040,7 +3598,7 @@ fn every_ending_maps_to_an_outcome() {
             message: "boom".to_owned()
         })
     );
-    assert!(matches!(
+    assert_eq!(
         outcome_of(
             &LifecycleEvent::Parked {
                 checkpoint: aura_events::run::CheckpointRef::new("run:x").unwrap(),
@@ -3048,8 +3606,10 @@ fn every_ending_maps_to_an_outcome() {
             },
             None,
         ),
-        Some(RunOutcome::Failed { .. })
-    ));
+        Some(RunOutcome::Failed {
+            message: "the run parked for an approval, which a plugin run cannot get".to_owned()
+        })
+    );
     assert_eq!(outcome_of(&LifecycleEvent::ClaimsExhausted, None), None);
 }
 
@@ -3492,4 +4052,353 @@ async fn a_begin_run_refused_under_fail_refuses_another_entrys_start() {
     );
     assert_eq!(h.log.count("begin_run probe"), 1);
     assert!(api.received_requests().await.unwrap().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Routes
+// ---------------------------------------------------------------------------
+
+/// A route the probe echoes, and the routes that script the probe's answer.
+fn probe_routes() -> serde_json::Value {
+    serde_json::json!([
+        {"method": "POST", "path": "messages"},
+        {"method": "POST", "path": "fails"},
+        {"method": "POST", "path": "panics"},
+        {"method": "POST", "path": "hangs"},
+        {"method": "POST", "path": "holds"},
+        {"method": "POST", "path": "bad-status"},
+        {"method": "POST", "path": "switching"},
+        {"method": "POST", "path": "bad-header"},
+    ])
+}
+
+/// A server host whose one probe instance, keyed `A1` on agent `a`,
+/// declares `routes`.
+async fn routed(routes: serde_json::Value, mounting: Mounting) -> Harness {
+    let configs = vec![agent(
+        "a",
+        vec![entry(
+            None,
+            serde_json::json!({"key": "A1", "routes": routes}),
+        )],
+    )];
+    let (runtime, _) = answering_runtime(&configs);
+    start_mounted(configs, runtime, mounting).await.unwrap()
+}
+
+/// Serves `router` on an ephemeral port for the rest of the test and
+/// returns its origin.
+async fn serve(router: axum::Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    origin
+}
+
+/// `router`'s answer to `method` on `path`, without a socket.
+async fn call(
+    router: axum::Router,
+    method: &str,
+    path: &str,
+    body: Vec<u8>,
+) -> (axum::http::StatusCode, axum::http::HeaderMap, bytes::Bytes) {
+    use tower::ServiceExt;
+    let request = axum::http::Request::builder()
+        .method(method)
+        .uri(path)
+        .body(axum::body::Body::from(body))
+        .unwrap();
+    let response = router.oneshot(request).await.unwrap();
+    let (parts, body) = response.into_parts();
+    let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    (parts.status, parts.headers, body)
+}
+
+async fn within<T>(future: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(10), future)
+        .await
+        .expect("timed out")
+}
+
+#[tokio::test]
+async fn routes_answer_their_own_path_by_method() {
+    let h = routed(probe_routes(), Mounting::default()).await;
+    let api = serve(h.host.api_router()).await;
+    let client = reqwest::Client::new();
+    let base = format!("{api}/plugins/probe/A1");
+
+    let echoed: serde_json::Value = client
+        .post(format!("{base}/messages"))
+        .header("x-probe", "p1")
+        .body("{}")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(echoed["path"], "messages");
+    assert_eq!(echoed["method"], "POST");
+    assert_eq!(echoed["probe"], "p1");
+    assert_eq!(echoed["body"], "{}");
+
+    for path in [
+        "plugins/probe/A1/messagesx",
+        "plugins/probe/A1/messages/more",
+        "plugins/probe/A1/nothing",
+        "plugins/probe/A1/",
+        "plugins/probe/B2/messages",
+        "plugins/other/A1/messages",
+    ] {
+        let status = client
+            .post(format!("{api}/{path}"))
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status, 404, "{path}");
+    }
+    for method in [
+        reqwest::Method::GET,
+        reqwest::Method::HEAD,
+        reqwest::Method::PUT,
+        reqwest::Method::from_bytes(b"PURGE").unwrap(),
+    ] {
+        let refused = client
+            .request(method.clone(), format!("{base}/messages"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), 405, "{method}");
+        assert_eq!(refused.headers()["allow"], "POST", "{method}");
+    }
+    assert_eq!(h.log.count("http"), 1, "{:?}", h.log.calls());
+}
+
+#[tokio::test]
+async fn routes_mount_on_the_plugin_listener_when_one_runs_and_on_the_api_listener_otherwise() {
+    let client = reqwest::Client::new();
+    let status = |url: String| {
+        let request = client.post(url);
+        async move { request.send().await.unwrap().status() }
+    };
+
+    let h = routed(
+        probe_routes(),
+        Mounting {
+            plugin_listener: true,
+            ..Mounting::default()
+        },
+    )
+    .await;
+    let api = serve(h.host.api_router()).await;
+    let plugins = serve(h.host.plugin_router()).await;
+    assert_eq!(
+        status(format!("{plugins}/plugins/probe/A1/messages")).await,
+        200
+    );
+    assert_eq!(
+        status(format!("{api}/plugins/probe/A1/messages")).await,
+        404
+    );
+
+    let h = routed(probe_routes(), Mounting::default()).await;
+    let api = serve(h.host.api_router()).await;
+    assert_eq!(
+        status(format!("{api}/plugins/probe/A1/messages")).await,
+        200
+    );
+}
+
+#[tokio::test]
+async fn the_plugin_listener_serves_routes_alone_and_503_once_shutdown_begins() {
+    let h = routed(
+        probe_routes(),
+        Mounting {
+            plugin_listener: true,
+            ..Mounting::default()
+        },
+    )
+    .await;
+    let plugins = serve(h.host.plugin_router()).await;
+    let api = serve(h.host.api_router()).await;
+    let client = reqwest::Client::new();
+
+    for path in [
+        "/healthz",
+        "/health",
+        "/aura/info",
+        "/v1/models",
+        "/",
+        "/plugins",
+    ] {
+        let status = client
+            .get(format!("{plugins}{path}"))
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status, 404, "{path}");
+    }
+
+    h.shutdown.cancel();
+
+    for url in [
+        format!("{plugins}/plugins/probe/A1/messages"),
+        format!("{api}/plugins/probe/A1/messages"),
+    ] {
+        let status = client.post(&url).send().await.unwrap().status();
+        assert_eq!(status, 503, "{url}");
+    }
+    assert_eq!(h.log.count("http"), 0);
+}
+
+#[tokio::test]
+async fn a_route_that_errs_panics_or_answers_an_invalid_status_gets_a_500() {
+    let h = routed(probe_routes(), Mounting::default()).await;
+    for path in ["fails", "panics", "bad-status", "switching", "bad-header"] {
+        let (status, _, body) = call(
+            h.host.api_router(),
+            "POST",
+            &format!("/plugins/probe/A1/{path}"),
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, 500, "{path}");
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"]["type"], "internal_error", "{body}");
+    }
+    let [row] = h.host.health().try_into().unwrap();
+    assert_eq!(row.status, PluginStatus::Running);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_route_whose_response_takes_longer_than_twelve_seconds_gets_a_500() {
+    let h = routed(probe_routes(), Mounting::default()).await;
+    let began = tokio::time::Instant::now();
+
+    let (status, _, _) = call(
+        h.host.api_router(),
+        "POST",
+        "/plugins/probe/A1/hangs",
+        Vec::new(),
+    )
+    .await;
+
+    assert_eq!(status, 500);
+    assert_eq!(began.elapsed(), Duration::from_secs(12));
+}
+
+#[tokio::test]
+async fn a_body_above_two_mib_is_refused_with_413_before_the_plugin_sees_it() {
+    let h = routed(probe_routes(), Mounting::default()).await;
+    let limit = 2 * 1024 * 1024;
+
+    let (fits, _, _) = call(
+        h.host.api_router(),
+        "POST",
+        "/plugins/probe/A1/messages",
+        vec![b'x'; limit],
+    )
+    .await;
+    let (refused, _, _) = call(
+        h.host.api_router(),
+        "POST",
+        "/plugins/probe/A1/messages",
+        vec![b'x'; limit + 1],
+    )
+    .await;
+
+    assert_eq!(fits, 200);
+    assert_eq!(refused, 413);
+    assert_eq!(h.log.count("http probe POST messages"), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_body_that_does_not_arrive_in_time_gets_a_408_and_leaves_the_drain() {
+    use tower::ServiceExt;
+
+    let h = routed(probe_routes(), Mounting::default()).await;
+    let trickle = futures_util::stream::once(async {
+        Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"{"))
+    })
+    .chain(futures_util::stream::pending());
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/plugins/probe/A1/messages")
+        .header("content-length", "100000")
+        .body(axum::body::Body::from_stream(trickle))
+        .unwrap();
+    let began = tokio::time::Instant::now();
+
+    let response = tokio::time::timeout(
+        super::routes::BODY_READ_TIMEOUT * 2,
+        h.host.api_router().oneshot(request),
+    )
+    .await
+    .expect("the host bounds the body read")
+    .unwrap();
+
+    assert_eq!(response.status(), 408);
+    assert_eq!(began.elapsed(), super::routes::BODY_READ_TIMEOUT);
+    assert_eq!(h.log.count("http probe POST messages"), 0);
+    within(h.tracker.wait_for_drain()).await;
+}
+
+#[tokio::test]
+async fn a_route_request_holds_the_drain_until_its_response_is_ready() {
+    use futures_util::FutureExt;
+
+    let h = routed(probe_routes(), Mounting::default()).await;
+    let answered = tokio::spawn(call(
+        h.host.api_router(),
+        "POST",
+        "/plugins/probe/A1/holds",
+        Vec::new(),
+    ));
+    eventually("the plugin took the request", || {
+        h.log.count("http probe POST holds") == 1
+    })
+    .await;
+
+    assert!(
+        h.tracker.wait_for_drain().now_or_never().is_none(),
+        "the request counts in the drain"
+    );
+    h.log.gate.cancel();
+    assert_eq!(within(answered).await.unwrap().0, 200);
+    within(h.tracker.wait_for_drain()).await;
+}
+
+#[tokio::test]
+async fn startup_refuses_routes_it_cannot_mount() {
+    let one = |settings: serde_json::Value| vec![agent("a", vec![entry(None, settings)])];
+    let keyed = |routes: serde_json::Value| one(serde_json::json!({"key": "A1", "routes": routes}));
+    let cases = [
+        (
+            one(serde_json::json!({"routes": [{"method": "POST", "path": "card"}]})),
+            "agent 'a': plugin `probe`: it declares routes but start returned no instance key \
+             to mount them under",
+        ),
+        (
+            keyed(serde_json::json!([{"method": "POST", "path": "/card"}])),
+            "agent 'a': plugin `probe`: the route path `/card` is not segments of A-Z, a-z, 0-9, \
+             `.`, `_`, `~` and `-` joined by `/`",
+        ),
+        (
+            keyed(serde_json::json!([
+                {"method": "POST", "path": "v1"},
+                {"method": "POST", "path": "v1"},
+            ])),
+            "agent 'a': plugin `probe`: it declares POST `v1` twice",
+        ),
+        (
+            one(serde_json::json!({"key": "A1", "panics": ["routes"]})),
+            "agent 'a': plugin `probe`: routes panicked: the probe panicked in routes",
+        ),
+    ];
+    for (configs, expected) in cases {
+        let refused = error_of(start(configs).await);
+        assert_eq!(refused, expected);
+    }
 }

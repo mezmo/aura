@@ -36,22 +36,24 @@
 //!    does the instance's first I/O, such as checking its credentials with
 //!    its app.
 //! 4. `start` may return an instance key in [`Started`], a stable name for
-//!    the app the instance serves. The key names the instance's sessions
-//!    and the namespace of its shared state, so every pod that serves one
-//!    app shares them.
+//!    the app the instance serves. The key names the instance's sessions,
+//!    the namespace of its shared state and its route prefix, so every pod
+//!    that serves one app shares them.
 //! 5. For each instance that started, the host builds one [`HostHandle`] and
 //!    passes that same handle to every later call that takes one.
-//! 6. The host calls [`PluginInstance::run_background`] and restarts it each
+//! 6. The host reads [`PluginInstance::routes`] once and mounts them.
+//! 7. The host calls [`PluginInstance::run_background`] and restarts it each
 //!    time it fails, until it returns `Ok` or shutdown begins.
 //!
 //! After startup the host calls [`PluginInstance::begin_run`] for each run
-//! of the agent that gets the instance's tools. These calls can overlap, so
-//! an instance guards its own state.
+//! of the agent that gets the instance's tools, and
+//! [`PluginInstance::handle_http`] for each request to the instance's
+//! routes. These calls can overlap, so an instance guards its own state.
 //!
 //! Shutdown cancels [`Host::shutdown`] and the `stop` token that
 //! `run_background` gets, and an instance has no other stop signal. From then
-//! on [`Host::await_turn`] refuses. The grace period waits for every task
-//! given to [`Host::spawn`].
+//! on [`Host::await_turn`] refuses and routes answer 503. The grace period
+//! waits for every task given to [`Host::spawn`].
 //!
 //! # Tools and run scopes
 //!
@@ -102,8 +104,18 @@
 //! [`StoreError`] when it fails. The host bounds each call at 5 s, a bus
 //! subscribe included, and retries nothing, so the plugin decides what a
 //! failure means for its work.
+//!
+//! # HTTP routes
+//!
+//! An instance with an instance key can serve HTTP. It declares
+//! [`RouteSpec`]s in [`PluginInstance::routes`], and the server mounts them
+//! under `/plugins/{plugin name}/{instance key}/`, on the plugin listener
+//! that operators expose, or on the server's API listener when no plugin
+//! listener runs. [`PluginInstance::handle_http`] answers each request to a
+//! declared route with an [`HttpResponse`].
 
 mod bus;
+mod http;
 pub mod inbox;
 mod kv;
 mod run;
@@ -118,6 +130,7 @@ use tokio_util::sync::CancellationToken;
 pub use aura_events::run::{CancelCause, SessionEvent};
 pub use aura_events::{RunId, SessionId};
 pub use bus::{MAX_PAYLOAD_LEN, PluginBus};
+pub use http::{HttpMethod, HttpRequest, HttpResponse, RouteSpec};
 pub use kv::{MAX_KEY_LEN, MAX_TTL, MAX_VALUE_LEN, MIN_TTL, PluginKv, StoreError};
 pub use run::{
     Audience, ChatRole, ChatTurn, RunDescription, RunHandle, RunInfo, RunOrigin, RunOutcome,
@@ -241,8 +254,10 @@ pub trait PluginInstance: Send + Sync {
     /// 8 s, while the next attempt fits within [`START_TIMEOUT`].
     ///
     /// The [`Started::instance_key`] it returns names the app the instance
-    /// serves. The host builds the instance's session ids and the namespace
-    /// of its [`PluginKv`] and [`PluginBus`] from the key.
+    /// serves. The host builds the instance's session ids, the namespace of
+    /// its [`PluginKv`] and [`PluginBus`], and its route prefix from the key.
+    /// An instance without a key takes the keyless identity of its entry id
+    /// and agent. An instance that declares routes returns a key.
     ///
     /// The default does nothing and returns no key.
     ///
@@ -256,7 +271,7 @@ pub trait PluginInstance: Send + Sync {
     /// # Cancellation
     ///
     /// The host drops the future once [`START_TIMEOUT`] passes, and the
-    /// attempt fails.
+    /// attempt fails with a transient error.
     async fn start(&self) -> Result<Started, PluginError> {
         Ok(Started::default())
     }
@@ -303,6 +318,59 @@ pub trait PluginInstance: Send + Sync {
         _stop: CancellationToken,
     ) -> Result<(), PluginError> {
         Ok(())
+    }
+
+    /// The routes this instance serves, each under
+    /// `/plugins/{plugin name}/{instance key}/`.
+    ///
+    /// The host reads them once, after `start`, from each instance. An
+    /// instance that declares any must return an instance key from `start`.
+    /// The default declares none.
+    ///
+    /// Startup fails for any of these:
+    ///
+    /// - routes on an instance whose `start` returned no instance key,
+    /// - a path outside the rule on [`RouteSpec::path`],
+    /// - one method and path declared twice,
+    /// - a panic in this method.
+    fn routes(&self) -> Vec<RouteSpec> {
+        Vec::new()
+    }
+
+    /// Answers a request to one of [`routes`](Self::routes).
+    ///
+    /// The host strips the instance's prefix, so [`HttpRequest::path`] is the
+    /// path below it as received. `host` is the instance's [`HostHandle`].
+    /// For a request under the prefix, the host answers with the first of
+    /// these that applies and does not call this method:
+    ///
+    /// - 503 once shutdown begins,
+    /// - 404 for a path that no route answers,
+    /// - 405, with an `Allow` header, for a method that no route on the path
+    ///   takes,
+    /// - 413 for a body above 2 MiB,
+    /// - 408 for a body that has not arrived within 10 s.
+    ///
+    /// [`HttpResponse`] has an example. The response must be ready within
+    /// 12 s, and the request holds the shutdown's grace period until then.
+    ///
+    /// The default answers 404.
+    ///
+    /// # Errors
+    ///
+    /// The caller gets a 500 for an error, a timeout, a panic, a status outside 100 to 999, or a header that is not
+    /// valid HTTP. The host logs the error, and the caller never sees its
+    /// message.
+    ///
+    /// # Cancellation
+    ///
+    /// The host drops the future when the response is not ready within 12 s.
+    async fn handle_http(
+        &self,
+        _host: HostHandle,
+        _request: HttpRequest,
+    ) -> Result<HttpResponse, PluginError> {
+        Ok(HttpResponse::not_found())
     }
 
     /// Every tool this instance can give a run. Each run gets the catalog
@@ -458,6 +526,16 @@ pub trait Host: Send + Sync {
         turn: &SessionTurn,
         run: RunDescription,
     ) -> Result<RunHandle, StartError>;
+
+    /// Stops a run this instance started, and returns whether it stopped
+    /// it.
+    ///
+    /// The run ends `Cancelled` for [`CancelCause::External`] with
+    /// `reason`. The host counts a run as this instance's from just before
+    /// it starts until its outcome is known. Returns `false` for a run
+    /// another instance started, a run this pod does not hold, and a run
+    /// whose stream has ended, which keeps the ending it earned.
+    fn cancel_run(&self, run: RunId, reason: Option<String>) -> bool;
 
     /// Runs `task` in a `plugin.task` span.
     ///
@@ -678,6 +756,15 @@ mod tests {
         Bare.run_background(Arc::clone(&host), CancellationToken::new())
             .await
             .unwrap();
+        assert!(Bare.routes().is_empty());
+        let request = HttpRequest {
+            method: HttpMethod::Post,
+            path: "x".to_owned(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let response = Bare.handle_http(Arc::clone(&host), request).await.unwrap();
+        assert_eq!(response.status, 404);
         assert!(Bare.tool_catalog().is_empty());
         assert!(Bare.begin_run(host, run).await.is_err());
         assert_eq!(BareScope.guidance(), None);

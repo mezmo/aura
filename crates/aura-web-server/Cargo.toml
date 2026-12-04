@@ -12,6 +12,8 @@ aura-config = { path = "../aura-config" }
 aura-events = { path = "../aura-events" }
 aura-plugin = { path = "../aura-plugin", features = ["host"] }
 axum = { version = "0.8", features = ["json"] }
+http-body = "1"
+hyper-util = { version = "0.1", features = ["http1", "http2", "server-auto", "server-graceful", "service", "tokio"] }
 tower-http = { version = "0.6", features = ["trace", "timeout"] }
 bytes = "1"
 async-stream = "0.3"

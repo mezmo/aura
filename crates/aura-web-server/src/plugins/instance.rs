@@ -1,14 +1,15 @@
 //! One plugin instance as the host holds it, and the host's calls into it,
 //! each under its timeout and span.
 
+use std::collections::HashSet;
 use std::panic::AssertUnwindSafe;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use aura_events::PluginStatus;
 use aura_plugin::{
-    AgentView, Audience, HostHandle, PluginError, PluginInstance, RunId, RunInfo, RunOrigin,
-    RunScope, START_TIMEOUT, Started, ToolSpec,
+    AgentView, Audience, HostHandle, HttpRequest, HttpResponse, PluginError, PluginInstance, RunId,
+    RunInfo, RunOrigin, RunScope, Started, ToolSpec,
 };
 use futures_util::FutureExt;
 use tracing::Instrument;
@@ -21,6 +22,7 @@ pub(crate) const CALL_TOOL_TIMEOUT: Duration = Duration::from_secs(120);
 /// [`MAX_START_BACKOFF`].
 pub(crate) const START_BACKOFF: Duration = Duration::from_millis(500);
 pub(crate) const MAX_START_BACKOFF: Duration = Duration::from_secs(8);
+pub(crate) const HANDLE_HTTP_TIMEOUT: Duration = Duration::from_secs(12);
 
 pub(crate) struct Instance {
     /// The entry id.
@@ -34,6 +36,20 @@ pub(crate) struct Instance {
     pub(crate) instance_key: OnceLock<Option<InstanceKey>>,
     /// The handle the instance calls its host through.
     host: OnceLock<HostHandle>,
+    /// The runs this instance started that the host still follows.
+    runs: Mutex<HashSet<RunId>>,
+}
+
+/// Keeps a run among its instance's runs.
+pub(crate) struct HeldRun {
+    instance: Arc<Instance>,
+    run_id: RunId,
+}
+
+impl Drop for HeldRun {
+    fn drop(&mut self) {
+        self.instance.runs().remove(&self.run_id);
+    }
 }
 
 impl Instance {
@@ -57,7 +73,27 @@ impl Instance {
             status: Mutex::new((PluginStatus::Starting, None)),
             instance_key: OnceLock::new(),
             host: OnceLock::new(),
+            runs: Mutex::default(),
         })
+    }
+
+    fn runs(&self) -> MutexGuard<'_, HashSet<RunId>> {
+        self.runs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Holds `run_id` as a run this instance started, until the returned
+    /// guard drops.
+    pub(crate) fn hold_run(self: &Arc<Self>, run_id: RunId) -> HeldRun {
+        self.runs().insert(run_id);
+        HeldRun {
+            instance: Arc::clone(self),
+            run_id,
+        }
+    }
+
+    /// Whether this instance started `run_id` and the host still follows it.
+    pub(crate) fn holds_run(&self, run_id: &RunId) -> bool {
+        self.runs().contains(run_id)
     }
 
     pub(crate) fn host(&self) -> Option<HostHandle> {
@@ -140,18 +176,21 @@ impl Instance {
         )
     }
 
-    /// Starts the instance within [`START_TIMEOUT`]. A transient failure is
-    /// tried again after its `retry_after`, never under [`START_BACKOFF`], or
-    /// after a backoff from [`START_BACKOFF`] doubling up to
-    /// [`MAX_START_BACKOFF`], while the next attempt can begin before the
-    /// deadline. A wait past the deadline, however long, fails the start.
+    /// Starts the instance within `timeout`. A transient failure is tried
+    /// again after its `retry_after`, never under
+    /// [`START_BACKOFF`], or after a backoff from [`START_BACKOFF`] doubling
+    /// up to [`MAX_START_BACKOFF`], while the next attempt can begin before
+    /// the deadline. A wait past the deadline, however long, fails the start.
     /// Each attempt gets the time left, and the last failure is the result.
-    pub(crate) async fn start(&self) -> Result<Started, PluginError> {
-        let deadline = tokio::time::Instant::now() + START_TIMEOUT;
+    pub(crate) async fn start(&self, timeout: Duration) -> Result<Started, PluginError> {
+        let began = tokio::time::Instant::now();
+        let deadline = began.checked_add(timeout);
         let attempts = async {
             let mut backoff = START_BACKOFF;
             loop {
-                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let left = deadline.map_or(timeout, |deadline| {
+                    deadline.saturating_duration_since(tokio::time::Instant::now())
+                });
                 let error = match guarded(left, "start", self.inner.start()).await {
                     Ok(started) => return Ok(started),
                     Err(error) => error,
@@ -159,9 +198,12 @@ impl Instance {
                 let wait = error
                     .retry_after()
                     .map_or(backoff, |wait| wait.max(START_BACKOFF));
-                let fits = tokio::time::Instant::now()
-                    .checked_add(wait)
-                    .is_some_and(|next| next < deadline);
+                let next = tokio::time::Instant::now().checked_add(wait);
+                let fits = match (next, deadline) {
+                    (Some(next), Some(deadline)) => next < deadline,
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                };
                 if !error.is_transient() || !fits {
                     return Err(error);
                 }
@@ -195,6 +237,25 @@ impl Instance {
         .await
     }
 
+    /// The instance's answer to `request`, which must arrive within
+    /// `HANDLE_HTTP_TIMEOUT`. The span records no bodies.
+    pub(crate) async fn handle_http(
+        &self,
+        request: HttpRequest,
+    ) -> Result<HttpResponse, PluginError> {
+        let Some(host) = self.host() else {
+            return Err(PluginError::new("the plugin did not start"));
+        };
+        let span = self.span("handle_http");
+        guarded(
+            HANDLE_HTTP_TIMEOUT,
+            "handle_http",
+            self.inner.handle_http(host, request),
+        )
+        .instrument(span)
+        .await
+    }
+
     /// `scope`'s guidance for `run_id`, one of this instance's scopes. A
     /// panic is logged and gives none.
     pub(crate) fn guidance(&self, scope: &dyn RunScope, run_id: RunId) -> Option<String> {
@@ -211,7 +272,8 @@ impl Instance {
     }
 }
 
-/// `call` bounded by `timeout`, with a panic or a timeout as its error.
+/// `call` bounded by `timeout`, with a panic or a timeout as its error. A
+/// timeout is transient.
 async fn guarded<T>(
     timeout: Duration,
     op: &str,
@@ -220,7 +282,7 @@ async fn guarded<T>(
     match tokio::time::timeout(timeout, AssertUnwindSafe(call).catch_unwind()).await {
         Ok(Ok(result)) => result,
         Ok(Err(panic)) => Err(panicked(op, &*panic)),
-        Err(_) => Err(PluginError::new(format!(
+        Err(_) => Err(PluginError::transient(format!(
             "{op} timed out after {} s",
             timeout.as_secs()
         ))),
