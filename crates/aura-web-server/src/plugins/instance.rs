@@ -27,17 +27,26 @@ pub(crate) const HANDLE_HTTP_TIMEOUT: Duration = Duration::from_secs(12);
 pub(crate) struct Instance {
     /// The entry id.
     pub(crate) id: aura_config::PluginId,
-    pub(crate) plugin: &'static str,
+    /// The name the instance serves under.
+    pub(crate) name: String,
+    /// What the instance runs under a name of its own.
+    pub(crate) code: Option<String>,
     pub(crate) agent: AgentView,
     pub(crate) inner: Box<dyn PluginInstance>,
     /// Every tool the instance can give.
     catalog: Vec<Arc<ToolSpec>>,
-    status: Mutex<(PluginStatus, Option<String>)>,
+    status: Mutex<Shown>,
     pub(crate) instance_key: OnceLock<Option<InstanceKey>>,
     /// The handle the instance calls its host through.
     host: OnceLock<HostHandle>,
     /// The runs this instance started that the host still follows.
     runs: Mutex<HashSet<RunId>>,
+}
+
+/// The status an instance shows, with its reason.
+struct Shown {
+    status: PluginStatus,
+    reason: Option<String>,
 }
 
 /// Keeps a run among its instance's runs.
@@ -53,7 +62,9 @@ impl Drop for HeldRun {
 }
 
 impl Instance {
-    /// Reads the instance's catalog once. A panic there is the error.
+    /// Reads the instance's catalog and its own name, once each. The
+    /// instance serves under `plugin`, its plugin's name, unless it gives one
+    /// of its own. A panic in either is the error.
     pub(crate) fn new(
         id: aura_config::PluginId,
         plugin: &'static str,
@@ -64,13 +75,21 @@ impl Instance {
             .into_iter()
             .map(Arc::new)
             .collect();
+        let (name, code) = match guarded_sync("name", || inner.name())? {
+            Some(own) => (own.name().to_owned(), Some(own.code().to_owned())),
+            None => (plugin.to_owned(), None),
+        };
         Ok(Self {
             id,
-            plugin,
+            name,
+            code,
             agent,
             inner,
             catalog,
-            status: Mutex::new((PluginStatus::Starting, None)),
+            status: Mutex::new(Shown {
+                status: PluginStatus::Starting,
+                reason: None,
+            }),
             instance_key: OnceLock::new(),
             host: OnceLock::new(),
             runs: Mutex::default(),
@@ -109,26 +128,28 @@ impl Instance {
     pub(crate) fn identity(&self) -> String {
         match self.instance_key.get().cloned().flatten() {
             Some(key) => key.as_str().to_owned(),
-            None => format!("{}.{}", self.id, super::kv::agent_uuid(&self.agent.id)),
+            None => format!("{}.{}", self.id, super::state::agent_uuid(&self.agent.id)),
         }
     }
 
-    /// `{plugin name}:{identity}:`, which every session of the instance
-    /// starts with.
+    /// `{name}:{identity}:`, which every session of the instance starts
+    /// with.
     pub(crate) fn session_prefix(&self) -> String {
-        format!("{}:{}:", self.plugin, self.identity())
+        format!("{}:{}:", self.name, self.identity())
+    }
+
+    fn shown(&self) -> MutexGuard<'_, Shown> {
+        self.status.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn status(&self) -> (PluginStatus, Option<String>) {
-        self.status
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        let shown = self.shown();
+        (shown.status, shown.reason.clone())
     }
 
     pub(crate) fn set_status(&self, status: PluginStatus, reason: Option<String>) {
-        let mut current = self.status.lock().unwrap_or_else(PoisonError::into_inner);
-        if current.0 != status || current.1 != reason {
+        let mut shown = self.shown();
+        if shown.status != status || shown.reason != reason {
             match status {
                 PluginStatus::Degraded => tracing::warn!(
                     plugin = %self.id,
@@ -146,7 +167,7 @@ impl Instance {
                 ),
             }
         }
-        *current = (status, reason);
+        *shown = Shown { status, reason };
     }
 
     pub(crate) fn catalog(&self) -> &[Arc<ToolSpec>] {

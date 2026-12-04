@@ -302,6 +302,8 @@ pub struct RunDescription {
     ///
     /// [`Host::start_run`]: crate::Host::start_run
     pub trace_fields: Vec<(String, String)>,
+    /// The id the run takes, minted by the starter with [`RunId::mint`].
+    pub run_id: Option<RunId>,
 }
 
 impl std::fmt::Debug for RunDescription {
@@ -312,13 +314,14 @@ impl std::fmt::Debug for RunDescription {
             .field("run_prompt", &self.run_prompt)
             .field("scope", &self.scope.is_some())
             .field("trace_fields", &self.trace_fields)
+            .field("run_id", &self.run_id)
             .finish()
     }
 }
 
 impl RunDescription {
-    /// A run that answers `prompt`, with no history, run prompt, scope or
-    /// trace fields.
+    /// A run that answers `prompt`, with no history, run prompt, scope,
+    /// trace fields or run id.
     pub fn new(prompt: impl Into<String>) -> Self {
         Self {
             prompt: prompt.into(),
@@ -326,6 +329,7 @@ impl RunDescription {
             run_prompt: None,
             scope: None,
             trace_fields: Vec::new(),
+            run_id: None,
         }
     }
 }

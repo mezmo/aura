@@ -1,24 +1,24 @@
-//! The plugin key-value store over the session store's record capability,
-//! and plugin topics over its bus.
+//! A plugin's shared state over the session store: key-value entries and
+//! records on the record capability, and topics on the bus.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use aura::session_store::{EventBus, RecordExpect, RecordStore, SessionStoreError};
-use aura_plugin::StoreError;
-use aura_plugin::host::{BusBackend, KvBackend};
+use aura_plugin::host::{BusBackend, KvBackend, RecordBackend};
+use aura_plugin::{Expect, StoreError};
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 
-/// Each store call gets this long. The plugin decides what a failure means
-/// for its message, so nothing is retried.
 const STORE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) struct SessionStoreRecords(pub(crate) Arc<dyn RecordStore>);
 
 pub(crate) struct SessionStoreBus(pub(crate) Arc<dyn EventBus>);
 
+/// Gives `call` [`STORE_TIMEOUT`] and retries nothing, since the plugin
+/// decides what a failure means for its work.
 async fn bounded<T>(
     call: impl Future<Output = Result<T, SessionStoreError>>,
 ) -> Result<T, StoreError> {
@@ -68,6 +68,44 @@ impl KvBackend for SessionStoreRecords {
     }
 }
 
+fn record_expect(expect: Expect) -> RecordExpect {
+    match expect {
+        Expect::Any => RecordExpect::Any,
+        Expect::Absent => RecordExpect::Absent,
+    }
+}
+
+#[async_trait]
+impl RecordBackend for SessionStoreRecords {
+    async fn put(
+        &self,
+        namespace: &str,
+        key: &str,
+        value: Vec<u8>,
+        ttl: Duration,
+        group: Option<&str>,
+        expect: Expect,
+    ) -> Result<bool, StoreError> {
+        let expect = record_expect(expect);
+        bounded(self.0.put(namespace, key, value, ttl, group, expect)).await
+    }
+
+    async fn list(
+        &self,
+        namespace: &str,
+        group: &str,
+        after: Option<&str>,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<(String, Vec<u8>)>, StoreError> {
+        bounded(self.0.list(namespace, group, after, limit, max_bytes)).await
+    }
+
+    async fn delete(&self, namespace: &str, key: &str) -> Result<bool, StoreError> {
+        bounded(self.0.delete(namespace, key)).await
+    }
+}
+
 /// A namespace holds no `:`, so two namespaces never share a topic, and
 /// none starts like a topic of the server's own, such as `approval:`.
 fn bus_topic(namespace: &str, topic: &str) -> String {
@@ -97,15 +135,15 @@ impl BusBackend for SessionStoreBus {
     }
 }
 
-/// An instance's namespace, `plugin/{plugin name}/{identity}`, with the
+/// An instance's namespace, `plugin/{name}/{identity}`, with the name and
 /// identity its sessions carry.
-pub(crate) fn namespace(plugin: &str, identity: &str) -> String {
-    format!("plugin/{plugin}/{identity}")
+pub(crate) fn namespace(name: &str, identity: &str) -> String {
+    format!("plugin/{name}/{identity}")
 }
 
-/// The record namespace of an instance's key-value entries, `{namespace}/kv`.
-/// No instance's namespace has a third `/`, so none is another's key-value
-/// namespace.
+/// The record namespace of an instance's key-value entries, `{namespace}/kv`,
+/// so a key-value entry never replaces one of its records. No instance's
+/// namespace has a third `/`, so none is another's key-value namespace.
 pub(crate) fn kv_namespace(namespace: &str) -> String {
     format!("{namespace}/kv")
 }

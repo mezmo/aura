@@ -6,10 +6,10 @@
 //! runs of their agent the tools they offer.
 
 mod instance;
-mod kv;
 mod registry;
 mod routes;
 mod runs;
+mod state;
 #[cfg(test)]
 mod tests;
 
@@ -23,11 +23,11 @@ use aura::runtime::AgentRuntime;
 use aura::session_store::{EventBus, RecordStore};
 use aura_config::Config;
 use aura_events::{NativeToolOverview, PluginOverview, PluginStatus};
-use aura_plugin::host::{BusBackend, KvBackend};
+use aura_plugin::host::{BusBackend, KvBackend, RecordBackend};
 use aura_plugin::{
     AgentView, CancelCause, Host, HostHandle, Plugin, PluginBus, PluginEntry, PluginError,
-    PluginKv, PluginSession, ReportedStatus, RunDescription, RunHandle, RunId, START_TIMEOUT,
-    SessionId, SessionTurn, ShuttingDown, StartError,
+    PluginKv, PluginRecords, PluginSession, ReportedStatus, RunDescription, RunHandle, RunId,
+    START_TIMEOUT, SessionId, SessionTurn, ShuttingDown, StartError,
 };
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
@@ -57,13 +57,15 @@ pub struct HostDeps {
 
 pub struct PluginHost {
     shared: Option<Arc<Shared>>,
-    /// The name of every plugin compiled into this build.
-    compiled: Vec<&'static str>,
+    /// The name of every plugin compiled into this build and of every
+    /// instance.
+    reserved: Vec<String>,
 }
 
 pub(crate) struct Shared {
     runtime: Arc<AgentRuntime>,
     kv: Arc<dyn KvBackend>,
+    records: Arc<dyn RecordBackend>,
     bus: Arc<dyn BusBackend>,
     shutdown: CancellationToken,
     tracker: Arc<ActiveRequestTracker>,
@@ -83,7 +85,8 @@ pub struct PluginStartupError(String);
 pub struct PluginHealth {
     pub agent: String,
     pub id: String,
-    pub plugin: &'static str,
+    /// The name the instance serves under.
+    pub plugin: String,
     pub status: PluginStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -94,19 +97,20 @@ impl PluginHost {
     pub fn none() -> Self {
         Self {
             shared: None,
-            compiled: registry::plugins()
+            reserved: registry::plugins()
                 .iter()
-                .map(|plugin| plugin.name())
+                .map(|plugin| plugin.name().to_owned())
                 .collect(),
         }
     }
 
     /// Builds an instance for every `[[plugins]]` entry of `configs` and
     /// starts them. Startup fails for an unknown plugin, invalid settings, a
-    /// panic in `configure` or `tool_catalog`, two entries of
-    /// one agent registering one tool name, two instances of one plugin
-    /// that return one instance key, a failed `start`, and routes the host
-    /// cannot mount, such as a path declared twice. The routes mount on
+    /// panic in `configure`, `tool_catalog` or `name`, two
+    /// entries of one agent registering one tool name, two instances that
+    /// name themselves alike but run different code, two instances under one
+    /// name that return one instance key, a failed `start`, and routes the
+    /// host cannot mount, such as a path declared twice. The routes mount on
     /// [`api_router`](Self::api_router) and
     /// [`plugin_router`](Self::plugin_router).
     pub async fn start(
@@ -114,20 +118,25 @@ impl PluginHost {
         deps: HostDeps,
         routes: RouteDeps,
     ) -> Result<Self, PluginStartupError> {
-        Self::start_with(registry::plugins(), configs, deps, routes).await
+        Self::start_with_plugins(registry::plugins(), configs, deps, routes).await
     }
 
-    pub(crate) async fn start_with(
+    /// [`start`](Self::start) over `plugins` in place of the plugins
+    /// compiled into this build. The names of `plugins` are the reserved
+    /// ones.
+    pub async fn start_with_plugins(
         plugins: Vec<Box<dyn Plugin>>,
         configs: &[Config],
         deps: HostDeps,
         route_deps: RouteDeps,
     ) -> Result<Self, PluginStartupError> {
         let instances = configure(&plugins, configs)?;
+        let records = Arc::new(state::SessionStoreRecords(deps.records));
         let shared = Arc::new(Shared {
             runtime: deps.runtime,
-            kv: Arc::new(kv::SessionStoreRecords(deps.records)),
-            bus: Arc::new(kv::SessionStoreBus(deps.bus)),
+            kv: Arc::clone(&records) as _,
+            records,
+            bus: Arc::new(state::SessionStoreBus(deps.bus)),
             shutdown: deps.shutdown,
             tracker: deps.tracker,
             streaming_timeout: deps.streaming_timeout,
@@ -137,9 +146,18 @@ impl PluginHost {
             routes: OnceLock::new(),
         });
         shared.start_instances().await?;
+        let mut reserved: Vec<String> = plugins
+            .iter()
+            .map(|plugin| plugin.name().to_owned())
+            .collect();
+        for instance in &shared.instances {
+            if !reserved.contains(&instance.name) {
+                reserved.push(instance.name.clone());
+            }
+        }
         Ok(Self {
             shared: Some(shared),
-            compiled: plugins.iter().map(|plugin| plugin.name()).collect(),
+            reserved,
         })
     }
 
@@ -165,6 +183,28 @@ impl PluginHost {
             .flat_map(|shared| shared.instances.iter())
     }
 
+    fn instance(&self, agent: &str, id: &str) -> Option<&Arc<Instance>> {
+        self.instances()
+            .find(|instance| instance.agent.id == agent && instance.id == id)
+    }
+
+    /// The instance key that entry `id` of `agent` returned from `start`.
+    /// Its routes mount under `/plugins/{name}/{instance key}/`.
+    pub fn instance_key(&self, agent: &str, id: &str) -> Option<String> {
+        self.instance(agent, id)?
+            .instance_key
+            .get()?
+            .as_ref()
+            .map(|key| key.as_str().to_owned())
+    }
+
+    /// The namespace that holds the records and bus topics of entry `id` of
+    /// `agent`. Its key-value entries are records in `{namespace}/kv`.
+    pub fn namespace(&self, agent: &str, id: &str) -> Option<String> {
+        let instance = self.instance(agent, id)?;
+        Some(state::namespace(&instance.name, &instance.identity()))
+    }
+
     /// Every instance's status, hidden agents included.
     pub fn health(&self) -> Vec<PluginHealth> {
         self.instances()
@@ -173,7 +213,7 @@ impl PluginHost {
                 PluginHealth {
                     agent: instance.agent.id.clone(),
                     id: instance.id.to_string(),
-                    plugin: instance.plugin,
+                    plugin: instance.name.clone(),
                     status,
                     reason,
                 }
@@ -189,7 +229,7 @@ impl PluginHost {
                 let (status, reason) = instance.status();
                 PluginOverview {
                     id: instance.id.to_string(),
-                    plugin: instance.plugin.to_owned(),
+                    plugin: instance.name.clone(),
                     status,
                     reason,
                 }
@@ -222,10 +262,10 @@ impl PluginHost {
         }
     }
 
-    /// Whether `session` starts with the reserved prefix of a plugin compiled
-    /// into this build, whichever agent enables it. The prefix is returned.
+    /// The reserved prefix of a compiled plugin or an instance's own name
+    /// that reserves `session`, as `reserves` decides.
     pub fn reserved_prefix(&self, session: &SessionId) -> Option<String> {
-        self.compiled
+        self.reserved
             .iter()
             .map(|name| format!("{name}:"))
             .find(|prefix| reserves(prefix, session))
@@ -249,6 +289,7 @@ fn configure(
     configs: &[Config],
 ) -> Result<Vec<Arc<Instance>>, PluginStartupError> {
     let mut instances = Vec::new();
+    let mut named: HashMap<String, Arc<Instance>> = HashMap::new();
     for config in configs {
         let agent = AgentView {
             id: config.agent_id().to_owned(),
@@ -287,7 +328,22 @@ fn configure(
                     )));
                 }
             }
-            instances.push(Arc::new(instance));
+            let instance = Arc::new(instance);
+            if instance.code.is_some() {
+                let holder = named
+                    .entry(instance.name.clone())
+                    .or_insert_with(|| Arc::clone(&instance));
+                if holder.code != instance.code {
+                    return Err(startup_error(format!(
+                        "plugins {} and {} run different code under the name `{}`; run one build \
+                         under each name",
+                        label(holder),
+                        label(&instance),
+                        instance.name
+                    )));
+                }
+            }
+            instances.push(instance);
         }
     }
     Ok(instances)
@@ -297,6 +353,11 @@ fn configure(
 /// joins `[hitl]` here.
 fn may_raise_approvals(config: &Config) -> bool {
     config.hitl.is_some()
+}
+
+/// `` `{entry id}` on agent '{agent}' ``, naming `instance` in an error.
+fn label(instance: &Instance) -> String {
+    format!("`{}` on agent '{}'", instance.id, instance.agent.id)
 }
 
 /// An instance key: 1 to 128 of `[A-Za-z0-9_-]`, safe in a route path, a
@@ -333,10 +394,10 @@ impl Shared {
     }
 
     /// The host `instance` calls. Its sessions and the namespace of its
-    /// key-value entries and topics come from the instance key, so it is
-    /// built only once `start` has returned.
+    /// key-value entries, records and topics come from the instance key, so
+    /// it is built only once `start` has returned.
     fn host(self: &Arc<Self>, instance: &Arc<Instance>) -> HostHandle {
-        let namespace = kv::namespace(instance.plugin, &instance.identity());
+        let namespace = state::namespace(&instance.name, &instance.identity());
         Arc::new(InstanceHost {
             shared: Arc::downgrade(self),
             instance: Arc::downgrade(instance),
@@ -345,7 +406,8 @@ impl Shared {
             session_prefix: instance.session_prefix(),
             shutdown: self.shutdown.clone(),
             tracker: Arc::clone(&self.tracker),
-            kv: PluginKv::new(Arc::clone(&self.kv), kv::kv_namespace(&namespace)),
+            kv: PluginKv::new(Arc::clone(&self.kv), state::kv_namespace(&namespace)),
+            records: PluginRecords::new(Arc::clone(&self.records), namespace.clone()),
             bus: PluginBus::new(Arc::clone(&self.bus), namespace),
         })
     }
@@ -354,7 +416,7 @@ impl Shared {
     /// retrying a transient failure within it, then checks the instance
     /// keys, gives each instance its host, reads and checks the routes, and
     /// starts background work. A failed start fails startup, and so does an
-    /// instance key outside the allowed set. Two instances of one plugin
+    /// instance key outside the allowed set. Two instances under one name
     /// with one key fail startup, since they would share one identity.
     async fn start_instances(self: &Arc<Self>) -> Result<(), PluginStartupError> {
         let started = futures_util::future::join_all(
@@ -382,8 +444,9 @@ impl Shared {
                 ))
             })?;
             if let Some(key) = &key {
-                let label = format!("`{}` on agent '{}'", instance.id, instance.agent.id);
-                if let Some(holder) = holders.insert((instance.plugin, key.clone()), label.clone())
+                let label = label(instance);
+                if let Some(holder) =
+                    holders.insert((instance.name.as_str(), key.clone()), label.clone())
                 {
                     return Err(startup_error(format!(
                         "plugins {holder} and {label} both serve the app with instance key \
@@ -409,8 +472,9 @@ impl Shared {
     /// Runs the instance's background work with `host` until it returns `Ok`
     /// or shutdown begins, restarting it with backoff and the same host each
     /// time it errs or panics, and marking the instance degraded meanwhile.
-    /// The first attempt is polled once here, so an instance with no
-    /// background work is `running` by the time startup ends.
+    /// The first attempt is
+    /// polled once here, so an instance with no background work is `running`
+    /// by the time startup ends.
     fn run_background(self: &Arc<Self>, instance: &Arc<Instance>, host: HostHandle) {
         let stop = self.shutdown.child_token();
         let attempt = {
@@ -498,11 +562,12 @@ struct InstanceHost {
     /// The instance's entry id.
     id: aura_config::PluginId,
     agent: AgentView,
-    /// `{plugin name}:{identity}:`.
+    /// `{name}:{identity}:`.
     session_prefix: String,
     shutdown: CancellationToken,
     tracker: Arc<ActiveRequestTracker>,
     kv: PluginKv,
+    records: PluginRecords,
     bus: PluginBus,
 }
 
@@ -579,6 +644,10 @@ impl Host for InstanceHost {
 
     fn kv(&self) -> PluginKv {
         self.kv.clone()
+    }
+
+    fn records(&self) -> PluginRecords {
+        self.records.clone()
     }
 
     fn bus(&self) -> PluginBus {
