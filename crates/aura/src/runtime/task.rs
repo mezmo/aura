@@ -77,8 +77,9 @@ impl Outcome {
 ///
 /// If executing the run panics, the run fails as it would on any other
 /// error: its ending is written and the session freed. If writing the ending
-/// panics before the session is freed, it is freed without an ending, and
-/// the run is retired like any other ended run.
+/// panics before the session is freed, it is freed with no ending in the
+/// journal, the run's facts are written to the run store as failed, and the
+/// run is retired like any other ended run.
 pub(super) async fn run(
     shared: Arc<Shared>,
     session: Arc<SessionRecord>,
@@ -121,7 +122,16 @@ pub(super) async fn run(
         Ok(false) => {}
         Err(panic) => {
             tracing::error!(run_id = %record.id, "ending the run panicked: {}", panic_message(&*panic));
-            fail_without_ending(&shared, &session, &record);
+            // Write the run's facts as failed, so the store holds an ending
+            // for it: the store never drops a run that hasn't ended. The
+            // panic may have come from the store, so one here is only logged.
+            if fail_without_ending(&shared, &session, &record)
+                && let Err(panic) = AssertUnwindSafe(put_facts(&shared, &record))
+                    .catch_unwind()
+                    .await
+            {
+                tracing::error!(run_id = %record.id, "writing the failed run's facts panicked: {}", panic_message(&*panic));
+            }
             record.settle();
             shared.retire(&session, &record).await;
         }
@@ -138,16 +148,16 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
 }
 
 /// Frees the session from a run whose ending panicked before `finish_run` freed
-/// it, and marks the run failed in memory only. Nothing is written to the
-/// journal or the run store. The run counts as retained, like any other ended
+/// it, marks the run failed on its record, and returns whether it did. Nothing
+/// is written to the journal. The run counts as retained, like any other ended
 /// run, so `retire` lets it go the same way.
 ///
 /// A panic after `finish_run` changes nothing: the run already has the ending
 /// it reached, and `finish_run` already counted it.
-fn fail_without_ending(shared: &Shared, session: &SessionRecord, record: &RunRecord) {
+fn fail_without_ending(shared: &Shared, session: &SessionRecord, record: &RunRecord) -> bool {
     let mut state = session.lock();
     if !free(shared, &mut state, record) {
-        return;
+        return false;
     }
     state.retained += 1;
     state.last_run = Some((record.id, RunStatus::Failed));
@@ -156,6 +166,7 @@ fn fail_without_ending(shared: &Shared, session: &SessionRecord, record: &RunRec
         facts.run.ended_at = Some(aura_events::Timestamp::now());
     });
     record.unbind_context();
+    true
 }
 
 /// If `record` is the session's live run, clears it from the session and
