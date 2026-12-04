@@ -435,7 +435,7 @@ impl ContextBudget {
     pub fn try_record_tokens(&self, tokens: usize) -> Result<(), BudgetExceeded> {
         let usable = self.usable_budget();
         self.estimated_used
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 (current + tokens <= usable).then_some(current + tokens)
             })
             .map(drop)
@@ -498,7 +498,7 @@ impl ContextBudget {
         // Atomically update to max(current, llm_total)
         let _ = self
             .estimated_used
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 if llm_total > current {
                     Some(llm_total)
                 } else {
