@@ -76,7 +76,10 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::agent::AgentEvent;
-use crate::{nonempty_string_newtype, RunId, SequenceNumber, SessionId, Timestamp, TokenUsage};
+use crate::{
+    nonempty_string_newtype, RunId, SequenceNumber, SessionEventId, SessionId, Timestamp,
+    TokenUsage,
+};
 
 nonempty_string_newtype! {
     /// Identifier for one observer of a session, unique among its observers.
@@ -354,6 +357,7 @@ pub struct SessionEvent {
     pub session_id: SessionId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<RunId>,
+    pub id: SessionEventId,
     pub seq: SequenceNumber,
     pub at: Timestamp,
     pub payload: SessionEventPayload,
@@ -369,6 +373,23 @@ impl SessionEvent {
     }
 }
 
+/// A reference to one event on a session's stream: its id and its sequence
+/// number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionEventRef {
+    pub id: SessionEventId,
+    pub seq: SequenceNumber,
+}
+
+impl From<&SessionEvent> for SessionEventRef {
+    fn from(event: &SessionEvent) -> Self {
+        Self {
+            id: event.id,
+            seq: event.seq,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,15 +398,21 @@ mod tests {
     use serde_json::json;
 
     const RUN: &str = "0191e8c0-1111-7000-8000-000000000001";
+    const EVENT: &str = "0191e8c0-2222-7000-8000-000000000001";
 
     fn run_id() -> RunId {
         RUN.parse().expect("a well-formed UUID")
+    }
+
+    fn event_id() -> SessionEventId {
+        EVENT.parse().expect("a well-formed UUID")
     }
 
     fn envelope(seq: u64, run: Option<RunId>, payload: SessionEventPayload) -> SessionEvent {
         SessionEvent {
             session_id: SessionId::new("sess_1").unwrap(),
             run_id: run,
+            id: event_id(),
             seq: SequenceNumber::try_from(seq).expect("a sequence starts at 1"),
             at: Timestamp::from_unix_millis(1_700_000_000_000),
             payload,
@@ -437,6 +464,7 @@ mod tests {
             json!({
                 "session_id": "sess_1",
                 "run_id": RUN,
+                "id": EVENT,
                 "seq": 3,
                 "at": 1_700_000_000_000_u64,
                 "payload": {
@@ -730,6 +758,7 @@ mod tests {
         let parsed: SessionEvent = serde_json::from_value(json!({
             "session_id": "sess_1",
             "run_id": RUN,
+            "id": EVENT,
             "seq": 1,
             "at": 0,
             "payload": {
@@ -877,6 +906,59 @@ mod tests {
         assert!(err.to_string().contains("nil UUID"), "got: {err}");
     }
 
+    /// An event id refuses the nil UUID, as a run id does, whether it comes
+    /// from a string, a `uuid::Uuid` or JSON.
+    #[test]
+    fn the_nil_uuid_is_not_a_session_event_id() {
+        const NIL: &str = "00000000-0000-0000-0000-000000000000";
+
+        assert_eq!(
+            NIL.parse::<SessionEventId>(),
+            Err(crate::InvalidSessionEventId::Nil)
+        );
+        assert_eq!(
+            SessionEventId::try_from(uuid::Uuid::nil()),
+            Err(crate::InvalidSessionEventId::Nil)
+        );
+        let err = serde_json::from_value::<SessionEventId>(json!(NIL)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("the nil UUID is not a valid event id"),
+            "got: {err}"
+        );
+    }
+
+    /// An event id goes on the wire as its UUID string and reads back as the
+    /// same id.
+    #[test]
+    fn a_session_event_id_round_trips_as_a_uuid_string() {
+        assert_eq!(serde_json::to_value(event_id()).unwrap(), json!(EVENT));
+        assert_eq!(
+            serde_json::from_value::<SessionEventId>(json!(EVENT)).unwrap(),
+            event_id()
+        );
+        assert_eq!(event_id().to_string(), EVENT);
+
+        let minted_id = SessionEventId::mint();
+        assert_eq!(
+            minted_id.to_string().parse::<SessionEventId>(),
+            Ok(minted_id)
+        );
+        assert!(serde_json::from_value::<SessionEventId>(json!("evt_1")).is_err());
+    }
+
+    /// Every event carries its id on the wire, beside its number, and reads
+    /// back with it.
+    #[test]
+    fn a_session_event_serializes_with_its_id() {
+        let event = lifecycle(4, LifecycleEvent::ClaimsExhausted);
+        let json = serde_json::to_value(&event).unwrap();
+
+        assert_eq!(json["id"], EVENT);
+        assert_eq!(json["seq"], 4);
+        assert_eq!(roundtrip(&event).id, event_id());
+    }
+
     /// An observer or checkpoint named by a blank string names nothing, so
     /// neither the constructor nor deserialization will build one. Whitespace
     /// is blank too, as it is for a chat session id.
@@ -960,6 +1042,7 @@ mod tests {
     fn an_event_naming_an_empty_observer_does_not_parse() {
         let parsed = serde_json::from_value::<SessionEvent>(json!({
             "session_id": "sess_1",
+            "id": EVENT,
             "seq": 1,
             "at": 0,
             "payload": {
@@ -1159,6 +1242,7 @@ mod tests {
         let event: SessionEvent = serde_json::from_value(json!({
             "session_id": "sess_1",
             "run_id": RUN,
+            "id": EVENT,
             "seq": 7,
             "at": 0,
             "payload": {
@@ -1253,6 +1337,7 @@ mod tests {
     fn an_unknown_payload_kind_is_refused() {
         let parsed = serde_json::from_value::<SessionEvent>(json!({
             "session_id": "sess_1",
+            "id": EVENT,
             "seq": 1,
             "at": 0,
             "payload": { "kind": "telemetry", "event": {} }

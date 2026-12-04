@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use aura::SessionId;
 use aura::session_store::{JournalEntry, JournalStore, SessionStoreError};
 use aura_events::run::{SessionEvent, SessionEventPayload};
-use aura_events::{RunId, SequenceNumber, Timestamp};
+use aura_events::{RunId, SequenceNumber, SessionEventId, Timestamp};
 use bytes::Bytes;
 use epoch::decider::Event;
 use epoch::streams::sqlite::{SqliteEventStreams, SqliteStreamsError};
@@ -127,6 +127,7 @@ impl JournalStore for EpochSqliteJournalStore {
         let event = SessionEvent {
             session_id: session.clone(),
             run_id,
+            id: SessionEventId::mint(),
             seq,
             at,
             payload,

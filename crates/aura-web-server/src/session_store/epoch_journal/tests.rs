@@ -151,6 +151,7 @@ fn expected_event(
     SessionEvent {
         session_id: session.clone(),
         run_id: run,
+        id: SessionEventId::mint(),
         seq: journal_seq(seq),
         at: fixture_at(at),
         payload,
