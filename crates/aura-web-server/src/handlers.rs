@@ -109,6 +109,12 @@ pub enum StartChatError {
     },
     #[error("the session's stream ended before the run started")]
     EndedBeforeStart,
+    #[error("a plugin refused the run: {refused}")]
+    Plugin {
+        refused: aura_plugin::StartError,
+        /// Whether the response carries `refused`'s text.
+        show_detail: bool,
+    },
 }
 
 impl StartChatError {
@@ -120,6 +126,8 @@ impl StartChatError {
     ///   Each case has its own message.
     /// - 503 when the start is refused because the runtime is shutting down,
     ///   or the run is cancelled for a shutdown before `Started`.
+    /// - 500 `internal_error` when a plugin refuses the run, naming the
+    ///   plugin's reason only with `show_detail`.
     /// - 500 `internal_error` for everything else, with a message naming the
     ///   refusal: a store failure, a failure or any other cancel before
     ///   `Started`, a stream that ended before `Started`, and any refusal
@@ -146,10 +154,19 @@ impl StartChatError {
                 "session_busy",
             ),
             Self::Start(StartError::ShuttingDown)
+            | Self::Plugin {
+                refused: aura_plugin::StartError::ShuttingDown,
+                ..
+            }
             | Self::CancelledBeforeStart {
                 cause: CancelCause::Shutdown,
                 ..
             } => shutting_down_response(),
+            Self::Plugin { show_detail, .. } => error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                plugin_refusal_message(&self, *show_detail),
+                "internal_error",
+            ),
             Self::Start(_)
             | Self::FailedBeforeStart { .. }
             | Self::CancelledBeforeStart { .. }
@@ -214,6 +231,7 @@ pub(crate) fn parse_request(
     chat: aura::SessionId,
     headers: HashMap<String, String>,
 ) -> Result<ChatRequest, PrepareError> {
+    refuse_reserved_session(state, &chat)?;
     let config = state.resolve_config(req.model.as_deref()).ok_or_else(|| {
         match req.model.as_deref().or(state.default_agent.as_deref()) {
             Some(name) => PrepareError::NotFound(name.to_owned()),
@@ -284,6 +302,19 @@ pub(crate) async fn start_run(
     liveness: Liveness,
     run_span: impl FnOnce() -> tracing::Span,
 ) -> Result<StartedRun, StartChatError> {
+    let span = run_span();
+    start_run_on_span(state, request, attach, liveness, &span)
+        .await
+        .inspect_err(|refused| record_refusal(&span, refused))
+}
+
+async fn start_run_on_span(
+    state: &AppState,
+    request: ChatRequest,
+    attach: Attach,
+    liveness: Liveness,
+    span: &tracing::Span,
+) -> Result<StartedRun, StartChatError> {
     let ChatRequest {
         config,
         chat,
@@ -295,7 +326,16 @@ pub(crate) async fn start_run(
         user,
         metadata,
     } = request;
-    let span = run_span();
+    let plugin_run = state
+        .begin_runs(&config, aura::RunId::mint())
+        .await
+        .map_err(|refused| {
+            error!("a plugin refused the run: {refused}");
+            StartChatError::Plugin {
+                refused,
+                show_detail: state.debug_provider_errors,
+            }
+        })?;
     let admitted = state
         .runtime
         .start_attached(
@@ -303,16 +343,17 @@ pub(crate) async fn start_run(
                 agent: Some(config.agent_id().to_owned()),
                 req_headers: Some(headers),
                 client_tools,
-                run_tools: state.run_tools(&config),
+                run_tools: Arc::clone(&plugin_run.run_tools),
                 target: RunTarget::Conversation { chat: chat.clone() },
-                run_id: None,
+                run_id: Some(plugin_run.run_id),
                 continues: None,
                 prompt,
-                run_prompt: None,
+                run_prompt: plugin_run.guidance().map(str::to_owned),
                 history,
                 timeout: optional_secs(state.streaming_timeout_secs),
                 liveness,
                 caller: Some(Caller { user, metadata }),
+                skill_memory: true,
                 span: span.clone(),
             },
             attach,
@@ -324,11 +365,7 @@ pub(crate) async fn start_run(
         ..
     } = match admitted {
         Ok(admitted) => admitted,
-        Err(refused) => {
-            let refused = StartChatError::from(refused);
-            record_refusal(&span, &refused);
-            return Err(refused);
-        }
+        Err(refused) => return Err(refused.into()),
     };
     aura::logging::set_span_attribute(
         &tracing::Span::current(),
@@ -346,7 +383,6 @@ pub(crate) async fn start_run(
         Err(refused) => {
             error!(run_id = %run, "{refused}");
             span.record("run.id", tracing::field::display(run));
-            record_refusal(&span, &refused);
             Err(refused)
         }
     }
@@ -369,6 +405,7 @@ fn record_refusal(span: &tracing::Span, refused: &StartChatError) {
             reason: None,
         },
         StartChatError::Start(_)
+        | StartChatError::Plugin { .. }
         | StartChatError::FailedBeforeStart { .. }
         | StartChatError::EndedBeforeStart => {
             aura::logging::set_span_error(span, refused.to_string());
@@ -828,6 +865,8 @@ pub struct RequestSetup {
     pub tools_json: Vec<String>,
     /// Labels of the skill invocations rehydrated into `chat_history`.
     pub rehydrated_skills: Vec<String>,
+    /// What the run's plugin scopes tell every agent of the run.
+    pub plugin_guidance: Option<String>,
 }
 
 /// Extract query, chat history, and build agent -- shared across both code paths.
@@ -845,6 +884,7 @@ pub async fn prepare_request(
     // the streaming layer to keep assistant tool_calls in chat history and emit
     // `finish_reason: "tool_calls"` when one fires.
     let has_client_tools = req.tools.is_some();
+    refuse_reserved_session(data, chat_session_id)?;
 
     // The run's id, minted before the agent build (single-agent or
     // orchestration) so the build and the completion stream share one value.
@@ -882,12 +922,17 @@ pub async fn prepare_request(
     validate_hitl_delivery_mode(&config, req)?;
 
     // Tools the server executes for the agent: the deployment's (CLI tools in
-    // standalone mode) and the run's (Slack tools for an opted-in agent).
+    // standalone mode) and the run's (its agent's plugin tools, and the Slack
+    // tools for an opted-in agent).
     let additional_tools: Vec<aura::RunTool> = (data.additional_tools)()
         .into_iter()
         .map(aura::RunTool::from)
         .collect();
-    let run_tools = data.run_tools(&config);
+    let plugin_run = data
+        .begin_runs(&config, run_id)
+        .await
+        .map_err(|refused| plugin_refusal(refused, data.debug_provider_errors))?;
+    let run_tools = Arc::clone(&plugin_run.run_tools);
 
     // Convert request-supplied client tool definitions once; both paths use them.
     let client_tools_vec: Option<Vec<aura::builder::ClientTool>> = req
@@ -1013,7 +1058,41 @@ pub async fn prepare_request(
         metadata_json,
         tools_json,
         rehydrated_skills,
+        plugin_guidance: plugin_run.guidance().map(str::to_owned),
     })
+}
+
+/// Refuses a session under a plugin's reserved prefix, so a client cannot join
+/// a session a plugin owns. The check covers every plugin compiled into this
+/// build, whichever agent the request names.
+fn refuse_reserved_session(
+    state: &AppState,
+    session: &aura::SessionId,
+) -> Result<(), PrepareError> {
+    match state.plugins.reserved_prefix(session) {
+        Some(prefix) => Err(PrepareError::BadRequest(format!(
+            "chat_session_id `{session}` is reserved, since a plugin's sessions start with \
+             `{prefix}`"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// The error for a run whose plugins refused it. The refusal's text goes in
+/// the log, and to the client only with `show_detail`
+/// (`AURA_DEBUG_PROVIDER_ERRORS`).
+fn plugin_refusal(refused: aura_plugin::StartError, show_detail: bool) -> PrepareError {
+    let refused = format!("a plugin refused the run: {refused}");
+    error!("{refused}");
+    PrepareError::Internal(plugin_refusal_message(&refused, show_detail))
+}
+
+fn plugin_refusal_message(refused: &impl std::fmt::Display, show_detail: bool) -> String {
+    if show_detail {
+        refused.to_string()
+    } else {
+        "a plugin refused the run".to_owned()
+    }
 }
 
 fn validate_hitl_delivery_mode(
@@ -1181,6 +1260,7 @@ pub async fn execute_completion(
         metadata_json,
         tools_json,
         rehydrated_skills,
+        plugin_guidance,
     } = setup;
 
     // Create stream with timeout — single path for both Agent and Orchestrator
@@ -1189,7 +1269,8 @@ pub async fn execute_completion(
             &query,
             chat_history,
             aura::streaming::RunOptions::bounded(config.timeout_duration)
-                .cancelled_by(&config.stream_shutdown_token),
+                .cancelled_by(&config.stream_shutdown_token)
+                .with_run_prompt(plugin_guidance),
             &config.request_id,
         )
         .await;
@@ -1306,7 +1387,6 @@ pub async fn execute_completion(
         // gen_ai.execute_tool.duration instead.
         tool_calls: (!orchestration_enabled).then(|| usage_state.tool_calls()),
     });
-
     match &termination {
         StreamTermination::Complete => {
             tracing::debug!("Stream producer completed normally");
@@ -1816,6 +1896,7 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Response {
                 Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }),
             },
         },
+        "plugins": state.plugins.health(),
     }))
     .into_response()
 }
@@ -1905,7 +1986,13 @@ pub async fn info(
     let visible = state.configs.iter().filter(|config| !config.agent.hidden);
 
     let agents: Vec<AgentInfo> = if detail == ToolDetail::None {
-        visible.map(aura::agent_info).collect()
+        visible
+            .map(|config| {
+                let mut info = aura::agent_info(config);
+                info.plugins = state.plugins.overviews(config.agent_id());
+                info
+            })
+            .collect()
     } else {
         // Convert HeaderMap to HashMap for framework-agnostic passing
         let req_headers: HashMap<String, String> = headers
@@ -1924,6 +2011,9 @@ pub async fn info(
                 )
                 .await;
                 info.tools = native_tool_overviews(state.run_tools(config)).await;
+                info.tools
+                    .extend(state.plugins.tool_overviews(config.agent_id()));
+                info.plugins = state.plugins.overviews(config.agent_id());
                 info
             }))
             .await;
@@ -2273,6 +2363,7 @@ mod tests {
     }
 
     use super::*;
+
     use crate::types::{ChatMessage, ChatMessageFunctionCall, ChatMessageToolCall, Role};
     use aura::skill_tool::{LOAD_SKILL_TOOL_NAME, READ_SKILL_FILE_TOOL_NAME};
     use std::sync::Arc;

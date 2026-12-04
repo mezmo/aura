@@ -1,7 +1,8 @@
 //! The session-store factory: one backend handing out the capability handles
 //! for cross-instance session state ([`ApprovalStore`], [`SkillInvocationStore`],
-//! [`JournalStore`], [`RunStore`] and [`EventBus`] from `aura::session_store`,
-//! plus the upstream `a2a_server::TaskStore`).
+//! [`JournalStore`], [`RunStore`], [`RecordStore`] and
+//! [`EventBus`] from `aura::session_store`, plus the upstream
+//! `a2a_server::TaskStore`).
 //!
 //! See `docs/design/session-storage.md` and
 //! `docs/adr/2026-07-08-session-storage.md`.
@@ -15,8 +16,9 @@ use a2a_server::{InMemoryTaskStore, TaskStore};
 use async_trait::async_trait;
 use aura::session_store::{
     ApprovalStore, EventBus, FileApprovalStore, FileSkillInvocationStore, InMemoryApprovalStore,
-    InMemoryEventBus, InMemoryJournalStore, InMemoryRunStore, InMemorySkillInvocationStore,
-    JournalStore, RunStore, SessionStoreError, SkillInvocationStore,
+    InMemoryEventBus, InMemoryJournalStore, InMemoryRecordStore, InMemoryRunStore,
+    InMemorySkillInvocationStore, JournalStore, RecordStore, RunStore, SessionStoreError,
+    SkillInvocationStore,
 };
 use aura_config::{FileSessionStoreConfig, SessionStoreBackend, SessionStoreConfig};
 
@@ -45,6 +47,9 @@ pub trait SessionStore: Send + Sync {
     /// Each run's facts.
     fn runs(&self) -> Arc<dyn RunStore>;
 
+    /// Versioned records that expire, in groups.
+    fn records(&self) -> Arc<dyn RecordStore>;
+
     /// Cross-instance pub/sub.
     fn bus(&self) -> Arc<dyn EventBus>;
 
@@ -61,8 +66,8 @@ pub async fn build_session_store(
     match config {
         SessionStoreConfig::Memory => Ok(Arc::new(InMemorySessionStore::new())),
         SessionStoreConfig::File(file_config) => {
-            // File-backed approvals and skill logs; tasks, journals, runs and
-            // the bus stay in memory.
+            // File-backed approvals and skill logs; tasks, journals, runs,
+            // records and the bus stay in memory.
             Ok(Arc::new(FileSessionStore::new(file_config)?))
         }
         #[cfg(feature = "session-store-redis")]
@@ -84,6 +89,7 @@ pub struct InMemorySessionStore {
     skills: Arc<InMemorySkillInvocationStore>,
     journals: Arc<InMemoryJournalStore>,
     runs: Arc<InMemoryRunStore>,
+    records: Arc<InMemoryRecordStore>,
     bus: Arc<InMemoryEventBus>,
 }
 
@@ -96,6 +102,7 @@ impl InMemorySessionStore {
             skills: Arc::new(InMemorySkillInvocationStore::new()),
             journals: Arc::new(InMemoryJournalStore::new()),
             runs: Arc::new(InMemoryRunStore::new()),
+            records: Arc::new(InMemoryRecordStore::new()),
             bus: Arc::new(InMemoryEventBus::new()),
         }
     }
@@ -133,6 +140,10 @@ impl SessionStore for InMemorySessionStore {
         self.runs.clone()
     }
 
+    fn records(&self) -> Arc<dyn RecordStore> {
+        self.records.clone()
+    }
+
     fn bus(&self) -> Arc<dyn EventBus> {
         self.bus.clone()
     }
@@ -149,13 +160,14 @@ pub struct FileSessionStore {
     skills: Arc<FileSkillInvocationStore>,
     journals: Arc<InMemoryJournalStore>,
     runs: Arc<InMemoryRunStore>,
+    records: Arc<InMemoryRecordStore>,
     bus: Arc<InMemoryEventBus>,
 }
 
 impl FileSessionStore {
     /// Open the approval and skill stores under the configured path, failing
-    /// fast when either cannot. Tasks, journals, runs and the bus stay in
-    /// memory.
+    /// fast when either cannot. Tasks, journals, runs, records and the bus
+    /// stay in memory, so they do not survive a restart.
     pub fn new(config: &FileSessionStoreConfig) -> Result<Self, SessionStoreError> {
         Ok(Self {
             approvals: Arc::new(FileApprovalStore::open(&config.path)?),
@@ -166,6 +178,7 @@ impl FileSessionStore {
             )?),
             journals: Arc::new(InMemoryJournalStore::new()),
             runs: Arc::new(InMemoryRunStore::new()),
+            records: Arc::new(InMemoryRecordStore::new()),
             bus: Arc::new(InMemoryEventBus::new()),
         })
     }
@@ -196,6 +209,10 @@ impl SessionStore for FileSessionStore {
         self.runs.clone()
     }
 
+    fn records(&self) -> Arc<dyn RecordStore> {
+        self.records.clone()
+    }
+
     fn bus(&self) -> Arc<dyn EventBus> {
         self.bus.clone()
     }
@@ -203,5 +220,27 @@ impl SessionStore for FileSessionStore {
     async fn ping(&self) -> Result<(), SessionStoreError> {
         self.approvals.probe_writable().await?;
         self.skills.probe_writable().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn the_memory_backend_meets_the_record_contract() {
+        let store = InMemorySessionStore::new();
+        aura::session_store::record_store_conformance(store.records().as_ref()).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_file_backend_meets_the_record_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileSessionStore::new(&FileSessionStoreConfig {
+            path: dir.path().to_string_lossy().into_owned(),
+            skills_ttl_secs: None,
+        })
+        .unwrap();
+        aura::session_store::record_store_conformance(store.records().as_ref()).await;
     }
 }

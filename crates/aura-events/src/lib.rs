@@ -759,6 +759,21 @@ pub struct AgentInfo {
     /// Tools the server itself executes for the agent, beside its MCP tools.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<NativeToolOverview>,
+    /// The agent's `[[plugins]]` entries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<PluginOverview>,
+}
+
+/// One `[[plugins]]` entry of an agent, as this server process runs it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginOverview {
+    /// The entry's id.
+    pub id: String,
+    /// The plugin's name.
+    pub plugin: String,
+    pub status: PluginStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// One tool the server itself executes for an agent.
@@ -775,6 +790,20 @@ pub struct ServerInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_agent: Option<String>,
     pub agents: Vec<AgentInfo>,
+}
+
+/// The state of one `[[plugins]]` entry in one server process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum PluginStatus {
+    Starting,
+    Running,
+    Standby,
+    Degraded,
+    /// A value this version of the crate does not know.
+    #[serde(other, skip_serializing)]
+    Unknown,
 }
 
 /// Worker phase for multi-agent orchestration.
@@ -1741,6 +1770,23 @@ mod tests {
         .expect("an unknown outcome should not fail approval_completed");
         assert!(matches!(completed.outcome, ApprovalOutcomeWire::Unknown));
         assert!(serde_json::to_value(&completed).is_err());
+    }
+
+    #[test]
+    fn plugin_statuses_use_lowercase_names_and_read_unknown_ones() {
+        let names: Vec<serde_json::Value> = [
+            PluginStatus::Starting,
+            PluginStatus::Running,
+            PluginStatus::Standby,
+            PluginStatus::Degraded,
+        ]
+        .iter()
+        .map(|status| serde_json::to_value(status).unwrap())
+        .collect();
+        assert_eq!(names, ["starting", "running", "standby", "degraded"]);
+        let later: PluginStatus = serde_json::from_value(serde_json::json!("paused")).unwrap();
+        assert_eq!(later, PluginStatus::Unknown);
+        assert!(serde_json::to_value(later).is_err());
     }
 
     #[test]

@@ -168,6 +168,7 @@ pub struct AppState {
     pub session_store: Arc<dyn SessionStore>,
     /// The runtime that owns this process's sessions and their runs.
     pub runtime: Arc<aura::runtime::AgentRuntime>,
+    pub plugins: Arc<crate::plugins::PluginHost>,
     /// Whether chat completions are served from the runtime
     /// (`AURA_RUNTIME_CHAT_COMPLETIONS`) or by the request-bound path.
     pub runtime_chat_completions: bool,
@@ -208,6 +209,7 @@ impl AppState {
             Arc::new(crate::session_store::InMemorySessionStore::new());
         Self {
             runtime: build_runtime(&configs, None, &pending_approvals, None, &session_store),
+            plugins: Arc::new(crate::plugins::PluginHost::none()),
             runtime_chat_completions: false,
             configs,
             tool_result_mode: ToolResultMode::None,
@@ -251,6 +253,35 @@ impl AppState {
     /// `additional_tools`: see [`crate::slack::run_tools`].
     pub fn run_tools(&self, config: &aura_config::Config) -> aura::RunToolFactory {
         crate::slack::run_tools(self.slack_api.as_ref(), config)
+    }
+
+    /// Begins the plugin runs of chat run `run_id` (see
+    /// [`PluginHost::begin_runs`](crate::plugins::PluginHost::begin_runs)) and
+    /// returns them with every tool the run gets beyond the deployment's
+    /// `additional_tools`: the plugin tools and [`Self::run_tools`].
+    pub async fn begin_runs(
+        &self,
+        config: &aura_config::Config,
+        run_id: aura::RunId,
+    ) -> Result<crate::plugins::PluginRun, aura_plugin::StartError> {
+        let mut run = self
+            .plugins
+            .begin_runs(
+                config.agent_id(),
+                aura_plugin::RunInfo {
+                    run_id,
+                    origin: aura_plugin::RunOrigin::Chat,
+                },
+            )
+            .await?;
+        let plugins = Arc::clone(&run.run_tools);
+        let own = self.run_tools(config);
+        run.run_tools = Arc::new(move || {
+            let mut tools = plugins();
+            tools.extend(own());
+            tools
+        });
+        Ok(run)
     }
 
     /// The configuration a request for `requested_model` runs under: the

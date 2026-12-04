@@ -336,6 +336,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "aura-plugin"
+version = "0.2.20"
+dependencies = [
+ "async-trait",
+ "aura-events",
+ "aura-plugin",
+ "futures",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "workspace-hack",
+]
+
+[[package]]
 name = "aura-telemetry"
 version = "0.2.20"
 dependencies = [
@@ -390,6 +406,7 @@ dependencies = [
  "aura",
  "aura-config",
  "aura-events",
+ "aura-plugin",
  "aura-test-utils",
  "axum 0.8.9",
  "base64",
