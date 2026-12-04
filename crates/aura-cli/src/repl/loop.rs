@@ -1179,7 +1179,7 @@ pub fn run_repl(
                             .map(|s| s.uuid.as_str())
                             .unwrap_or(&fallback_session_uuid),
                         crate::api::session::SessionKind::Chat,
-                    );
+                    )?;
                     let result = rt.block_on(async {
                         let mut handler = ReplStreamHandler {
                             pending_args: pending_args.clone(),
@@ -1954,8 +1954,9 @@ pub fn run_repl(
                                     .unwrap_or(&fallback_session_uuid),
                                 crate::api::session::SessionKind::Summary,
                             );
-                            let summarize_result =
-                                rt.block_on(backend.summarize(&final_text, &summary_session_id));
+                            let summarize_result = summary_session_id
+                                .map_err(anyhow::Error::from)
+                                .and_then(|id| rt.block_on(backend.summarize(&final_text, &id)));
 
                             summarize_anim.finish();
                             erase_input_frame();
@@ -1963,7 +1964,10 @@ pub fn run_repl(
                             let (s, u) = if cancel_flag.load(Ordering::Relaxed) {
                                 ("Response".to_string(), None)
                             } else {
-                                summarize_result.unwrap_or(("Response".to_string(), None))
+                                summarize_result.unwrap_or_else(|error| {
+                                    eprintln!("warning: could not summarize response: {error}");
+                                    ("Response".to_string(), None)
+                                })
                             };
                             (s, u, final_text.clone())
                         } else {

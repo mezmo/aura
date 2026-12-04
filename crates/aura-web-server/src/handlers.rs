@@ -114,6 +114,7 @@ pub enum StartChatError {
 impl StartChatError {
     /// The HTTP response for the refusal, in the OpenAI error envelope:
     ///
+    /// - 400 when the conversation's lane id exceeds the session key bound.
     /// - 409 `session_busy` when every lane of the request's chat is busy,
     ///   with why each lane is. A start on one named session gets 409 too
     ///   when the session has a live run or another client holds its claim.
@@ -126,6 +127,11 @@ impl StartChatError {
     ///   this crate does not know.
     pub fn into_http_response(self) -> Response {
         match &self {
+            Self::Start(StartError::InvalidSessionId(error)) => error_response(
+                StatusCode::BAD_REQUEST,
+                error.to_string(),
+                "invalid_request_error",
+            ),
             Self::Start(busy @ StartError::ConversationBusy { .. }) => error_response(
                 StatusCode::CONFLICT,
                 format!("{busy}; wait for a lane to finish or use another chat_session_id"),
@@ -1044,7 +1050,16 @@ pub async fn chat_completions(
         );
     }
 
-    let chat_session_id = chat_session_id(req.metadata.as_ref(), &headers);
+    let chat_session_id = match chat_session_id(req.metadata.as_ref(), &headers) {
+        Ok(id) => id,
+        Err(error) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                error.to_string(),
+                "invalid_request_error",
+            );
+        }
+    };
 
     // Convert HeaderMap to HashMap for framework-agnostic passing
     let req_headers_map: HashMap<String, String> = headers
@@ -2048,19 +2063,21 @@ pub async fn resolve_approval(
 fn chat_session_id(
     metadata: Option<&HashMap<String, String>>,
     headers: &HeaderMap,
-) -> aura::SessionId {
+) -> Result<aura::SessionId, aura_events::InvalidSessionId> {
     let header = |name: &str| {
         headers
             .get(name)
             .and_then(|value| value.to_str().ok())
-            .and_then(aura::SessionId::non_empty)
+            .filter(|value| !value.trim().is_empty())
     };
     metadata
         .and_then(|m| m.get("chat_session_id"))
-        .and_then(aura::SessionId::non_empty)
+        .map(String::as_str)
+        .filter(|value| !value.trim().is_empty())
         .or_else(|| header("X-Chat-Session-Id"))
         .or_else(|| header("x-openwebui-chat-id"))
-        .unwrap_or_else(generate_chat_session_id)
+        .map(aura::SessionId::new)
+        .unwrap_or_else(|| Ok(generate_chat_session_id()))
 }
 
 /// Generate a chat session ID (simple GUID)
@@ -2296,13 +2313,14 @@ mod tests {
             let id = chat_session_id(
                 Some(&metadata("from-metadata")),
                 &headers(&[("X-Chat-Session-Id", "from-header")]),
-            );
+            )
+            .unwrap();
             assert_eq!(id, "from-metadata");
         }
 
         #[test]
         fn the_openwebui_header_is_the_last_given_source() {
-            let id = chat_session_id(None, &headers(&[("x-openwebui-chat-id", "owui-1")]));
+            let id = chat_session_id(None, &headers(&[("x-openwebui-chat-id", "owui-1")])).unwrap();
             assert_eq!(id, "owui-1");
         }
 
@@ -2311,18 +2329,37 @@ mod tests {
             let id = chat_session_id(
                 Some(&metadata("  ")),
                 &headers(&[("X-Chat-Session-Id", ""), ("x-openwebui-chat-id", "owui-1")]),
-            );
+            )
+            .unwrap();
             assert_eq!(id, "owui-1");
         }
 
         #[test]
         fn only_blank_values_get_a_fresh_id_each_time() {
             let blank = headers(&[("X-Chat-Session-Id", "")]);
-            let first = chat_session_id(Some(&metadata("")), &blank);
-            let second = chat_session_id(Some(&metadata("")), &blank);
+            let first = chat_session_id(Some(&metadata("")), &blank).unwrap();
+            let second = chat_session_id(Some(&metadata("")), &blank).unwrap();
 
             assert!(first.as_str().starts_with("cs_"), "got: {first}");
             assert_ne!(first, second);
+        }
+
+        #[test]
+        fn overlong_values_are_rejected_instead_of_replaced() {
+            let overlong = "a".repeat(aura::SessionId::MAX_CHARS + 1);
+            assert_eq!(
+                chat_session_id(Some(&metadata(&overlong)), &HeaderMap::new()),
+                Err(aura_events::InvalidSessionId::TooLong)
+            );
+            let mut headers = HeaderMap::new();
+            for name in ["x-chat-session-id", "x-openwebui-chat-id"] {
+                headers.clear();
+                headers.insert(name, HeaderValue::from_str(&overlong).unwrap());
+                assert_eq!(
+                    chat_session_id(None, &headers),
+                    Err(aura_events::InvalidSessionId::TooLong)
+                );
+            }
         }
     }
 
@@ -3946,7 +3983,7 @@ source = '{}'
         fn lane(agent: &str, n: usize) -> Lane {
             let n = u8::try_from(n).expect("a lane number fits a u8");
             Lane::new(
-                Conversation::new(session(), agent),
+                Conversation::new(session(), agent).unwrap(),
                 LaneNumber::new(n).expect("a lane number below the cap"),
             )
         }
@@ -3957,7 +3994,7 @@ source = '{}'
             state
                 .runtime
                 .list(&RunFilter {
-                    conversation: Some(Conversation::new(session(), agent)),
+                    conversation: Some(Conversation::new(session(), agent).unwrap()),
                     ..RunFilter::default()
                 })
                 .await
@@ -4566,6 +4603,16 @@ source = '{}'
                 .map(|run| run.lane().map(|lane| lane.number().get()))
                 .collect::<Vec<_>>();
             assert_eq!(lanes, [Some(0), Some(0)]);
+        }
+
+        #[tokio::test]
+        async fn an_invalid_lane_id_is_a_bad_request() {
+            let error = super::super::StartChatError::Start(
+                aura::runtime::StartError::InvalidSessionId(aura_events::InvalidSessionId::TooLong),
+            );
+            let (status, _, kind) = refusal(error.into_http_response()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(kind, "invalid_request_error");
         }
 
         /// A start on one named session is 409 when the session has a live

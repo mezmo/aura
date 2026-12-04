@@ -112,6 +112,8 @@ impl std::fmt::Debug for StartRun {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum StartError {
+    #[error(transparent)]
+    InvalidSessionId(#[from] aura_events::InvalidSessionId),
     #[error("several agents are configured and the start named none")]
     AgentRequired,
     #[error("no agent is configured as `{0}`")]

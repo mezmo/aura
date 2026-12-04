@@ -100,11 +100,6 @@ impl JournalStore for EpochSqliteJournalStore {
         payload: SessionEventPayload,
     ) -> Result<Arc<SessionEvent>, SessionStoreError> {
         let key = session.to_string();
-        if key.chars().count() > 255 {
-            return Err(SessionStoreError::Request {
-                reason: "the session id exceeds 255 characters".to_owned(),
-            });
-        }
         if expected.is_some_and(|expected| expected.get() >= i64::MAX as u64) {
             // The ceiling is judged from the head the store holds, not
             // from the caller's expectation.

@@ -71,22 +71,26 @@ pub fn find_header_value<'a>(extra_headers: &'a [(String, String)], name: &str) 
 /// For `SessionKind::Summary`, append `-summary` to the resolved base so that
 /// title-generation calls correlate with their parent chat session but don't
 /// share the same logical session.
+///
+/// Returns an error if the selected ID, including any suffix, exceeds the
+/// session key bound.
 pub fn resolve_chat_session_id(
     extra_headers: &[(String, String)],
     conversation_uuid: &str,
     kind: SessionKind,
-) -> SessionId {
+) -> Result<SessionId, aura_events::InvalidSessionId> {
     let base = find_header_value(extra_headers, CHAT_SESSION_HEADER)
-        .and_then(SessionId::non_empty)
-        .or_else(|| SessionId::non_empty(conversation_uuid))
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| (!conversation_uuid.trim().is_empty()).then_some(conversation_uuid))
+        .map(SessionId::new)
+        .transpose()?
         .unwrap_or_else(|| {
             SessionId::new(uuid::Uuid::new_v4().to_string()).expect("a UUID is never blank")
         });
 
     match kind {
-        SessionKind::Chat => base,
-        SessionKind::Summary => SessionId::new(format!("{base}{SUMMARY_SUFFIX}"))
-            .expect("the id ends with \"-summary\", so it is not blank"),
+        SessionKind::Chat => Ok(base),
+        SessionKind::Summary => SessionId::new(format!("{base}{SUMMARY_SUFFIX}")),
     }
 }
 
@@ -105,7 +109,7 @@ mod tests {
     fn falls_back_to_conversation_uuid_when_header_missing() {
         let h = headers(&[("authorization", "Bearer foo")]);
         assert_eq!(
-            resolve_chat_session_id(&h, "conv-123", SessionKind::Chat),
+            resolve_chat_session_id(&h, "conv-123", SessionKind::Chat).unwrap(),
             "conv-123"
         );
     }
@@ -114,7 +118,7 @@ mod tests {
     fn uses_header_value_when_present() {
         let h = headers(&[("x-chat-session-id", "override-abc")]);
         assert_eq!(
-            resolve_chat_session_id(&h, "conv-123", SessionKind::Chat),
+            resolve_chat_session_id(&h, "conv-123", SessionKind::Chat).unwrap(),
             "override-abc"
         );
     }
@@ -123,7 +127,7 @@ mod tests {
     fn header_match_is_case_insensitive() {
         let h = headers(&[("X-Chat-Session-Id", "override-abc")]);
         assert_eq!(
-            resolve_chat_session_id(&h, "conv-123", SessionKind::Chat),
+            resolve_chat_session_id(&h, "conv-123", SessionKind::Chat).unwrap(),
             "override-abc"
         );
     }
@@ -133,11 +137,11 @@ mod tests {
         for blank in ["", "  "] {
             let h = headers(&[("x-chat-session-id", blank)]);
             assert_eq!(
-                resolve_chat_session_id(&h, "conv-123", SessionKind::Chat),
+                resolve_chat_session_id(&h, "conv-123", SessionKind::Chat).unwrap(),
                 "conv-123"
             );
             assert_eq!(
-                resolve_chat_session_id(&h, "conv-123", SessionKind::Summary),
+                resolve_chat_session_id(&h, "conv-123", SessionKind::Summary).unwrap(),
                 "conv-123-summary"
             );
         }
@@ -146,8 +150,8 @@ mod tests {
     #[test]
     fn blank_header_and_conversation_get_a_fresh_id() {
         let h = headers(&[("x-chat-session-id", "")]);
-        let first = resolve_chat_session_id(&h, "", SessionKind::Chat);
-        let second = resolve_chat_session_id(&h, "", SessionKind::Chat);
+        let first = resolve_chat_session_id(&h, "", SessionKind::Chat).unwrap();
+        let second = resolve_chat_session_id(&h, "", SessionKind::Chat).unwrap();
         assert_ne!(first, second);
     }
 
@@ -155,7 +159,7 @@ mod tests {
     fn summary_suffix_appended_to_uuid_fallback() {
         let h = headers(&[]);
         assert_eq!(
-            resolve_chat_session_id(&h, "conv-123", SessionKind::Summary),
+            resolve_chat_session_id(&h, "conv-123", SessionKind::Summary).unwrap(),
             "conv-123-summary"
         );
     }
@@ -164,8 +168,38 @@ mod tests {
     fn summary_suffix_appended_to_header_override() {
         let h = headers(&[("x-chat-session-id", "override-abc")]);
         assert_eq!(
-            resolve_chat_session_id(&h, "conv-123", SessionKind::Summary),
+            resolve_chat_session_id(&h, "conv-123", SessionKind::Summary).unwrap(),
             "override-abc-summary"
+        );
+    }
+
+    #[test]
+    fn overlong_ids_are_errors_not_fallbacks() {
+        let overlong = "é".repeat(SessionId::MAX_CHARS + 1);
+        let h = headers(&[("x-chat-session-id", &overlong)]);
+        assert_eq!(
+            resolve_chat_session_id(&h, "conv-123", SessionKind::Chat),
+            Err(aura_events::InvalidSessionId::TooLong)
+        );
+        assert_eq!(
+            resolve_chat_session_id(&[], &overlong, SessionKind::Chat),
+            Err(aura_events::InvalidSessionId::TooLong)
+        );
+    }
+
+    #[test]
+    fn summary_ids_must_fit_with_the_suffix() {
+        let base = "a".repeat(SessionId::MAX_CHARS - SUMMARY_SUFFIX.len());
+        assert_eq!(
+            resolve_chat_session_id(&[], &base, SessionKind::Summary)
+                .unwrap()
+                .as_str(),
+            format!("{base}{SUMMARY_SUFFIX}")
+        );
+        assert!(resolve_chat_session_id(&[], &format!("{base}a"), SessionKind::Chat).is_ok());
+        assert_eq!(
+            resolve_chat_session_id(&[], &format!("{base}a"), SessionKind::Summary),
+            Err(aura_events::InvalidSessionId::TooLong)
         );
     }
 

@@ -15,7 +15,7 @@ fn chat(name: &str) -> SessionId {
 }
 
 fn conversation(chat_id: &str, agent: &str) -> Conversation {
-    Conversation::new(chat(chat_id), agent)
+    Conversation::new(chat(chat_id), agent).unwrap()
 }
 
 fn lane(chat_id: &str, agent: &str, number: u8) -> Lane {
@@ -82,6 +82,27 @@ fn assert_stopped_by_a_failed_start(events: &[Arc<SessionEvent>]) {
         ),
         other => panic!("not cancelled by the failed start: {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn an_overlong_lane_id_is_refused_before_admission() {
+    let h = harness(TestPreparer::new(&["a"], vec![]));
+    let id = "é".repeat(SessionId::MAX_CHARS);
+    let refused = h.runtime.start(on_chat(&id, "q")).await;
+    assert!(matches!(
+        refused,
+        Err(StartError::InvalidSessionId(
+            aura_events::InvalidSessionId::TooLong
+        ))
+    ));
+    assert!(
+        h.runtime
+            .list(&RunFilter::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(h.journal(&chat(&id)).await.is_empty());
 }
 
 /// The first start on a conversation takes its home lane. That lane's
