@@ -9,7 +9,7 @@ use std::time::Duration;
 use aura_config::Config;
 use aura_events::agent::{AgentEvent, AgentEventPayload};
 use aura_events::run::{
-    CancelCause, CheckpointRef, LifecycleEvent, SessionEvent, SessionEventPayload,
+    CancelCause, CheckpointRef, LifecycleEvent, SessionEvent, SessionEventPayload, SessionEventRef,
 };
 use aura_events::{EmittingAgent, RunId, TokenCount, TokenUsage};
 use futures::stream::BoxStream;
@@ -440,8 +440,8 @@ async fn execute(
         };
         record.update(|facts| {
             facts.run.status = RunStatus::Running;
-            facts.run.first_event = Some(started.seq);
-            facts.run.latest_event = Some(started.seq);
+            facts.run.first_event = Some(SessionEventRef::from(started.as_ref()));
+            facts.run.latest_event = facts.run.first_event;
         });
         put_facts(shared, record).await;
 
@@ -686,8 +686,7 @@ fn close(events: &mut Option<mpsc::Receiver<AgentEvent>>) {
     }
 }
 
-/// Appends one agent event and records its sequence number as the run's
-/// latest.
+/// Appends one agent event and records it as the run's latest.
 async fn append_agent_event(
     journal: &SessionJournal,
     record: &RunRecord,
@@ -696,7 +695,7 @@ async fn append_agent_event(
     let stamped = journal
         .append(Some(record.id), SessionEventPayload::Agent(event))
         .await?;
-    record.update(|facts| facts.run.latest_event = Some(stamped.seq));
+    record.update(|facts| facts.run.latest_event = Some(SessionEventRef::from(stamped.as_ref())));
     Ok(stamped)
 }
 
@@ -971,7 +970,7 @@ async fn journal_ending(
     facts.run.pending_approvals = waiting.unwrap_or_default();
     facts.run.checkpoint = checkpoint;
     if let Some(stamped) = &stamped {
-        facts.run.latest_event = Some(stamped.seq);
+        facts.run.latest_event = Some(SessionEventRef::from(stamped.as_ref()));
     }
     (stamped, facts)
 }

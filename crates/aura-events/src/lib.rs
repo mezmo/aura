@@ -203,6 +203,91 @@ macro_rules! nonempty_string_newtype {
     };
 }
 
+/// Generates a UUID newtype and its error type: minting, display, conversion
+/// back to a `uuid::Uuid`, and `TryFrom`, `FromStr` and deserialization that
+/// refuse the nil UUID with the message `$nil`.
+macro_rules! uuid_newtype {
+    ($(#[$meta:meta])* $name:ident, $error:ident, $nil:literal) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+        #[serde(try_from = "uuid::Uuid", into = "uuid::Uuid")]
+        pub struct $name(uuid::Uuid);
+
+        impl $name {
+            /// A fresh id. Version 7, so the ids one process mints order by
+            /// when they were minted.
+            pub fn mint() -> Self {
+                Self(uuid::Uuid::now_v7())
+            }
+
+            pub fn as_uuid(&self) -> &uuid::Uuid {
+                &self.0
+            }
+        }
+
+        #[doc = concat!("Why a value is not a [`", stringify!($name), "`].")]
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub enum $error {
+            /// Not a UUID.
+            Malformed(uuid::Error),
+            /// The nil UUID.
+            Nil,
+        }
+
+        impl std::fmt::Display for $error {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                match self {
+                    Self::Malformed(err) => err.fmt(f),
+                    Self::Nil => f.write_str($nil),
+                }
+            }
+        }
+
+        impl std::error::Error for $error {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                match self {
+                    Self::Malformed(err) => Some(err),
+                    Self::Nil => None,
+                }
+            }
+        }
+
+        impl TryFrom<uuid::Uuid> for $name {
+            type Error = $error;
+
+            fn try_from(uuid: uuid::Uuid) -> Result<Self, Self::Error> {
+                if uuid.is_nil() {
+                    Err($error::Nil)
+                } else {
+                    Ok(Self(uuid))
+                }
+            }
+        }
+
+        impl From<$name> for uuid::Uuid {
+            fn from(id: $name) -> Self {
+                id.0
+            }
+        }
+
+        impl std::str::FromStr for $name {
+            type Err = $error;
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                uuid::Uuid::from_str(s)
+                    .map_err($error::Malformed)?
+                    .try_into()
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.fmt(f)
+            }
+        }
+    };
+}
+
 // Path-based so submodules can invoke them regardless of declaration order.
 pub(crate) use {nonempty_string_newtype, string_newtype_surface};
 
@@ -227,83 +312,17 @@ nonempty_string_newtype! {
     SessionId
 }
 
-/// Identifier for one run: a unit of work within a session, from a prompt to
-/// a terminal state. It is not [`EmittingAgent::agent_id`], which attributes an
-/// event *within* a run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(try_from = "uuid::Uuid", into = "uuid::Uuid")]
-pub struct RunId(uuid::Uuid);
-
-impl RunId {
-    /// A fresh id. Version 7, so ids order by when they were minted.
-    pub fn mint() -> Self {
-        Self(uuid::Uuid::now_v7())
-    }
-
-    pub fn as_uuid(&self) -> &uuid::Uuid {
-        &self.0
-    }
+uuid_newtype! {
+    /// Identifier for one run: a unit of work within a session, from a prompt
+    /// to a terminal state. It is not [`EmittingAgent::agent_id`], which
+    /// attributes an event *within* a run.
+    RunId, InvalidRunId, "the nil UUID names no run"
 }
 
-/// Why a value is not a run id.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum InvalidRunId {
-    /// Not a UUID.
-    Malformed(uuid::Error),
-    /// The nil UUID.
-    Nil,
-}
-
-impl std::fmt::Display for InvalidRunId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Malformed(err) => err.fmt(f),
-            Self::Nil => f.write_str("the nil UUID names no run"),
-        }
-    }
-}
-
-impl std::error::Error for InvalidRunId {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Malformed(err) => Some(err),
-            Self::Nil => None,
-        }
-    }
-}
-
-impl TryFrom<uuid::Uuid> for RunId {
-    type Error = InvalidRunId;
-
-    fn try_from(uuid: uuid::Uuid) -> Result<Self, Self::Error> {
-        if uuid.is_nil() {
-            Err(InvalidRunId::Nil)
-        } else {
-            Ok(Self(uuid))
-        }
-    }
-}
-
-impl From<RunId> for uuid::Uuid {
-    fn from(id: RunId) -> Self {
-        id.0
-    }
-}
-
-impl std::str::FromStr for RunId {
-    type Err = InvalidRunId;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        uuid::Uuid::from_str(s)
-            .map_err(InvalidRunId::Malformed)?
-            .try_into()
-    }
-}
-
-impl std::fmt::Display for RunId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
+uuid_newtype! {
+    /// Identifier for one event on a session's stream. The event's position
+    /// in the stream is its [`SequenceNumber`].
+    SessionEventId, InvalidSessionEventId, "the nil UUID names no event"
 }
 
 string_newtype! {
