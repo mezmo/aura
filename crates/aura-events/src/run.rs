@@ -914,6 +914,31 @@ mod tests {
     }
 
     #[test]
+    fn session_ids_enforce_the_character_bound_at_construction_and_deserialization() {
+        let boundary = "é".repeat(SessionId::MAX_CHARS);
+        let id = SessionId::new(boundary.clone()).unwrap();
+        assert_eq!(id.as_str(), boundary);
+        assert_eq!(serde_json::to_value(&id).unwrap(), json!(boundary));
+        assert_eq!(
+            serde_json::from_value::<SessionId>(json!(boundary)).unwrap(),
+            id
+        );
+
+        for overlong in [
+            format!("{boundary}a"),
+            format!("a\0{}", "é".repeat(SessionId::MAX_CHARS - 1)),
+        ] {
+            assert_eq!(
+                SessionId::new(overlong.clone()),
+                Err(crate::InvalidSessionId::TooLong)
+            );
+            assert!(SessionId::try_from(overlong.as_str()).is_err());
+            assert!(SessionId::try_from(overlong.clone()).is_err());
+            assert!(serde_json::from_value::<SessionId>(json!(overlong)).is_err());
+        }
+    }
+
+    #[test]
     fn non_empty_returns_none_for_a_blank() {
         assert_eq!(SessionId::non_empty(""), None);
         assert_eq!(SessionId::non_empty(String::new()), None);

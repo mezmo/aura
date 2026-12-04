@@ -119,7 +119,7 @@ pub fn run_oneshot(
         &config.extra_headers,
         &session_uuid,
         crate::api::session::SessionKind::Chat,
-    );
+    )?;
 
     // Shared flags: the stream cancel flag is also visible to the handler,
     // so `on_approval_pending` can break the stream loop by setting it.

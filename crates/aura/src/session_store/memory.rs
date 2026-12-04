@@ -1446,7 +1446,7 @@ mod tests {
         use crate::conversation::{Conversation, Lane, LaneNumber};
         use RunStatus::*;
 
-        let math = Conversation::new(SessionId::new("chat-1").unwrap(), "math");
+        let math = Conversation::new(SessionId::new("chat-1").unwrap(), "math").unwrap();
         let on = |n, conversation: &Conversation, lane| RunFacts {
             session: RunSession::Lane(Lane::new(
                 conversation.clone(),
@@ -1461,12 +1461,12 @@ mod tests {
             facts(2, "chat-1", Finished),
             on(
                 3,
-                &Conversation::new(SessionId::new("chat-1").unwrap(), "weather"),
+                &Conversation::new(SessionId::new("chat-1").unwrap(), "weather").unwrap(),
                 0,
             ),
             on(
                 5,
-                &Conversation::new(SessionId::new("chat-2").unwrap(), "math"),
+                &Conversation::new(SessionId::new("chat-2").unwrap(), "math").unwrap(),
                 0,
             ),
         ] {

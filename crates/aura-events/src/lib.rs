@@ -221,11 +221,71 @@ impl std::fmt::Display for EmptyId {
 
 impl std::error::Error for EmptyId {}
 
-nonempty_string_newtype! {
-    /// Identifier for a session: a conversation's identity over time, and the
-    /// key its [`SessionEvent`](run::SessionEvent) stream is ordered under.
-    SessionId
+/// Identifier for a session: a nonblank key of at most 255 characters.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct SessionId(String);
+
+impl SessionId {
+    pub const MAX_CHARS: usize = 255;
+
+    pub fn new(value: impl Into<String>) -> Result<Self, InvalidSessionId> {
+        let value = value.into();
+        if value.trim().is_empty() {
+            return Err(InvalidSessionId::Blank);
+        }
+        if value.chars().count() > Self::MAX_CHARS {
+            return Err(InvalidSessionId::TooLong);
+        }
+        Ok(Self(value))
+    }
+
+    pub fn non_empty(value: impl Into<String>) -> Option<Self> {
+        Self::new(value).ok()
+    }
 }
+
+/// An invalid session key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvalidSessionId {
+    Blank,
+    TooLong,
+}
+
+impl std::fmt::Display for InvalidSessionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Blank => f.write_str("SessionId cannot be blank"),
+            Self::TooLong => write!(f, "SessionId exceeds {} characters", SessionId::MAX_CHARS),
+        }
+    }
+}
+
+impl std::error::Error for InvalidSessionId {}
+
+impl TryFrom<String> for SessionId {
+    type Error = InvalidSessionId;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl TryFrom<&str> for SessionId {
+    type Error = InvalidSessionId;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<SessionId> for String {
+    fn from(id: SessionId) -> Self {
+        id.0
+    }
+}
+
+string_newtype_surface!(SessionId);
 
 /// Identifier for one run: a unit of work within a session, from a prompt to
 /// a terminal state. It is not [`EmittingAgent::agent_id`], which attributes an
@@ -446,14 +506,14 @@ impl std::fmt::Display for Timestamp {
 /// A position in a sequence that starts at 1 and counts every item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "u64", into = "u64")]
-pub struct SequenceNumber(u64);
+pub struct SequenceNumber(std::num::NonZeroU64);
 
 impl SequenceNumber {
     /// The first position.
-    pub const FIRST: Self = Self(1);
+    pub const FIRST: Self = Self(std::num::NonZeroU64::MIN);
 
     pub fn get(self) -> u64 {
-        self.0
+        self.0.get()
     }
 
     /// The position after this one.
@@ -491,17 +551,15 @@ impl TryFrom<u64> for SequenceNumber {
     type Error = ZeroSequenceNumber;
 
     fn try_from(value: u64) -> Result<Self, Self::Error> {
-        if value == 0 {
-            Err(ZeroSequenceNumber)
-        } else {
-            Ok(Self(value))
-        }
+        std::num::NonZeroU64::new(value)
+            .map(Self)
+            .ok_or(ZeroSequenceNumber)
     }
 }
 
 impl From<SequenceNumber> for u64 {
     fn from(seq: SequenceNumber) -> Self {
-        seq.0
+        seq.get()
     }
 }
 
@@ -1830,12 +1888,28 @@ mod tests {
     }
 
     #[test]
+    fn the_maximum_sequence_stays_nonzero_and_preserves_its_wire_format() {
+        let maximum = SequenceNumber::try_from(u64::MAX).unwrap();
+        assert_eq!(maximum.get(), u64::MAX);
+        assert_eq!(maximum.next(), maximum);
+        assert_eq!(u64::from(maximum), u64::MAX);
+        assert_eq!(
+            serde_json::to_value(maximum).unwrap(),
+            serde_json::json!(u64::MAX)
+        );
+        assert_eq!(
+            serde_json::from_value::<SequenceNumber>(serde_json::json!(u64::MAX)).unwrap(),
+            maximum
+        );
+    }
+
+    #[test]
     fn a_sequence_number_serializes_as_a_bare_integer() {
         let json = serde_json::to_value(SequenceNumber::FIRST.next()).unwrap();
         assert_eq!(json, serde_json::json!(2));
         assert_eq!(
             serde_json::from_value::<SequenceNumber>(json).unwrap(),
-            SequenceNumber(2)
+            SequenceNumber::try_from(2).unwrap()
         );
     }
 

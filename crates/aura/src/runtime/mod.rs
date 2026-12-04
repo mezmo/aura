@@ -294,7 +294,7 @@ impl AgentRuntime {
                 (admitted, session, RunSession::Plain(id.clone()))
             }
             RunTarget::Conversation { chat } => {
-                let conversation = Conversation::new(chat.clone(), config.agent_id());
+                let conversation = Conversation::new(chat.clone(), config.agent_id())?;
                 let (admitted, session, lane) = self.shared.admit_lane(&conversation).await?;
                 (admitted, session, RunSession::Lane(lane))
             }

@@ -545,57 +545,13 @@ async fn a_reopen_retains_events_and_continues_the_dense_sequence() {
 }
 
 #[tokio::test]
-async fn an_overlong_session_id_with_nul_is_refused() {
-    let (_file, path) = journal_file();
-    let store = EpochSqliteJournalStore::connect(&path).await.unwrap();
-    let session = fixture_session(&format!("a\0{}", "é".repeat(254)));
-    let result = store
-        .append(&session, None, None, fixture_at(0), text_delta("refused"))
-        .await;
-    assert!(matches!(result, Err(SessionStoreError::Request { .. })));
-    assert_eq!(store.latest(&session).await.unwrap(), None);
-    assert!(
-        read_seqs(&store, &session, 1, 9, usize::MAX)
-            .await
-            .is_empty()
-    );
-}
-
-#[tokio::test]
-async fn an_overlong_session_id_fails_as_request_and_cannot_alias_its_prefix() {
+async fn a_session_id_at_the_character_bound_supports_journal_operations() {
     let (_file, path) = journal_file();
     let store = EpochSqliteJournalStore::connect(&path)
         .await
         .expect("the journal store connects");
 
-    // The stream-key bound the schema's CHECK enforces.
-    let sibling_key = format!("sess_{}", "é".repeat(250));
-    assert_eq!(sibling_key.chars().count(), 255);
-    let overlong_key = format!("{sibling_key}X");
-    let sibling = SessionId::new(sibling_key).expect("a non-blank session id");
-    let overlong = SessionId::new(overlong_key).expect("a non-blank session id");
-
-    let refused = store
-        .append(
-            &overlong,
-            None,
-            Some(fixture_run()),
-            fixture_at(1),
-            text_delta("one character past the key bound"),
-        )
-        .await
-        .expect_err("a session id one past the key bound is refused");
-    assert!(
-        matches!(&refused, SessionStoreError::Request { .. }),
-        "the refused append is a backend request error, got {refused:?}"
-    );
-
-    assert!(
-        read_seqs(&store, &overlong, 1, 9, usize::MAX)
-            .await
-            .is_empty()
-    );
-    assert_eq!(store.latest(&overlong).await.unwrap(), None);
+    let sibling = SessionId::new("é".repeat(SessionId::MAX_CHARS)).unwrap();
     assert!(
         read_seqs(&store, &sibling, 1, 9, usize::MAX)
             .await
@@ -614,23 +570,6 @@ async fn an_overlong_session_id_fails_as_request_and_cannot_alias_its_prefix() {
         .await
         .expect("a key at the bound appends");
     assert_eq!(first.seq, journal_seq(1));
-
-    // With the sibling's stream present, a truncating rewrite would
-    // answer a conflict, not this refusal.
-    let refused_again = store
-        .append(
-            &overlong,
-            None,
-            Some(fixture_run()),
-            fixture_at(3),
-            text_delta("past the bound again"),
-        )
-        .await
-        .expect_err("an overlong session id is refused with its sibling present");
-    assert!(
-        matches!(&refused_again, SessionStoreError::Request { .. }),
-        "the second refusal is still a backend request error, got {refused_again:?}"
-    );
 
     assert_eq!(read_seqs(&store, &sibling, 1, 9, usize::MAX).await, vec![1]);
     let second = store

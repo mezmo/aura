@@ -153,7 +153,7 @@ mod tests {
     fn facts_round_trip_through_json() {
         let facts = RunFacts {
             session: RunSession::Lane(Lane::new(
-                Conversation::new(SessionId::new("chat-1").unwrap(), "math"),
+                Conversation::new(SessionId::new("chat-1").unwrap(), "math").unwrap(),
                 LaneNumber::new(2).unwrap(),
             )),
             run: RunDetails {

@@ -10,7 +10,7 @@ server-wide storage design lives in `docs/design/session-storage.md`.
 
 | Type | Implementation rule |
 | --- | --- |
-| `EpochSqliteJournalStore` | A session's journal is one stream under the single `aura-journal` category in one SQLite file, appended under optimistic concurrency; a stale expected number is refused as `Conflict`, which fences the later writer instead of interleaving two writers on one session. A stream key past the storage's 255-character bound is refused, never truncated or hashed, since truncation would alias another session's stream. |
+| `EpochSqliteJournalStore` | A session's journal is one stream under the single `aura-journal` category in one SQLite file, appended under optimistic concurrency; a stale expected number is refused as `Conflict`, which fences the later writer instead of interleaving two writers on one session. `SessionId` enforces the 255-character key bound at construction, without truncating or hashing identities. |
 | `JournalRecord` | A transparent JSON transport with unit Epoch identity. The event type is one fixed string; the stream key reaches the store as an append argument, never as a field of the record. The run id, sequence number and timestamp are ordinary payload fields, and any valid JSON row decodes as a record, so a row's meaning never depends on a second identity field or an out-of-band discriminator. |
 | `SqliteSessionStore` | Journals over a database file; the explicit `:memory:` path selects a volatile database. Every other capability stays in memory. |
 | `SessionStoreBackend::Sqlite` / `SessionStoreConfig::Sqlite` | Selected by deployment environment (`AURA_SESSION_STORE=sqlite`), never by agent TOML. |
