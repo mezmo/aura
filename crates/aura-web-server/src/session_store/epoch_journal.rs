@@ -51,7 +51,7 @@ impl Event for JournalRecord {
         JOURNAL_EVENT_TYPE.to_owned()
     }
 
-    fn get_id(&self) {}
+    fn get_id(&self) -> Self::EntityId {}
 }
 
 /// The journal store over one SQLite database file.
