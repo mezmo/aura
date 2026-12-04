@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use aura::{RigTool, RigToolDefinition, RunToolFactory, ToolDyn, no_run_tools};
+use aura::{RigTool, RigToolDefinition, RunTool, RunToolFactory, no_run_tools};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -27,7 +27,7 @@ pub fn run_tools(api: Option<&SlackApi>, config: &aura_config::Config) -> RunToo
     let budget = Budget::new(POSTS_PER_RUN);
     Arc::new(move || {
         let tool = SlackPostTool::new(api.clone(), Arc::clone(&budget));
-        vec![Box::new(tool) as Box<dyn ToolDyn>]
+        vec![RunTool::new(Box::new(tool))]
     })
 }
 
@@ -269,7 +269,7 @@ model = "gpt-4o"
         let server = MockServer::start().await;
         let api = api(&server);
         let names = |factory: RunToolFactory| -> Vec<String> {
-            factory().iter().map(|t| t.name()).collect()
+            factory().iter().map(|run| run.tool.name()).collect()
         };
         assert_eq!(
             names(run_tools(Some(&api), &config(OPTED_IN))),
@@ -301,8 +301,8 @@ model = "gpt-4o"
             .await;
 
         let factory = run_tools(Some(&api(&server)), &config(OPTED_IN));
-        let one = factory().pop().unwrap();
-        let two = factory().pop().unwrap();
+        let one = factory().pop().unwrap().tool;
+        let two = factory().pop().unwrap().tool;
         let args = serde_json::json!({"channel": "C1", "text": "hi"}).to_string();
         for i in 0..POSTS_PER_RUN {
             let tool = if i % 2 == 0 { &one } else { &two };

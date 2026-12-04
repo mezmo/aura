@@ -69,7 +69,7 @@ use crate::tool_middleware::{MiddlewareStack, MiddlewareTool};
 pub struct ToolCallContext {
     /// Tool name being called
     pub tool_name: String,
-    /// MCP server namespace associated with the tool.
+    /// The MCP server or plugin entry id associated with the tool.
     pub tool_namespace: Option<String>,
     /// The ID of the orchestrator or worker initiating the tool call
     pub tool_initiator_id: String,

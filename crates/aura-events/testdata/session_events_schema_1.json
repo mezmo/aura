@@ -1,0 +1,1584 @@
+{
+  "agent/approval_completed/approved": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "main"
+        },
+        "payload": {
+          "decision_id": "d-1",
+          "duration_ms": 7,
+          "outcome": {
+            "kind": "approved"
+          },
+          "scope": {
+            "kind": "single"
+          },
+          "type": "approval_completed"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/approval_completed/bare": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "main"
+        },
+        "payload": {
+          "decision_id": "d-1",
+          "duration_ms": 7,
+          "outcome": {
+            "kind": "denied"
+          },
+          "scope": {
+            "kind": "single"
+          },
+          "type": "approval_completed"
+        }
+      },
+      "kind": "agent"
+    },
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/approval_completed/cancelled_client_disconnected": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "main"
+        },
+        "payload": {
+          "decision_id": "d-1",
+          "duration_ms": 7,
+          "outcome": {
+            "kind": "cancelled",
+            "reason": "client_disconnected"
+          },
+          "scope": {
+            "kind": "single"
+          },
+          "type": "approval_completed"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/approval_completed/cancelled_sender_dropped": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "main"
+        },
+        "payload": {
+          "decision_id": "d-1",
+          "duration_ms": 7,
+          "outcome": {
+            "kind": "cancelled",
+            "reason": "sender_dropped"
+          },
+          "scope": {
+            "kind": "single"
+          },
+          "type": "approval_completed"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/approval_completed/cancelled_shutdown": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "main"
+        },
+        "payload": {
+          "decision_id": "d-1",
+          "duration_ms": 7,
+          "outcome": {
+            "kind": "cancelled",
+            "reason": "shutdown"
+          },
+          "scope": {
+            "kind": "single"
+          },
+          "type": "approval_completed"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/approval_completed/denied": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "main"
+        },
+        "payload": {
+          "decision_id": "d-1",
+          "duration_ms": 7,
+          "outcome": {
+            "kind": "denied",
+            "reason": "not in prod"
+          },
+          "scope": {
+            "kind": "single"
+          },
+          "type": "approval_completed"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/approval_completed/errored": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "main"
+        },
+        "payload": {
+          "decision_id": "d-1",
+          "duration_ms": 7,
+          "outcome": {
+            "kind": "errored",
+            "message": "the store is down"
+          },
+          "scope": {
+            "kind": "single"
+          },
+          "type": "approval_completed"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/approval_completed/timed_out": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "main"
+        },
+        "payload": {
+          "decision_id": "d-1",
+          "duration_ms": 7,
+          "outcome": {
+            "kind": "timed_out",
+            "waited_ms": 60000
+          },
+          "scope": {
+            "kind": "single"
+          },
+          "type": "approval_completed"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/approval_pending": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "coordinator"
+        },
+        "payload": {
+          "arguments": {
+            "namespace": "prod"
+          },
+          "decision_id": "d-1",
+          "expires_at": "2026-09-24T14:00:00Z",
+          "origin": {
+            "agent_name": "sre",
+            "kind": "config_gate",
+            "matched_pattern": "k8s:kubectl_*"
+          },
+          "scope": {
+            "kind": "coordinator",
+            "run_id": "run_1"
+          },
+          "tool_name": "kubectl_apply",
+          "tool_namespace": "k8s",
+          "type": "approval_pending"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/approval_pending/bare": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "main"
+        },
+        "payload": {
+          "arguments": {},
+          "decision_id": "d-1",
+          "expires_at": "2026-09-24T14:00:00Z",
+          "origin": {
+            "agent_name": "sre",
+            "kind": "config_gate",
+            "matched_pattern": "k8s:kubectl_*"
+          },
+          "scope": {
+            "kind": "single"
+          },
+          "tool_name": "kubectl_apply",
+          "type": "approval_pending"
+        }
+      },
+      "kind": "agent"
+    },
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/approval_requested/agent_requested": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "log_worker",
+          "agent_name": "Log Worker",
+          "parent_agent_id": "coordinator"
+        },
+        "payload": {
+          "decision_id": "d-1",
+          "origin": {
+            "agent_name": "log_worker",
+            "kind": "agent_requested",
+            "reason": "it deletes pods"
+          },
+          "scope": {
+            "kind": "worker",
+            "run_id": "run_1",
+            "session_id": "sess_1",
+            "task_id": 1,
+            "worker": "log_worker"
+          },
+          "tool_name": "kubectl_apply",
+          "tool_namespace": "k8s",
+          "type": "approval_requested"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/approval_requested/bare": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "log_worker",
+          "parent_agent_id": "coordinator"
+        },
+        "payload": {
+          "decision_id": "d-1",
+          "origin": {
+            "agent_name": "sre",
+            "kind": "config_gate",
+            "matched_pattern": "k8s:kubectl_*"
+          },
+          "scope": {
+            "kind": "worker",
+            "run_id": "run_1",
+            "task_id": 1
+          },
+          "tool_name": "kubectl_apply",
+          "type": "approval_requested"
+        }
+      },
+      "kind": "agent"
+    },
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/approval_requested/config_gate": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "main"
+        },
+        "payload": {
+          "decision_id": "d-1",
+          "origin": {
+            "agent_name": "sre",
+            "kind": "config_gate",
+            "matched_pattern": "k8s:kubectl_*"
+          },
+          "scope": {
+            "kind": "single",
+            "session_id": "sess_1"
+          },
+          "tool_name": "kubectl_apply",
+          "tool_namespace": "k8s",
+          "type": "approval_requested"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/clarification_needed": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "coordinator"
+        },
+        "payload": {
+          "options": [
+            "prod",
+            "staging"
+          ],
+          "question": "which cluster?",
+          "routing_rationale": "two clusters match",
+          "type": "clarification_needed"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/clarification_needed/bare": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "coordinator"
+        },
+        "payload": {
+          "question": "which cluster?",
+          "routing_rationale": "two clusters match",
+          "type": "clarification_needed"
+        }
+      },
+      "kind": "agent"
+    },
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/completed": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "main"
+        },
+        "payload": {
+          "completion_tokens": 5,
+          "content": "the answer",
+          "prompt_tokens": 10,
+          "total_tokens": 15,
+          "type": "completed"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/context_usage": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "main"
+        },
+        "payload": {
+          "context_tokens": 1200,
+          "context_window": 400000,
+          "response_tokens": 300,
+          "type": "context_usage"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/context_usage/bare": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "main"
+        },
+        "payload": {
+          "context_tokens": 1200,
+          "response_tokens": 300,
+          "type": "context_usage"
+        }
+      },
+      "kind": "agent"
+    },
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/direct_answer": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "coordinator"
+        },
+        "payload": {
+          "response": "42",
+          "routing_rationale": "no tools needed",
+          "type": "direct_answer"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/iteration_complete": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "coordinator"
+        },
+        "payload": {
+          "gaps": [
+            "metrics"
+          ],
+          "iteration": 1,
+          "reasoning": "the logs were empty",
+          "timings": {
+            "execution_ms": 4000,
+            "planning_ms": 1500,
+            "task_compute_ms": 3800,
+            "tool_ms": 2100
+          },
+          "type": "iteration_complete",
+          "will_replan": true
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/mcp_status": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "main"
+        },
+        "payload": {
+          "servers": [
+            {
+              "server_name": "mezmo",
+              "status": "connected",
+              "tools_count": 4,
+              "transport": "http_streamable"
+            },
+            {
+              "reason": "server returned HTTP 404 Not Found",
+              "server_name": "pagerduty",
+              "status": "failed",
+              "tools_count": 0,
+              "transport": "sse"
+            }
+          ],
+          "type": "mcp_status"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/mcp_status/bare": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "main"
+        },
+        "payload": {
+          "servers": [
+            {
+              "server_name": "mezmo",
+              "status": "connected",
+              "tools_count": 4,
+              "transport": "http_streamable"
+            }
+          ],
+          "type": "mcp_status"
+        }
+      },
+      "kind": "agent"
+    },
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/plan_created/direct_answer": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "coordinator"
+        },
+        "payload": {
+          "goal": "find the slow query",
+          "planning_response": "plan",
+          "routing_mode": "direct_answer",
+          "routing_rationale": "one worker reads logs",
+          "tasks": [
+            "read the logs"
+          ],
+          "type": "plan_created"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/plan_created/orchestrated": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "coordinator"
+        },
+        "payload": {
+          "goal": "find the slow query",
+          "planning_response": "plan",
+          "routing_mode": "orchestrated",
+          "routing_rationale": "one worker reads logs",
+          "tasks": [
+            "read the logs"
+          ],
+          "type": "plan_created"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/plan_created/routed": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "coordinator"
+        },
+        "payload": {
+          "goal": "find the slow query",
+          "planning_response": "plan",
+          "routing_mode": "routed",
+          "routing_rationale": "one worker reads logs",
+          "tasks": [
+            "read the logs"
+          ],
+          "type": "plan_created"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/reasoning": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "log_worker",
+          "agent_name": "Log Worker",
+          "parent_agent_id": "coordinator"
+        },
+        "payload": {
+          "content": "the logs first",
+          "task_id": 1,
+          "type": "reasoning"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/reasoning/bare": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "main"
+        },
+        "payload": {
+          "content": "the logs first",
+          "type": "reasoning"
+        }
+      },
+      "kind": "agent"
+    },
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/replan_started": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "coordinator"
+        },
+        "payload": {
+          "iteration": 2,
+          "trigger": "coordinator",
+          "type": "replan_started"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/run_parked": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "coordinator"
+        },
+        "payload": {
+          "decision_ids": [
+            "d-1"
+          ],
+          "expires_at": "2026-09-24T14:00:00Z",
+          "iteration": 2,
+          "run_id": "run_1",
+          "type": "run_parked"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/scratchpad_usage": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "main"
+        },
+        "payload": {
+          "tokens_extracted": 500,
+          "tokens_intercepted": 9000,
+          "type": "scratchpad_usage"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/session_info": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "main"
+        },
+        "payload": {
+          "model": "gpt-5",
+          "model_context_limit": 400000,
+          "type": "session_info"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/session_info/bare": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "main"
+        },
+        "payload": {
+          "model": "gpt-5",
+          "type": "session_info"
+        }
+      },
+      "kind": "agent"
+    },
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/skills_rehydrated": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "main"
+        },
+        "payload": {
+          "skills": [
+            "deploy"
+          ],
+          "type": "skills_rehydrated"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/synthesizing": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "coordinator"
+        },
+        "payload": {
+          "iteration": 2,
+          "type": "synthesizing"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/task_blocked": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "log_worker",
+          "agent_name": "Log Worker",
+          "parent_agent_id": "coordinator"
+        },
+        "payload": {
+          "decision_id": "d-1",
+          "orchestrator_id": "coordinator",
+          "task_id": 1,
+          "tool_call_id": "call_1",
+          "tool_name": "kubectl_apply",
+          "type": "task_blocked"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/task_completed/failure": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "coordinator"
+        },
+        "payload": {
+          "duration_ms": 40,
+          "error": "no logs",
+          "orchestrator_id": "coordinator",
+          "outcome": "failure",
+          "task_id": 1,
+          "type": "task_completed"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/task_completed/success": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "coordinator"
+        },
+        "payload": {
+          "duration_ms": 40,
+          "orchestrator_id": "coordinator",
+          "outcome": "success",
+          "result": "found it",
+          "task_id": 1,
+          "type": "task_completed"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/task_started": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "coordinator"
+        },
+        "payload": {
+          "description": "read the logs",
+          "orchestrator_id": "coordinator",
+          "task_id": 1,
+          "type": "task_started"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/text_delta": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "main"
+        },
+        "payload": {
+          "content": "hi",
+          "type": "text_delta"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/tool_complete/bare": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "main"
+        },
+        "payload": {
+          "duration_ms": 12,
+          "error": "boom",
+          "outcome": "failure",
+          "tool_call_id": "call_1",
+          "tool_name": "list_files",
+          "type": "tool_complete"
+        }
+      },
+      "kind": "agent"
+    },
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/tool_complete/failure": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "main"
+        },
+        "payload": {
+          "duration_ms": 12,
+          "error": "boom",
+          "outcome": "failure",
+          "task_id": 1,
+          "tool_call_id": "call_1",
+          "tool_name": "list_files",
+          "type": "tool_complete"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/tool_complete/success": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "main"
+        },
+        "payload": {
+          "duration_ms": 12,
+          "outcome": "success",
+          "result": "a.txt",
+          "task_id": 1,
+          "tool_call_id": "call_1",
+          "tool_name": "list_files",
+          "type": "tool_complete"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/tool_complete/success_json": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "main"
+        },
+        "payload": {
+          "duration_ms": 12,
+          "format": "json",
+          "outcome": "success",
+          "result": "{\"files\":11}",
+          "task_id": 1,
+          "tool_call_id": "call_1",
+          "tool_name": "list_files",
+          "type": "tool_complete"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/tool_progress": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "main"
+        },
+        "payload": {
+          "message": "reading",
+          "progress": {
+            "current": 3.0,
+            "total": 10.0
+          },
+          "progress_token": 7,
+          "type": "tool_progress"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/tool_progress/bare": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "main"
+        },
+        "payload": {
+          "progress": {
+            "current": 3.0
+          },
+          "progress_token": 7,
+          "type": "tool_progress"
+        }
+      },
+      "kind": "agent"
+    },
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/tool_requested": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "main"
+        },
+        "payload": {
+          "arguments": {},
+          "tool_call_id": "call_1",
+          "tool_name": "list_files",
+          "type": "tool_requested",
+          "unparsed_arguments": "{\"path\":\"/mo"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/tool_requested/bare": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "main"
+        },
+        "payload": {
+          "arguments": {},
+          "tool_call_id": "call_1",
+          "tool_name": "list_files",
+          "type": "tool_requested"
+        }
+      },
+      "kind": "agent"
+    },
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/tool_start": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "log_worker",
+          "agent_name": "Log Worker",
+          "parent_agent_id": "coordinator"
+        },
+        "payload": {
+          "arguments": {
+            "path": "/mock"
+          },
+          "progress_token": "tok_1",
+          "task_id": 1,
+          "tool_call_id": "call_1",
+          "tool_name": "list_files",
+          "type": "tool_start"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/tool_start/bare": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "main"
+        },
+        "payload": {
+          "tool_call_id": "call_1",
+          "tool_name": "list_files",
+          "type": "tool_start"
+        }
+      },
+      "kind": "agent"
+    },
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/tool_usage": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "main"
+        },
+        "payload": {
+          "completion_tokens": 5,
+          "prompt_tokens": 10,
+          "tool_call_ids": [
+            "call_1"
+          ],
+          "total_tokens": 15,
+          "type": "tool_usage"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/turn_started": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "main"
+        },
+        "payload": {
+          "turn": 2,
+          "type": "turn_started"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/usage": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "main"
+        },
+        "payload": {
+          "cache_creation_input_tokens": 4,
+          "cache_read_input_tokens": 80,
+          "completion_tokens": 5,
+          "prompt_tokens": 10,
+          "total_tokens": 15,
+          "type": "usage"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/usage/bare": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "main"
+        },
+        "payload": {
+          "completion_tokens": 5,
+          "prompt_tokens": 10,
+          "total_tokens": 15,
+          "type": "usage"
+        }
+      },
+      "kind": "agent"
+    },
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/worker_phase/analyzing": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "log_worker",
+          "agent_name": "Log Worker",
+          "parent_agent_id": "coordinator"
+        },
+        "payload": {
+          "phase": "analyzing",
+          "task_id": 1,
+          "type": "worker_phase"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/worker_phase/bare": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "log_worker",
+          "parent_agent_id": "coordinator"
+        },
+        "payload": {
+          "phase": "executing",
+          "type": "worker_phase"
+        }
+      },
+      "kind": "agent"
+    },
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/worker_phase/executing": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "log_worker",
+          "agent_name": "Log Worker",
+          "parent_agent_id": "coordinator"
+        },
+        "payload": {
+          "phase": "executing",
+          "task_id": 1,
+          "type": "worker_phase"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "agent/worker_phase/planning": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": {
+          "agent_id": "log_worker",
+          "agent_name": "Log Worker",
+          "parent_agent_id": "coordinator"
+        },
+        "payload": {
+          "phase": "planning",
+          "task_id": 1,
+          "type": "worker_phase"
+        }
+      },
+      "kind": "agent"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "lifecycle/cancelled/bare": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "cause": "external",
+        "completion_tokens": 5,
+        "prompt_tokens": 10,
+        "total_tokens": 15,
+        "type": "cancelled"
+      },
+      "kind": "lifecycle"
+    },
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "lifecycle/cancelled/deadline": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "after_ms": 1500,
+        "cause": "deadline",
+        "completion_tokens": 5,
+        "prompt_tokens": 10,
+        "reason": "request timeout",
+        "total_tokens": 15,
+        "type": "cancelled"
+      },
+      "kind": "lifecycle"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "lifecycle/cancelled/external": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "cause": "external",
+        "completion_tokens": 5,
+        "prompt_tokens": 10,
+        "reason": "operator stopped it",
+        "total_tokens": 15,
+        "type": "cancelled"
+      },
+      "kind": "lifecycle"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "lifecycle/cancelled/shutdown": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "cause": "shutdown",
+        "completion_tokens": 5,
+        "prompt_tokens": 10,
+        "total_tokens": 15,
+        "type": "cancelled"
+      },
+      "kind": "lifecycle"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "lifecycle/cancelled/unclaimed": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "cause": "unclaimed",
+        "completion_tokens": 5,
+        "prompt_tokens": 10,
+        "total_tokens": 15,
+        "type": "cancelled"
+      },
+      "kind": "lifecycle"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "lifecycle/claims_exhausted": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "type": "claims_exhausted"
+      },
+      "kind": "lifecycle"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "lifecycle/failed": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "completion_tokens": 5,
+        "error": "provider returned 500",
+        "prompt_tokens": 10,
+        "total_tokens": 15,
+        "type": "failed"
+      },
+      "kind": "lifecycle"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "lifecycle/finished": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "completion_tokens": 5,
+        "prompt_tokens": 10,
+        "total_tokens": 15,
+        "type": "finished"
+      },
+      "kind": "lifecycle"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "lifecycle/liveness_decided/cancel": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "policy": "cancel",
+        "type": "liveness_decided"
+      },
+      "kind": "lifecycle"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "lifecycle/liveness_decided/continue": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "policy": "continue",
+        "type": "liveness_decided"
+      },
+      "kind": "lifecycle"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "lifecycle/liveness_decided/park": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "policy": "park",
+        "type": "liveness_decided"
+      },
+      "kind": "lifecycle"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "lifecycle/observer_attached": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "observer": {
+          "id": "obs_1",
+          "kind": "claiming",
+          "presence": true
+        },
+        "type": "observer_attached"
+      },
+      "kind": "lifecycle"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "lifecycle/observer_detached/displaced": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "because": "displaced",
+        "observer": {
+          "id": "obs_1",
+          "kind": "claiming",
+          "presence": true
+        },
+        "type": "observer_detached"
+      },
+      "kind": "lifecycle"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "lifecycle/observer_detached/expired": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "because": "expired",
+        "observer": {
+          "id": "obs_1",
+          "kind": "claiming",
+          "presence": false
+        },
+        "type": "observer_detached"
+      },
+      "kind": "lifecycle"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "lifecycle/observer_detached/released": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "because": "released",
+        "observer": {
+          "id": "obs_1",
+          "kind": "collecting",
+          "presence": false
+        },
+        "type": "observer_detached"
+      },
+      "kind": "lifecycle"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "lifecycle/parked": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "checkpoint": "memory/sess_1/parked/run_1.json",
+        "completion_tokens": 5,
+        "prompt_tokens": 10,
+        "total_tokens": 15,
+        "type": "parked"
+      },
+      "kind": "lifecycle"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "lifecycle/started": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": "sre",
+        "continues": "0191e8c0-1111-7000-8000-000000000001",
+        "liveness": {
+          "grace_ms": 30000,
+          "policy": "continue"
+        },
+        "prompt": "why is checkout slow",
+        "timeout_ms": 300000,
+        "type": "started"
+      },
+      "kind": "lifecycle"
+    },
+    "run_id": "0191e8c0-1111-7000-8000-000000000001",
+    "seq": 7,
+    "session_id": "sess_1"
+  },
+  "lifecycle/started/bare": {
+    "at": 1700000000000,
+    "payload": {
+      "event": {
+        "agent": "sre",
+        "liveness": {
+          "grace_ms": 0,
+          "policy": "cancel"
+        },
+        "prompt": "why is checkout slow",
+        "type": "started"
+      },
+      "kind": "lifecycle"
+    },
+    "seq": 7,
+    "session_id": "sess_1"
+  }
+}

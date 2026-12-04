@@ -56,6 +56,7 @@ pub struct RunOptions {
     pub timeout: Option<Duration>,
     cancel: Option<CancellationToken>,
     attendance: Attendance,
+    run_prompt: Option<String>,
 }
 
 impl RunOptions {
@@ -71,7 +72,19 @@ impl RunOptions {
             timeout,
             cancel: None,
             attendance: Attendance::default(),
+            run_prompt: None,
         }
+    }
+
+    /// Context for this run only, which every agent of the run receives.
+    #[must_use]
+    pub fn with_run_prompt(mut self, run_prompt: Option<String>) -> Self {
+        self.run_prompt = run_prompt;
+        self
+    }
+
+    pub fn run_prompt(&self) -> Option<&str> {
+        self.run_prompt.as_deref()
     }
 
     /// Sets the session's attendance as the run starts. A `StreamingAgent`
@@ -102,6 +115,7 @@ impl RunOptions {
             timeout,
             cancel: Some(cancel),
             attendance: Attendance::default(),
+            run_prompt: None,
         }
     }
 }

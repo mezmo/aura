@@ -66,6 +66,13 @@ use record::{Abandon, ObserverWrite, RunRecord, SessionRecord, SessionState};
 /// How long [`AgentRuntime::new`] keeps a run after it ends.
 pub const DEFAULT_RETENTION: Duration = Duration::from_secs(60);
 
+/// A run whose ending is settled.
+#[derive(Clone, Debug)]
+pub struct SettledRun {
+    /// The ending the run wrote, or tried to write.
+    pub ending: Option<LifecycleEvent>,
+}
+
 /// The stores the runtime keeps its sessions and runs in.
 pub struct RuntimeStores {
     pub runs: Arc<dyn RunStore>,
@@ -191,11 +198,13 @@ impl AgentRuntime {
     /// the session's journal once it is streaming.
     ///
     /// A start that names no agent runs the default agent. A fresh start
-    /// gets a new session. A session runs one run at a time, so a start on a
-    /// named session with a live run is refused with that run's id; the
-    /// agent may change from one run to the next. A start on a conversation
-    /// takes one of its lanes, picked by `Shared::admit_lane`. Once
-    /// [`drain`](Self::drain) has begun, every start is refused.
+    /// gets a new session. A start that names no run id gets a minted one,
+    /// and one naming an id the runtime still holds is refused. A session
+    /// runs one run at a time, so a start on a named session with a live run
+    /// is refused with that run's id; the agent may change from one run to
+    /// the next. A start on a conversation takes one of its lanes, picked by
+    /// `Shared::admit_lane`. Once [`drain`](Self::drain) has begun, every
+    /// start is refused.
     pub async fn start(&self, start: StartRun) -> Result<RunId, StartError> {
         let launched = self.launch(start, |_, _| Ok(())).await?;
         Ok(launched.record.id)
@@ -299,7 +308,11 @@ impl AgentRuntime {
                 (admitted, session, RunSession::Lane(lane))
             }
         };
-        let run_id = RunId::mint();
+        let run_id = start.run_id.unwrap_or_else(RunId::mint);
+        if self.shared.run(&run_id).is_some() {
+            self.shared.let_go_if_idle_admitted(&session);
+            return Err(StartError::RunIdInUse(run_id));
+        }
         let (record, joined) = {
             let mut state = session.lock();
             if let Some(live) = &state.live {
@@ -358,6 +371,25 @@ impl AgentRuntime {
         self.shared
             .run(run)
             .is_some_and(|record| record.stop(cause, reason))
+    }
+
+    /// Resolves once the ending of `run` is written or refused, with the
+    /// ending it wrote or tried to write. Resolves with
+    /// `None` at once for a run this process does not hold, and once a drain
+    /// lets the run go before its ending is settled.
+    pub async fn settled(&self, run: &RunId) -> Option<SettledRun> {
+        let record = self.shared.run(run)?;
+        tokio::select! {
+            () = record.settled() => {}
+            () = self.shared.shut_down.cancelled() => {
+                if !record.is_settled() {
+                    return None;
+                }
+            }
+        }
+        Some(SettledRun {
+            ending: record.ending(),
+        })
     }
 
     /// Follows the activity of `run`, or `None` for a run this process does

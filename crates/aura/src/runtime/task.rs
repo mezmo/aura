@@ -207,6 +207,7 @@ async fn execute(
         run_tools,
         continues,
         prompt,
+        run_prompt,
         mut history,
         timeout,
         liveness,
@@ -381,7 +382,8 @@ async fn execute(
                 history,
                 RunOptions::bounded(timeout)
                     .cancelled_by(&record.cancel)
-                    .attended(attendance),
+                    .attended(attendance)
+                    .with_run_prompt(run_prompt),
                 &record.id.to_string(),
             )
             .await;
@@ -955,6 +957,7 @@ async fn journal_ending(
     // An observer detach already counted goes on the stream first, so a
     // claim that went while the run was live shows before the run's ending.
     session.observer_writes_done().await;
+    record.note_ending(&terminal);
     let stamped = session
         .journal
         .append(Some(record.id), SessionEventPayload::Lifecycle(terminal))

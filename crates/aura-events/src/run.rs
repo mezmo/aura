@@ -370,6 +370,9 @@ impl SessionEvent {
 }
 
 #[cfg(test)]
+mod schema_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::agent::AgentEventPayload;

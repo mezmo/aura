@@ -102,6 +102,11 @@ pub enum AgentEventPayload {
         skills: Vec<String>,
     },
 
+    /// `turn` counts from 1.
+    TurnStarted {
+        turn: usize,
+    },
+
     TextDelta {
         content: String,
     },

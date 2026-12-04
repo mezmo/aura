@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use aura_events::run::{CancelCause, Liveness};
+use aura_events::run::{CancelCause, LifecycleEvent, Liveness};
 use aura_events::{RunId, SessionId, TokenCount, TokenUsage};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
@@ -212,6 +212,8 @@ pub(crate) struct RunRecord {
     context: Mutex<Option<Arc<RunContext>>>,
     /// How many of the run's stream items have shown activity.
     activity: watch::Sender<u64>,
+    /// The terminal event the run's ending appended, or tried to.
+    terminal: Mutex<Option<LifecycleEvent>>,
 }
 
 /// Follows one run's activity.
@@ -272,7 +274,19 @@ impl RunRecord {
             ending: watch::Sender::new(Ending::Unclaimed),
             context: Mutex::new(None),
             activity: watch::Sender::new(0),
+            terminal: Mutex::new(None),
         }
+    }
+
+    pub(super) fn note_ending(&self, terminal: &LifecycleEvent) {
+        *self.terminal.lock().unwrap_or_else(PoisonError::into_inner) = Some(terminal.clone());
+    }
+
+    pub(super) fn ending(&self) -> Option<LifecycleEvent> {
+        self.terminal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Records that the run showed activity.
