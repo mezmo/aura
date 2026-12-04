@@ -38,7 +38,7 @@ use crate::hitl::{ApprovalDecision, DecisionId, ParkedApproval, ResolveError};
 pub(crate) use fault_store::FaultInjectingStore;
 pub use file::{FileApprovalStore, FileSkillInvocationStore};
 pub use memory::{
-    DEFAULT_MAX_JOURNAL_ENTRIES_PER_SESSION, DEFAULT_MAX_JOURNAL_SESSIONS, DEFAULT_MAX_RUNS,
+    DEFAULT_MAX_ENDED_RUNS, DEFAULT_MAX_JOURNAL_ENTRIES_PER_SESSION, DEFAULT_MAX_JOURNAL_SESSIONS,
     InMemoryApprovalStore, InMemoryEventBus, InMemoryJournalStore, InMemoryRunStore,
     InMemorySkillInvocationStore,
 };
@@ -254,8 +254,9 @@ pub trait JournalStore: Send + Sync {
 pub trait RunStore: Send + Sync {
     /// Stores `facts` for the run, replacing what the store held for it.
     ///
-    /// Each store bounds what it keeps, by count or by TTL, and drops ended
-    /// runs before live ones.
+    /// Each store bounds what it keeps, by count or by TTL, and never drops
+    /// a run that hasn't ended. A run put as ended is never put as live
+    /// again: a resumed run is a new run.
     async fn put(&self, facts: &RunFacts) -> Result<(), SessionStoreError>;
 
     /// The run's record, or `None` for a run the store does not hold.
