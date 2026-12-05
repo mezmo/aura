@@ -19,7 +19,7 @@ impl Shared {
     /// the one returned. A lane that frees up after it was checked is left
     /// for the next start.
     pub(super) async fn admit_lane(
-        &self,
+        self: &Arc<Self>,
         conversation: &Conversation,
     ) -> Result<(MutexGuard<'_, ()>, Arc<SessionRecord>, Lane), StartError> {
         let mut busy = Vec::with_capacity(LANES_PER_CONVERSATION);

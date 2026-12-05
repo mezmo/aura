@@ -8,8 +8,8 @@ use std::time::Duration;
 use aura::inactivity::{InactivityDeadline, STALL_MESSAGE};
 use aura::journal::JournalItem;
 use aura::runtime::{AgentRuntime, RunActivity, Subscription};
-use aura_events::RunId;
-use aura_events::run::CancelCause;
+use aura_events::run::{CancelCause, LifecycleEvent, SessionEventPayload};
+use aura_events::{RunId, TokenUsage};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
@@ -177,20 +177,31 @@ pub fn sse_body(
     })
 }
 
+/// What a non-streaming completion collected of its run.
+pub struct CollectedRun {
+    /// The run's content, and the usage its final response reported.
+    pub outcome: StreamOutcome,
+    /// The usage the run's terminal event carries: what the run billed.
+    pub billed_usage: Option<TokenUsage>,
+}
+
 /// Collects the content and usage of the projector's run for a
-/// non-streaming completion. No first-chunk or inactivity window applies.
-/// Only the run's own deadline limits how long this waits. The subscription
-/// is dropped as soon as the run's ending has been read.
+/// non-streaming completion, and the usage its terminal event carries. No
+/// first-chunk or inactivity window applies. Only the run's own deadline
+/// limits how long this waits. The subscription is dropped as soon as the
+/// run's ending has been read.
 pub async fn collect_body(
     mut subscription: Subscription,
     mut projector: SseProjector,
-) -> StreamOutcome {
+) -> CollectedRun {
     let run = projector.run();
+    let mut billed_usage = None;
     loop {
         match subscription.next().await {
             Some(item) => {
                 if let Projected::End { ending, .. } = projector.project(&item) {
                     tracing::debug!(run_id = %run, ?ending, "the run's collected stream ended");
+                    billed_usage = usage_of_ending(&item);
                     break;
                 }
             }
@@ -203,9 +214,29 @@ pub async fn collect_body(
     drop(subscription);
 
     let state = projector.state();
-    StreamOutcome {
-        content: state.accumulated_content.clone(),
-        usage: state.usage_stats.clone(),
+    CollectedRun {
+        outcome: StreamOutcome {
+            content: state.accumulated_content.clone(),
+            usage: state.usage_stats.clone(),
+        },
+        billed_usage,
+    }
+}
+
+/// The usage the given item's terminal event carries, or `None` for any
+/// other item, a gap included.
+fn usage_of_ending(item: &JournalItem) -> Option<TokenUsage> {
+    let JournalItem::Event(event) = item else {
+        return None;
+    };
+    match &event.payload {
+        SessionEventPayload::Lifecycle(
+            LifecycleEvent::Finished { usage }
+            | LifecycleEvent::Parked { usage, .. }
+            | LifecycleEvent::Cancelled { usage, .. }
+            | LifecycleEvent::Failed { usage, .. },
+        ) => Some(*usage),
+        _ => None,
     }
 }
 
@@ -1239,7 +1270,8 @@ mod tests {
             );
             let running = start(&runtime, Attach::claiming().present(), None).await;
 
-            let outcome = collect_body(running.subscription, projector(running.run, false)).await;
+            let collected = collect_body(running.subscription, projector(running.run, false)).await;
+            let outcome = collected.outcome;
 
             assert_eq!(outcome.content, "Hello.");
             let usage = outcome.usage.expect("the run's usage");
@@ -1269,7 +1301,9 @@ mod tests {
             );
             let running = start(&runtime, Attach::claiming().present(), None).await;
 
-            let outcome = collect_body(running.subscription, projector(running.run, false)).await;
+            let outcome = collect_body(running.subscription, projector(running.run, false))
+                .await
+                .outcome;
 
             assert!(
                 outcome

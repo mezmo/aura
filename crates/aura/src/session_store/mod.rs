@@ -43,6 +43,7 @@ pub use memory::{
     InMemorySkillInvocationStore,
 };
 pub use record::{DecisionRecord, InvalidRecord, OriginRecord, ParkedApprovalRecord, ScopeRecord};
+pub(crate) use run_record::decision_id_from_event_text;
 pub use run_record::{DEFAULT_RUN_LIST_LIMIT, RunDetails, RunFacts, RunFilter, RunStatus};
 pub use skill_record::{
     SKILL_INVOCATION_RECORD_VERSION, SkillInvocation, SkillInvocationRecord, SkillRecordDecodeError,
@@ -267,19 +268,6 @@ pub trait RunStore: Send + Sync {
     /// When [`RunFilter::after`] is set, only runs after that id are listed,
     /// so the last id of one page gets the next page.
     async fn list(&self, filter: &RunFilter) -> Result<Vec<RunFacts>, SessionStoreError>;
-
-    /// Stores the facts of a run that has ended. `terminal` is the run's last
-    /// journal event, already appended and numbered.
-    ///
-    /// The journal append and this write go to two stores, so a crash
-    /// between them leaves the journal ahead of the run's facts. A backend
-    /// that holds both behind one connection may make them durable together.
-    /// In memory this is [`put`](Self::put).
-    async fn finish(
-        &self,
-        terminal: &SessionEvent,
-        facts: &RunFacts,
-    ) -> Result<(), SessionStoreError>;
 }
 
 /// The payload stream returned by [`EventBus::subscribe`].

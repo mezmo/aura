@@ -40,17 +40,26 @@ fn waiting(gate: &Arc<Notify>) -> Prepared {
 }
 
 impl Harness {
-    /// The number of the lane `run` is on.
+    /// The number of the lane `run` was admitted on.
     fn lane_of(&self, run: RunId) -> u8 {
-        let facts = self.runtime.facts(&run).expect("the runtime holds the run");
-        facts.lane().expect("the run is on a lane").number().get()
+        let record = self
+            .runtime
+            .shared
+            .run(&run)
+            .expect("the runtime holds the run");
+        record
+            .session()
+            .lane()
+            .expect("the run is on a lane")
+            .number()
+            .get()
     }
 
     async fn running(&self, run: RunId) {
         eventually("the run is running", || {
             self.runtime
                 .facts(&run)
-                .is_some_and(|facts| facts.run.status == RunStatus::Running)
+                .is_some_and(|facts| facts.run().status == RunStatus::Running)
         })
         .await;
     }
@@ -59,7 +68,7 @@ impl Harness {
 /// Checks that the run's lane belongs to the agent that ran it.
 fn assert_lane_is_the_agents(facts: &RunFacts) {
     let lane = facts.lane().expect("the run is on a lane");
-    assert_eq!(lane.conversation().agent(), facts.run.agent);
+    assert_eq!(lane.conversation().agent(), facts.run().agent);
 }
 
 /// Checks the stream of a run that a failed claimed start stopped: no
@@ -98,11 +107,14 @@ async fn a_conversations_first_start_lands_on_its_home_lane() {
     let facts = h.ended(run).await;
 
     let home = Lane::home(conversation("c1", "a"));
-    assert_eq!(facts.run.status, RunStatus::Finished);
-    assert_eq!(facts.session, RunSession::Lane(home.clone()));
+    assert_eq!(facts.run().status, RunStatus::Finished);
+    assert_eq!(*facts.session(), RunSession::Lane(home.clone()));
     assert_eq!(facts.session_id().as_str(), "c1:a:0");
     assert_lane_is_the_agents(&facts);
-    assert_eq!(kinds(&h.journal(&home.session_id()).await)[0], "started");
+    assert_eq!(
+        kinds(&h.journal(&home.session_id()).await)[..2],
+        ["accepted", "started"]
+    );
     assert_eq!(h.runtime.session_state(&chat("c1")), None);
     assert!(h.journal(&chat("c1")).await.is_empty());
 }
@@ -128,7 +140,7 @@ async fn an_overlapping_start_takes_the_next_lane_and_both_run() {
     two.notify_one();
     for run in [first, second] {
         let facts = h.ended(run).await;
-        assert_eq!(facts.run.status, RunStatus::Finished);
+        assert_eq!(facts.run().status, RunStatus::Finished);
         assert_lane_is_the_agents(&facts);
     }
     let listed: Vec<RunId> = h
@@ -140,7 +152,7 @@ async fn an_overlapping_start_takes_the_next_lane_and_both_run() {
         .await
         .unwrap()
         .into_iter()
-        .map(|facts| facts.run.run_id)
+        .map(|facts| facts.run().run_id)
         .collect();
     assert_eq!(listed, [first, second]);
 }
@@ -163,7 +175,7 @@ async fn a_lane_whose_stopped_run_has_not_ended_is_skipped() {
 
     let next = h.runtime.start(on_chat("c1", "q")).await.unwrap();
     assert_eq!(h.lane_of(next), 1);
-    assert_eq!(h.ended(next).await.run.status, RunStatus::Finished);
+    assert_eq!(h.ended(next).await.run().status, RunStatus::Finished);
 }
 
 /// A lane whose run has ended is free even while the runtime still keeps
@@ -182,16 +194,16 @@ async fn a_lane_holding_only_an_ended_run_is_taken_again() {
     let first = h.runtime.start(on_chat("c1", "q")).await.unwrap();
     let first = h.ended(first).await;
     assert!(
-        h.runtime.facts(&first.run.run_id).is_some(),
+        h.runtime.facts(&first.run().run_id).is_some(),
         "the runtime still keeps the ended run"
     );
     let second = h.runtime.start(on_chat("c1", "q")).await.unwrap();
     let second = h.ended(second).await;
 
-    assert_eq!(second.session, first.session);
+    assert_eq!(second.session(), first.session());
     assert_eq!(
-        second.run.first_event.map(|event| event.seq),
-        first.run.latest_event.map(|event| event.seq.next())
+        second.run().first_event.seq,
+        first.run().latest_event.seq.next()
     );
 }
 
@@ -219,6 +231,45 @@ async fn a_lane_with_a_claimant_is_skipped() {
     assert_eq!(h.lane_of(run), 0);
     h.ended(run).await;
     collector.detach().await;
+}
+
+/// A claim on a lane dropped while its attach event is being appended
+/// comes off the lane at once, so the conversation's next start takes that
+/// lane rather than the next. The attach lands after, with its detach.
+#[tokio::test]
+async fn a_lane_whose_claim_was_dropped_mid_append_takes_the_next_start() {
+    let gate = Arc::new(Notify::new());
+    let h = harness_gating(
+        TestPreparer::new(
+            &["a"],
+            vec![Prepared::Scripted(vec![ScriptedTurn::text("one")])],
+        ),
+        DEFAULT_RETENTION,
+        &gate,
+        observer_attached,
+    );
+    let home = lane("c1", "a", 0).session_id();
+
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(20),
+        h.runtime.attach(&home, Attach::claiming()),
+    )
+    .await;
+    assert!(dropped.is_err(), "the attach was still appending its event");
+    let run = h.runtime.start(on_chat("c1", "q")).await.unwrap();
+    assert_eq!(
+        h.lane_of(run),
+        0,
+        "the dropped claim does not hold the lane"
+    );
+
+    gate.notify_one();
+    assert_eq!(h.ended(run).await.run().status, RunStatus::Finished);
+    let observer_events: Vec<&str> = kinds(&h.journal(&home).await)
+        .into_iter()
+        .filter(|kind| kind.starts_with("observer_"))
+        .collect();
+    assert_eq!(observer_events, ["observer_attached", "observer_detached"]);
 }
 
 /// When every lane is busy the start is refused, with the reason for each
@@ -308,7 +359,7 @@ async fn a_start_on_a_conversation_with_every_lane_busy_is_refused() {
     );
 
     let elsewhere = h.runtime.start(on_chat("c2", "q")).await.unwrap();
-    assert_eq!(h.ended(elsewhere).await.run.status, RunStatus::Finished);
+    assert_eq!(h.ended(elsewhere).await.run().status, RunStatus::Finished);
     assert_eq!(LANES_PER_CONVERSATION, expected.len());
     h.runtime.drain(PATIENCE).await;
 }
@@ -333,19 +384,21 @@ async fn two_agents_under_one_chat_id_each_take_their_own_home_lane() {
         .await
         .unwrap();
 
+    h.running(a).await;
+    h.running(b).await;
     assert_eq!(
-        h.runtime.facts(&a).unwrap().session,
+        *h.runtime.facts(&a).unwrap().session(),
         RunSession::Lane(Lane::home(conversation("c1", "a")))
     );
     assert_eq!(
-        h.runtime.facts(&b).unwrap().session,
+        *h.runtime.facts(&b).unwrap().session(),
         RunSession::Lane(Lane::home(conversation("c1", "b")))
     );
     one.notify_one();
     two.notify_one();
     for run in [a, b] {
         let facts = h.ended(run).await;
-        assert_eq!(facts.run.status, RunStatus::Finished);
+        assert_eq!(facts.run().status, RunStatus::Finished);
         assert_lane_is_the_agents(&facts);
     }
 }
@@ -426,11 +479,11 @@ async fn a_run_on_lane_1_rehydrates_skills_recorded_by_lane_0s_run() {
     );
     let events = h.journal(&lane("c1", "a", 1).session_id()).await;
     assert_eq!(
-        kinds(&events)[..3],
-        ["started", "session_info", "skills_rehydrated"]
+        kinds(&events)[..4],
+        ["accepted", "started", "session_info", "skills_rehydrated"]
     );
     assert!(matches!(
-        &agent_event(&events[2]).payload,
+        &agent_event(&events[3]).payload,
         AgentEventPayload::SkillsRehydrated { skills } if skills == &["deploy"]
     ));
     gate.notify_one();
@@ -480,8 +533,8 @@ async fn a_lane_let_go_after_retention_is_reopened_with_its_sequence_continued()
     let fourth = h.ended(fourth).await;
     assert_eq!(fourth.session_id(), lane_1);
     assert_eq!(
-        fourth.run.first_event.map(|event| event.seq),
-        second.run.latest_event.map(|event| event.seq.next()),
+        fourth.run().first_event.seq,
+        second.run().latest_event.seq.next(),
         "lane 1 carries on its sequence"
     );
     three.notify_one();
@@ -493,11 +546,11 @@ async fn a_lane_let_go_after_retention_is_reopened_with_its_sequence_continued()
 /// writer's events.
 #[tokio::test]
 async fn a_fenced_idle_lane_is_reopened() {
+    // The second run is never prepared, so it takes no agent.
     let h = harness(TestPreparer::new(
         &["a"],
         vec![
             Prepared::Scripted(vec![ScriptedTurn::text("one")]),
-            Prepared::Scripted(vec![ScriptedTurn::text("two")]),
             Prepared::Scripted(vec![ScriptedTurn::text("three")]),
         ],
     ));
@@ -520,22 +573,18 @@ async fn a_fenced_idle_lane_is_reopened() {
         .unwrap();
 
     let second = h.runtime.start(on_chat("c1", "q")).await.unwrap();
-    let second = h.ended(second).await;
+    assert_eq!(h.lane_of(second), 0);
     assert_eq!(
-        second.run.status,
-        RunStatus::Failed,
-        "the old journal is fenced"
+        h.settled(second).await,
+        None,
+        "the old journal is fenced (two writers detected) before it takes the run's `Accepted`"
     );
-    assert_eq!(second.session_id(), home);
 
     let third = h.runtime.start(on_chat("c1", "q")).await.unwrap();
     let third = h.ended(third).await;
-    assert_eq!(third.run.status, RunStatus::Finished);
+    assert_eq!(third.run().status, RunStatus::Finished);
     assert_eq!(third.session_id(), home);
-    assert_eq!(
-        third.run.first_event.map(|event| event.seq),
-        Some(elsewhere.seq.next())
-    );
+    assert_eq!(third.run().first_event.seq, elsewhere.seq.next());
 }
 
 /// A drain stops the runs on every lane, refuses later starts, and lets
@@ -555,7 +604,7 @@ async fn drain_stops_lane_runs_and_idle_resolves() {
     h.runtime.drain(PATIENCE).await;
     for run in [first, second] {
         let facts = stored(&h, run).await;
-        assert_eq!(facts.run.status, RunStatus::Cancelled);
+        assert_eq!(facts.run().status, RunStatus::Cancelled);
     }
     tokio::time::timeout(PATIENCE, h.runtime.idle())
         .await
@@ -584,8 +633,8 @@ async fn next_event(sub: &mut Subscription) -> Arc<SessionEvent> {
 
 /// A start with an observer returns the run's session and a
 /// subscription that starts at the observer's own attach event. The attach
-/// event has no run id, because the observer was added before the run
-/// existed, and the run's `Started` comes after it.
+/// event names the run, which its `Accepted` has opened, and the run's
+/// `Started` comes after it.
 #[tokio::test]
 async fn a_claimed_start_attaches_to_its_lane_before_the_run_starts() {
     let h = harness(TestPreparer::new(
@@ -607,7 +656,7 @@ async fn a_claimed_start_attaches_to_its_lane_before_the_run_starts() {
         session,
         RunSession::Lane(Lane::home(conversation("c1", "a")))
     );
-    assert_eq!(session, h.runtime.facts(&run).unwrap().session);
+    assert_eq!(session, *h.runtime.facts(&run).unwrap().session());
     let mut seen = Vec::new();
     loop {
         let event = next_event(&mut subscription).await;
@@ -618,7 +667,7 @@ async fn a_claimed_start_attaches_to_its_lane_before_the_run_starts() {
         }
     }
     assert_eq!(kinds(&seen)[..2], ["observer_attached", "started"]);
-    assert_eq!(seen[0].run_id, None);
+    assert_eq!(seen[0].run_id, Some(run));
     assert_eq!(seen[1].run_id, Some(run));
     assert_eq!(kinds(&seen).last(), Some(&"finished"));
     assert_eq!(
@@ -678,7 +727,10 @@ async fn a_claimed_start_on_a_busy_session_is_refused() {
         .await
         .unwrap();
     assert_eq!(admitted.session, RunSession::Plain(s.clone()));
-    assert_eq!(h.ended(admitted.run).await.run.status, RunStatus::Finished);
+    assert_eq!(
+        h.ended(admitted.run).await.run().status,
+        RunStatus::Finished
+    );
     assert_eq!(*h.preparer.prepared.lock().unwrap(), ["a", "a"]);
     admitted.subscription.detach().await;
 }
@@ -701,7 +753,7 @@ async fn dropping_a_claimed_starts_subscription_stops_its_run() {
     drop(admitted.subscription);
 
     let facts = h.ended(run).await;
-    assert_eq!(facts.run.status, RunStatus::Cancelled);
+    assert_eq!(facts.run().status, RunStatus::Cancelled);
     let events = h.journal(&facts.session_id()).await;
     assert!(kinds(&events).contains(&"claims_exhausted"));
     match last_lifecycle(&events) {
@@ -770,7 +822,214 @@ async fn only_run(h: &Harness) -> RunId {
     .await
     .expect("the store lists the run");
     assert_eq!(runs.len(), 1);
-    runs[0].run.run_id
+    runs[0].run().run_id
+}
+
+/// A claimed start's run is accepted before its observer attaches: the
+/// run's `Accepted` is the first event of the run on the lane's stream, and
+/// the attach, which names the run, follows it before `Started`.
+#[tokio::test]
+async fn a_claimed_starts_run_is_accepted_before_its_observer_attaches() {
+    let h = harness(TestPreparer::new(
+        &["a"],
+        vec![Prepared::Scripted(vec![ScriptedTurn::text("hello")])],
+    ));
+
+    let Admitted {
+        run,
+        session,
+        subscription,
+    } = h
+        .runtime
+        .start_attached(on_chat("c1", "q"), Attach::claiming())
+        .await
+        .unwrap();
+    h.ended(run).await;
+
+    let events = h.journal(&session.id()).await;
+    assert_eq!(
+        kinds(&events)[..3],
+        ["accepted", "observer_attached", "started"]
+    );
+    assert!(
+        events[..3].iter().all(|event| event.run_id == Some(run)),
+        "the attach names the run its start made"
+    );
+    drop(subscription);
+}
+
+struct RefusingTheFirstAccepted {
+    inner: Arc<InMemoryJournalStore>,
+    /// Whether it has refused one.
+    refused: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl JournalStore for RefusingTheFirstAccepted {
+    /// Refuses the first `Accepted` it is given, and takes every other
+    /// append.
+    async fn append(
+        &self,
+        session: &SessionId,
+        expected: Option<SequenceNumber>,
+        run_id: Option<RunId>,
+        at: aura_events::Timestamp,
+        payload: SessionEventPayload,
+    ) -> Result<Arc<SessionEvent>, SessionStoreError> {
+        let accepted = matches!(
+            payload,
+            SessionEventPayload::Lifecycle(LifecycleEvent::Accepted { .. })
+        );
+        if accepted && !self.refused.swap(true, Ordering::SeqCst) {
+            return Err(SessionStoreError::Request {
+                reason: "refused".to_owned(),
+            });
+        }
+        self.inner
+            .append(session, expected, run_id, at, payload)
+            .await
+    }
+
+    async fn read(
+        &self,
+        session: &SessionId,
+        from: SequenceNumber,
+        to: SequenceNumber,
+        limit: usize,
+    ) -> Result<Vec<JournalEntry>, SessionStoreError> {
+        self.inner.read(session, from, to, limit).await
+    }
+
+    async fn latest(
+        &self,
+        session: &SessionId,
+    ) -> Result<Option<SequenceNumber>, SessionStoreError> {
+        self.inner.latest(session).await
+    }
+}
+
+/// When the journal refuses a claimed start's `Accepted`, the start fails
+/// with the journal's refusal, as a refused attach fails it. The run has no
+/// facts and no row, nothing on its lane's stream, its observer is taken
+/// off, and its lane is free for the next start.
+#[tokio::test]
+async fn a_claimed_start_whose_accepted_is_refused_fails_and_frees_its_lane() {
+    let runs = Arc::new(InMemoryRunStore::new());
+    let journals = Arc::new(InMemoryJournalStore::new());
+    let h = harness_with(
+        TestPreparer::new(
+            &["a"],
+            vec![Prepared::Scripted(vec![ScriptedTurn::text("hello")])],
+        ),
+        DEFAULT_RETENTION,
+        Arc::clone(&runs) as Arc<dyn RunStore>,
+        runs,
+        Arc::new(RefusingTheFirstAccepted {
+            inner: Arc::clone(&journals),
+            refused: std::sync::atomic::AtomicBool::new(false),
+        }),
+        journals,
+    );
+    let home = lane("c1", "a", 0).session_id();
+
+    let refused = h
+        .runtime
+        .start_attached(on_chat("c1", "q"), Attach::claiming())
+        .await;
+    assert!(
+        matches!(
+            &refused,
+            Err(StartError::Store(SessionStoreError::Request { reason })) if reason == "refused"
+        ),
+        "{refused:?}"
+    );
+    eventually("the refused run frees its lane", || {
+        matches!(
+            h.runtime.session_state(&home),
+            None | Some(AgentState::Done)
+        )
+    })
+    .await;
+    assert_eq!(
+        h.runtime
+            .observer_counts(&home)
+            .map_or(0, |counts| counts.claiming),
+        0,
+        "the refused start left no claim behind"
+    );
+    assert!(h.runs.list(&RunFilter::default()).await.unwrap().is_empty());
+    let events = h.journal(&home).await;
+    assert!(
+        events.is_empty(),
+        "the refused run left nothing on its lane's stream: {:?}",
+        kinds(&events)
+    );
+
+    let Admitted {
+        run,
+        session,
+        subscription,
+    } = h
+        .runtime
+        .start_attached(on_chat("c1", "q"), Attach::claiming())
+        .await
+        .unwrap();
+    assert_eq!(session.id(), home, "the next start takes the freed lane");
+    assert_eq!(h.ended(run).await.run().status, RunStatus::Finished);
+    drop(subscription);
+}
+
+/// A run on a lane of another agent's conversation cannot be accepted
+/// there, so it fails before anything is journaled: it leaves nothing on
+/// the lane's stream and has no facts, and is still freed and settled. A
+/// start builds the lane and the run from one config, so the test admits
+/// the run itself.
+#[tokio::test]
+async fn a_run_on_another_agents_lane_journals_nothing_and_is_freed() {
+    let h = harness(TestPreparer::new(
+        &["a"],
+        vec![Prepared::Scripted(vec![ScriptedTurn::text("hello")])],
+    ));
+    let other_agents_lane = lane("c1", "b", 0);
+    let home = other_agents_lane.session_id();
+    let Ok((admitted, session)) = h.runtime.shared.admit(&home).await else {
+        panic!("the lane's session is admitted");
+    };
+    drop(admitted);
+    let record = Arc::new(RunRecord::new(
+        RunId::mint(),
+        RunSession::Lane(other_agents_lane),
+        Liveness::default(),
+        Arc::clone(session.session_writes()),
+        Arc::downgrade(&h.runtime.shared),
+    ));
+    session.lock().live = Some(Arc::clone(&record));
+    h.runtime.shared.live_runs.send_modify(|live| *live += 1);
+
+    let task = tokio::spawn(crate::runtime::task::run(
+        Arc::clone(&h.runtime.shared),
+        session,
+        Arc::clone(&record),
+        config("a"),
+        on_chat("c1", "q"),
+        tracing::Span::none(),
+    ));
+    tokio::time::timeout(PATIENCE, record.settled())
+        .await
+        .expect("the run settles");
+
+    assert!(record.facts().is_none(), "the run has no facts");
+    let events = h.journal(&home).await;
+    assert!(
+        events.is_empty(),
+        "the run left nothing on the lane's stream: {:?}",
+        kinds(&events)
+    );
+    assert_eq!(h.runtime.session_state(&home), Some(AgentState::Done));
+    tokio::time::timeout(PATIENCE, h.runtime.idle())
+        .await
+        .expect("the run's lane is freed");
+    task.abort();
 }
 
 /// When the journal refuses the attach event, the start fails with the
@@ -817,7 +1076,7 @@ async fn a_claimed_start_whose_attach_is_refused_stops_its_run() {
 
         let run = only_run(&h).await;
         let facts = stored(&h, run).await;
-        assert_eq!(facts.run.status, RunStatus::Cancelled, "{policy:?}");
+        assert_eq!(facts.run().status, RunStatus::Cancelled, "{policy:?}");
         assert_stopped_by_a_failed_start(&h.journal(&facts.session_id()).await);
         assert_eq!(
             h.runtime
@@ -830,7 +1089,9 @@ async fn a_claimed_start_whose_attach_is_refused_stops_its_run() {
 }
 
 /// A caller that drops a claimed start while its attach event is being
-/// written leaves no claim behind, and the run started for it is stopped.
+/// appended leaves no claim behind, and the run started for it is stopped.
+/// The attach, already under way, lands, and its detach follows it, before
+/// the run's ending.
 #[tokio::test]
 async fn a_claimed_start_dropped_while_attaching_stops_its_run() {
     let gate = Arc::new(Notify::new());
@@ -848,10 +1109,43 @@ async fn a_claimed_start_dropped_while_attaching_stops_its_run() {
             .start_attached(on_chat("c1", "q"), Attach::claiming()),
     )
     .await;
-    assert!(dropped.is_err(), "the attach was still being written");
+    assert!(dropped.is_err(), "the attach was still being appended");
+    gate.notify_one();
 
     let run = only_run(&h).await;
     let facts = stored(&h, run).await;
-    assert_eq!(facts.run.status, RunStatus::Cancelled);
-    assert_stopped_by_a_failed_start(&h.journal(&facts.session_id()).await);
+    assert_eq!(facts.run().status, RunStatus::Cancelled);
+    let events = h.journal(&facts.session_id()).await;
+    assert_eq!(
+        kinds(&events),
+        [
+            "accepted",
+            "observer_attached",
+            "stop_requested",
+            "observer_detached",
+            "claims_exhausted",
+            "cancelled"
+        ]
+    );
+    assert!(
+        events[1..5].iter().all(|event| event.run_id == Some(run)),
+        "the attach, the stop, the detach and the lost claim name the run"
+    );
+    match last_lifecycle(&events) {
+        LifecycleEvent::Cancelled {
+            cause: CancelCause::External,
+            reason,
+            ..
+        } => assert_eq!(
+            reason.as_deref(),
+            Some("the start failed before its observer was attached")
+        ),
+        other => panic!("not cancelled by the failed start: {other:?}"),
+    }
+    assert_eq!(
+        h.runtime
+            .observer_counts(&facts.session_id())
+            .map_or(0, |counts| counts.claiming),
+        0
+    );
 }
