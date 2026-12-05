@@ -11,21 +11,27 @@
 //! session has one sequence; and anyone else reads it from a cursor through
 //! [`SessionJournal::subscribe`], replay and live as one stream.
 //!
-//! The journal is for observers. The facts a run's owner keeps about it are
-//! held as plain state, not rebuilt from here.
+//! The journal is also the record of each run's facts. Each event it stores
+//! goes to the [`JournalProjection`] it was opened with before any live
+//! follower gets it, and the runtime's projection builds every run's facts
+//! from those events alone.
 //!
 //! [`LifecycleEvent`]: aura_events::run::LifecycleEvent
 
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
 
 use aura_events::agent::AgentEvent;
 use aura_events::run::{SessionEvent, SessionEventPayload};
 use aura_events::{RunId, SequenceNumber, SessionId, Timestamp};
 use bytes::Bytes;
-use futures::Stream;
-use tokio::sync::{Mutex, broadcast, mpsc};
+use futures::{FutureExt, Stream};
+use tokio::sync::{Mutex, OwnedMutexGuard, broadcast, mpsc};
+use tokio::task::JoinHandle;
+use tracing::Instrument;
 
 use crate::session_store::{JournalEntry, JournalStore, SessionStoreError};
 
@@ -80,18 +86,43 @@ impl JournalItem {
 /// The stream [`SessionJournal::subscribe`] returns.
 pub type JournalSubscription = Pin<Box<dyn Stream<Item = JournalItem> + Send>>;
 
+/// A view kept from a session's journal, one event at a time.
+#[async_trait::async_trait]
+pub trait JournalProjection: Send + Sync {
+    /// Applies the given event, which the journal has stored, to the view.
+    /// The event stays stored whatever happens here, so a view that cannot
+    /// take it reports that itself.
+    async fn apply(&self, event: &SessionEvent);
+}
+
 /// One session's journal: the sequencer and fan-out in front of its
 /// [`JournalStore`] entries.
 pub struct SessionJournal {
+    writer: Arc<JournalWriter>,
+    live: broadcast::Sender<Arc<SessionEvent>>,
+}
+
+/// The lock of a session's journal, held for one append.
+#[must_use = "dropping the permit unused appends nothing"]
+pub struct AppendPermit {
+    lock_guard: OwnedMutexGuard<()>,
+    writer: Arc<JournalWriter>,
+    /// A weak handle on the journal's live broadcast.
+    live: broadcast::WeakSender<Arc<SessionEvent>>,
+}
+
+/// The part of a session's journal that appends to its store.
+struct JournalWriter {
     session_id: SessionId,
     store: Arc<dyn JournalStore>,
     /// Serializes mint → store → publish.
-    append: Mutex<()>,
+    append_lock: Arc<Mutex<()>>,
     /// The newest sequence number the store has minted, zero for none.
     latest: AtomicU64,
     /// The conflict that showed another writer on the session.
     fenced: OnceLock<SessionStoreError>,
-    live: broadcast::Sender<Arc<SessionEvent>>,
+    /// The view kept from the session's events.
+    projection: Box<dyn JournalProjection>,
 }
 
 impl SessionJournal {
@@ -100,46 +131,59 @@ impl SessionJournal {
     /// mints, so a journal opened after another, here or on another instance,
     /// continues the same sequence. A session the store remembers nothing of
     /// starts at the first number, and a cursor taken from an earlier stream of
-    /// the same id names positions in this one.
+    /// the same id names positions in this one. Every event the journal
+    /// appends goes to the given projection.
     pub async fn open(
         session_id: SessionId,
         store: Arc<dyn JournalStore>,
+        projection: Box<dyn JournalProjection>,
     ) -> Result<Self, SessionStoreError> {
         let latest = store.latest(&session_id).await?;
         let (live, _) = broadcast::channel(LIVE_CAPACITY);
         Ok(Self {
-            session_id,
-            store,
-            append: Mutex::new(()),
-            latest: AtomicU64::new(latest.map_or(0, SequenceNumber::get)),
-            fenced: OnceLock::new(),
+            writer: Arc::new(JournalWriter {
+                session_id,
+                store,
+                append_lock: Arc::new(Mutex::new(())),
+                latest: AtomicU64::new(latest.map_or(0, SequenceNumber::get)),
+                fenced: OnceLock::new(),
+                projection,
+            }),
             live,
         })
     }
 
     pub fn session_id(&self) -> &SessionId {
-        &self.session_id
+        &self.writer.session_id
     }
 
     /// The newest sequence number in the session's stream.
     pub fn latest(&self) -> Option<SequenceNumber> {
-        SequenceNumber::try_from(self.latest.load(Ordering::Acquire)).ok()
+        self.writer.latest()
     }
 
     /// Whether a conflicting append has fenced the journal. A fenced journal
     /// refuses every append.
     pub fn is_fenced(&self) -> bool {
-        self.fenced.get().is_some()
+        self.writer.fenced.get().is_some()
     }
 
     /// The one append path for the session's events, whose numbers the store
     /// mints. `run_id` is the run the event belongs to, or `None` for an event
-    /// of the session itself.
+    /// of the session itself. It is [`append_permit`](Self::append_permit),
+    /// then [`AppendPermit::append`].
     ///
-    /// Holds the lock across the store's append, so a second appender waits
-    /// rather than interleaving and events reach subscribers in the order
-    /// their numbers were minted. Every event is stored, none elided or
-    /// coalesced.
+    /// The journal's lock is held across the store's append, so a second
+    /// appender waits rather than interleaving and events reach subscribers
+    /// in the order their numbers were minted. Every event is stored, none
+    /// elided or coalesced.
+    ///
+    /// Once the store has the event and the journal's newest number has
+    /// moved to it, the event goes to the journal's projection, still under
+    /// the lock, so the projection sees the session's events one at a time
+    /// and in order, and a live follower that reads the event finds the
+    /// projection already up to date with it. A projection that panics is
+    /// logged, and the append still succeeds: the event is stored.
     ///
     /// Each append tells the store the newest number this journal has seen,
     /// so a store that holds another refuses it: some other writer appended
@@ -153,41 +197,24 @@ impl SessionJournal {
         run_id: Option<RunId>,
         payload: SessionEventPayload,
     ) -> Result<Arc<SessionEvent>, SessionStoreError> {
-        let _writer = self.append.lock().await;
-        if let Some(conflict) = self.fenced.get() {
-            return Err(conflict.clone());
+        self.append_permit().await.append(run_id, payload).await
+    }
+
+    /// Waits for the journal's lock and returns the permit that holds it for
+    /// one append. A caller dropped while it waits, or a permit dropped
+    /// unused, appends nothing.
+    pub async fn append_permit(&self) -> AppendPermit {
+        AppendPermit {
+            lock_guard: Arc::clone(&self.writer.append_lock).lock_owned().await,
+            writer: Arc::clone(&self.writer),
+            live: self.live.downgrade(),
         }
+    }
 
-        let event = match self
-            .store
-            .append(
-                &self.session_id,
-                self.latest(),
-                run_id,
-                Timestamp::now(),
-                payload,
-            )
-            .await
-        {
-            Ok(event) => event,
-            Err(conflict @ SessionStoreError::Conflict { .. }) => {
-                tracing::warn!(
-                    session_id = %self.session_id, %conflict,
-                    "another writer appended to this session; the journal stops appending"
-                );
-                let _ = self.fenced.set(conflict.clone());
-                return Err(conflict);
-            }
-            Err(error) => return Err(error),
-        };
-
-        // Published after `latest` moves, so a subscriber that joined before
-        // this send and then read `latest` either sees this number there and
-        // replays the event, or receives it live. Neither path misses it.
-        self.latest.store(event.seq.get(), Ordering::Release);
-        // Nobody subscribed is not an error; the store has the event.
-        let _ = self.live.send(Arc::clone(&event));
-        Ok(event)
+    /// Waits until every append that held the journal's lock, or waited for
+    /// it, when this was called has finished.
+    pub async fn wait_for_earlier_appends(&self) {
+        drop(self.writer.append_lock.lock().await);
     }
 
     /// Appends every event `run` emits until its channel closes, as the one
@@ -240,8 +267,8 @@ impl SessionJournal {
             Cursor::After(seq) => seq.next(),
             Cursor::Live => joined_at.map_or(SequenceNumber::FIRST, SequenceNumber::next),
         };
-        let store = Arc::clone(&self.store);
-        let session_id = self.session_id.clone();
+        let store = Arc::clone(&self.writer.store);
+        let session_id = self.writer.session_id.clone();
 
         Box::pin(async_stream::stream! {
             // The last number to read from the store before going back to the
@@ -326,6 +353,148 @@ impl SessionJournal {
     }
 }
 
+impl AppendPermit {
+    /// Appends the given event under the permit's lock (see
+    /// [`SessionJournal::append`]), and returns what the store made of it.
+    ///
+    /// The append starts at once, on a task of its own that keeps the lock
+    /// until the store write, the projection and the live send are done.
+    /// So it finishes even if the returned [`PendingAppend`] is dropped, or
+    /// its caller aborted, and no event is stored without reaching the
+    /// projection. The [`PendingAppend`] can be moved to whoever is to act
+    /// on what the store made of the event. A store that panics panics
+    /// whoever awaits it, as it would if the append ran on that task. The
+    /// append's task does not keep the journal open: once the journal is
+    /// dropped its subscriptions end, and an append still under way skips
+    /// the live send.
+    pub fn append(self, run_id: Option<RunId>, payload: SessionEventPayload) -> PendingAppend {
+        let Self {
+            lock_guard,
+            writer,
+            live,
+        } = self;
+        PendingAppend {
+            task: tokio::spawn(
+                async move {
+                    writer
+                        .append_under_lock(lock_guard, run_id, payload, &live)
+                        .await
+                }
+                .in_current_span(),
+            ),
+        }
+    }
+}
+
+/// An append to a session's journal under way on a task of its own, which
+/// resolves to the event as stored or the store's refusal of it.
+pub struct PendingAppend {
+    task: JoinHandle<Result<Arc<SessionEvent>, SessionStoreError>>,
+}
+
+impl Future for PendingAppend {
+    type Output = Result<Arc<SessionEvent>, SessionStoreError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Poll::Ready(match std::task::ready!(Pin::new(&mut self.task).poll(cx)) {
+            Ok(appended) => appended,
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(_) => Err(SessionStoreError::Request {
+                reason: "the append's task was cancelled; the async runtime is shutting down"
+                    .to_owned(),
+            }),
+        })
+    }
+}
+
+impl std::fmt::Debug for PendingAppend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingAppend")
+            .field("finished", &self.task.is_finished())
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for AppendPermit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppendPermit")
+            .field("session_id", &self.writer.session_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl JournalWriter {
+    /// The newest sequence number in the session's stream.
+    fn latest(&self) -> Option<SequenceNumber> {
+        SequenceNumber::try_from(self.latest.load(Ordering::Acquire)).ok()
+    }
+
+    /// The body of [`SessionJournal::append`], run while the given guard
+    /// holds the journal's lock: the store write, the projection, and the
+    /// send to the given live broadcast while the journal still has it.
+    async fn append_under_lock(
+        &self,
+        _lock_guard: OwnedMutexGuard<()>,
+        run_id: Option<RunId>,
+        payload: SessionEventPayload,
+        live: &broadcast::WeakSender<Arc<SessionEvent>>,
+    ) -> Result<Arc<SessionEvent>, SessionStoreError> {
+        if let Some(conflict) = self.fenced.get() {
+            return Err(conflict.clone());
+        }
+
+        let event = match self
+            .store
+            .append(
+                &self.session_id,
+                self.latest(),
+                run_id,
+                Timestamp::now(),
+                payload,
+            )
+            .await
+        {
+            Ok(event) => event,
+            Err(conflict @ SessionStoreError::Conflict { .. }) => {
+                tracing::warn!(
+                    session_id = %self.session_id, %conflict,
+                    "another writer appended to this session; the journal stops appending"
+                );
+                let _ = self.fenced.set(conflict.clone());
+                return Err(conflict);
+            }
+            Err(error) => return Err(error),
+        };
+
+        // Published after `latest` moves, so a subscriber that joined before
+        // this send and then read `latest` either sees this number there and
+        // replays the event, or receives it live. Neither path misses it.
+        self.latest.store(event.seq.get(), Ordering::Release);
+        // The call goes inside the caught future too, so a projection that
+        // panics while building its future is caught as well.
+        if let Err(panic) = AssertUnwindSafe(async { self.projection.apply(&event).await })
+            .catch_unwind()
+            .await
+        {
+            let message = panic
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("no message");
+            tracing::error!(
+                session_id = %self.session_id, seq = %event.seq,
+                "applying a journaled event to the journal's projection panicked: {message}"
+            );
+        }
+        // Nobody subscribed is not an error, and neither is a journal that
+        // is gone; the store has the event.
+        if let Some(live) = live.upgrade() {
+            let _ = live.send(Arc::clone(&event));
+        }
+        Ok(event)
+    }
+}
+
 /// Moves `expected` past an item at `seq` that is about to be delivered, and
 /// the gap to yield first when `seq` is later than what was expected.
 fn advance(expected: &mut SequenceNumber, seq: SequenceNumber) -> Option<JournalItem> {
@@ -337,7 +506,7 @@ fn advance(expected: &mut SequenceNumber, seq: SequenceNumber) -> Option<Journal
 impl std::fmt::Debug for SessionJournal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SessionJournal")
-            .field("session_id", &self.session_id)
+            .field("session_id", self.session_id())
             .field("latest", &self.latest())
             .field("subscribers", &self.live.receiver_count())
             .finish()
@@ -389,9 +558,100 @@ mod tests {
     }
 
     async fn open(name: &str, store: Arc<dyn JournalStore>) -> SessionJournal {
-        SessionJournal::open(SessionId::new(name).unwrap(), store)
+        open_with(name, store, Box::new(NoProjection)).await
+    }
+
+    async fn open_with(
+        name: &str,
+        store: Arc<dyn JournalStore>,
+        projection: Box<dyn JournalProjection>,
+    ) -> SessionJournal {
+        SessionJournal::open(SessionId::new(name).unwrap(), store, projection)
             .await
             .expect("the in-memory store opens")
+    }
+
+    struct NoProjection;
+
+    #[async_trait::async_trait]
+    impl JournalProjection for NoProjection {
+        async fn apply(&self, _: &SessionEvent) {}
+    }
+
+    #[derive(Clone, Default)]
+    struct SlowProjection {
+        /// The numbers of the events applied, in order.
+        applied: Arc<std::sync::Mutex<Vec<SequenceNumber>>>,
+    }
+
+    impl SlowProjection {
+        fn applied(&self) -> Vec<SequenceNumber> {
+            self.applied.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl JournalProjection for SlowProjection {
+        /// Takes 10ms over the event, then notes its number.
+        async fn apply(&self, event: &SessionEvent) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            self.applied.lock().unwrap().push(event.seq);
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct GatedProjection {
+        /// The signal that an event is at the gate.
+        reached: Arc<tokio::sync::Notify>,
+        /// The gate events wait at.
+        gate: Arc<tokio::sync::Notify>,
+        /// The numbers of the events applied, in order.
+        applied: Arc<std::sync::Mutex<Vec<SequenceNumber>>>,
+    }
+
+    impl GatedProjection {
+        fn applied(&self) -> Vec<SequenceNumber> {
+            self.applied.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl JournalProjection for GatedProjection {
+        /// Signals `reached`, waits at `gate` until the test lets the event
+        /// through, then notes its number.
+        async fn apply(&self, event: &SessionEvent) {
+            self.reached.notify_one();
+            self.gate.notified().await;
+            self.applied.lock().unwrap().push(event.seq);
+        }
+    }
+
+    struct PanickingProjection;
+
+    #[async_trait::async_trait]
+    impl JournalProjection for PanickingProjection {
+        async fn apply(&self, _: &SessionEvent) {
+            panic!("the projection panicked");
+        }
+    }
+
+    /// A projection written without `async_trait`.
+    struct PanickingBeforeItsFuture;
+
+    impl JournalProjection for PanickingBeforeItsFuture {
+        /// Panics while building the future, before there is a future to
+        /// poll.
+        fn apply<'projection, 'event, 'future>(
+            &'projection self,
+            _: &'event SessionEvent,
+        ) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + 'future>>
+        where
+            'projection: 'future,
+            'event: 'future,
+            Self: 'future,
+        {
+            panic!("the projection panicked before returning its future");
+        }
     }
 
     async fn journal() -> SessionJournal {
@@ -541,6 +801,138 @@ mod tests {
         assert_eq!(first.run_id, Some(run));
         assert_eq!(third.run_id, None, "an event of the session names no run");
         assert!(first.at.unix_millis() > 0);
+    }
+
+    /// The projection is given each event the journal appends, in order, and
+    /// has applied it before a live follower receives it.
+    #[tokio::test(start_paused = true)]
+    async fn each_appended_event_reaches_the_projection_before_live_followers() {
+        let projection = SlowProjection::default();
+        let journal = Arc::new(
+            open_with(
+                "sess_1",
+                Arc::new(InMemoryJournalStore::new()),
+                Box::new(projection.clone()),
+            )
+            .await,
+        );
+        let mut follower = journal.subscribe(Cursor::Live);
+        let appender = tokio::spawn({
+            let journal = Arc::clone(&journal);
+            async move { say_times(&journal, RunId::mint(), 3).await }
+        });
+
+        for expected in 1..=3 {
+            let JournalItem::Event(event) = next(&mut follower).await else {
+                panic!("expected an event");
+            };
+            assert_eq!(event.seq, seq(expected));
+            assert!(
+                projection.applied().contains(&event.seq),
+                "the projection applied event {expected} before the follower got it"
+            );
+        }
+        appender.await.unwrap();
+        assert_eq!(projection.applied(), [seq(1), seq(2), seq(3)]);
+    }
+
+    /// An append whose caller is dropped while the projection applies its
+    /// event still finishes: the store keeps the event, the projection
+    /// applies it, and a live follower receives it.
+    #[tokio::test(start_paused = true)]
+    async fn an_append_whose_caller_is_dropped_during_its_projection_still_finishes() {
+        let projection = GatedProjection::default();
+        let store = Arc::new(InMemoryJournalStore::new());
+        let journal =
+            Arc::new(open_with("sess_1", store.clone(), Box::new(projection.clone())).await);
+        let mut follower = journal.subscribe(Cursor::Live);
+        let caller = tokio::spawn({
+            let journal = Arc::clone(&journal);
+            async move { journal.append(Some(RunId::mint()), said("a")).await }
+        });
+        projection.reached.notified().await;
+
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        projection.gate.notify_one();
+
+        assert_eq!(take(&mut follower, 1).await, events(1..=1));
+        assert_eq!(projection.applied(), [seq(1)]);
+        assert_eq!(
+            store.latest(journal.session_id()).await.unwrap(),
+            Some(seq(1))
+        );
+    }
+
+    /// An append whose caller is dropped while it waits for the journal's
+    /// lock, which another append holds, writes nothing.
+    #[tokio::test(start_paused = true)]
+    async fn an_append_whose_caller_is_dropped_while_it_waits_for_the_lock_writes_nothing() {
+        let projection = GatedProjection::default();
+        let store = Arc::new(InMemoryJournalStore::new());
+        let journal =
+            Arc::new(open_with("sess_1", store.clone(), Box::new(projection.clone())).await);
+        let append = |text: &'static str| {
+            let journal = Arc::clone(&journal);
+            tokio::spawn(async move { journal.append(Some(RunId::mint()), said(text)).await })
+        };
+        let first = append("first");
+        projection.reached.notified().await;
+        let waiting = append("waiting");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        waiting.abort();
+        assert!(waiting.await.unwrap_err().is_cancelled());
+        projection.gate.notify_one();
+        assert_eq!(first.await.unwrap().unwrap().seq, seq(1));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        assert_eq!(projection.applied(), [seq(1)]);
+        assert_eq!(
+            store.latest(journal.session_id()).await.unwrap(),
+            Some(seq(1)),
+            "the dropped append reached no store"
+        );
+    }
+
+    /// A projection that panics does not fail the append: the event is
+    /// stored, live followers get it, and the next append goes on.
+    #[tokio::test]
+    async fn a_panicking_projection_leaves_the_append_stored() {
+        let store = Arc::new(InMemoryJournalStore::new());
+        let journal = open_with("sess_1", store.clone(), Box::new(PanickingProjection)).await;
+        let mut follower = journal.subscribe(Cursor::Live);
+        let run = RunId::mint();
+
+        let first = journal.append(Some(run), said("a")).await.unwrap();
+        let second = journal.append(Some(run), said("b")).await.unwrap();
+
+        assert_eq!((first.seq, second.seq), (seq(1), seq(2)));
+        assert_eq!(take(&mut follower, 2).await, events(1..=2));
+        assert_eq!(
+            store.latest(journal.session_id()).await.unwrap(),
+            Some(seq(2))
+        );
+    }
+
+    /// A projection that panics before it returns its future does not fail
+    /// the append either.
+    #[tokio::test]
+    async fn a_projection_that_panics_before_its_future_leaves_the_append_stored() {
+        let store = Arc::new(InMemoryJournalStore::new());
+        let journal = open_with("sess_1", store.clone(), Box::new(PanickingBeforeItsFuture)).await;
+        let mut follower = journal.subscribe(Cursor::Live);
+        let run = RunId::mint();
+
+        let first = journal.append(Some(run), said("a")).await.unwrap();
+        let second = journal.append(Some(run), said("b")).await.unwrap();
+
+        assert_eq!((first.seq, second.seq), (seq(1), seq(2)));
+        assert_eq!(take(&mut follower, 2).await, events(1..=2));
+        assert_eq!(
+            store.latest(journal.session_id()).await.unwrap(),
+            Some(seq(2))
+        );
     }
 
     /// A session that outlives a process keeps counting from where the store

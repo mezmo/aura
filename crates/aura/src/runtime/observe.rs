@@ -21,17 +21,17 @@ use aura_events::run::{
     CancelCause, DetachCause, LifecycleEvent, LivenessPolicy, Observer, ObserverId, ObserverKind,
     SessionEventPayload,
 };
-use futures::Stream;
+use futures::{FutureExt, Stream};
 use serde::Serialize;
 use tokio::sync::oneshot;
 use tokio_util::sync::WaitForCancellationFutureOwned;
 
-use crate::journal::{Cursor, JournalItem, JournalSubscription};
+use crate::journal::{Cursor, JournalItem, JournalSubscription, PendingAppend};
 use crate::run_context::Attendance;
 use crate::session_store::SessionStoreError;
 
 use super::Shared;
-use super::record::{ObserverWrite, RunRecord, SessionRecord};
+use super::record::{Acceptance, RunRecord, SessionRecord, SessionWrite};
 use super::recorder::Chore;
 
 /// How an observer attaches to a session.
@@ -274,19 +274,11 @@ struct Attachment {
 }
 
 impl Attachment {
-    /// Removes the observer from its session and acts on a lost claim, both
-    /// now, then hands the detach to the recorder to write as `Released`.
-    /// The returned receiver resolves once the detach is written, or once
-    /// the recorder drops it. Stopping the run does not wait for the
-    /// journal: the run's ending waits for the detach instead, so the stream
-    /// still shows the claim going first.
+    /// Releases the observer (see `Shared::release_observer`).
     fn release(self) -> Option<oneshot::Receiver<()>> {
-        let shared = self.shared.upgrade()?;
-        let detached = shared.unregister(&self.session, &self.observer)?;
-        detached.react_unclaimed();
-        let (recorded, written) = oneshot::channel();
-        shared.hand_off(Chore::Detach { detached, recorded });
-        Some(written)
+        self.shared
+            .upgrade()?
+            .release_observer(&self.session, &self.observer)
     }
 
     /// Like [`release`](Self::release), but waits for the detach to be
@@ -298,10 +290,19 @@ impl Attachment {
     }
 }
 
+/// An observer taken off its session when the attach's caller went while
+/// its attach event was still being appended.
+pub(super) struct DroppedAttach {
+    /// The append of the observer's attach event.
+    attach: PendingAppend,
+    /// The observer, with its detach counted.
+    detached: Detached,
+}
+
 /// An observer removed from its session.
 pub(super) struct Detached {
     session: Arc<SessionRecord>,
-    write: ObserverWrite,
+    write: SessionWrite,
     observer: Observer,
     /// The session's live run.
     live: Option<Arc<RunRecord>>,
@@ -327,12 +328,73 @@ impl Detached {
 }
 
 impl Shared {
+    /// Removes the given observer from the given session and acts on a lost
+    /// claim, both now, then hands the detach to the recorder to write as
+    /// `Released`. The returned receiver resolves once the detach is
+    /// written, or once the recorder drops it. `None` if this process does
+    /// not hold the session or the observer is not attached to it. Stopping
+    /// the run does not wait for the journal: the run's ending waits for the
+    /// detach instead, so the stream still shows the claim going first.
+    pub(super) fn release_observer(
+        &self,
+        session: &SessionId,
+        observer: &ObserverId,
+    ) -> Option<oneshot::Receiver<()>> {
+        let detached = self.unregister(session, observer)?;
+        detached.react_unclaimed();
+        let (recorded, written) = oneshot::channel();
+        self.hand_off(Chore::Detach { detached, recorded });
+        Some(written)
+    }
+
+    /// Takes the given observer off its session at once, since its caller
+    /// has gone, and hands the recorder the work of settling it once the
+    /// store answers the observer's attach event, which the given append is
+    /// still appending (see `settle_dropped_attach`). The observer comes off
+    /// as `unregister` takes it off, so its detach is counted now and holds
+    /// the session, and the lost claim is not acted on yet. Nothing is
+    /// handed on when this process does not hold the session or the
+    /// observer is not attached to it.
+    pub(super) fn hand_off_dropped_attach(
+        &self,
+        session: &SessionId,
+        observer: &ObserverId,
+        attach: PendingAppend,
+    ) {
+        if let Some(detached) = self.unregister(session, observer) {
+            self.hand_off(Chore::DroppedAttach(DroppedAttach { attach, detached }));
+        }
+    }
+
+    /// Waits for the store's answer to a dropped attach's event, then acts
+    /// on what the journal holds. An attach that landed gets what a released
+    /// observer gets (see `release_observer`): its lost claim acted on, and
+    /// its detach written as `Released` in the place counted for it. An
+    /// attach the store refused, or whose append panicked, is on no stream,
+    /// so the detach's place is given up unwritten, the claim is not acted
+    /// on, and the session is let go if it then holds nothing.
+    pub(super) async fn settle_dropped_attach(&self, dropped: DroppedAttach) {
+        let DroppedAttach { attach, detached } = dropped;
+        let landed = matches!(
+            std::panic::AssertUnwindSafe(attach).catch_unwind().await,
+            Ok(Ok(_))
+        );
+        if landed {
+            detached.react_unclaimed();
+            self.record_detach(detached, DetachCause::Released).await;
+        } else {
+            let session = detached.session.id.clone();
+            drop(detached);
+            self.let_go_if_idle(&session);
+        }
+    }
+
     /// Removes the observer from its session and updates the live run's
     /// attendance. Returns `None` if this process does not hold the session
     /// or the observer is not attached to it. Holds the sessions lock
     /// throughout, so the observer comes off the current record and not one
     /// a reopen is replacing. The returned `Detached` holds the detach's
-    /// place among the session's observer writes until it is dropped.
+    /// place among the session's writes until it is dropped.
     pub(super) fn unregister(
         &self,
         session: &SessionId,
@@ -345,7 +407,7 @@ impl Shared {
         // Counted before the run is checked. The run's ending reads the count
         // without the session lock, so either it sees this write and waits
         // for it, or the run is past stopping below and is not named.
-        let write = session.begin_observer_write();
+        let write = session.begin_session_write();
         // A run whose stream has ended already has its ending decided, so
         // the detach does not name it and losing the claim does not reach it.
         let live = state.live.clone().filter(|live| live.stoppable());
@@ -368,13 +430,22 @@ impl Shared {
     /// still going, and lets the session go if it is then idle. The appends
     /// go to the session's current journal, which is a new one if the
     /// session was reopened after a fence.
+    ///
+    /// Both name the run, so they wait until it is accepted or never will
+    /// be. A run never accepted is not named, and gets no `ClaimsExhausted`.
     pub(super) async fn record_detach(&self, detached: Detached, because: DetachCause) {
+        let live = match &detached.live {
+            Some(live) => match live.wait_for_acceptance().await {
+                Acceptance::Accepted => Some(live),
+                Acceptance::Never { .. } => None,
+            },
+            None => None,
+        };
         detached.write.turn().await;
         let journal = self.lock_sessions().get(&detached.session.id).map_or_else(
             || Arc::clone(&detached.session.journal),
             |open_session| Arc::clone(&open_session.journal),
         );
-        let live = detached.live.as_ref();
         let run_id = live.map(|live| live.id);
         let event = LifecycleEvent::ObserverDetached {
             observer: detached.observer.clone(),

@@ -505,14 +505,14 @@ impl RunStore for InMemoryRunStore {
     /// be resumed. This store has the only copy of its facts, so it is then
     /// no longer listed or readable, and its pending approvals go with it.
     async fn put(&self, facts: &RunFacts) -> Result<(), SessionStoreError> {
-        let run_id = facts.run.run_id;
+        let run_id = facts.run().run_id;
         let mut runs = self.lock();
         let stored_run_had_ended = runs
             .facts
             .get(&run_id)
-            .is_some_and(|stored| stored.run.status.is_terminal());
+            .is_some_and(|stored| stored.run().status.is_terminal());
         runs.facts.insert(run_id, facts.clone());
-        if facts.run.status.is_terminal() && !stored_run_had_ended {
+        if facts.run().status.is_terminal() && !stored_run_had_ended {
             runs.ended_runs.push_back(run_id);
         }
         while runs.ended_runs.len() > self.max_ended_runs
@@ -540,14 +540,6 @@ impl RunStore for InMemoryRunStore {
             .take(filter.limit)
             .cloned()
             .collect())
-    }
-
-    async fn finish(
-        &self,
-        _terminal: &SessionEvent,
-        facts: &RunFacts,
-    ) -> Result<(), SessionStoreError> {
-        self.put(facts).await
     }
 }
 
@@ -631,6 +623,7 @@ impl EventBus for InMemoryEventBus {
 
 #[cfg(test)]
 mod tests {
+    use aura_events::run::SessionEventRef;
     use futures::StreamExt;
 
     use super::*;
@@ -639,6 +632,7 @@ mod tests {
     use crate::hitl::{
         AgentScope, ApprovalItem, ApprovalOrigin, ApprovalRequest, PROTOCOL_VERSION,
     };
+
     use crate::session_store::{RunDetails, RunStatus};
 
     fn parked(request_id: &str) -> ParkedApproval {
@@ -1390,9 +1384,30 @@ mod tests {
     }
 
     fn facts(n: u128, session: &str, status: RunStatus) -> RunFacts {
-        RunFacts {
-            session: RunSession::Plain(SessionId::new(session).unwrap()),
-            run: RunDetails {
+        facts_on(
+            RunSession::Plain(SessionId::new(session).unwrap()),
+            n,
+            status,
+            Vec::new(),
+        )
+    }
+
+    /// The facts of run `n` on the given session, its `Accepted` its only
+    /// event.
+    fn facts_on(
+        session: RunSession,
+        n: u128,
+        status: RunStatus,
+        pending_approvals: Vec<DecisionId>,
+    ) -> RunFacts {
+        let accepted = SessionEventRef {
+            id: SessionEventId::try_from(uuid::Uuid::from_u128(n))
+                .expect("a non-zero UUID is an event id"),
+            seq: SequenceNumber::FIRST,
+        };
+        RunFacts::from_parts(
+            session,
+            RunDetails {
                 run_id: run_id(n),
                 agent: "agent".to_owned(),
                 status,
@@ -1400,13 +1415,13 @@ mod tests {
                 started_at: aura_events::Timestamp::from_unix_millis(n as u64),
                 ended_at: None,
                 usage: aura_events::TokenUsage::default(),
-                first_event: None,
-                latest_event: None,
-                pending_approvals: Vec::new(),
+                first_event: accepted,
+                latest_event: accepted,
+                pending_approvals,
                 checkpoint: None,
                 continues: None,
             },
-        }
+        )
     }
 
     async fn listed(store: &InMemoryRunStore, filter: RunFilter) -> Vec<u128> {
@@ -1415,7 +1430,7 @@ mod tests {
             .await
             .unwrap()
             .into_iter()
-            .map(|facts| facts.run.run_id.as_uuid().as_u128())
+            .map(|facts| facts.run().run_id.as_uuid().as_u128())
             .collect()
     }
 
@@ -1433,33 +1448,6 @@ mod tests {
             Some(facts(1, "sess-1", Running))
         );
         assert_eq!(store.lock().facts.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn run_store_finish_keeps_the_terminal_facts() {
-        use RunStatus::*;
-        let store = InMemoryRunStore::new();
-        store.put(&facts(1, "sess-1", Running)).await.unwrap();
-        let terminal = SessionEvent {
-            session_id: SessionId::new("sess-1").unwrap(),
-            run_id: Some(run_id(1)),
-            id: SessionEventId::mint(),
-            seq: SequenceNumber::FIRST,
-            at: aura_events::Timestamp::from_unix_millis(2),
-            payload: SessionEventPayload::Lifecycle(aura_events::run::LifecycleEvent::Finished {
-                usage: aura_events::TokenUsage::default(),
-            }),
-        };
-
-        store
-            .finish(&terminal, &facts(1, "sess-1", Finished))
-            .await
-            .unwrap();
-
-        assert_eq!(
-            store.get(&run_id(1)).await.unwrap().unwrap().run.status,
-            Finished
-        );
     }
 
     #[tokio::test]
@@ -1502,12 +1490,16 @@ mod tests {
         use RunStatus::*;
 
         let math = Conversation::new(SessionId::new("chat-1").unwrap(), "math");
-        let on = |n, conversation: &Conversation, lane| RunFacts {
-            session: RunSession::Lane(Lane::new(
-                conversation.clone(),
-                LaneNumber::new(lane).unwrap(),
-            )),
-            ..facts(n, "unused", Finished)
+        let on = |n, conversation: &Conversation, lane| {
+            facts_on(
+                RunSession::Lane(Lane::new(
+                    conversation.clone(),
+                    LaneNumber::new(lane).unwrap(),
+                )),
+                n,
+                Finished,
+                Vec::new(),
+            )
         };
         let store = InMemoryRunStore::new();
         for run in [
@@ -1539,8 +1531,12 @@ mod tests {
     async fn run_store_lists_by_whether_a_run_waits_on_an_approval() {
         use RunStatus::*;
         let store = InMemoryRunStore::new();
-        let mut waiting = facts(2, "sess-a", Running);
-        waiting.run.pending_approvals = vec![DecisionId::generate()];
+        let waiting = facts_on(
+            RunSession::Plain(SessionId::new("sess-a").unwrap()),
+            2,
+            Running,
+            vec![DecisionId::generate()],
+        );
         store.put(&facts(1, "sess-a", Running)).await.unwrap();
         store.put(&waiting).await.unwrap();
 
@@ -1588,8 +1584,9 @@ mod tests {
         store.put(&facts(1, "sess-a", Preparing)).await.unwrap();
         store.put(&facts(2, "sess-b", Running)).await.unwrap();
         store.put(&facts(3, "sess-c", Running)).await.unwrap();
+        store.put(&facts(4, "sess-d", Stopping)).await.unwrap();
 
-        assert_eq!(listed(&store, RunFilter::default()).await, vec![1, 2, 3]);
+        assert_eq!(listed(&store, RunFilter::default()).await, vec![1, 2, 3, 4]);
     }
 
     /// Ended runs go in the order they ended, not the order they started:

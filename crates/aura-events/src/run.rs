@@ -46,8 +46,8 @@
 //! A lifecycle event is internally tagged by `type`, as
 //! [`AgentEventPayload`](crate::agent::AgentEventPayload) is, so a lifecycle
 //! field named `type` — or `cause`, which [`CancelCause`] flattens into
-//! [`LifecycleEvent::Cancelled`] — would collide; the roundtrip test over
-//! every variant is what catches one.
+//! [`LifecycleEvent::Cancelled`] and [`LifecycleEvent::StopRequested`] —
+//! would collide; the roundtrip test over every variant is what catches one.
 //!
 //! A reader older than its producer meets variants it does not know. Every
 //! tagged enum here reads any other tag as its `Unknown` variant, so the event
@@ -201,6 +201,16 @@ impl std::fmt::Display for CancelCause {
     }
 }
 
+/// A lane of the conversation between a chat id and the run's agent, by the
+/// chat id and the lane's number.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatLane {
+    /// The chat id the conversation runs under.
+    pub chat: SessionId,
+    /// The lane's place in its conversation, from 0.
+    pub number: u8,
+}
+
 /// What happened to a session's run, or to the session itself, as distinct
 /// from what its agent did.
 ///
@@ -210,6 +220,20 @@ impl std::fmt::Display for CancelCause {
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum LifecycleEvent {
+    /// The runtime accepted the run.
+    Accepted {
+        /// The configured agent that runs, matching
+        /// [`AgentInfo::id`](crate::AgentInfo::id).
+        agent: String,
+        liveness: Liveness,
+        /// The run this one continues, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        continues: Option<RunId>,
+        /// The lane of a conversation that the run's session is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lane: Option<ChatLane>,
+    },
+
     Started {
         /// The configured agent running, matching
         /// [`AgentInfo::id`](crate::AgentInfo::id).
@@ -245,9 +269,21 @@ pub enum LifecycleEvent {
         policy: LivenessPolicy,
     },
 
+    /// The run was asked to stop.
+    StopRequested {
+        #[serde(flatten)]
+        cause: CancelCause,
+        /// Text from the caller, for diagnostics only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+
     /// The run stopped resumable.
     Parked {
         checkpoint: CheckpointRef,
+        /// The approvals the run waits on, by decision id.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        decision_ids: Vec<String>,
         /// As [`Finished`](Self::Finished)'s.
         #[serde(flatten)]
         usage: TokenUsage,
@@ -543,6 +579,24 @@ mod tests {
     #[test]
     fn every_lifecycle_variant_survives_a_roundtrip() {
         let variants = vec![
+            LifecycleEvent::Accepted {
+                agent: "sre".to_string(),
+                liveness: Liveness::default(),
+                continues: None,
+                lane: None,
+            },
+            LifecycleEvent::Accepted {
+                agent: "math".to_string(),
+                liveness: Liveness {
+                    policy: LivenessPolicy::Continue,
+                    grace: Duration::from_secs(30),
+                },
+                continues: Some(run_id()),
+                lane: Some(ChatLane {
+                    chat: SessionId::new("chat-1").unwrap(),
+                    number: 2,
+                }),
+            },
             LifecycleEvent::Started {
                 agent: "sre".to_string(),
                 prompt: "hi".to_string(),
@@ -569,8 +623,27 @@ mod tests {
             LifecycleEvent::LivenessDecided {
                 policy: LivenessPolicy::Park,
             },
+            LifecycleEvent::StopRequested {
+                cause: CancelCause::Deadline {
+                    after: Duration::from_millis(1500),
+                },
+                reason: None,
+            },
+            LifecycleEvent::StopRequested {
+                cause: CancelCause::External,
+                reason: Some("operator stopped it".to_string()),
+            },
             LifecycleEvent::Parked {
                 checkpoint: CheckpointRef::new("memory/sess_1/parked/run_1.json").unwrap(),
+                decision_ids: Vec::new(),
+                usage: usage(),
+            },
+            LifecycleEvent::Parked {
+                checkpoint: CheckpointRef::new("memory/sess_1/parked/run_1.json").unwrap(),
+                decision_ids: vec![
+                    "0191e8c0-3333-7000-8000-000000000001".to_string(),
+                    "0191e8c0-3333-7000-8000-000000000002".to_string(),
+                ],
                 usage: usage(),
             },
             LifecycleEvent::Finished { usage: usage() },
@@ -816,6 +889,7 @@ mod tests {
         let terminal = [
             LifecycleEvent::Parked {
                 checkpoint: CheckpointRef::new("c").unwrap(),
+                decision_ids: Vec::new(),
                 usage: usage(),
             },
             LifecycleEvent::Finished { usage: usage() },
@@ -1050,6 +1124,7 @@ mod tests {
             (
                 LifecycleEvent::Parked {
                     checkpoint: CheckpointRef::new("c").unwrap(),
+                    decision_ids: Vec::new(),
                     usage: usage(),
                 },
                 RunEnding::Parked,
@@ -1080,6 +1155,16 @@ mod tests {
         }
 
         let ongoing = [
+            LifecycleEvent::Accepted {
+                agent: "sre".to_string(),
+                liveness: Liveness::default(),
+                continues: None,
+                lane: None,
+            },
+            LifecycleEvent::StopRequested {
+                cause: CancelCause::External,
+                reason: None,
+            },
             LifecycleEvent::Started {
                 agent: "sre".to_string(),
                 prompt: "hi".to_string(),
@@ -1111,6 +1196,7 @@ mod tests {
         let ending = [
             LifecycleEvent::Parked {
                 checkpoint: CheckpointRef::new("c").unwrap(),
+                decision_ids: Vec::new(),
                 usage: usage(),
             },
             LifecycleEvent::Finished { usage: usage() },
@@ -1130,6 +1216,16 @@ mod tests {
         }
 
         let ongoing = [
+            LifecycleEvent::Accepted {
+                agent: "sre".to_string(),
+                liveness: Liveness::default(),
+                continues: None,
+                lane: None,
+            },
+            LifecycleEvent::StopRequested {
+                cause: CancelCause::External,
+                reason: None,
+            },
             LifecycleEvent::Started {
                 agent: "sre".to_string(),
                 prompt: "hi".to_string(),
@@ -1190,6 +1286,7 @@ mod tests {
             8,
             LifecycleEvent::Parked {
                 checkpoint: CheckpointRef::new("memory/sess_1/parked/run_1.json").unwrap(),
+                decision_ids: Vec::new(),
                 usage: usage(),
             },
         );

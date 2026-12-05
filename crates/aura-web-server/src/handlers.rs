@@ -25,7 +25,7 @@ use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 
 use crate::streaming::{
-    HEARTBEAT_INTERVAL, SseProjector, StreamConfig, StreamOtelContext, StreamOutcome,
+    CollectedRun, HEARTBEAT_INTERVAL, SseProjector, StreamConfig, StreamOtelContext, StreamOutcome,
     StreamTermination, StreamingCallbacks, Timeouts, TurnContext, collect_body,
     collect_stream_to_completion, process_sse_stream_full, sse_body,
 };
@@ -120,10 +120,13 @@ impl StartChatError {
     ///   Each case has its own message.
     /// - 503 when the start is refused because the runtime is shutting down,
     ///   or the run is cancelled for a shutdown before `Started`.
+    /// - 503 `service_unavailable` when the session store refused the start,
+    ///   such as the run's `Accepted`, with a message naming the refusal and
+    ///   telling the client to try again later.
     /// - 500 `internal_error` for everything else, with a message naming the
-    ///   refusal: a store failure, a failure or any other cancel before
-    ///   `Started`, a stream that ended before `Started`, and any refusal
-    ///   this crate does not know.
+    ///   refusal: a failure or any other cancel before `Started`, a stream
+    ///   that ended before `Started`, and any refusal this crate does not
+    ///   know.
     pub fn into_http_response(self) -> Response {
         match &self {
             Self::Start(busy @ StartError::ConversationBusy { .. }) => error_response(
@@ -150,6 +153,11 @@ impl StartChatError {
                 cause: CancelCause::Shutdown,
                 ..
             } => shutting_down_response(),
+            Self::Start(StartError::Store(refusal)) => error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("the session store could not take the run: {refusal}; try again later"),
+                "service_unavailable",
+            ),
             Self::Start(_)
             | Self::FailedBeforeStart { .. }
             | Self::CancelledBeforeStart { .. }
@@ -530,18 +538,20 @@ pub async fn complete_chat(
         chat_session_id: chat,
     };
     let max_tokens = turn.max_tokens;
-    let outcome = collect_body(subscription, SseProjector::new(config, turn, run_id)).await;
+    let CollectedRun {
+        outcome,
+        billed_usage,
+    } = collect_body(subscription, SseProjector::new(config, turn, run_id)).await;
     // A run that ends without an answer reports no usage of its own, so what
     // it billed stands in, as the hook's totals do on the request-bound
     // path. With no final response, what a run billed is the hook's totals,
-    // and the run's facts give those whether or not the run's task has
-    // written its final facts yet.
+    // and its ending carries them. A collection that ended before the run's
+    // ending, at a gap or a closed stream, has no ending to read, so the
+    // usage the run's facts hold so far stands in.
     let usage = outcome.usage.map_or_else(
         || {
-            let billed = state
-                .runtime
-                .facts(&run_id)
-                .map(|facts| facts.run.usage)
+            let billed = billed_usage
+                .or_else(|| state.runtime.facts(&run_id).map(|facts| facts.run().usage))
                 .unwrap_or_default();
             (
                 billed.prompt_tokens.get(),
@@ -3912,9 +3922,13 @@ source = '{}'
         use aura::runtime::{
             AgentForRun, AgentRuntime, Attach, RunTarget, RuntimeStores, StartRun,
         };
-        use aura::session_store::{RunFacts, RunFilter, RunStatus};
+        use aura::session_store::{
+            InMemoryJournalStore, JournalEntry, JournalStore, RunFacts, RunFilter, RunStatus,
+            SessionStoreError,
+        };
         use aura::{Conversation, LANES_PER_CONVERSATION, Lane, LaneNumber, RunSession};
-        use aura_events::{EmittingAgent, RunId, SessionId};
+        use aura_events::run::{LifecycleEvent, SessionEvent, SessionEventPayload};
+        use aura_events::{EmittingAgent, RunId, SequenceNumber, SessionId};
         use aura_test_utils::mock_agent::{MockAgent, Step, items};
         use axum::Router;
         use axum::http::StatusCode;
@@ -3971,7 +3985,7 @@ source = '{}'
                     let runs = runs_of(state, agent).await;
                     if runs
                         .iter()
-                        .filter(|facts| facts.run.status == RunStatus::Running)
+                        .filter(|facts| facts.run().status == RunStatus::Running)
                         .count()
                         == count
                     {
@@ -4314,7 +4328,7 @@ source = '{}'
                     .await
                     .try_into()
                     .expect("one run for each agent");
-                assert_eq!(run.session, RunSession::Lane(lane(agent, 0)));
+                assert_eq!(*run.session(), RunSession::Lane(lane(agent, 0)));
             }
             drop((a, b));
             state.runtime.drain(Duration::ZERO).await;
@@ -4343,7 +4357,7 @@ source = '{}'
                 .await
                 .try_into()
                 .expect("one run on the conversation");
-            assert_eq!(run.session, RunSession::Lane(lane("solo", 0)));
+            assert_eq!(*run.session(), RunSession::Lane(lane("solo", 0)));
         }
 
         /// A refusal at the cap is recorded on the run's span, which the
@@ -4402,6 +4416,89 @@ source = '{}'
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(message, "Server is shutting down");
             assert_eq!(kind, "service_unavailable");
+        }
+
+        struct RefusingAccepted {
+            inner: InMemoryJournalStore,
+        }
+
+        #[async_trait::async_trait]
+        impl JournalStore for RefusingAccepted {
+            /// Refuses every run's `Accepted`, as a store that is down does.
+            async fn append(
+                &self,
+                session: &SessionId,
+                expected: Option<SequenceNumber>,
+                run_id: Option<RunId>,
+                at: aura_events::Timestamp,
+                payload: SessionEventPayload,
+            ) -> Result<Arc<SessionEvent>, SessionStoreError> {
+                if matches!(
+                    payload,
+                    SessionEventPayload::Lifecycle(LifecycleEvent::Accepted { .. })
+                ) {
+                    return Err(SessionStoreError::Request {
+                        reason: "the store is down".to_owned(),
+                    });
+                }
+                self.inner
+                    .append(session, expected, run_id, at, payload)
+                    .await
+            }
+
+            async fn read(
+                &self,
+                session: &SessionId,
+                from: SequenceNumber,
+                to: SequenceNumber,
+                limit: usize,
+            ) -> Result<Vec<JournalEntry>, SessionStoreError> {
+                self.inner.read(session, from, to, limit).await
+            }
+
+            async fn latest(
+                &self,
+                session: &SessionId,
+            ) -> Result<Option<SequenceNumber>, SessionStoreError> {
+                self.inner.latest(session).await
+            }
+        }
+
+        /// A chat whose run's `Accepted` the session store refuses is 503,
+        /// streaming or not, with a message telling the client to try again,
+        /// and no stream headers go out.
+        #[tokio::test]
+        async fn a_store_that_refuses_the_runs_accepted_is_503() {
+            for stream in [true, false] {
+                let mut state = AppState::for_tests(vec![config("solo")]);
+                state.runtime = Arc::new(AgentRuntime::over_agents(
+                    Arc::clone(&state.configs),
+                    state.default_agent.clone(),
+                    RuntimeStores {
+                        journals: Arc::new(RefusingAccepted {
+                            inner: InMemoryJournalStore::new(),
+                        }),
+                        ..RuntimeStores::in_memory()
+                    },
+                    |_, run| pending(run),
+                ));
+                state.runtime_chat_completions = true;
+                let state = Arc::new(state);
+
+                let response = send(&state, chat(None, stream)).await;
+                assert!(
+                    response.headers().get("x-chat-session-id").is_none(),
+                    "stream={stream}"
+                );
+                let (status, message, kind) = refusal(response).await;
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "stream={stream}");
+                assert_eq!(kind, "service_unavailable", "stream={stream}");
+                assert!(
+                    message.contains("the store is down") && message.ends_with("try again later"),
+                    "stream={stream}: {message}"
+                );
+                state.runtime.drain(Duration::ZERO).await;
+            }
         }
 
         /// The run fails before its `Started` event, so the request is
@@ -4722,10 +4819,10 @@ source = '{}'
             let ended = tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
                     let runs = runs_of(&state, "solo").await;
-                    if runs.iter().all(|facts| facts.run.status.is_terminal()) {
+                    if runs.iter().all(|facts| facts.run().status.is_terminal()) {
                         return runs
                             .iter()
-                            .map(|facts| facts.run.status)
+                            .map(|facts| facts.run().status)
                             .collect::<Vec<_>>();
                     }
                     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -4734,6 +4831,107 @@ source = '{}'
             .await
             .expect("both runs end");
             assert_eq!(ended, [RunStatus::Finished, RunStatus::Finished]);
+        }
+
+        /// A non-streaming response whose collection ends at a gap, before
+        /// the run's ending, reports the usage the run's facts hold so far.
+        /// The run records its usage, then sends more events than the live
+        /// buffer holds while the response is not read, over a journal
+        /// store that keeps only the newest few, and then waits for good.
+        #[tokio::test(start_paused = true)]
+        async fn a_non_streaming_response_cut_short_by_a_gap_reports_the_runs_usage_so_far() {
+            const BURST: usize = aura::journal::LIVE_CAPACITY + 32;
+            let gate = Arc::new(tokio::sync::Semaphore::new(0));
+            let gate_for_run = Arc::clone(&gate);
+            let mut state = AppState::for_tests(vec![config("solo")]);
+            state.runtime = Arc::new(AgentRuntime::over_agents(
+                Arc::clone(&state.configs),
+                state.default_agent.clone(),
+                RuntimeStores {
+                    journals: Arc::new(InMemoryJournalStore::with_bounds(16, 16)),
+                    ..RuntimeStores::in_memory()
+                },
+                move |_, run| {
+                    let gate = Arc::clone(&gate_for_run);
+                    let mut steps = vec![
+                        Step::effect(move |_| {
+                            let gate = Arc::clone(&gate);
+                            async move { gate.acquire().await.expect("the gate stays open").forget() }
+                        }),
+                        Step::item(Ok(aura::StreamItem::TurnUsage(
+                            rig::completion::Usage {
+                                input_tokens: 30,
+                                output_tokens: 8,
+                                total_tokens: 38,
+                            },
+                            None,
+                        ))),
+                    ];
+                    steps.extend((0..BURST).map(|_| Step::item(items::text("x"))));
+                    steps.push(Step::effect(|_| std::future::pending::<()>()));
+                    Ok(AgentForRun {
+                        agent: Arc::new(MockAgent::scripted(steps).for_run(run).with_run_context()),
+                        attribution: EmittingAgent::single_agent(),
+                    })
+                },
+            ));
+            state.runtime_chat_completions = true;
+            let state = Arc::new(state);
+
+            let mut request = Box::pin(send(&state, chat(None, false)));
+            // Read until the response waits on the run, which waits at the
+            // gate.
+            tokio::select! {
+                _ = &mut request => panic!("the request answered before the run was released"),
+                () = async {
+                    running(&state, "solo", 1).await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                } => {}
+            }
+            let run = runs_of(&state, "solo").await[0].run().run_id;
+            let opened_at = state
+                .runtime
+                .facts(&run)
+                .expect("the run has facts")
+                .run()
+                .latest_event
+                .seq
+                .get();
+
+            // The response is not read while the run sends its usage and
+            // the burst.
+            gate.add_permits(1);
+            tokio::time::timeout(Duration::from_secs(60), async {
+                loop {
+                    let newest = state
+                        .runtime
+                        .facts(&run)
+                        .map_or(0, |facts| facts.run().latest_event.seq.get());
+                    if newest > opened_at + BURST as u64 {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the run sends the burst");
+
+            let response = request.await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: Value = serde_json::from_str(&body_text(response).await).expect("JSON");
+            assert_eq!(
+                body["usage"],
+                json!({ "prompt_tokens": 30, "completion_tokens": 8, "total_tokens": 38 }),
+                "{body}"
+            );
+            assert!(
+                state
+                    .runtime
+                    .facts(&run)
+                    .is_some_and(|facts| !facts.run().status.is_terminal()),
+                "the run had not ended"
+            );
+            state.runtime.drain(Duration::ZERO).await;
         }
     }
 }
