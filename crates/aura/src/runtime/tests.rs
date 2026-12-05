@@ -35,11 +35,14 @@ use crate::provider_agent::{
     ProviderAgent, StreamError, StreamItem, StreamedUserContent, ToolResult, ToolResultKind,
 };
 use crate::run_context::{Attendance, RunContext};
-use crate::session_store::{FaultInjectingStore, InMemoryEventBus, JournalEntry, SkillLogKey};
+use crate::session_store::{
+    FaultInjectingStore, InMemoryEventBus, JournalEntry, SessionFilter, SessionRuns, SkillLogKey,
+};
 use crate::streaming::{AgentRun, RunOptions, StreamingAgent};
 use crate::streaming_request_hook::UsageState;
 use aura_events::McpServerStatus;
 
+mod introspect;
 mod lanes;
 mod observe;
 
@@ -553,6 +556,13 @@ impl RunStore for GatedRunStore {
     async fn list(&self, filter: &RunFilter) -> Result<Vec<RunFacts>, SessionStoreError> {
         self.inner.list(filter).await
     }
+
+    async fn newest_per_session(
+        &self,
+        filter: &SessionFilter,
+    ) -> Result<Vec<SessionRuns>, SessionStoreError> {
+        self.inner.newest_per_session(filter).await
+    }
 }
 
 /// A run store that panics on every write of a run's ending.
@@ -579,6 +589,13 @@ impl RunStore for PanickingRunStore {
 
     async fn list(&self, filter: &RunFilter) -> Result<Vec<RunFacts>, SessionStoreError> {
         self.inner.list(filter).await
+    }
+
+    async fn newest_per_session(
+        &self,
+        filter: &SessionFilter,
+    ) -> Result<Vec<SessionRuns>, SessionStoreError> {
+        self.inner.newest_per_session(filter).await
     }
 }
 
@@ -826,6 +843,14 @@ fn run_accepted(payload: &SessionEventPayload) -> bool {
 /// Whether the given payload is a run's terminal event, for a gated store.
 fn run_ending(payload: &SessionEventPayload) -> bool {
     matches!(payload, SessionEventPayload::Lifecycle(lifecycle) if lifecycle.ends_run())
+}
+
+/// Whether the given payload is a run's `StopRequested`, for a gated store.
+fn stop_requested(payload: &SessionEventPayload) -> bool {
+    matches!(
+        payload,
+        SessionEventPayload::Lifecycle(LifecycleEvent::StopRequested { .. })
+    )
 }
 
 /// Waits until the run store holds a row for the given run that passes the
@@ -2144,7 +2169,8 @@ impl JournalStore for RefusingTheFirstAcceptedAtAGate {
 
 /// A run stopped while its `Accepted` is pending, whose `Accepted` the
 /// journal then refuses, journals no `StopRequested` and no ending, and
-/// nothing waits for one for good: the run settles.
+/// nothing waits for one for good: the run settles, and the stop answers
+/// that the run is not here, since it never had facts.
 #[tokio::test]
 async fn a_stop_of_a_run_whose_accepted_is_refused_is_never_journaled() {
     let gate = Arc::new(Notify::new());
@@ -2164,9 +2190,22 @@ async fn a_stop_of_a_run_whose_accepted_is_refused_is_never_journaled() {
     );
     let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
 
-    assert!(h.runtime.cancel(&run, CancelCause::External, None));
+    let mut stop = Box::pin(h.runtime.stop(&run, CancelCause::External, None));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut stop)
+            .await
+            .is_err(),
+        "the stop waits while the run's `Accepted` is pending"
+    );
     gate.notify_one();
 
+    assert!(matches!(
+        tokio::time::timeout(PATIENCE, stop)
+            .await
+            .expect("the stop answers")
+            .unwrap(),
+        StopOutcome::NotHere
+    ));
     assert_eq!(
         h.settled(run).await,
         None,
@@ -2278,6 +2317,61 @@ async fn a_run_abandoned_while_its_accepted_row_is_written_journals_its_ending()
     );
     let row = runs.get(&run).await.unwrap().expect("the run has a row");
     assert_eq!(row.run().status, RunStatus::Cancelled);
+}
+
+/// A stop the run takes answers once the run's facts read `stopping`: not
+/// while the gate holds its `StopRequested`, and at once after. The
+/// snapshot it answers with is read then, so it shows the run stopping, or
+/// the ending the stop caused if that has landed too.
+#[tokio::test]
+async fn a_stop_answers_once_the_run_reads_stopping() {
+    let gate = Arc::new(Notify::new());
+    let h = observe::harness_gating(
+        TestPreparer::new(
+            &["a"],
+            vec![Prepared::Fake(vec![Step::Wait(Arc::new(Notify::new()))])],
+        ),
+        DEFAULT_RETENTION,
+        &gate,
+        stop_requested,
+    );
+    let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    eventually("the run is running", || {
+        h.runtime
+            .facts(&run)
+            .is_some_and(|facts| facts.run().status == RunStatus::Running)
+    })
+    .await;
+
+    let mut stop = Box::pin(h.runtime.stop(&run, CancelCause::External, None));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut stop)
+            .await
+            .is_err(),
+        "the stop goes on waiting while the gate holds the `StopRequested`"
+    );
+    gate.notify_one();
+
+    let outcome = tokio::time::timeout(PATIENCE, stop)
+        .await
+        .expect("the stop answers")
+        .unwrap();
+    let StopOutcome::Stopping(snapshot) = outcome else {
+        panic!("the run took the stop: {outcome:?}");
+    };
+    assert!(
+        matches!(
+            snapshot.facts().run().status,
+            RunStatus::Stopping | RunStatus::Cancelled
+        ),
+        "the snapshot shows the stop: {:?}",
+        snapshot.facts().run().status
+    );
+    assert_eq!(
+        stop_requests(&h.journal(&SessionId::new("s1").unwrap()).await).len(),
+        1
+    );
+    assert_eq!(h.ended(run).await.run().status, RunStatus::Cancelled);
 }
 
 /// Draining stops every live run for shutdown, refuses later starts, and
