@@ -25,7 +25,7 @@ use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 
 use crate::streaming::{
-    HEARTBEAT_INTERVAL, SseProjector, StreamConfig, StreamOtelContext, StreamOutcome,
+    CollectedRun, HEARTBEAT_INTERVAL, SseProjector, StreamConfig, StreamOtelContext, StreamOutcome,
     StreamTermination, StreamingCallbacks, Timeouts, TurnContext, collect_body,
     collect_stream_to_completion, process_sse_stream_full, sse_body,
 };
@@ -536,18 +536,21 @@ pub async fn complete_chat(
         chat_session_id: chat,
     };
     let max_tokens = turn.max_tokens;
-    let outcome = collect_body(subscription, SseProjector::new(config, turn, run_id)).await;
-    // A run that ends without an answer reports no usage of its own, so what
-    // it billed stands in, as the hook's totals do on the request-bound
-    // path. With no final response, what a run billed is the hook's totals,
-    // and the run's facts give those whether or not the run's task has
-    // written its final facts yet.
+    let CollectedRun {
+        outcome,
+        billed_usage,
+    } = collect_body(subscription, SseProjector::new(config, turn, run_id)).await;
+    // `outcome.usage` is what the run's final response reported. A run that
+    // ends without one reports what it billed, from its terminal event. With
+    // no final response, that is the hook's totals, the same figure the
+    // request-bound path reports. If the collection stopped before the run's
+    // ending, at a gap or a closed stream, there is no terminal event to
+    // read, so the response reports the usage in the run's facts so far, or
+    // zero once the runtime no longer holds the run.
     let usage = outcome.usage.map_or_else(
         || {
-            let billed = state
-                .runtime
-                .facts(&run_id)
-                .map(|facts| facts.run.usage)
+            let billed = billed_usage
+                .or_else(|| state.runtime.facts(&run_id).map(|facts| facts.run().usage))
                 .unwrap_or_default();
             (
                 billed.prompt_tokens.get(),
@@ -3951,7 +3954,7 @@ source = '{}'
         use aura::runtime::{
             AgentForRun, AgentRuntime, Attach, RunTarget, RuntimeStores, StartRun,
         };
-        use aura::session_store::{RunFacts, RunFilter, RunStatus};
+        use aura::session_store::{InMemoryJournalStore, RunFacts, RunFilter, RunStatus};
         use aura::{Conversation, LANES_PER_CONVERSATION, Lane, LaneNumber, RunSession};
         use aura_events::{EmittingAgent, RunId, SessionId};
         use aura_test_utils::mock_agent::{MockAgent, Step, items};
@@ -4010,7 +4013,7 @@ source = '{}'
                     let runs = runs_of(state, agent).await;
                     if runs
                         .iter()
-                        .filter(|facts| facts.run.status == RunStatus::Running)
+                        .filter(|facts| facts.run().status == RunStatus::Running)
                         .count()
                         == count
                     {
@@ -4353,7 +4356,7 @@ source = '{}'
                     .await
                     .try_into()
                     .expect("one run for each agent");
-                assert_eq!(run.session, RunSession::Lane(lane(agent, 0)));
+                assert_eq!(*run.session(), RunSession::Lane(lane(agent, 0)));
             }
             drop((a, b));
             state.runtime.drain(Duration::ZERO).await;
@@ -4382,7 +4385,7 @@ source = '{}'
                 .await
                 .try_into()
                 .expect("one run on the conversation");
-            assert_eq!(run.session, RunSession::Lane(lane("solo", 0)));
+            assert_eq!(*run.session(), RunSession::Lane(lane("solo", 0)));
         }
 
         /// A refusal at the cap is recorded on the run's span, which the
@@ -4771,10 +4774,10 @@ source = '{}'
             let ended = tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
                     let runs = runs_of(&state, "solo").await;
-                    if runs.iter().all(|facts| facts.run.status.is_terminal()) {
+                    if runs.iter().all(|facts| facts.run().status.is_terminal()) {
                         return runs
                             .iter()
-                            .map(|facts| facts.run.status)
+                            .map(|facts| facts.run().status)
                             .collect::<Vec<_>>();
                     }
                     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -4783,6 +4786,109 @@ source = '{}'
             .await
             .expect("both runs end");
             assert_eq!(ended, [RunStatus::Finished, RunStatus::Finished]);
+        }
+
+        /// A non-streaming response whose collection stops at a gap, before
+        /// the run's ending, reports the usage in the run's facts so far.
+        /// The journal store keeps only a session's newest 16 events. The
+        /// run records its usage, then sends more events than the live
+        /// buffer holds while the response is not being read, and then
+        /// waits forever.
+        #[tokio::test(start_paused = true)]
+        async fn a_non_streaming_response_cut_short_by_a_gap_reports_the_runs_usage_so_far() {
+            const BURST: usize = aura::journal::LIVE_CAPACITY + 32;
+            let gate = Arc::new(tokio::sync::Semaphore::new(0));
+            let gate_for_run = Arc::clone(&gate);
+            let mut state = AppState::for_tests(vec![config("solo")]);
+            state.runtime = Arc::new(AgentRuntime::over_agents(
+                Arc::clone(&state.configs),
+                state.default_agent.clone(),
+                RuntimeStores {
+                    journals: Arc::new(InMemoryJournalStore::with_bounds(16, 16)),
+                    ..RuntimeStores::in_memory()
+                },
+                move |_, run| {
+                    let gate = Arc::clone(&gate_for_run);
+                    let mut steps = vec![
+                        Step::effect(move |_| {
+                            let gate = Arc::clone(&gate);
+                            async move { gate.acquire().await.expect("the gate stays open").forget() }
+                        }),
+                        Step::item(Ok(aura::StreamItem::TurnUsage(
+                            rig::completion::Usage {
+                                input_tokens: 30,
+                                output_tokens: 8,
+                                total_tokens: 38,
+                            },
+                            None,
+                        ))),
+                    ];
+                    steps.extend((0..BURST).map(|_| Step::item(items::text("x"))));
+                    steps.push(Step::effect(|_| std::future::pending::<()>()));
+                    Ok(AgentForRun {
+                        agent: Arc::new(MockAgent::scripted(steps).for_run(run).with_run_context()),
+                        attribution: EmittingAgent::single_agent(),
+                    })
+                },
+            ));
+            state.runtime_chat_completions = true;
+            let state = Arc::new(state);
+
+            let mut request = Box::pin(send(&state, chat(None, false)));
+            // Poll the request until its response is waiting on the run and
+            // the run is waiting at the gate.
+            tokio::select! {
+                _ = &mut request => panic!("the request answered before the run was released"),
+                () = async {
+                    running(&state, "solo", 1).await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                } => {}
+            }
+            let run = runs_of(&state, "solo").await[0].run().run_id;
+            let opened_at = state
+                .runtime
+                .facts(&run)
+                .expect("the run has facts")
+                .run()
+                .latest_event
+                .seq
+                .get();
+
+            // Open the gate. The request is not polled while the run sends
+            // its usage and the burst, so its subscription falls behind the
+            // live buffer.
+            gate.add_permits(1);
+            tokio::time::timeout(Duration::from_secs(60), async {
+                loop {
+                    let newest = state
+                        .runtime
+                        .facts(&run)
+                        .map_or(0, |facts| facts.run().latest_event.seq.get());
+                    if newest > opened_at + BURST as u64 {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the run sends the burst");
+
+            let response = request.await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: Value = serde_json::from_str(&body_text(response).await).expect("JSON");
+            assert_eq!(
+                body["usage"],
+                json!({ "prompt_tokens": 30, "completion_tokens": 8, "total_tokens": 38 }),
+                "{body}"
+            );
+            assert!(
+                state
+                    .runtime
+                    .facts(&run)
+                    .is_some_and(|facts| !facts.run().status.is_terminal()),
+                "the run had not ended"
+            );
+            state.runtime.drain(Duration::ZERO).await;
         }
     }
 }

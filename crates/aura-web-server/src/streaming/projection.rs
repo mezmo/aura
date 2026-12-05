@@ -1206,6 +1206,30 @@ mod tests {
                 assert_eq!(frames.len(), 2, "the final chunk, then [DONE]");
             }
         }
+
+        /// A `UsageRecorded` event produces no frame, when it arrives or at
+        /// the ending, because only the billed reading becomes
+        /// `aura.usage`. It still counts as activity.
+        #[test]
+        fn the_usage_so_far_reaches_no_frame() {
+            for custom_events in [true, false] {
+                let mut projector = projector(custom_events);
+                let (frames, pulse) = frames_of(
+                    &mut projector,
+                    single(AgentEventPayload::UsageRecorded {
+                        usage: TokenUsage {
+                            prompt_tokens: TokenCount::new(120),
+                            completion_tokens: TokenCount::new(30),
+                            total_tokens: TokenCount::new(150),
+                        },
+                    }),
+                );
+                assert!(frames.is_empty());
+                assert_eq!(pulse, Pulse::Activity);
+                let (frames, _) = end_of(&mut projector, finished());
+                assert_eq!(frames.len(), 2, "the final chunk, then [DONE]");
+            }
+        }
     }
 
     /// The request-bound `run_events` suite, written as the run's events.
@@ -1390,6 +1414,7 @@ mod tests {
                 (
                     LifecycleEvent::Parked {
                         checkpoint: CheckpointRef::new("run:parked").expect("a checkpoint"),
+                        decision_ids: Vec::new(),
                         usage: TokenUsage::default(),
                     },
                     RunEnding::Parked,
@@ -1601,6 +1626,24 @@ mod tests {
             ] {
                 nothing(&mut projector, &lifecycle_item(run, event));
             }
+        }
+
+        /// A `StopRequested` event produces no frame and no pulse for the
+        /// timers. The run's ending reports how the run stopped.
+        #[test]
+        fn a_stop_asked_for_is_nothing() {
+            let mut projector = projector(true);
+            let run = projector.run();
+            nothing(
+                &mut projector,
+                &lifecycle_item(
+                    run,
+                    LifecycleEvent::StopRequested {
+                        cause: CancelCause::External,
+                        reason: Some("stop".to_owned()),
+                    },
+                ),
+            );
         }
 
         #[test]
