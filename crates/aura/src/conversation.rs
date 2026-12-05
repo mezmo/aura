@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-use aura_events::SessionId;
+use aura_events::{InvalidSessionId, SessionId};
 use serde::{Deserialize, Serialize};
 
 /// The most lanes one conversation has.
@@ -18,6 +18,7 @@ const _: () = assert!(LANES_PER_CONVERSATION >= 1 && LANES_PER_CONVERSATION <= u
 /// A chat id and the agent serving it. Two agents under one chat id are two
 /// conversations.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "ConversationFields")]
 pub struct Conversation {
     chat: SessionId,
     /// The agent's `Config::agent_id`.
@@ -25,11 +26,10 @@ pub struct Conversation {
 }
 
 impl Conversation {
-    pub fn new(chat: SessionId, agent: impl Into<String>) -> Self {
-        Self {
-            chat,
-            agent: agent.into(),
-        }
+    pub fn new(chat: SessionId, agent: impl Into<String>) -> Result<Self, InvalidSessionId> {
+        let agent = agent.into();
+        lane_session_id(&chat, &agent, LANES_PER_CONVERSATION - 1)?;
+        Ok(Self { chat, agent })
     }
 
     /// The chat id the conversation runs under.
@@ -45,6 +45,29 @@ impl Conversation {
     pub fn lanes(&self) -> impl Iterator<Item = Lane> + '_ {
         LaneNumber::all().map(|number| Lane::new(self.clone(), number))
     }
+}
+
+#[derive(Deserialize)]
+struct ConversationFields {
+    chat: SessionId,
+    agent: String,
+}
+
+impl TryFrom<ConversationFields> for Conversation {
+    type Error = InvalidSessionId;
+
+    fn try_from(fields: ConversationFields) -> Result<Self, Self::Error> {
+        Self::new(fields.chat, fields.agent)
+    }
+}
+
+fn lane_session_id(
+    chat: &SessionId,
+    agent: &str,
+    number: impl fmt::Display,
+) -> Result<SessionId, InvalidSessionId> {
+    let agent = agent.replace('%', "%25").replace(':', "%3A");
+    SessionId::new(format!("{chat}:{agent}:{number}"))
 }
 
 impl fmt::Display for Conversation {
@@ -82,16 +105,12 @@ impl Lane {
     /// escaped first so that an agent id containing `%3A` and one containing
     /// `:` stay different.
     pub fn session_id(&self) -> SessionId {
-        let agent = self
-            .conversation
-            .agent
-            .replace('%', "%25")
-            .replace(':', "%3A");
-        SessionId::new(format!(
-            "{}:{agent}:{}",
-            self.conversation.chat, self.number
-        ))
-        .expect("a lane id ends with its number, so it is not blank")
+        lane_session_id(
+            &self.conversation.chat,
+            &self.conversation.agent,
+            self.number,
+        )
+        .expect("conversation construction validates every lane id")
     }
 
     pub fn conversation(&self) -> &Conversation {
@@ -193,11 +212,36 @@ mod tests {
     use super::*;
 
     fn conversation(chat: &str, agent: &str) -> Conversation {
-        Conversation::new(SessionId::new(chat).unwrap(), agent)
+        Conversation::new(SessionId::new(chat).unwrap(), agent).unwrap()
     }
 
     fn lane(chat: &str, agent: &str, number: u8) -> Lane {
         Lane::new(conversation(chat, agent), LaneNumber::new(number).unwrap())
+    }
+
+    #[test]
+    fn conversation_construction_and_deserialization_reject_overlong_lane_ids() {
+        let chat = SessionId::new("é".repeat(SessionId::MAX_CHARS - ":a%3Ab:3".len())).unwrap();
+        let valid = Conversation::new(chat.clone(), "a:b").unwrap();
+        assert!(
+            valid
+                .lanes()
+                .all(|lane| lane.session_id().as_str().chars().count() == SessionId::MAX_CHARS)
+        );
+        let json = serde_json::to_value(&valid).unwrap();
+        assert_eq!(serde_json::from_value::<Conversation>(json).unwrap(), valid);
+
+        assert_eq!(
+            Conversation::new(chat.clone(), "a:bb"),
+            Err(InvalidSessionId::TooLong)
+        );
+        assert!(
+            serde_json::from_value::<Conversation>(serde_json::json!({
+                "chat": chat,
+                "agent": "a:bb",
+            }))
+            .is_err()
+        );
     }
 
     #[test]
