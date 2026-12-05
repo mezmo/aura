@@ -9,7 +9,7 @@ use std::time::Duration;
 use aura_config::Config;
 use aura_events::agent::{AgentEvent, AgentEventPayload};
 use aura_events::run::{
-    CancelCause, CheckpointRef, LifecycleEvent, SessionEvent, SessionEventPayload,
+    CancelCause, CheckpointRef, LifecycleEvent, SessionEvent, SessionEventPayload, SessionEventRef,
 };
 use aura_events::{EmittingAgent, RunId, TokenCount, TokenUsage};
 use futures::stream::BoxStream;
@@ -77,8 +77,9 @@ impl Outcome {
 ///
 /// If executing the run panics, the run fails as it would on any other
 /// error: its ending is written and the session freed. If writing the ending
-/// panics before the session is freed, it is freed without an ending, and
-/// the run is retired like any other ended run.
+/// panics before the session is freed, it is freed with no ending in the
+/// journal, the run's facts are written to the run store as failed, and the
+/// run is retired like any other ended run.
 pub(super) async fn run(
     shared: Arc<Shared>,
     session: Arc<SessionRecord>,
@@ -121,7 +122,16 @@ pub(super) async fn run(
         Ok(false) => {}
         Err(panic) => {
             tracing::error!(run_id = %record.id, "ending the run panicked: {}", panic_message(&*panic));
-            fail_without_ending(&shared, &session, &record);
+            // Write the run's facts as failed, so the store holds an ending
+            // for it: the store never drops a run that hasn't ended. The
+            // panic may have come from the store, so one here is only logged.
+            if fail_without_ending(&shared, &session, &record)
+                && let Err(panic) = AssertUnwindSafe(put_facts(&shared, &record))
+                    .catch_unwind()
+                    .await
+            {
+                tracing::error!(run_id = %record.id, "writing the failed run's facts panicked: {}", panic_message(&*panic));
+            }
             record.settle();
             shared.retire(&session, &record).await;
         }
@@ -137,17 +147,17 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
         .unwrap_or("no message")
 }
 
-/// Frees the session from a run whose ending panicked before `release` freed
-/// it, and marks the run failed in memory only. Nothing is written to the
-/// journal or the run store. The run counts as retained, like any other ended
+/// Frees the session from a run whose ending panicked before `finish_run` freed
+/// it, marks the run failed on its record, and returns whether it did. Nothing
+/// is written to the journal. The run counts as retained, like any other ended
 /// run, so `retire` lets it go the same way.
 ///
-/// A panic after `release` changes nothing: the run already has the ending
-/// it reached, and `release` already counted it.
-fn fail_without_ending(shared: &Shared, session: &SessionRecord, record: &RunRecord) {
+/// A panic after `finish_run` changes nothing: the run already has the ending
+/// it reached, and `finish_run` already counted it.
+fn fail_without_ending(shared: &Shared, session: &SessionRecord, record: &RunRecord) -> bool {
     let mut state = session.lock();
     if !free(shared, &mut state, record) {
-        return;
+        return false;
     }
     state.retained += 1;
     state.last_run = Some((record.id, RunStatus::Failed));
@@ -156,6 +166,7 @@ fn fail_without_ending(shared: &Shared, session: &SessionRecord, record: &RunRec
         facts.run.ended_at = Some(aura_events::Timestamp::now());
     });
     record.unbind_context();
+    true
 }
 
 /// If `record` is the session's live run, clears it from the session and
@@ -440,8 +451,8 @@ async fn execute(
         };
         record.update(|facts| {
             facts.run.status = RunStatus::Running;
-            facts.run.first_event = Some(started.seq);
-            facts.run.latest_event = Some(started.seq);
+            facts.run.first_event = Some(SessionEventRef::from(started.as_ref()));
+            facts.run.latest_event = facts.run.first_event;
         });
         put_facts(shared, record).await;
 
@@ -686,8 +697,7 @@ fn close(events: &mut Option<mpsc::Receiver<AgentEvent>>) {
     }
 }
 
-/// Appends one agent event and records its sequence number as the run's
-/// latest.
+/// Appends one agent event and records it as the run's latest.
 async fn append_agent_event(
     journal: &SessionJournal,
     record: &RunRecord,
@@ -696,7 +706,7 @@ async fn append_agent_event(
     let stamped = journal
         .append(Some(record.id), SessionEventPayload::Agent(event))
         .await?;
-    record.update(|facts| facts.run.latest_event = Some(stamped.seq));
+    record.update(|facts| facts.run.latest_event = Some(SessionEventRef::from(stamped.as_ref())));
     Ok(stamped)
 }
 
@@ -857,7 +867,7 @@ async fn end(
         attributes.record_output(span, &ending, answer);
     }
     let (stamped, facts) = journal_ending(session, record, terminal, status, parked, usage).await;
-    release(shared, session, record, stamped, facts, true).await;
+    finish_run(shared, session, record, stamped, facts, true).await;
     // Drop the agent now that its run has ended. For a single agent this
     // also drops the prepared agent and closes its MCP connections.
     drop(agent);
@@ -933,7 +943,7 @@ pub(super) async fn end_abandoned(shared: &Shared, session: &SessionRecord, reco
         .unwrap_or_else(|| "the run did not stop within the shutdown grace period".to_owned());
     let (terminal, status) = cancelled(cause, Some(reason), usage);
     let (stamped, facts) = journal_ending(session, record, terminal, status, None, usage).await;
-    release(shared, session, record, stamped, facts, false).await;
+    finish_run(shared, session, record, stamped, facts, false).await;
 }
 
 /// Appends `terminal` to the session's journal, and returns the appended
@@ -971,7 +981,7 @@ async fn journal_ending(
     facts.run.pending_approvals = waiting.unwrap_or_default();
     facts.run.checkpoint = checkpoint;
     if let Some(stamped) = &stamped {
-        facts.run.latest_event = Some(stamped.seq);
+        facts.run.latest_event = Some(SessionEventRef::from(stamped.as_ref()));
     }
     (stamped, facts)
 }
@@ -992,7 +1002,7 @@ async fn journal_ending(
 /// reader never sees the session free while the run still looks live, or
 /// the reverse. `retained` says whether the run is held for the retention
 /// window.
-async fn release(
+async fn finish_run(
     shared: &Shared,
     session: &SessionRecord,
     record: &RunRecord,

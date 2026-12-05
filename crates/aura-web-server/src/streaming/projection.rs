@@ -455,7 +455,8 @@ mod tests {
         CancelCause, CheckpointRef, LifecycleEvent, RunEnding, SessionEvent, SessionEventPayload,
     };
     use aura_events::{
-        EmittingAgent, RunId, SequenceNumber, SessionId, Timestamp, TokenCount, TokenUsage,
+        EmittingAgent, RunId, SequenceNumber, SessionEventId, SessionId, Timestamp, TokenCount,
+        TokenUsage,
     };
     use aura_test_utils::sse::{SseEvent, events_by_type, parse_sse_stream};
     use bytes::Bytes;
@@ -497,6 +498,7 @@ mod tests {
         JournalItem::Event(Arc::new(SessionEvent {
             session_id: SessionId::new(SESSION_ID).expect("a session id"),
             run_id: run,
+            id: SessionEventId::mint(),
             seq: SequenceNumber::try_from(1).expect("a sequence starts at 1"),
             at: Timestamp::from_unix_millis(1_700_000_000_000),
             payload,

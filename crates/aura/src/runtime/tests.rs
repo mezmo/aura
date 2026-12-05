@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use aura_events::agent::{AgentEvent, AgentEventPayload};
-use aura_events::run::{LifecycleEvent, SessionEvent, SessionEventPayload};
+use aura_events::run::{LifecycleEvent, SessionEvent, SessionEventPayload, SessionEventRef};
 use aura_events::{
     AgentScopeWire, ApprovalCompleted, ApprovalOriginWire, ApprovalOutcomeWire, ApprovalRequested,
     SequenceNumber, TokenCount, TokenUsage,
@@ -504,14 +504,21 @@ impl RunStore for GatedRunStore {
     }
 }
 
-/// A faulty run store.
+/// A run store that panics on every write of a run's ending.
 struct PanickingRunStore {
     inner: Arc<InMemoryRunStore>,
+    /// How many times the facts of a run that has ended were put.
+    ending_writes: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait]
 impl RunStore for PanickingRunStore {
+    /// Panics instead of storing the facts of a run that has ended.
     async fn put(&self, facts: &RunFacts) -> Result<(), SessionStoreError> {
+        if facts.run.status.is_terminal() {
+            self.ending_writes.fetch_add(1, Ordering::SeqCst);
+            panic!("the run store panicked while storing a run's ending");
+        }
         self.inner.put(facts).await
     }
 
@@ -868,14 +875,48 @@ async fn a_run_journals_its_lifecycle_around_the_agents_events() {
     }
     assert_eq!(facts.run.status, RunStatus::Finished);
     assert_eq!(facts.run.usage, usage);
-    assert_eq!(facts.run.first_event, Some(events[0].seq));
-    assert_eq!(facts.run.latest_event, Some(events.last().unwrap().seq));
+    assert_eq!(
+        facts.run.first_event.map(|event| event.seq),
+        Some(events[0].seq)
+    );
+    assert_eq!(
+        facts.run.latest_event.map(|event| event.seq),
+        Some(events.last().unwrap().seq)
+    );
     assert!(facts.run.ended_at.is_some());
     assert_eq!(h.runs.get(&run).await.unwrap(), Some(facts));
     assert_eq!(
         h.runtime.session_state(&SessionId::new("s1").unwrap()),
         Some(AgentState::Done)
     );
+}
+
+/// A finished run's facts name its `Started` event and its newest event, the
+/// terminal one, by the id and number each has in the session's journal.
+#[tokio::test]
+async fn a_finished_runs_facts_name_its_started_and_terminal_events() {
+    let h = harness(TestPreparer::new(
+        &["a"],
+        vec![Prepared::Scripted(vec![ScriptedTurn::text("hello")])],
+    ));
+
+    let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    let facts = h.ended(run).await;
+    let events = h.journal(&SessionId::new("s1").unwrap()).await;
+
+    let started_event = events.first().expect("the run journaled its start");
+    let terminal_event = events.last().expect("the run journaled its ending");
+    assert_eq!(kind(started_event), "started");
+    assert_eq!(kind(terminal_event), "finished");
+    assert_eq!(
+        facts.run.first_event,
+        Some(SessionEventRef::from(started_event.as_ref()))
+    );
+    assert_eq!(
+        facts.run.latest_event,
+        Some(SessionEventRef::from(terminal_event.as_ref()))
+    );
+    assert_eq!(h.runs.get(&run).await.unwrap(), Some(facts));
 }
 
 /// A run whose agent cannot be prepared never starts: the journal holds only
@@ -1007,8 +1048,8 @@ async fn a_sessions_runs_continue_one_sequence() {
     let second = h.ended(second).await;
 
     assert_eq!(
-        second.run.first_event,
-        first.run.latest_event.map(SequenceNumber::next),
+        second.run.first_event.map(|event| event.seq),
+        first.run.latest_event.map(|event| event.seq.next()),
         "the second run's Started follows the first run's ending"
     );
     assert_eq!(second.run.continues, Some(first.run.run_id));
@@ -1818,7 +1859,9 @@ async fn an_ended_run_is_kept_for_the_retention_window() {
             .unwrap()
             .journal,
     );
-    let mut late = journal.subscribe(crate::journal::Cursor::From(facts.run.first_event.unwrap()));
+    let mut late = journal.subscribe(crate::journal::Cursor::From(
+        facts.run.first_event.unwrap().seq,
+    ));
     let mut seen = Vec::new();
     while let Some(crate::journal::JournalItem::Event(event)) = late.next().await {
         let ended = event.ends_run();
@@ -1848,8 +1891,8 @@ async fn an_ended_run_is_kept_for_the_retention_window() {
     let next = h.runtime.start(on_session("s1", "q")).await.unwrap();
     let next = h.ended(next).await;
     assert_eq!(
-        next.run.first_event,
-        facts.run.latest_event.map(SequenceNumber::next)
+        next.run.first_event.map(|event| event.seq),
+        facts.run.latest_event.map(|event| event.seq.next())
     );
 }
 
@@ -2167,7 +2210,7 @@ async fn a_fenced_journal_is_reopened_for_the_next_run() {
     let third = h.ended(third).await;
     assert_eq!(third.run.status, RunStatus::Finished);
     assert_eq!(
-        third.run.first_event,
+        third.run.first_event.map(|event| event.seq),
         Some(elsewhere.seq.next()),
         "the reopened journal continues after the other writer"
     );
@@ -2256,6 +2299,7 @@ async fn a_run_whose_final_store_write_panics_keeps_its_ending() {
         retention,
         Arc::new(PanickingRunStore {
             inner: Arc::clone(&runs),
+            ending_writes: std::sync::atomic::AtomicUsize::new(0),
         }) as Arc<dyn RunStore>,
         runs,
     );
@@ -2277,9 +2321,9 @@ async fn a_run_whose_final_store_write_panics_keeps_its_ending() {
     );
 }
 
-/// A run whose ending panics before its session is freed is marked failed
-/// in this process and retired like any ended run, so its session does not
-/// stay held.
+/// A run whose ending panics before its session is freed is marked failed,
+/// in this process and in the run store, and retired like any ended run, so
+/// its session does not stay held.
 #[tokio::test(start_paused = true)]
 async fn a_run_whose_ending_panics_before_its_session_is_freed_fails() {
     let retention = Duration::from_secs(60);
@@ -2301,10 +2345,54 @@ async fn a_run_whose_ending_panics_before_its_session_is_freed_fails() {
     let facts = h.ended(run).await;
 
     assert_eq!(facts.run.status, RunStatus::Failed);
+    assert_eq!(stored(&h, run).await.run.status, RunStatus::Failed);
     assert_eq!(h.runtime.session_state(&session), Some(AgentState::Done));
 
     tokio::time::sleep(retention + Duration::from_secs(1)).await;
     eventually("the run is let go", || h.runtime.facts(&run).is_none()).await;
+    assert_eq!(
+        h.runtime.session_state(&session),
+        None,
+        "the session goes once it holds nothing"
+    );
+}
+
+/// A run whose ending panics before its session is freed is retired like
+/// any ended run when the run store panics on its failed facts too, so its
+/// session does not stay held.
+#[tokio::test(start_paused = true)]
+async fn a_run_whose_ending_panics_is_retired_when_the_run_store_panics_too() {
+    let retention = Duration::from_secs(60);
+    let runs = Arc::new(InMemoryRunStore::new());
+    let journals = Arc::new(InMemoryJournalStore::new());
+    let run_store = Arc::new(PanickingRunStore {
+        inner: Arc::clone(&runs),
+        ending_writes: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let h = harness_with(
+        TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]),
+        retention,
+        Arc::clone(&run_store) as Arc<dyn RunStore>,
+        runs,
+        Arc::new(PanickingJournalStore {
+            inner: Arc::clone(&journals),
+        }) as Arc<dyn JournalStore>,
+        journals,
+    );
+    let session = SessionId::new("s1").unwrap();
+
+    let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    let facts = h.ended(run).await;
+
+    assert_eq!(facts.run.status, RunStatus::Failed);
+
+    tokio::time::sleep(retention + Duration::from_secs(1)).await;
+    eventually("the run is let go", || h.runtime.facts(&run).is_none()).await;
+    assert_eq!(
+        run_store.ending_writes.load(Ordering::SeqCst),
+        1,
+        "the run's failed facts were written once, and the store panicked"
+    );
     assert_eq!(
         h.runtime.session_state(&session),
         None,

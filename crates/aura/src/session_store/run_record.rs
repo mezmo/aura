@@ -5,8 +5,8 @@
 //! questions about a run without replaying those events. The runtime writes
 //! them as the run progresses, and they are never rebuilt from the journal.
 
-use aura_events::run::{CheckpointRef, Liveness};
-use aura_events::{RunId, SequenceNumber, SessionId, Timestamp, TokenUsage};
+use aura_events::run::{CheckpointRef, Liveness, SessionEventRef};
+use aura_events::{RunId, SessionId, Timestamp, TokenUsage};
 use serde::{Deserialize, Serialize};
 
 use crate::conversation::{Conversation, Lane, RunSession};
@@ -36,10 +36,10 @@ pub struct RunDetails {
     pub ended_at: Option<Timestamp>,
     /// Cumulative provider-billed tokens across every turn of the run.
     pub usage: TokenUsage,
-    /// The sequence number of the run's `Started` event.
-    pub first_event: Option<SequenceNumber>,
-    /// The sequence number of the run's newest event.
-    pub latest_event: Option<SequenceNumber>,
+    /// The run's `Started` event.
+    pub first_event: Option<SessionEventRef>,
+    /// The run's newest event.
+    pub latest_event: Option<SessionEventRef>,
     /// Approvals the run is waiting on.
     pub pending_approvals: Vec<DecisionId>,
     /// Where a parked run's checkpoint is.
@@ -135,6 +135,8 @@ impl RunFilter {
 
 #[cfg(test)]
 mod tests {
+    use aura_events::{SequenceNumber, SessionEventId};
+
     use super::*;
     use crate::conversation::LaneNumber;
 
@@ -164,8 +166,14 @@ mod tests {
                 started_at: Timestamp::from_unix_millis(10),
                 ended_at: Some(Timestamp::from_unix_millis(20)),
                 usage: TokenUsage::default(),
-                first_event: Some(SequenceNumber::FIRST),
-                latest_event: Some(SequenceNumber::FIRST.next()),
+                first_event: Some(SessionEventRef {
+                    id: SessionEventId::mint(),
+                    seq: SequenceNumber::FIRST,
+                }),
+                latest_event: Some(SessionEventRef {
+                    id: SessionEventId::mint(),
+                    seq: SequenceNumber::FIRST.next(),
+                }),
                 pending_approvals: vec![DecisionId::generate()],
                 checkpoint: Some(CheckpointRef::new("run:abc").unwrap()),
                 continues: Some(RunId::mint()),

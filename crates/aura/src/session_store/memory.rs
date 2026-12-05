@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use aura_events::run::{SessionEvent, SessionEventPayload};
-use aura_events::{RunId, SequenceNumber};
+use aura_events::{RunId, SequenceNumber, SessionEventId};
 use bytes::Bytes;
 use tokio::sync::broadcast;
 
@@ -41,8 +41,8 @@ pub const DEFAULT_MAX_JOURNAL_SESSIONS: usize = 256;
 /// session whose entries it keeps.
 const JOURNAL_MARKS_PER_SESSION: usize = 64;
 
-/// Runs kept by [`InMemoryRunStore::new`] before one is let go.
-pub const DEFAULT_MAX_RUNS: usize = 4096;
+/// Ended runs kept by [`InMemoryRunStore::new`].
+pub const DEFAULT_MAX_ENDED_RUNS: usize = 4096;
 
 /// A recorded decision and its retention deadline.
 struct DecidedEntry {
@@ -380,6 +380,7 @@ impl JournalStore for InMemoryJournalStore {
         let event = Arc::new(SessionEvent {
             session_id: session.clone(),
             run_id,
+            id: SessionEventId::mint(),
             seq,
             at,
             payload,
@@ -443,8 +444,17 @@ impl JournalStore for InMemoryJournalStore {
 pub struct InMemoryRunStore {
     // `std::sync::Mutex`: every operation is a synchronous map op; nothing
     // awaits while holding the lock.
-    runs: Mutex<BTreeMap<RunId, RunFacts>>,
-    max_runs: usize,
+    runs: Mutex<StoredRuns>,
+    max_ended_runs: usize,
+}
+
+/// The runs an [`InMemoryRunStore`] holds.
+#[derive(Default)]
+struct StoredRuns {
+    /// Each run's facts, by run id.
+    facts: BTreeMap<RunId, RunFacts>,
+    /// The stored runs that have ended, earliest ending first.
+    ended_runs: VecDeque<RunId>,
 }
 
 impl Default for InMemoryRunStore {
@@ -457,47 +467,64 @@ impl InMemoryRunStore {
     /// A store with the default bound.
     #[must_use]
     pub fn new() -> Self {
-        Self::with_bounds(DEFAULT_MAX_RUNS)
+        Self::with_bounds(DEFAULT_MAX_ENDED_RUNS)
     }
 
-    /// A store keeping the facts of at most `max_runs` runs. A bound of zero
-    /// keeps one, as the journal store's does.
+    /// A store that keeps every run that hasn't ended, and at most the given
+    /// number of runs that have. A bound of zero keeps one, as the journal
+    /// store's does.
     #[must_use]
-    pub fn with_bounds(max_runs: usize) -> Self {
+    pub fn with_bounds(max_ended_runs: usize) -> Self {
         Self {
-            runs: Mutex::new(BTreeMap::new()),
-            max_runs: max_runs.max(1),
+            runs: Mutex::new(StoredRuns::default()),
+            max_ended_runs: max_ended_runs.max(1),
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<RunId, RunFacts>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, StoredRuns> {
         self.runs.lock().expect("run store lock poisoned")
     }
 }
 
 #[async_trait]
 impl RunStore for InMemoryRunStore {
-    /// Past the bound, drops the oldest ended run, or the oldest run when
-    /// none has ended. Minted run ids sort by when they were minted, so the
-    /// map's first entries are the oldest.
+    /// Keeps every run that hasn't ended. Past the bound, drops the run that
+    /// ended earliest, in the order the endings reached the store. A run put
+    /// again after its ending counts once, at its first ending.
+    ///
+    /// The bound counts ended runs only, so the store can hold more runs
+    /// than its bound. A run whose ending never reaches the store is never
+    /// dropped. The runtime holds an ended run for its retention window
+    /// ([`DEFAULT_RETENTION`](crate::runtime::DEFAULT_RETENTION) by default),
+    /// and a run it still holds is dropped if as many runs as the bound end
+    /// in that time.
+    ///
+    /// A parked run counts as ended
+    /// ([`RunStatus::is_terminal`](super::RunStatus::is_terminal)), so it ages
+    /// out once as many later runs as the bound have ended while it waits to
+    /// be resumed. This store has the only copy of its facts, so it is then
+    /// no longer listed or readable, and its pending approvals go with it.
     async fn put(&self, facts: &RunFacts) -> Result<(), SessionStoreError> {
+        let run_id = facts.run.run_id;
         let mut runs = self.lock();
-        runs.insert(facts.run.run_id, facts.clone());
-        if runs.len() > self.max_runs {
-            let evict = runs
-                .iter()
-                .find(|(_, facts)| facts.run.status.is_terminal())
-                .or_else(|| runs.iter().next())
-                .map(|(id, _)| *id);
-            if let Some(evict) = evict {
-                runs.remove(&evict);
-            }
+        let stored_run_had_ended = runs
+            .facts
+            .get(&run_id)
+            .is_some_and(|stored| stored.run.status.is_terminal());
+        runs.facts.insert(run_id, facts.clone());
+        if facts.run.status.is_terminal() && !stored_run_had_ended {
+            runs.ended_runs.push_back(run_id);
+        }
+        while runs.ended_runs.len() > self.max_ended_runs
+            && let Some(earliest_ended_run) = runs.ended_runs.pop_front()
+        {
+            runs.facts.remove(&earliest_ended_run);
         }
         Ok(())
     }
 
     async fn get(&self, run: &RunId) -> Result<Option<RunFacts>, SessionStoreError> {
-        Ok(self.lock().get(run).cloned())
+        Ok(self.lock().facts.get(run).cloned())
     }
 
     async fn list(&self, filter: &RunFilter) -> Result<Vec<RunFacts>, SessionStoreError> {
@@ -506,6 +533,7 @@ impl RunStore for InMemoryRunStore {
         let start = filter.after.map_or(Bound::Unbounded, Bound::Excluded);
         Ok(self
             .lock()
+            .facts
             .range((start, Bound::Unbounded))
             .map(|(_, facts)| facts)
             .filter(|facts| filter.matches(facts))
@@ -1195,6 +1223,35 @@ mod tests {
         assert_eq!(read_seqs(&store, "sess-b", 1, 9).await, vec![1, 2]);
     }
 
+    /// Each event the store takes gets an id of its own, and a session's ids
+    /// rise with its sequence numbers, so sorting by id gives the stream's
+    /// order.
+    #[tokio::test]
+    async fn journal_store_mints_each_event_its_own_id_rising_with_its_number() {
+        let store = InMemoryJournalStore::new();
+        let session = SessionId::new("sess-1").unwrap();
+        let mut appended_events = Vec::new();
+        for _ in 0..64 {
+            let expected = store.latest(&session).await.unwrap();
+            appended_events.push(append_expecting(&store, &session, expected).await.unwrap());
+        }
+
+        let distinct_ids: std::collections::HashSet<_> =
+            appended_events.iter().map(|event| event.id).collect();
+        assert_eq!(
+            distinct_ids.len(),
+            appended_events.len(),
+            "no two events share an id"
+        );
+
+        appended_events.sort_by_key(|event| event.id);
+        let numbers_in_id_order: Vec<u64> = appended_events
+            .iter()
+            .map(|event| event.seq.get())
+            .collect();
+        assert_eq!(numbers_in_id_order, (1..=64).collect::<Vec<_>>());
+    }
+
     /// An append expecting any number but the one the session is at is
     /// refused, whether behind it, ahead of it, or expecting an empty
     /// session, and leaves the session as it was.
@@ -1375,7 +1432,7 @@ mod tests {
             store.get(&run_id(1)).await.unwrap(),
             Some(facts(1, "sess-1", Running))
         );
-        assert_eq!(store.lock().len(), 1);
+        assert_eq!(store.lock().facts.len(), 1);
     }
 
     #[tokio::test]
@@ -1386,6 +1443,7 @@ mod tests {
         let terminal = SessionEvent {
             session_id: SessionId::new("sess-1").unwrap(),
             run_id: Some(run_id(1)),
+            id: SessionEventId::mint(),
             seq: SequenceNumber::FIRST,
             at: aura_events::Timestamp::from_unix_millis(2),
             payload: SessionEventPayload::Lifecycle(aura_events::run::LifecycleEvent::Finished {
@@ -1521,28 +1579,67 @@ mod tests {
         assert!(listed(&store, none).await.is_empty());
     }
 
+    /// Past its bound the store keeps every run that hasn't ended, the
+    /// oldest included.
     #[tokio::test]
-    async fn run_store_lets_the_oldest_ended_run_go_past_its_bound() {
+    async fn run_store_keeps_every_run_that_has_not_ended_past_its_bound() {
         use RunStatus::*;
-        let store = InMemoryRunStore::with_bounds(3);
-        store.put(&facts(1, "sess-a", Running)).await.unwrap();
-        store.put(&facts(2, "sess-a", Finished)).await.unwrap();
-        store.put(&facts(3, "sess-a", Failed)).await.unwrap();
+        let store = InMemoryRunStore::with_bounds(2);
+        store.put(&facts(1, "sess-a", Preparing)).await.unwrap();
+        store.put(&facts(2, "sess-b", Running)).await.unwrap();
+        store.put(&facts(3, "sess-c", Running)).await.unwrap();
 
-        store.put(&facts(4, "sess-a", Running)).await.unwrap();
+        assert_eq!(listed(&store, RunFilter::default()).await, vec![1, 2, 3]);
+    }
+
+    /// Ended runs go in the order they ended, not the order they started:
+    /// run 1 started first and ended after run 3, so run 3 goes first.
+    #[tokio::test]
+    async fn run_store_lets_ended_runs_go_in_the_order_they_ended() {
+        use RunStatus::*;
+        let store = InMemoryRunStore::with_bounds(2);
+        store.put(&facts(1, "sess-a", Running)).await.unwrap();
+        store.put(&facts(2, "sess-b", Finished)).await.unwrap();
+        store.put(&facts(3, "sess-c", Failed)).await.unwrap();
+        store.put(&facts(1, "sess-a", Finished)).await.unwrap();
+        assert_eq!(listed(&store, RunFilter::default()).await, vec![1, 3]);
+
+        store.put(&facts(4, "sess-d", Cancelled)).await.unwrap();
+
+        assert_eq!(listed(&store, RunFilter::default()).await, vec![1, 4]);
+    }
+
+    /// The bound counts ended runs only, so runs that haven't ended take
+    /// none of its room.
+    #[tokio::test]
+    async fn run_store_bound_counts_ended_runs_only() {
+        use RunStatus::*;
+        let store = InMemoryRunStore::with_bounds(2);
+        store.put(&facts(1, "sess-a", Running)).await.unwrap();
+        store.put(&facts(2, "sess-b", Finished)).await.unwrap();
+        store.put(&facts(3, "sess-c", Finished)).await.unwrap();
+        assert_eq!(listed(&store, RunFilter::default()).await, vec![1, 2, 3]);
+
+        store.put(&facts(4, "sess-d", Finished)).await.unwrap();
 
         assert_eq!(listed(&store, RunFilter::default()).await, vec![1, 3, 4]);
     }
 
+    /// A run put again after its ending counts once, at its first ending:
+    /// run 2 ended before run 3, so it goes first, though it was put again
+    /// after run 3 ended.
     #[tokio::test]
-    async fn run_store_lets_the_oldest_run_go_when_none_has_ended() {
+    async fn run_store_counts_a_run_put_again_after_its_ending_once() {
         use RunStatus::*;
         let store = InMemoryRunStore::with_bounds(2);
-        for n in 1..=3 {
-            store.put(&facts(n, "sess-a", Running)).await.unwrap();
-        }
-
+        store.put(&facts(2, "sess-b", Finished)).await.unwrap();
+        store.put(&facts(3, "sess-c", Finished)).await.unwrap();
+        store.put(&facts(2, "sess-b", Finished)).await.unwrap();
         assert_eq!(listed(&store, RunFilter::default()).await, vec![2, 3]);
+
+        store.put(&facts(4, "sess-d", Finished)).await.unwrap();
+
+        assert_eq!(listed(&store, RunFilter::default()).await, vec![3, 4]);
     }
 
     #[tokio::test]
