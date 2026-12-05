@@ -40,6 +40,14 @@ pub(super) const STOP_GRACE: Duration = Duration::from_secs(5);
 /// connections closed.
 pub(super) const MCP_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long to wait before the first retry of an event of a run's ending
+/// that the journal refused.
+pub(super) const ENDING_RETRY_FIRST_WAIT: Duration = Duration::from_millis(50);
+
+/// The longest wait between two retries of an event of a run's ending that
+/// the journal refused.
+pub(super) const ENDING_RETRY_LONGEST_WAIT: Duration = Duration::from_secs(5);
+
 /// How a run's execution came out, before its terminal event is written.
 #[derive(Default)]
 struct Outcome {
@@ -143,11 +151,11 @@ pub(super) fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
 /// Ends a run whose ending panicked before `finish_run` freed its session.
 /// Journals a `Failed` ending for it through [`journal_ending`], with the
 /// given error and the run's usage so far, which the journal's projection
-/// applies to the run's facts.
-/// The panic may have come from the journal store, so a refusal or a panic
-/// here is only logged. Then frees the session, makes the run its last run
-/// (see [`set_last_run`]), and counts the run as retained, like any other
-/// ended run, so `retire` lets it go the same way.
+/// applies to the run's facts. The ending is appended until the journal
+/// takes it, as any run's is. The panic may have come from the journal
+/// store, so a panic here is only logged. Then frees the session, makes the
+/// run its last run (see [`set_last_run`]), and counts the run as retained,
+/// like any other ended run, so `retire` lets it go the same way.
 ///
 /// A panic after `finish_run` freed the session changes nothing: the run
 /// already has the ending it reached, and `finish_run` already counted it.
@@ -169,7 +177,7 @@ async fn fail_after_ending_panicked(
         error,
         usage: record.usage(),
     };
-    let journaled = AssertUnwindSafe(journal_ending(session, record, failed))
+    let journaled = AssertUnwindSafe(journal_ending(session, record, Vec::new(), failed))
         .catch_unwind()
         .await;
     if let Err(panic) = journaled {
@@ -794,26 +802,29 @@ fn parked_decisions(run: RunId, payload: &AgentEventPayload) -> Option<Vec<Decis
 /// Writes the run's ending, in three steps:
 ///
 /// - Appends the run's closing readings, then its terminal event, which the
-///   journal's projection applies to the run's facts.
+///   journal's projection applies to the run's facts. Each is appended until
+///   the journal takes it (see [`journal_ending`]).
 /// - Frees the session for its next run.
 /// - Cancels the run's leftover approvals.
 ///
-/// Returns `true` when it wrote the ending. Returns `false` and does nothing
-/// if a drain abandoned the run first, because in that case the drain writes
-/// the ending.
+/// Returns `true` when the task ended the run. Returns `false` and does
+/// nothing if a drain abandoned the run first, because in that case the
+/// drain writes the ending.
 ///
 /// What the run billed is worked out once, from its final response and its
 /// usage so far. The `Usage` reading and the terminal event both carry that
 /// result, and the facts take it from the terminal event.
 ///
-/// The first of these that applies decides the ending:
+/// The ending is decided before any of its events is appended. So if the
+/// journal refuses a closing reading or the terminal event for a while, the
+/// ending does not change. The first of these that applies decides it:
 ///
-/// 1. The journal refused one of the run's events, including its closing
-///    readings: `Failed`.
+/// 1. The journal refused one of the run's events while the run worked,
+///    which stopped the run: `Failed`.
 /// 2. The run was stopped: `Cancelled`, with the stop's cause.
 /// 3. The run yielded to a client tool: `Finished`.
 /// 4. The run's stream returned an error: `Failed`.
-/// 5. The run parked: `Parked`, naming the decisions it waits on.
+/// 5. The run parked: `Parked`, listing the decisions it waits on.
 /// 6. Otherwise: `Finished`.
 ///
 /// A stopped run's stream ends with an error, and so does a yield's. That is
@@ -837,7 +848,7 @@ async fn end(
         agent,
         started,
         error,
-        mut journal_error,
+        journal_error,
         parked,
         yielded,
         response,
@@ -847,17 +858,11 @@ async fn end(
         response.as_ref(),
         record.usage_so_far().unwrap_or(&no_counters),
     );
-    // Skip the closing readings if the run never started, since there is no
-    // stream for them to close. Skip them too if the journal already refused
-    // an event, because it would refuse these as well.
-    if let Some(attribution) = &started
-        && journal_error.is_none()
-        && let Err(refused) =
-            append_closing_readings(session, record, attribution, agent.as_deref(), &billed).await
-    {
-        tracing::warn!(run_id = %record.id, %refused, "the session journal refused the run's closing readings");
-        journal_error = Some(refused);
-    }
+    // A run that never started has no stream, so it gets no closing
+    // readings.
+    let closing_readings = started.as_ref().map_or_else(Vec::new, |attribution| {
+        closing_readings(record, attribution, agent.as_deref(), &billed)
+    });
     let usage = billed.usage;
     let run_key = record.id.to_string();
 
@@ -893,7 +898,7 @@ async fn end(
         let answer = response.as_ref().map(|response| response.content.as_str());
         attributes.record_output(span, &ending, answer);
     }
-    journal_ending(session, record, terminal).await;
+    journal_ending(session, record, closing_readings, terminal).await;
     finish_run(shared, session, record, true).await;
     // Drop the agent now that its run has ended. For a single agent this
     // also drops the prepared agent and closes its MCP connections.
@@ -901,9 +906,9 @@ async fn end(
     true
 }
 
-/// Appends the readings that close a started run, just before its ending.
-/// They go in the order the request-bound path sends them after its stream
-/// has ended:
+/// The readings that close a started run, just before its ending. They go
+/// in the order the request-bound path sends them after its stream has
+/// ended:
 ///
 /// - What the run billed, as a `Usage` event attributed like the run's other
 ///   events.
@@ -911,50 +916,33 @@ async fn end(
 ///   as a `ContextUsage` event. It is left out if the provider reported no
 ///   context tokens. An orchestrated run's agents report their own context
 ///   usage as they go.
-///
-/// Any observer attach or detach, and the run's `StopRequested`, already
-/// counted goes on the stream first. An attach or detach counted after that
-/// can still land between the readings and the ending.
-async fn append_closing_readings(
-    session: &SessionRecord,
+fn closing_readings(
     record: &RunRecord,
     attribution: &EmittingAgent,
     agent: Option<&dyn StreamingAgent>,
     billed: &BilledUsage,
-) -> Result<(), SessionStoreError> {
-    session.session_writes_done().await;
+) -> Vec<AgentEvent> {
     let billed = AgentEventPayload::Usage {
         usage: billed.usage,
         cache_read_input_tokens: billed.cache.map(|cache| cache.read),
         cache_creation_input_tokens: billed.cache.map(|cache| cache.creation),
     };
-    append_agent_event(
-        &session.journal,
-        record,
-        AgentEvent::new(attribution.clone(), billed),
-    )
-    .await?;
+    let mut readings = vec![AgentEvent::new(attribution.clone(), billed)];
 
     let (context_tokens, response_tokens) = record
         .counters()
         .map_or((0, 0), UsageState::get_context_usage);
-    if !attribution.is_single_agent() || context_tokens == 0 {
-        return Ok(());
+    if attribution.is_single_agent() && context_tokens > 0 {
+        let occupancy = AgentEventPayload::ContextUsage {
+            context_tokens: TokenCount::new(context_tokens),
+            response_tokens: TokenCount::new(response_tokens),
+            context_window: agent
+                .and_then(|agent| agent.context_window())
+                .map(TokenCount::new),
+        };
+        readings.push(AgentEvent::new(EmittingAgent::single_agent(), occupancy));
     }
-    let occupancy = AgentEventPayload::ContextUsage {
-        context_tokens: TokenCount::new(context_tokens),
-        response_tokens: TokenCount::new(response_tokens),
-        context_window: agent
-            .and_then(|agent| agent.context_window())
-            .map(TokenCount::new),
-    };
-    append_agent_event(
-        &session.journal,
-        record,
-        AgentEvent::new(EmittingAgent::single_agent(), occupancy),
-    )
-    .await?;
-    Ok(())
+    readings
 }
 
 /// Writes the ending for a run after a drain aborted its task. The ending is
@@ -962,11 +950,13 @@ async fn append_closing_readings(
 /// the run would have written itself if it had stopped in time. If that stop
 /// came without a reason, the reason says the run did not stop within the
 /// grace period. The run has no final response to report what it billed, so
-/// the ending carries its usage so far.
+/// the ending carries its usage so far. It is appended until the journal
+/// takes it (see [`journal_ending`]), for as long as the drain waits.
 ///
-/// An append the aborted task had begun, its `Accepted` among them, goes on
-/// to finish without it, so the ending waits for the journal's earlier
-/// appends first. By then the run's facts say whether it was accepted.
+/// Appends the aborted task had begun, its `Accepted` among them, finish
+/// even without the task. So the ending first waits for the journal's
+/// earlier appends. By then the run's facts show whether the run was
+/// accepted.
 pub(super) async fn end_abandoned(shared: &Shared, session: &SessionRecord, record: &RunRecord) {
     session.journal.wait_for_earlier_appends().await;
     record.close_to_stops();
@@ -978,49 +968,128 @@ pub(super) async fn end_abandoned(shared: &Shared, session: &SessionRecord, reco
         reason: Some(reason),
         usage: record.usage(),
     };
-    journal_ending(session, record, terminal).await;
+    journal_ending(session, record, Vec::new(), terminal).await;
     finish_run(shared, session, record, false).await;
 }
 
-/// Appends the given terminal event to the session's journal, whose
-/// projection applies it to the run's facts as part of the append. A
-/// refusal is logged.
+/// Appends the run's ending to the session's journal: the given closing
+/// readings, then the given terminal event, which the journal's projection
+/// applies to the run's facts as part of the append. Each event is appended
+/// until the journal takes it (see [`append_until_journaled`]). So this
+/// returns only once the journal has the whole ending, or once a conflict
+/// shows the journal is fenced (two writers detected).
 ///
-/// A run with no facts was never accepted, so it gets no ending: nothing on
-/// the stream names a run before its `Accepted` gives it facts.
-async fn journal_ending(session: &SessionRecord, record: &RunRecord, terminal: LifecycleEvent) {
+/// In that second case the rest of the ending is not written, and a warning
+/// says the run's ending cannot be written. Another writer has the session,
+/// and this journal refuses every later append. The session's next start or
+/// attach opens a new journal after that writer's events (see
+/// `Shared::admit`).
+///
+/// A run with no facts was never accepted, so it gets no ending. The stream
+/// mentions a run only from the run's `Accepted` on, and that event is what
+/// gives the run facts.
+async fn journal_ending(
+    session: &SessionRecord,
+    record: &RunRecord,
+    closing_readings: Vec<AgentEvent>,
+    terminal: LifecycleEvent,
+) {
     if record.facts().is_none() {
         return;
     }
 
-    // An observer detach or the run's `StopRequested` already counted goes
-    // on the stream first, so a claim that went, or a stop asked for, while
-    // the run was live shows before the run's ending.
-    session.session_writes_done().await;
-    if let Err(error) = session
-        .journal
-        .append(Some(record.id), SessionEventPayload::Lifecycle(terminal))
-        .await
-    {
-        tracing::warn!(run_id = %record.id, %error, "the session journal refused the run's terminal event");
+    let appended = async {
+        // Wait for any observer attach or detach, or the run's
+        // `StopRequested`, that is already counted. It goes on the stream
+        // first, so a claim given up or a stop asked for while the run was
+        // live shows before the run's ending.
+        session.session_writes_done().await;
+        for reading in closing_readings {
+            append_until_journaled(session, record, SessionEventPayload::Agent(reading)).await?;
+        }
+        // Also wait for one counted while the closing readings were
+        // appended.
+        session.session_writes_done().await;
+        append_until_journaled(session, record, SessionEventPayload::Lifecycle(terminal)).await
+    };
+    if let Err(FencedJournal { conflict }) = appended.await {
+        tracing::warn!(run_id = %record.id, session_id = %session.id, %conflict, "another writer has the session, so the run's ending cannot be written");
+    }
+}
+
+/// The refusal of an append by a session journal that another writer has
+/// fenced (two writers detected).
+struct FencedJournal {
+    conflict: SessionStoreError,
+}
+
+/// Appends the given event of the run's ending, and appends it again after
+/// each refusal until the journal takes it. The first wait is
+/// [`ENDING_RETRY_FIRST_WAIT`], and each later one doubles, up to
+/// [`ENDING_RETRY_LONGEST_WAIT`]. A warning is logged at the first refusal,
+/// and an info line once the journal takes the event after a refusal. So a
+/// long outage logs two lines for the event rather than one per try.
+///
+/// A conflict is returned at once and not tried again: another writer has
+/// the session, and the journal is fenced (two writers detected), so it
+/// would refuse every later try.
+///
+/// The waits are timers inside the caller's future, the run's task or a
+/// drain's ending, so aborting or dropping that future stops the tries.
+async fn append_until_journaled(
+    session: &SessionRecord,
+    record: &RunRecord,
+    payload: SessionEventPayload,
+) -> Result<(), FencedJournal> {
+    let mut attempts: u32 = 1;
+    let mut wait = ENDING_RETRY_FIRST_WAIT;
+    loop {
+        match session
+            .journal
+            .append(Some(record.id), payload.clone())
+            .await
+        {
+            Ok(_) => {
+                if attempts > 1 {
+                    tracing::info!(run_id = %record.id, attempts, "the session journal took the event of the run's ending after refusing it");
+                }
+                return Ok(());
+            }
+            Err(conflict @ SessionStoreError::Conflict { .. }) => {
+                return Err(FencedJournal { conflict });
+            }
+            Err(error) => {
+                if attempts == 1 {
+                    tracing::warn!(run_id = %record.id, %error, "the session journal refused an event of the run's ending; appending it again until the journal takes it");
+                }
+                attempts = attempts.saturating_add(1);
+                tokio::time::sleep(wait).await;
+                wait = wait.saturating_mul(2).min(ENDING_RETRY_LONGEST_WAIT);
+            }
+        }
     }
 }
 
 /// Frees the session and makes the run its last run (see
-/// [`set_last_run`]), counting the run as held for the retention window when
-/// asked to. Then cancels any approvals still waiting under the run's id, as
-/// the server does when a request ends, and marks the run's ending settled.
+/// [`set_last_run`]). If the caller asks, also counts the run as held for
+/// the retention window. Then cancels any approvals still waiting under the
+/// run's id, as the server does when a request ends, and marks the run's
+/// ending settled.
 ///
-/// Callers journal the ending first, so the next run's `Accepted` cannot
-/// land ahead of it, and the run's facts already carry it when the session
-/// is freed. The session is freed before the approvals, which are keyed by
-/// this run's id, so a client that starts its next turn as soon as it reads
-/// the ending is not refused while they are cancelled.
+/// Callers call this once [`journal_ending`] returns: when the journal has
+/// taken the run's ending, or when the journal is fenced (two writers
+/// detected). Until then the run keeps its session. So a start there is
+/// refused as [`StartError::RunInProgress`](super::StartError::RunInProgress),
+/// the next run's `Accepted` cannot be appended before the ending, and
+/// `idle()` waits for the run. An ending the journal took is in the run's
+/// facts by the time the session is freed. A run whose journal was fenced
+/// (two writers detected) before its ending was written keeps the facts its
+/// journaled events gave it, so its row in the run store still shows it as
+/// live.
 ///
-/// A run whose ending the journal refused keeps the facts its journaled
-/// events gave it, so its row in the run store still reads as live. The
-/// in-memory journal store refuses an append only when another writer has
-/// appended to the session, which nothing in this process does.
+/// The session is freed before the approvals, which are keyed by this run's
+/// id, so a client that starts its next turn as soon as it reads the ending
+/// is not refused while they are cancelled.
 async fn finish_run(shared: &Shared, session: &SessionRecord, record: &RunRecord, retained: bool) {
     {
         let mut state = session.lock();

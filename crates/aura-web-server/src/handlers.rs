@@ -116,15 +116,18 @@ impl StartChatError {
     ///
     /// - 400 when the conversation's lane id exceeds the session key bound.
     /// - 409 `session_busy` when every lane of the request's chat is busy,
-    ///   with why each lane is. A start on one named session gets 409 too
-    ///   when the session has a live run or another client holds its claim.
-    ///   Each case has its own message.
+    ///   with the reason each lane is busy. A start on one named session
+    ///   gets 409 too when the session has a live run or another client
+    ///   holds its claim. Each case has its own message.
     /// - 503 when the start is refused because the runtime is shutting down,
     ///   or the run is cancelled for a shutdown before `Started`.
-    /// - 500 `internal_error` for everything else, with a message naming the
-    ///   refusal: a store failure, a failure or any other cancel before
-    ///   `Started`, a stream that ended before `Started`, and any refusal
-    ///   this crate does not know.
+    /// - 503 `service_unavailable` when the session store refused the start,
+    ///   for example by refusing the run's `Accepted`. The message gives the
+    ///   store's error and asks the client to try again later.
+    /// - 500 `internal_error` for everything else, with the refusal in the
+    ///   message: a failure or any other cancel before `Started`, a stream
+    ///   that ended before `Started`, and any refusal this crate does not
+    ///   know.
     pub fn into_http_response(self) -> Response {
         match &self {
             Self::Start(StartError::InvalidSessionId(error)) => error_response(
@@ -156,6 +159,11 @@ impl StartChatError {
                 cause: CancelCause::Shutdown,
                 ..
             } => shutting_down_response(),
+            Self::Start(StartError::Store(refusal)) => error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("the session store could not take the run: {refusal}; try again later"),
+                "service_unavailable",
+            ),
             Self::Start(_)
             | Self::FailedBeforeStart { .. }
             | Self::CancelledBeforeStart { .. }
@@ -3954,9 +3962,13 @@ source = '{}'
         use aura::runtime::{
             AgentForRun, AgentRuntime, Attach, RunTarget, RuntimeStores, StartRun,
         };
-        use aura::session_store::{InMemoryJournalStore, RunFacts, RunFilter, RunStatus};
+        use aura::session_store::{
+            InMemoryJournalStore, JournalEntry, JournalStore, RunFacts, RunFilter, RunStatus,
+            SessionStoreError,
+        };
         use aura::{Conversation, LANES_PER_CONVERSATION, Lane, LaneNumber, RunSession};
-        use aura_events::{EmittingAgent, RunId, SessionId};
+        use aura_events::run::{LifecycleEvent, SessionEvent, SessionEventPayload};
+        use aura_events::{EmittingAgent, RunId, SequenceNumber, SessionId};
         use aura_test_utils::mock_agent::{MockAgent, Step, items};
         use axum::Router;
         use axum::http::StatusCode;
@@ -4444,6 +4456,89 @@ source = '{}'
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(message, "Server is shutting down");
             assert_eq!(kind, "service_unavailable");
+        }
+
+        struct RefusingAccepted {
+            inner: InMemoryJournalStore,
+        }
+
+        #[async_trait::async_trait]
+        impl JournalStore for RefusingAccepted {
+            /// Refuses every run's `Accepted`, as a store that is down does.
+            async fn append(
+                &self,
+                session: &SessionId,
+                expected: Option<SequenceNumber>,
+                run_id: Option<RunId>,
+                at: aura_events::Timestamp,
+                payload: SessionEventPayload,
+            ) -> Result<Arc<SessionEvent>, SessionStoreError> {
+                if matches!(
+                    payload,
+                    SessionEventPayload::Lifecycle(LifecycleEvent::Accepted { .. })
+                ) {
+                    return Err(SessionStoreError::Request {
+                        reason: "the store is down".to_owned(),
+                    });
+                }
+                self.inner
+                    .append(session, expected, run_id, at, payload)
+                    .await
+            }
+
+            async fn read(
+                &self,
+                session: &SessionId,
+                from: SequenceNumber,
+                to: SequenceNumber,
+                limit: usize,
+            ) -> Result<Vec<JournalEntry>, SessionStoreError> {
+                self.inner.read(session, from, to, limit).await
+            }
+
+            async fn latest(
+                &self,
+                session: &SessionId,
+            ) -> Result<Option<SequenceNumber>, SessionStoreError> {
+                self.inner.latest(session).await
+            }
+        }
+
+        /// When the session store refuses a chat run's `Accepted`, the
+        /// request gets a 503, streaming or not. The message tells the
+        /// client to try again, and no stream headers go out.
+        #[tokio::test]
+        async fn a_store_that_refuses_the_runs_accepted_is_503() {
+            for stream in [true, false] {
+                let mut state = AppState::for_tests(vec![config("solo")]);
+                state.runtime = Arc::new(AgentRuntime::over_agents(
+                    Arc::clone(&state.configs),
+                    state.default_agent.clone(),
+                    RuntimeStores {
+                        journals: Arc::new(RefusingAccepted {
+                            inner: InMemoryJournalStore::new(),
+                        }),
+                        ..RuntimeStores::in_memory()
+                    },
+                    |_, run| pending(run),
+                ));
+                state.runtime_chat_completions = true;
+                let state = Arc::new(state);
+
+                let response = send(&state, chat(None, stream)).await;
+                assert!(
+                    response.headers().get("x-chat-session-id").is_none(),
+                    "stream={stream}"
+                );
+                let (status, message, kind) = refusal(response).await;
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "stream={stream}");
+                assert_eq!(kind, "service_unavailable", "stream={stream}");
+                assert!(
+                    message.contains("the store is down") && message.ends_with("try again later"),
+                    "stream={stream}: {message}"
+                );
+                state.runtime.drain(Duration::ZERO).await;
+            }
         }
 
         /// The run fails before its `Started` event, so the request is
