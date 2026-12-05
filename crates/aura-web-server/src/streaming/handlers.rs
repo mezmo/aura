@@ -769,24 +769,30 @@ pub(super) fn handle_stream_error(
     // Capture for OTel span recording
     state.stream_error = Some(error_str.to_owned());
 
-    // Context overflow: provide actionable guidance
     if is_context_overflow_error(error_str) {
         tracing::info!("Context overflow detected");
-        state.accumulated_content.push_str(CONTEXT_OVERFLOW_MESSAGE);
-        let chunk = build_text_chunk(ctx, CONTEXT_OVERFLOW_MESSAGE, state.is_first_chunk);
-        if let Ok(bytes) = format_sse_chunk(&chunk) {
-            return vec![bytes];
-        }
-    } else {
-        let user_message =
-            build_provider_error_message(&ctx.model_str, error_str, config.debug_provider_errors);
-        state.accumulated_content.push_str(&user_message);
-        let chunk = build_text_chunk(ctx, &user_message, state.is_first_chunk);
-        if let Ok(bytes) = format_sse_chunk(&chunk) {
-            return vec![bytes];
-        }
+    }
+    let user_message =
+        client_error_message(&ctx.model_str, error_str, config.debug_provider_errors);
+    state.accumulated_content.push_str(&user_message);
+    let chunk = build_text_chunk(ctx, &user_message, state.is_first_chunk);
+    if let Ok(bytes) = format_sse_chunk(&chunk) {
+        return vec![bytes];
     }
     vec![]
+}
+
+/// The text a client reads in place of a run's `error`, for a run of an
+/// agent on `model` (`"{provider}/{model}"`). A context overflow gets
+/// guidance on asking for less. Any other error gets
+/// [`build_provider_error_message`], which carries the provider's own text
+/// only when `debug` is on.
+pub(crate) fn client_error_message(model: &str, error: &str, debug: bool) -> String {
+    if is_context_overflow_error(error) {
+        CONTEXT_OVERFLOW_MESSAGE.to_owned()
+    } else {
+        build_provider_error_message(model, error, debug)
+    }
 }
 
 /// Handle a single stream item, returning bytes to send.
