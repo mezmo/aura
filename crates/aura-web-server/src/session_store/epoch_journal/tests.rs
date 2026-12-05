@@ -810,6 +810,35 @@ async fn an_undecodable_row_returns_in_place_with_its_json_and_the_read_continue
 }
 
 #[tokio::test]
+async fn undecodable_rows_keep_their_stored_positions_across_gaps() {
+    let (_file, path) = journal_file();
+    let store = EpochSqliteJournalStore::connect(&path).await.unwrap();
+    let session = fixture_session("sess_sparse");
+    for position in [5, MAX_STORED_POSITION] {
+        let event = expected_event(&session, position, None, 1, observer_attached());
+        store_row(&path, &session, position, &event);
+    }
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE stream_events SET event_data = '{}' WHERE stream_key = ?1",
+            [session.to_string()],
+        )
+        .unwrap();
+
+    let entries = store
+        .read(&session, journal_seq(1), journal_seq(u64::MAX), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 2);
+    for (entry, position) in entries.iter().zip([5, MAX_STORED_POSITION]) {
+        assert!(
+            matches!(entry, JournalEntry::Undecodable { seq, .. } if *seq == journal_seq(position))
+        );
+    }
+}
+
+#[tokio::test]
 async fn the_last_representable_append_lands_and_exhaustion_refuses_without_a_change() {
     let (_file, path) = journal_file();
     let store = EpochSqliteJournalStore::connect(&path)

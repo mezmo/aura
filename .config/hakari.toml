@@ -21,7 +21,7 @@ workspace-hack-line-style = "workspace-dotted"
 
 # Keep the optional SQLite backend out of default builds.
 [traversal-excludes]
-third-party = [{ name = "epoch-journal", version = "=0.2.0-beta.2" }]
+third-party = [{ name = "epoch-journal", version = "0.2.0-beta.3" }]
 
 # aura-events depends only on serde, serde_json and uuid by default. A proc
 # macro's dependencies build on the host, so a workspace-hack dependency on
