@@ -458,7 +458,6 @@ impl RunRecord {
     }
 
     /// A receiver that sees every change to the run's facts.
-    #[cfg(test)]
     pub(super) fn watch(&self) -> watch::Receiver<Option<RunFacts>> {
         self.facts.subscribe()
     }

@@ -28,7 +28,7 @@ use aura_events::agent::AgentEvent;
 use aura_events::run::{SessionEvent, SessionEventPayload};
 use aura_events::{RunId, SequenceNumber, SessionId, Timestamp};
 use bytes::Bytes;
-use futures::{FutureExt, Stream};
+use futures::{FutureExt, Stream, StreamExt};
 use tokio::sync::{Mutex, OwnedMutexGuard, broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tracing::Instrument;
@@ -52,6 +52,19 @@ pub enum Cursor {
     After(SequenceNumber),
     /// Only what is appended from now on.
     Live,
+}
+
+impl Cursor {
+    /// The first number a reader starting here has not seen, on a stream
+    /// whose newest number is the one given.
+    fn first_unseen(self, newest: Option<SequenceNumber>) -> SequenceNumber {
+        match self {
+            Self::Start => SequenceNumber::FIRST,
+            Self::From(seq) => seq,
+            Self::After(seq) => seq.next(),
+            Self::Live => newest.map_or(SequenceNumber::FIRST, SequenceNumber::next),
+        }
+    }
 }
 
 /// What a subscriber reads.
@@ -262,12 +275,7 @@ impl SessionJournal {
         let joined_at = self.latest();
 
         // The first sequence number this subscriber has not yet seen.
-        let mut expected = match cursor {
-            Cursor::Start => SequenceNumber::FIRST,
-            Cursor::From(seq) => seq,
-            Cursor::After(seq) => seq.next(),
-            Cursor::Live => joined_at.map_or(SequenceNumber::FIRST, SequenceNumber::next),
-        };
+        let mut expected = cursor.first_unseen(joined_at);
         let store = Arc::clone(&self.writer.store);
         let session_id = self.writer.session_id.clone();
 
@@ -281,43 +289,20 @@ impl SessionJournal {
 
             loop {
                 if let Some(to) = fill_to.take() {
-                    let mut from = expected;
-                    while from <= to {
-                        let page = match store.read(&session_id, from, to, REPLAY_PAGE).await {
-                            Ok(page) => page,
-                            Err(error) => {
-                                tracing::warn!(
-                                    session_id = %session_id, %from, %to, %error,
-                                    "journal replay could not read the store; the subscriber misses these events"
-                                );
-                                break;
+                    let mut stored = read_range_from_store(
+                        Arc::clone(&store),
+                        session_id.clone(),
+                        Cursor::From(expected),
+                        to,
+                    );
+                    while let Some(item) = stored.next().await {
+                        expected = match &item {
+                            JournalItem::Gap { resumed_at } => *resumed_at,
+                            JournalItem::Event(_) | JournalItem::Unknown { .. } => {
+                                item.seq().next()
                             }
                         };
-                        // A short page is the last one in range.
-                        let last_page = page.len() < REPLAY_PAGE;
-                        for entry in page {
-                            let item = match entry {
-                                JournalEntry::Event(event) => JournalItem::Event(event),
-                                JournalEntry::Undecodable { seq, raw } => {
-                                    JournalItem::Unknown { seq, raw }
-                                }
-                            };
-                            if let Some(gap) = advance(&mut expected, item.seq()) {
-                                yield gap;
-                            }
-                            yield item;
-                        }
-                        if last_page {
-                            break;
-                        }
-                        from = expected;
-                    }
-                    // What the store lacked up to `to` is missed. An early
-                    // event says so as it is delivered; without one, say it now
-                    // rather than at the next live event, which may never come.
-                    if early_event.is_none() && expected <= to {
-                        yield JournalItem::Gap { resumed_at: to.next() };
-                        expected = to.next();
+                        yield item;
                     }
                 }
                 if let Some(event) = early_event.take() {
@@ -495,6 +480,61 @@ impl JournalWriter {
         }
         Ok(event)
     }
+}
+
+/// Reads the given session's stream from the store alone, from the given
+/// cursor through the given last number, a page at a time, and then ends.
+/// It needs no journal, so it can read a session whether or not this
+/// process holds it.
+///
+/// When an entry's number is later than the one expected, a
+/// [`JournalItem::Gap`] comes before that entry. When the store is missing
+/// the end of the range, or a read fails, the stream ends with a gap that
+/// resumes at the number after the last one.
+pub(crate) fn read_range_from_store(
+    store: Arc<dyn JournalStore>,
+    session_id: SessionId,
+    from: Cursor,
+    last: SequenceNumber,
+) -> JournalSubscription {
+    let mut expected = from.first_unseen(Some(last));
+    Box::pin(async_stream::stream! {
+        let mut first = expected;
+        while first <= last {
+            let page = match store.read(&session_id, first, last, REPLAY_PAGE).await {
+                Ok(page) => page,
+                Err(error) => {
+                    tracing::warn!(
+                        session_id = %session_id, from = %first, to = %last, %error,
+                        "journal replay could not read the store; the reader misses these events"
+                    );
+                    break;
+                }
+            };
+            // A short page is the last one in range.
+            let last_page = page.len() < REPLAY_PAGE;
+            for entry in page {
+                let item = match entry {
+                    JournalEntry::Event(event) => JournalItem::Event(event),
+                    JournalEntry::Undecodable { seq, raw } => JournalItem::Unknown { seq, raw },
+                };
+                if let Some(gap) = advance(&mut expected, item.seq()) {
+                    yield gap;
+                }
+                yield item;
+            }
+            if last_page {
+                break;
+            }
+            first = expected;
+        }
+        // The store did not return every entry through the last number, so
+        // the reader missed some. Say so now rather than at the next event,
+        // which may never come.
+        if expected <= last {
+            yield JournalItem::Gap { resumed_at: last.next() };
+        }
+    })
 }
 
 /// Moves `expected` past an item at `seq` that is about to be delivered, and
@@ -1415,6 +1455,50 @@ mod tests {
 
         say_times(&evicted, run, 1).await;
         assert_eq!(take(&mut sub, 1).await, events(4..=4));
+    }
+
+    /// A range read from the store alone needs no journal, and ends once
+    /// it reaches its last number. Here the store keeps events 4 to 8 of 8.
+    /// A range that starts before 4 opens with a gap. A range whose last
+    /// number is past 8 ends with a gap that resumes after that last number,
+    /// since the store does not have its end.
+    #[tokio::test]
+    async fn a_range_read_from_the_store_ends_after_its_last_number() {
+        let store: Arc<dyn JournalStore> = Arc::new(InMemoryJournalStore::with_bounds(5, 8));
+        let journal = open("sess_1", Arc::clone(&store)).await;
+        say_times(&journal, RunId::mint(), 8).await;
+        drop(journal);
+        let read = |from: Cursor, last: u64| {
+            let items = read_range_from_store(
+                Arc::clone(&store),
+                SessionId::new("sess_1").unwrap(),
+                from,
+                seq(last),
+            );
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                items.map(|item| describe(&item)).collect::<Vec<_>>(),
+            )
+        };
+
+        assert_eq!(read(Cursor::After(seq(5)), 7).await.unwrap(), events(6..=7));
+        assert_eq!(
+            read(Cursor::Start, 5).await.unwrap(),
+            ["gap→4", "event 4", "event 5"]
+        );
+        assert_eq!(
+            read(Cursor::From(seq(7)), 10).await.unwrap(),
+            ["event 7", "event 8", "gap→11"]
+        );
+        assert_eq!(
+            read(Cursor::After(seq(8)), 8).await.unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            read(Cursor::Live, 8).await.unwrap(),
+            Vec::<String>::new(),
+            "a live cursor reads only what comes after the range"
+        );
     }
 
     /// An entry a newer binary wrote is a position in the stream, not a hole:
