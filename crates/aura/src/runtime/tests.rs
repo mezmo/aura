@@ -19,7 +19,9 @@ use aura_events::run::CancelCause;
 
 use super::prepare::{PrepareRequest, PreparedForRun};
 use super::record::RunRecord;
-use super::task::{MCP_CLOSE_TIMEOUT, STOP_GRACE};
+use super::task::{
+    ENDING_RETRY_FIRST_WAIT, ENDING_RETRY_LONGEST_WAIT, MCP_CLOSE_TIMEOUT, STOP_GRACE,
+};
 use super::*;
 use crate::builder::test_support::prepared_agent;
 use crate::builder::{ClientTool, no_run_tools};
@@ -33,7 +35,7 @@ use crate::provider_agent::{
     ProviderAgent, StreamError, StreamItem, StreamedUserContent, ToolResult, ToolResultKind,
 };
 use crate::run_context::{Attendance, RunContext};
-use crate::session_store::{JournalEntry, SkillLogKey};
+use crate::session_store::{FaultInjectingStore, InMemoryEventBus, JournalEntry, SkillLogKey};
 use crate::streaming::{AgentRun, RunOptions, StreamingAgent};
 use crate::streaming_request_hook::UsageState;
 use aura_events::McpServerStatus;
@@ -460,6 +462,28 @@ fn harness_with(
     journal_store: Arc<dyn JournalStore>,
     journals: Arc<InMemoryJournalStore>,
 ) -> Harness {
+    harness_with_approvals(
+        preparer,
+        retention,
+        store,
+        runs,
+        journal_store,
+        journals,
+        PendingApprovals::new(),
+    )
+}
+
+/// A harness as [`harness_with`] builds it, whose runtime keeps its runs'
+/// approvals in the given registry.
+fn harness_with_approvals(
+    preparer: TestPreparer,
+    retention: Duration,
+    store: Arc<dyn RunStore>,
+    runs: Arc<InMemoryRunStore>,
+    journal_store: Arc<dyn JournalStore>,
+    journals: Arc<InMemoryJournalStore>,
+    pending_approvals: PendingApprovals,
+) -> Harness {
     let preparer = Arc::new(preparer);
     let runtime = Arc::new(AgentRuntime::with_preparer(
         Arc::clone(&preparer) as Arc<dyn AgentPreparer>,
@@ -468,7 +492,7 @@ fn harness_with(
             journals: journal_store,
             skills: Arc::new(InMemorySkillInvocationStore::new()),
         },
-        PendingApprovals::new(),
+        pending_approvals,
         retention,
     ));
     Harness {
@@ -797,6 +821,11 @@ fn run_accepted(payload: &SessionEventPayload) -> bool {
         payload,
         SessionEventPayload::Lifecycle(LifecycleEvent::Accepted { .. })
     )
+}
+
+/// Whether the given payload is a run's terminal event, for a gated store.
+fn run_ending(payload: &SessionEventPayload) -> bool {
+    matches!(payload, SessionEventPayload::Lifecycle(lifecycle) if lifecycle.ends_run())
 }
 
 /// Waits until the run store holds a row for the given run that passes the
@@ -1262,28 +1291,72 @@ fn park_on(decision: DecisionId) -> Step {
     }))
 }
 
+/// How a [`RefusingOnceArmed`] store refuses an append.
+#[derive(Clone, Copy)]
+enum Refusal {
+    /// A failed request, which leaves the journal usable.
+    FailedRequest,
+    /// A conflict: an event from a second writer reaches the session first,
+    /// so the store holds the session past where the journal expects it,
+    /// and the journal is fenced (two writers detected).
+    Conflict,
+}
+
+/// The event a second writer appends to a session, for a
+/// [`Refusal::Conflict`].
+fn second_writers_event() -> SessionEventPayload {
+    SessionEventPayload::Agent(AgentEvent::single_agent(AgentEventPayload::TextDelta {
+        content: "from another writer".to_owned(),
+    }))
+}
+
 struct RefusingOnceArmed {
     inner: Arc<InMemoryJournalStore>,
-    /// Whether it refuses the appends it picks.
-    armed: AtomicBool,
+    /// How many more of the appends it picks it refuses.
+    refusals_left: std::sync::atomic::AtomicUsize,
+    /// How many appends it has refused.
+    refusals_made: std::sync::atomic::AtomicUsize,
     /// Picks the appends it refuses.
     refuses: fn(&SessionEventPayload) -> bool,
+    refusal: Refusal,
 }
 
 impl RefusingOnceArmed {
-    fn over(inner: &Arc<InMemoryJournalStore>, refuses: fn(&SessionEventPayload) -> bool) -> Self {
+    fn over(
+        inner: &Arc<InMemoryJournalStore>,
+        refuses: fn(&SessionEventPayload) -> bool,
+        refusal: Refusal,
+    ) -> Self {
         Self {
             inner: Arc::clone(inner),
-            armed: AtomicBool::new(false),
+            refusals_left: std::sync::atomic::AtomicUsize::new(0),
+            refusals_made: std::sync::atomic::AtomicUsize::new(0),
             refuses,
+            refusal,
         }
+    }
+
+    /// Refuses the next given number of appends the store picks, and takes
+    /// the rest.
+    fn arm(&self, refusal_count: usize) {
+        self.refusals_left.store(refusal_count, Ordering::SeqCst);
+    }
+
+    /// Refuses every append the store picks until it is armed again.
+    fn arm_for_good(&self) {
+        self.arm(usize::MAX);
+    }
+
+    fn refusals_made(&self) -> usize {
+        self.refusals_made.load(Ordering::SeqCst)
     }
 }
 
 #[async_trait]
 impl JournalStore for RefusingOnceArmed {
-    /// Refuses the append once the store is armed and `refuses` picks it,
-    /// and takes every other append.
+    /// Refuses the append, the way `refusal` says, and counts it, while the
+    /// store is armed for another refusal and `refuses` picks the append.
+    /// Takes every other append.
     async fn append(
         &self,
         session: &SessionId,
@@ -1292,10 +1365,30 @@ impl JournalStore for RefusingOnceArmed {
         at: aura_events::Timestamp,
         payload: SessionEventPayload,
     ) -> Result<Arc<SessionEvent>, SessionStoreError> {
-        if self.armed.load(Ordering::SeqCst) && (self.refuses)(&payload) {
-            return Err(SessionStoreError::Request {
-                reason: "refused".to_owned(),
-            });
+        let refused = (self.refuses)(&payload)
+            && self
+                .refusals_left
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok();
+        if refused {
+            self.refusals_made.fetch_add(1, Ordering::SeqCst);
+            match self.refusal {
+                Refusal::FailedRequest => {
+                    return Err(SessionStoreError::Request {
+                        reason: "refused".to_owned(),
+                    });
+                }
+                // The second writer's event goes in first, so the append
+                // below expects the session where it no longer is.
+                Refusal::Conflict => {
+                    let newest = self.inner.latest(session).await?;
+                    self.inner
+                        .append(session, newest, None, at, second_writers_event())
+                        .await?;
+                }
+            }
         }
         self.inner
             .append(session, expected, run_id, at, payload)
@@ -1320,15 +1413,16 @@ impl JournalStore for RefusingOnceArmed {
     }
 }
 
-/// A harness whose journal store refuses, once armed, every append the
-/// given check picks.
+/// A harness whose journal store refuses, as the given refusal and once
+/// armed, the appends the given check picks.
 fn harness_refusing(
     preparer: TestPreparer,
     refuses: fn(&SessionEventPayload) -> bool,
+    refusal: Refusal,
 ) -> (Harness, Arc<RefusingOnceArmed>) {
     let runs = Arc::new(InMemoryRunStore::new());
     let journals = Arc::new(InMemoryJournalStore::new());
-    let refusing = Arc::new(RefusingOnceArmed::over(&journals, refuses));
+    let refusing = Arc::new(RefusingOnceArmed::over(&journals, refuses, refusal));
     let h = harness_with(
         preparer,
         DEFAULT_RETENTION,
@@ -1388,12 +1482,13 @@ async fn a_run_whose_accepted_is_refused_leaves_the_sessions_last_run() {
             vec![Prepared::Fake(vec![park_on(DecisionId::generate())])],
         ),
         run_accepted,
+        Refusal::FailedRequest,
     );
     let session = SessionId::new("s1").unwrap();
     let parked = h.runtime.start(on_session("s1", "q")).await.unwrap();
     assert_eq!(h.ended(parked).await.run().status, RunStatus::Parked);
 
-    refusing.armed.store(true, Ordering::SeqCst);
+    refusing.arm_for_good();
     let refused = h.runtime.start(on_session("s1", "resume")).await.unwrap();
     assert_eq!(
         h.settled(refused).await,
@@ -1405,11 +1500,13 @@ async fn a_run_whose_accepted_is_refused_leaves_the_sessions_last_run() {
     assert_eq!(h.runtime.session_state(&session), Some(AgentState::Parked));
 }
 
-/// A run whose ending the journal refused keeps the facts its journaled
-/// events gave it, which carry no ending. The session's last run stays the
-/// one before it, and the session reads by that run, here parked.
+/// A second writer fences the journal before a run's ending lands. Once
+/// fenced (two writers detected), the journal refuses the ending, and the
+/// run keeps the facts its journaled events gave it, which carry no ending.
+/// The session's last run stays the one before it, and the session reads
+/// by that run, here parked.
 #[tokio::test]
-async fn a_run_whose_ending_is_refused_leaves_the_sessions_last_run() {
+async fn a_run_whose_ending_is_fenced_leaves_the_sessions_last_run() {
     let (h, refusing) = harness_refusing(
         TestPreparer::new(
             &["a"],
@@ -1418,16 +1515,17 @@ async fn a_run_whose_ending_is_refused_leaves_the_sessions_last_run() {
                 Prepared::Fake(Vec::new()),
             ],
         ),
-        |payload| matches!(payload, SessionEventPayload::Lifecycle(lifecycle) if lifecycle.ends_run()),
+        run_ending,
+        Refusal::Conflict,
     );
     let session = SessionId::new("s1").unwrap();
     let parked = h.runtime.start(on_session("s1", "q")).await.unwrap();
     assert_eq!(h.ended(parked).await.run().status, RunStatus::Parked);
 
-    refusing.armed.store(true, Ordering::SeqCst);
-    let refused = h.runtime.start(on_session("s1", "resume")).await.unwrap();
+    refusing.arm(1);
+    let fenced = h.runtime.start(on_session("s1", "resume")).await.unwrap();
     assert_eq!(
-        h.ended(refused).await.run().status,
+        h.ended(fenced).await.run().status,
         RunStatus::Running,
         "the run's facts carry no ending"
     );
@@ -3217,6 +3315,419 @@ async fn a_run_cancelled_while_preparing_has_the_fold_of_its_journal_as_its_row(
     assert!(h.runtime.cancel(&run, CancelCause::External, None));
     assert_eq!(h.ended(run).await.run().status, RunStatus::Cancelled);
     assert_row_is_the_fold_of_the_journal(&h, run).await;
+}
+
+// ---------------------------------------------------------------------------
+// A run's ending, written until the journal takes it
+// ---------------------------------------------------------------------------
+
+/// The text logged on this thread at INFO and above while it is held.
+struct CapturedLog {
+    text: Arc<LogText>,
+    _subscriber: tracing::subscriber::DefaultGuard,
+    /// A second live dispatcher. With only one, tracing caches a callsite's
+    /// interest from the first thread to reach it, which may be another
+    /// test's thread with no subscriber.
+    _second_dispatcher: tracing::Dispatch,
+}
+
+/// The buffer a [`CapturedLog`]'s subscriber writes to.
+#[derive(Default)]
+struct LogText(Mutex<Vec<u8>>);
+
+impl std::io::Write for &LogText {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl CapturedLog {
+    /// Starts capturing what this thread logs. A current-thread test
+    /// runtime runs the runtime's tasks on this thread too.
+    fn start() -> Self {
+        let text = Arc::new(LogText::default());
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(Arc::clone(&text))
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .finish();
+        Self {
+            _second_dispatcher: tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()),
+            _subscriber: tracing::subscriber::set_default(subscriber),
+            text,
+        }
+    }
+
+    /// The lines logged so far that contain the given text.
+    fn lines_with(&self, text: &str) -> Vec<String> {
+        String::from_utf8_lossy(&self.text.0.lock().unwrap())
+            .lines()
+            .filter(|line| line.contains(text))
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+/// The warning logged at the first refusal of one of a run's ending events.
+const ENDING_REFUSED_WARNING: &str = "the session journal refused an event of the run's ending";
+
+/// The info line logged when a refused ending event lands.
+const ENDING_LANDED_INFO: &str = "the session journal took the event of the run's ending";
+
+/// The warning logged when a fence stops a run's ending.
+const ENDING_FENCED_WARNING: &str =
+    "another writer has the session, so the run's ending cannot be written";
+
+/// The warning a drain logs for the runs whose endings never landed.
+const ENDINGS_LET_GO_WARNING: &str =
+    "runs were still ending when the shutdown grace period ran out; letting them go";
+
+/// A journal store refuses a run's terminal event a few times and then
+/// takes it. The run keeps the ending it reached, an observer's
+/// subscription sees it, and its row reads ended and is the fold of its
+/// journal. Until then the run keeps its session: a start there is refused
+/// as busy, and `idle()` waits. One warning is logged at the first refusal
+/// and one info line when the ending lands.
+#[tokio::test(start_paused = true)]
+async fn a_refused_ending_is_appended_again_until_the_journal_takes_it() {
+    use futures::StreamExt;
+
+    let log = CapturedLog::start();
+    let (h, refusing) = harness_refusing(
+        TestPreparer::new(
+            &["a"],
+            vec![Prepared::Fake(Vec::new()), Prepared::Fake(Vec::new())],
+        ),
+        run_ending,
+        Refusal::FailedRequest,
+    );
+    let session = SessionId::new("s1").unwrap();
+    let mut watching = h
+        .runtime
+        .attach(&session, Attach::collecting())
+        .await
+        .unwrap();
+    refusing.arm_for_good();
+
+    let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    eventually(
+        "the journal has refused the run's ending three times",
+        || refusing.refusals_made() >= 3,
+    )
+    .await;
+    assert_eq!(
+        h.runtime.facts(&run).map(|facts| facts.run().status),
+        Some(RunStatus::Running)
+    );
+    assert_eq!(
+        h.runs
+            .get(&run)
+            .await
+            .unwrap()
+            .map(|facts| facts.run().status),
+        Some(RunStatus::Running)
+    );
+    let busy = h.runtime.start(on_session("s1", "q")).await;
+    assert!(
+        matches!(busy, Err(StartError::RunInProgress(live)) if live == run),
+        "{busy:?}"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), h.runtime.idle())
+            .await
+            .is_err(),
+        "idle waits for the run's ending"
+    );
+
+    refusing.arm(0);
+    let facts = h.ended(run).await;
+    assert_eq!(
+        facts.run().status,
+        RunStatus::Finished,
+        "the run keeps the ending it reached"
+    );
+    assert_row_is_the_fold_of_the_journal(&h, run).await;
+    tokio::time::timeout(PATIENCE, async {
+        loop {
+            match watching.next().await {
+                Some(crate::journal::JournalItem::Event(event))
+                    if event.run_id == Some(run) && kind(&event) == "finished" =>
+                {
+                    return;
+                }
+                Some(_) => {}
+                None => panic!("the subscription ended before the run's ending"),
+            }
+        }
+    })
+    .await
+    .expect("the subscription sees the run's ending");
+    let events = h.journal(&session).await;
+    assert_eq!(
+        events.iter().filter(|event| event.ends_run()).count(),
+        1,
+        "the run has one ending: {:?}",
+        kinds(&events)
+    );
+    tokio::time::timeout(PATIENCE, h.runtime.idle())
+        .await
+        .expect("idle resolves once the ending lands");
+    assert_eq!(log.lines_with(ENDING_REFUSED_WARNING).len(), 1);
+    let landed = log.lines_with(ENDING_LANDED_INFO);
+    assert_eq!(landed.len(), 1, "{landed:?}");
+    assert!(landed[0].contains(&run.to_string()), "{landed:?}");
+
+    let next = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    assert_eq!(h.ended(next).await.run().status, RunStatus::Finished);
+}
+
+/// A run whose event the journal refuses while it works stops there. Its
+/// closing reading and then its `Failed`, which says the journal refused
+/// its events, land once the store takes appends again, and until then the
+/// run keeps its session.
+#[tokio::test(start_paused = true)]
+async fn a_run_stopped_by_a_refused_event_fails_once_the_store_takes_appends_again() {
+    let opened = Arc::new(Notify::new());
+    let (h, refusing) = harness_refusing(
+        TestPreparer::new(
+            &["a"],
+            vec![Prepared::Fake(vec![
+                Step::Wait(Arc::clone(&opened)),
+                Step::Emit(Box::new(AgentEventPayload::TextDelta {
+                    content: "refused".to_owned(),
+                })),
+                Step::Wait(Arc::new(Notify::new())),
+            ])],
+        ),
+        |_| true,
+        Refusal::FailedRequest,
+    );
+    let session = SessionId::new("s1").unwrap();
+    let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    eventually("the run is running", || {
+        h.runtime
+            .facts(&run)
+            .is_some_and(|facts| facts.run().status == RunStatus::Running)
+    })
+    .await;
+
+    refusing.arm_for_good();
+    opened.notify_one();
+    eventually(
+        "the journal has refused the run's event and then its ending",
+        || refusing.refusals_made() >= 3,
+    )
+    .await;
+    let busy = h.runtime.start(on_session("s1", "q")).await;
+    assert!(
+        matches!(busy, Err(StartError::RunInProgress(live)) if live == run),
+        "{busy:?}"
+    );
+
+    refusing.arm(0);
+    assert_eq!(h.ended(run).await.run().status, RunStatus::Failed);
+    let events = h.journal(&session).await;
+    assert_eq!(
+        kinds(&events),
+        ["accepted", "started", "session_info", "usage", "failed"]
+    );
+    match last_lifecycle(&events) {
+        LifecycleEvent::Failed { error, .. } => assert!(
+            error.starts_with("the session journal refused the run's events"),
+            "{error}"
+        ),
+        other => panic!("not Failed: {other:?}"),
+    }
+    assert_row_is_the_fold_of_the_journal(&h, run).await;
+}
+
+/// A second writer fences the session's journal while a run's ending is
+/// written. The ending is not tried again: one warning says it cannot be
+/// written, the session is freed at once, and the next start runs on a new
+/// journal that goes on after the second writer's event.
+#[tokio::test(start_paused = true)]
+async fn a_fence_while_the_ending_is_written_frees_the_session_without_trying_again() {
+    let log = CapturedLog::start();
+    let (h, refusing) = harness_refusing(
+        TestPreparer::new(
+            &["a"],
+            vec![Prepared::Fake(Vec::new()), Prepared::Fake(Vec::new())],
+        ),
+        run_ending,
+        Refusal::Conflict,
+    );
+    let session = SessionId::new("s1").unwrap();
+    refusing.arm(1);
+
+    let started_at = tokio::time::Instant::now();
+    let fenced = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    assert_eq!(
+        h.ended(fenced).await.run().status,
+        RunStatus::Running,
+        "the run's ending was never written"
+    );
+    assert!(
+        started_at.elapsed() < ENDING_RETRY_FIRST_WAIT,
+        "the ending was not tried again: {:?}",
+        started_at.elapsed()
+    );
+    assert_eq!(refusing.refusals_made(), 1);
+    let fence_warnings = log.lines_with(ENDING_FENCED_WARNING);
+    assert_eq!(fence_warnings.len(), 1, "{fence_warnings:?}");
+    assert!(
+        fence_warnings[0].contains(&fenced.to_string()),
+        "{fence_warnings:?}"
+    );
+    assert!(log.lines_with(ENDING_REFUSED_WARNING).is_empty());
+    assert_eq!(h.runtime.session_state(&session), Some(AgentState::Done));
+
+    let events = h.journal(&session).await;
+    let second_writers = events.last().expect("the second writer's event");
+    assert_eq!(kind(second_writers), "text_delta");
+    assert_eq!(second_writers.run_id, None);
+    let next = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    let next = h.ended(next).await;
+    assert_eq!(next.run().status, RunStatus::Finished);
+    assert_eq!(
+        next.run().first_event.seq,
+        second_writers.seq.next(),
+        "the next run's journal goes on after the second writer's event"
+    );
+}
+
+/// A drain while two runs' endings are refused ends after its grace: a run
+/// writing its own ending and a run the drain abandons are let go without
+/// their endings, one warning names both, and neither ending is tried
+/// again after the drain.
+#[tokio::test(start_paused = true)]
+async fn a_drain_lets_go_of_runs_whose_endings_the_journal_keeps_refusing() {
+    let log = CapturedLog::start();
+    let (h, refusing) = harness_refusing(
+        TestPreparer::new(
+            &["a"],
+            vec![
+                Prepared::Fake(Vec::new()),
+                Prepared::Fake(vec![Step::Stall]),
+            ],
+        ),
+        run_ending,
+        Refusal::FailedRequest,
+    );
+    refusing.arm_for_good();
+    let writing = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    eventually("the first run's ending is refused", || {
+        refusing.refusals_made() >= 1
+    })
+    .await;
+    let stalled = h.runtime.start(on_session("s2", "q")).await.unwrap();
+    eventually("the stalled run is running", || {
+        h.runtime
+            .facts(&stalled)
+            .is_some_and(|facts| facts.run().status == RunStatus::Running)
+    })
+    .await;
+
+    let grace = Duration::from_secs(1);
+    let drained_at = tokio::time::Instant::now();
+    tokio::time::timeout(PATIENCE, h.runtime.drain(grace))
+        .await
+        .expect("the drain ends although the endings never land");
+    // With the clock paused, it moves only to the next timer's deadline, so
+    // the drain's two grace periods add up to exactly its time.
+    assert_eq!(
+        drained_at.elapsed(),
+        grace * 2,
+        "the runs were given the grace and the endings being written one more"
+    );
+    let refusals_at_the_drains_end = refusing.refusals_made();
+    tokio::time::sleep(ENDING_RETRY_LONGEST_WAIT * 2).await;
+    assert_eq!(
+        refusing.refusals_made(),
+        refusals_at_the_drains_end,
+        "no ending is tried again after the drain"
+    );
+
+    let let_go = log.lines_with(ENDINGS_LET_GO_WARNING);
+    assert_eq!(let_go.len(), 1, "{let_go:?}");
+    for (run, session) in [(writing, "s1"), (stalled, "s2")] {
+        assert!(let_go[0].contains(&run.to_string()), "{let_go:?}");
+        assert_eq!(h.runtime.facts(&run), None, "the drain let the run go");
+        let session = SessionId::new(session).unwrap();
+        assert_eq!(h.runtime.session_state(&session), None);
+        let events = h.journal(&session).await;
+        assert!(
+            events.iter().all(|event| !event.ends_run()),
+            "the run's ending never landed: {:?}",
+            kinds(&events)
+        );
+    }
+    tokio::time::timeout(PATIENCE, h.runtime.idle())
+        .await
+        .expect("idle resolves once the drain lets the runs go");
+}
+
+/// A drain's warning names only the runs whose endings never landed. A run
+/// whose ending the journal took, but whose approvals are still being
+/// cancelled when the drain's grace runs out, is left out. A run whose
+/// ending the journal keeps refusing is named.
+#[tokio::test(start_paused = true)]
+async fn a_drains_warning_names_only_the_runs_whose_endings_never_landed() {
+    let log = CapturedLog::start();
+    let runs = Arc::new(InMemoryRunStore::new());
+    let journals = Arc::new(InMemoryJournalStore::new());
+    let refusing = Arc::new(RefusingOnceArmed::over(
+        &journals,
+        run_ending,
+        Refusal::FailedRequest,
+    ));
+    let h = harness_with_approvals(
+        TestPreparer::new(
+            &["a"],
+            vec![Prepared::Fake(Vec::new()), Prepared::Fake(Vec::new())],
+        ),
+        DEFAULT_RETENTION,
+        Arc::clone(&runs) as Arc<dyn RunStore>,
+        runs,
+        Arc::clone(&refusing) as Arc<dyn JournalStore>,
+        journals,
+        PendingApprovals::with_backend(
+            Arc::new(FaultInjectingStore::stalling_cancel_request()),
+            Arc::new(InMemoryEventBus::new()),
+        ),
+    );
+    let run_cancelling_approvals = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    eventually("the first run's ending is in the journal", || {
+        h.runtime
+            .facts(&run_cancelling_approvals)
+            .is_some_and(|facts| facts.run().status == RunStatus::Finished)
+    })
+    .await;
+    refusing.arm_for_good();
+    let run_with_refused_ending = h.runtime.start(on_session("s2", "q")).await.unwrap();
+    eventually("the second run's ending is refused", || {
+        refusing.refusals_made() >= 1
+    })
+    .await;
+
+    tokio::time::timeout(PATIENCE, h.runtime.drain(Duration::from_secs(1)))
+        .await
+        .expect("the drain ends although the runs never settle");
+
+    let let_go = log.lines_with(ENDINGS_LET_GO_WARNING);
+    assert_eq!(let_go.len(), 1, "{let_go:?}");
+    assert!(
+        !let_go[0].contains(&run_cancelling_approvals.to_string()),
+        "the run whose ending is in the journal is not named: {let_go:?}"
+    );
+    assert!(
+        let_go[0].contains(&run_with_refused_ending.to_string()),
+        "the run whose ending the journal refuses is named: {let_go:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -377,10 +377,13 @@ impl AgentRuntime {
     /// 3. Abandons any run still going: aborts its task and writes its
     ///    `Cancelled` ending for it. Writing those endings, and waiting for
     ///    runs that were already writing their own, gets one more `grace` in
-    ///    total.
+    ///    total, however often the journal refuses them meanwhile. A warning
+    ///    names each run whose ending has not landed by then.
     /// 4. Lets go of every run and session, and the sessions' journals with
-    ///    them, and aborts every run's task. An append that had already taken
-    ///    a journal's lock still lands (see
+    ///    them, and aborts every run's task. That stops the retries of an
+    ///    ending still being written, so those runs are let go without the
+    ///    rest of their endings. An append that had already taken a
+    ///    journal's lock still lands (see
     ///    [`AppendPermit::append`](crate::journal::AppendPermit::append)).
     ///    Nothing starts after a drain, so nothing needs them. It also stops
     ///    the recorder and cancels `shut_down`, so no attach, detach or stop
@@ -438,9 +441,25 @@ impl AgentRuntime {
             }));
         let endings = futures::future::join(written, all_settled(&taken));
         if tokio::time::timeout(grace, endings).await.is_err() {
+            // A run settles only once the work after its ending is done, so a
+            // run that has not settled may have its ending in the journal
+            // already. Its facts say whether: the journal's projection applies
+            // the terminal event to them.
+            let runs_without_endings = live
+                .iter()
+                .filter(|record| {
+                    !record.is_settled()
+                        && !record
+                            .facts()
+                            .is_some_and(|facts| facts.run().status.is_terminal())
+                })
+                .map(|record| record.id.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
             tracing::warn!(
                 ?grace,
-                "endings were still being written when the shutdown grace period ran out; letting the runs go without them"
+                %runs_without_endings,
+                "runs were still ending when the shutdown grace period ran out; letting them go"
             );
         }
 
@@ -460,9 +479,10 @@ impl AgentRuntime {
     }
 
     /// Resolves once no run is live on this runtime, meaning no session has
-    /// a run preparing or streaming, or once a drain has let every run go. A
-    /// run stops being live when its ending frees its session, after the
-    /// journal has applied the ending to the run's facts.
+    /// a run preparing, streaming or writing its ending, or once a drain has
+    /// let every run go. A run stops being live when its ending frees its
+    /// session, which waits for the journal to take the ending (see
+    /// `task::finish_run`).
     pub async fn idle(&self) {
         let mut live = self.shared.live_runs.subscribe();
         tokio::select! {
