@@ -194,6 +194,15 @@ impl FallbackToolExecutor {
                                 state.has_native_tool_calls = true;
                             }
 
+                            // The turn's usage goes on before its calls run, so
+                            // a run stopped during a slow call has already
+                            // counted the turn.
+                            let end_of_turn = if matches!(item, Ok(StreamItem::TurnUsage(..))) {
+                                yield item;
+                                None
+                            } else {
+                                Some(item)
+                            };
                             for parsed_call in tool_calls {
                                 let tool_call_id = generate_fallback_tool_id();
 
@@ -253,6 +262,10 @@ impl FallbackToolExecutor {
                                     }
                                 }
                             }
+                            if let Some(item) = end_of_turn {
+                                yield item;
+                            }
+                            continue;
                         }
 
                         // Forward the final marker
@@ -433,6 +446,36 @@ mod tests {
             "{items:?}"
         );
         assert_eq!(usage.tool_calls(), 1);
+    }
+
+    /// A turn's usage goes on before the fallback calls in its text run.
+    #[tokio::test]
+    async fn a_turn_s_usage_goes_on_before_its_fallback_calls_run() {
+        let model_output = futures::stream::iter([
+            Ok(StreamItem::StreamAssistantItem(
+                StreamedAssistantContent::Text(
+                    r#"{"name": "lookup", "parameters": {"q": "x"}}"#.to_string(),
+                ),
+            )),
+            Ok(StreamItem::TurnUsage(rig::completion::Usage::new(), None)),
+        ])
+        .boxed();
+
+        let kinds: Vec<&str> = executor()
+            .wrap_stream(model_output)
+            .map(|item| match item {
+                Ok(StreamItem::StreamAssistantItem(StreamedAssistantContent::Text(_))) => "text",
+                Ok(StreamItem::TurnUsage(..)) => "usage",
+                Ok(StreamItem::StreamAssistantItem(StreamedAssistantContent::ToolCall(_))) => {
+                    "call"
+                }
+                Ok(StreamItem::StreamUserItem(StreamedUserContent::ToolResult(_))) => "result",
+                _ => "other",
+            })
+            .collect()
+            .await;
+
+        assert_eq!(kinds, ["text", "usage", "call", "result"]);
     }
 
     /// A model's text naming the `lookup` tool, then the end of its turn.

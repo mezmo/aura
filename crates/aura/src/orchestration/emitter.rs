@@ -11,6 +11,7 @@ use tokio::sync::mpsc;
 
 use crate::provider_agent::{StreamError, StreamItem, StreamedAssistantContent};
 use crate::run_context::RunContext;
+use crate::streaming_request_hook::UsageState;
 
 /// An orchestrated run's sender for its events, to its item stream and its
 /// event channel.
@@ -57,6 +58,35 @@ impl Emitter {
     pub(crate) async fn emit_item(&self, item: StreamItem) {
         let event = channel_event(&item);
         let _turn = self.turn.lock().await;
+        self.send_to_both_streams(item, event).await;
+    }
+
+    /// Sends the run's usage so far, read from the given counters, as the
+    /// coordinator's `UsageRecorded`. It goes to both streams, as
+    /// [`emit`](Self::emit) sends an event. The counters are read while this
+    /// emitter's turn is held. So when several workers add their model turns
+    /// to the counters and send at the same moment, no figure sent is lower
+    /// than one sent before it.
+    pub(crate) async fn emit_usage_so_far(&self, usage_state: &UsageState) {
+        let _turn = self.turn.lock().await;
+        let (prompt, completion, total) = usage_state.get_final_usage();
+        let event = AgentEvent::new(
+            EmittingAgent::coordinator(),
+            AgentEventPayload::UsageRecorded {
+                usage: TokenUsage {
+                    prompt_tokens: TokenCount::new(prompt),
+                    completion_tokens: TokenCount::new(completion),
+                    total_tokens: TokenCount::new(total),
+                },
+            },
+        );
+        let item = StreamItem::AgentEvent(Box::new(event.clone()));
+        self.send_to_both_streams(item, Some(event)).await;
+    }
+
+    /// Sends the given item on the item stream, then the given event on the
+    /// run's channel. The caller holds the emitter's turn.
+    async fn send_to_both_streams(&self, item: StreamItem, event: Option<AgentEvent>) {
         let _ = self.items.send(Ok(item)).await;
         if let Some(event) = event {
             self.run.emit(event).await;

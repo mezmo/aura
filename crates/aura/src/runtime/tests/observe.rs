@@ -123,7 +123,7 @@ async fn a_subscription_reads_the_sessions_stream_from_its_cursor() {
     let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
     let facts = h.ended(run).await;
     assert_eq!(
-        facts.run.status,
+        facts.run().status,
         RunStatus::Finished,
         "the claim held through the run"
     );
@@ -140,8 +140,11 @@ async fn a_subscription_reads_the_sessions_stream_from_its_cursor() {
             other => panic!("not an event: {other:?}"),
         }
     }
-    assert_eq!(seen.first(), Some(&"observer_attached"), "{seen:?}");
-    assert_eq!(seen.get(1), Some(&"started"), "{seen:?}");
+    assert_eq!(
+        seen[..3],
+        ["observer_attached", "accepted", "started"],
+        "{seen:?}"
+    );
     assert_eq!(seen.last(), Some(&"finished"), "{seen:?}");
 
     let mut replay = h
@@ -238,7 +241,7 @@ async fn a_run_started_under_a_claim_sees_it_from_the_start() {
     assert_eq!(worker.attendance(), attended);
 
     gate.notify_one();
-    assert_eq!(h.ended(run).await.run.status, RunStatus::Finished);
+    assert_eq!(h.ended(run).await.run().status, RunStatus::Finished);
     claim.detach().await;
 }
 
@@ -264,14 +267,14 @@ async fn a_live_run_whose_last_claimant_leaves_is_cancelled_as_unclaimed() {
     collector.detach().await;
     assert!(context.attendance().claimed);
     assert_eq!(
-        h.runtime.facts(&run).unwrap().run.status,
+        h.runtime.facts(&run).unwrap().run().status,
         RunStatus::Running
     );
 
     claim.detach().await;
     assert!(!context.attendance().claimed);
     let facts = h.ended(run).await;
-    assert_eq!(facts.run.status, RunStatus::Cancelled);
+    assert_eq!(facts.run().status, RunStatus::Cancelled);
 
     let events = h.journal(&s).await;
     assert_eq!(
@@ -279,17 +282,19 @@ async fn a_live_run_whose_last_claimant_leaves_is_cancelled_as_unclaimed() {
         [
             "observer_attached",
             "observer_attached",
+            "accepted",
             "started",
             "session_info",
             "observer_detached",
             "observer_detached",
             "claims_exhausted",
+            "stop_requested",
             "usage",
             "cancelled",
         ]
     );
     assert!(
-        events[4..].iter().all(|event| event.run_id == Some(run)),
+        events[2..].iter().all(|event| event.run_id == Some(run)),
         "events while the run was live name it"
     );
     match last_lifecycle(&events) {
@@ -328,12 +333,12 @@ async fn a_run_under_continue_outlives_its_claimant() {
     claim.detach().await;
     h.journaled(&s, "claims_exhausted").await;
     assert_eq!(
-        h.runtime.facts(&run).unwrap().run.status,
+        h.runtime.facts(&run).unwrap().run().status,
         RunStatus::Running
     );
 
     gate.notify_one();
-    assert_eq!(h.ended(run).await.run.status, RunStatus::Finished);
+    assert_eq!(h.ended(run).await.run().status, RunStatus::Finished);
 }
 
 /// Attaching and detaching during a run update the run's context at once.
@@ -368,7 +373,7 @@ async fn attaching_mid_run_reaches_the_runs_context() {
     assert!(context.attendance().claimed);
 
     claim.detach().await;
-    assert_eq!(h.ended(run).await.run.status, RunStatus::Cancelled);
+    assert_eq!(h.ended(run).await.run().status, RunStatus::Cancelled);
     let events = h.journal(&s).await;
     let attaches: Vec<_> = events
         .iter()
@@ -434,13 +439,13 @@ async fn drain_ends_subscriptions_and_refuses_new_ones() {
 /// and the observer's detach is recorded on the new journal.
 #[tokio::test]
 async fn a_reopened_fenced_session_keeps_its_observers() {
+    // The journal is fenced (two writers detected) before the run starts,
+    // so the run is never prepared, and the preparer's list below has no
+    // entry for it.
     let gate = Arc::new(Notify::new());
     let h = harness(TestPreparer::new(
         &["a"],
-        vec![
-            Prepared::Scripted(vec![ScriptedTurn::text("one")]),
-            Prepared::Fake(vec![Step::Wait(gate)]),
-        ],
+        vec![Prepared::Fake(vec![Step::Wait(gate)])],
     ));
     let s = session("s1");
 
@@ -458,7 +463,11 @@ async fn a_reopened_fenced_session_keeps_its_observers() {
         .await
         .unwrap();
     let fenced = h.runtime.start(on_session("s1", "q")).await.unwrap();
-    assert_eq!(h.ended(fenced).await.run.status, RunStatus::Failed);
+    assert_eq!(
+        h.settled(fenced).await,
+        None,
+        "the journal, fenced (two writers detected), refused the run's `Accepted`"
+    );
 
     match h.runtime.attach(&s, Attach::claiming()).await {
         Err(AttachError::AlreadyClaimed { by }) => assert_eq!(by, claim.observer().id),
@@ -475,17 +484,21 @@ async fn a_reopened_fenced_session_keeps_its_observers() {
             other => panic!("not an event: {other:?}"),
         }
     }
-    assert_eq!(seen, ["observer_attached", "text_delta", "started"]);
+    assert_eq!(
+        seen,
+        ["observer_attached", "text_delta", "accepted", "started"]
+    );
 
     claim.detach().await;
-    assert_eq!(h.ended(run).await.run.status, RunStatus::Cancelled);
+    assert_eq!(h.ended(run).await.run().status, RunStatus::Cancelled);
     let events = h.journal(&s).await;
-    let tail: Vec<_> = kinds(&events).into_iter().rev().take(4).collect();
+    let tail: Vec<_> = kinds(&events).into_iter().rev().take(5).collect();
     assert_eq!(
         tail,
         [
             "cancelled",
             "usage",
+            "stop_requested",
             "claims_exhausted",
             "observer_detached"
         ]
@@ -499,11 +512,7 @@ async fn a_reopened_fenced_session_keeps_its_observers() {
 async fn a_claimant_leaving_as_the_run_ends_does_not_name_it() {
     let gate = Arc::new(Notify::new());
     let runs = Arc::new(InMemoryRunStore::new());
-    let store = Arc::new(GatedRunStore {
-        inner: Arc::clone(&runs),
-        gate: Arc::clone(&gate),
-        finishing: std::sync::atomic::AtomicUsize::new(0),
-    });
+    let store = Arc::new(GatedRunStore::over(&runs, Arc::clone(&gate)));
     let h = harness_over(
         TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]),
         DEFAULT_RETENTION,
@@ -515,18 +524,28 @@ async fn a_claimant_leaving_as_the_run_ends_does_not_name_it() {
     let claim = h.runtime.attach(&s, Attach::claiming()).await.unwrap();
     let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
     eventually("the run is writing its ending", || {
-        store.finishing.load(Ordering::SeqCst) == 1
+        store.gated_writes.load(Ordering::SeqCst) == 1
     })
     .await;
-    claim.detach().await;
+    // The ending's append holds the journal while the store writes the
+    // run's ending, so the detach is written once the gate opens.
+    let detached = tokio::spawn(claim.detach());
+    eventually("the claimant has left", || {
+        h.runtime
+            .observer_counts(&s)
+            .is_some_and(|counts| counts.claiming == 0)
+    })
+    .await;
     gate.notify_one();
+    detached.await.unwrap();
 
-    assert_eq!(h.ended(run).await.run.status, RunStatus::Finished);
+    assert_eq!(h.ended(run).await.run().status, RunStatus::Finished);
     let events = h.journal(&s).await;
     assert_eq!(
         kinds(&events),
         [
             "observer_attached",
+            "accepted",
             "started",
             "session_info",
             "usage",
@@ -560,10 +579,9 @@ struct GatedJournalStore {
     gate: Arc<Notify>,
     /// Which appends wait for the gate.
     gates: fn(&SessionEventPayload) -> bool,
-}
-
-fn every_event(_: &SessionEventPayload) -> bool {
-    true
+    /// Whether an append that waited for the gate is refused, rather than
+    /// stored.
+    refuses: bool,
 }
 
 pub(super) fn observer_attached(payload: &SessionEventPayload) -> bool {
@@ -582,8 +600,10 @@ fn observer_detached(payload: &SessionEventPayload) -> bool {
 
 #[async_trait]
 impl JournalStore for GatedJournalStore {
-    /// Waits for the gate before an append `gates` picks, so a test can
-    /// pause a caller mid-append.
+    /// Waits for the gate before an append that the store's `gates` check
+    /// picks, which lets a test pause a caller mid-append. After the gate,
+    /// refuses the append when `refuses` is set, as a durable store that
+    /// fails to write would.
     async fn append(
         &self,
         session: &SessionId,
@@ -594,6 +614,11 @@ impl JournalStore for GatedJournalStore {
     ) -> Result<Arc<SessionEvent>, SessionStoreError> {
         if (self.gates)(&payload) {
             self.gate.notified().await;
+            if self.refuses {
+                return Err(SessionStoreError::Request {
+                    reason: "the gated append is refused".to_owned(),
+                });
+            }
         }
         self.inner
             .append(session, expected, run_id, at, payload)
@@ -618,16 +643,81 @@ impl JournalStore for GatedJournalStore {
     }
 }
 
-/// An attach dropped while its event is being appended leaves no observer,
-/// no claim, and no session behind.
+/// The observer an attach or detach event names.
+fn observer_named(event: &SessionEvent) -> &ObserverId {
+    match &event.payload {
+        SessionEventPayload::Lifecycle(
+            LifecycleEvent::ObserverAttached { observer }
+            | LifecycleEvent::ObserverDetached { observer, .. },
+        ) => &observer.id,
+        other => panic!("not an attach or detach: {other:?}"),
+    }
+}
+
+/// An attach dropped while it waits for its turn, before its event's
+/// append has started, leaves no observer, no claim and no event behind.
 #[tokio::test]
-async fn an_attach_dropped_while_recording_leaves_nothing_behind() {
+async fn an_attach_dropped_before_its_append_starts_leaves_nothing_behind() {
     let gate = Arc::new(Notify::new());
     let h = harness_gating(
         TestPreparer::new(&["a"], vec![]),
         DEFAULT_RETENTION,
         &gate,
-        every_event,
+        observer_attached,
+    );
+    let s = session("s1");
+    // The store holds the first attach's event, so the second waits its
+    // turn behind it.
+    let first = tokio::spawn({
+        let runtime = Arc::clone(&h.runtime);
+        let s = s.clone();
+        async move { runtime.attach(&s, Attach::collecting()).await }
+    });
+    eventually("the first attach is registered", || {
+        h.runtime
+            .observer_counts(&s)
+            .is_some_and(|counts| counts.collecting == 1)
+    })
+    .await;
+
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(20),
+        h.runtime.attach(&s, Attach::claiming().present()),
+    )
+    .await;
+    assert!(dropped.is_err(), "the attach was still waiting its turn");
+    assert_eq!(
+        h.runtime
+            .observer_counts(&s)
+            .map_or(0, |counts| counts.claiming),
+        0,
+        "the claim goes with the dropped attach"
+    );
+
+    gate.notify_one();
+    let first = first.await.unwrap().unwrap();
+    let events = h.journal(&s).await;
+    assert_eq!(kinds(&events), ["observer_attached"]);
+    assert_eq!(observer_named(&events[0]), &first.observer().id);
+    first.detach().await;
+    eventually("the session is let go", || {
+        h.runtime.observer_counts(&s).is_none()
+    })
+    .await;
+}
+
+/// An attach dropped while its event is being appended is still journaled,
+/// since an append that has started finishes. Its detach is journaled after
+/// it. The claim goes at once, and the stream shows the observer coming and
+/// going.
+#[tokio::test]
+async fn an_attach_dropped_while_its_event_is_appended_is_journaled_and_detached() {
+    let gate = Arc::new(Notify::new());
+    let h = harness_gating(
+        TestPreparer::new(&["a"], vec![]),
+        DEFAULT_RETENTION,
+        &gate,
+        observer_attached,
     );
     let s = session("s1");
 
@@ -636,7 +726,7 @@ async fn an_attach_dropped_while_recording_leaves_nothing_behind() {
         h.runtime.attach(&s, Attach::claiming().present()),
     )
     .await;
-    assert!(dropped.is_err(), "the attach was still writing its record");
+    assert!(dropped.is_err(), "the attach was still appending its event");
     assert_eq!(
         h.runtime
             .observer_counts(&s)
@@ -644,17 +734,310 @@ async fn an_attach_dropped_while_recording_leaves_nothing_behind() {
         0,
         "the claim goes with the dropped attach"
     );
+
+    gate.notify_one();
+    h.journaled(&s, "observer_detached").await;
+    let events = h.journal(&s).await;
+    assert_eq!(kinds(&events), ["observer_attached", "observer_detached"]);
+    assert_eq!(observer_named(&events[0]), observer_named(&events[1]));
     eventually("the session is let go", || {
         h.runtime.observer_counts(&s).is_none()
     })
     .await;
+}
+
+/// An attach is dropped while its event is being appended, and the store
+/// then refuses the event. The attach leaves nothing behind. The observer
+/// and its claim go at once, and the runtime holds the session until the
+/// store answers. The stream then has no attach, no detach and no lost
+/// claim, and the session is let go.
+#[tokio::test]
+async fn an_attach_dropped_while_its_event_is_appended_and_then_refused_leaves_nothing_behind() {
+    let gate = Arc::new(Notify::new());
+    let h = harness_refusing_at_gate(TestPreparer::new(&["a"], vec![]), &gate, observer_attached);
+    let s = session("s1");
+
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(20),
+        h.runtime.attach(&s, Attach::claiming().present()),
+    )
+    .await;
+    assert!(dropped.is_err(), "the attach was still appending its event");
+    assert_eq!(
+        h.runtime.observer_counts(&s),
+        Some(ObserverCounts::default()),
+        "the observer goes at once, and the session is held"
+    );
 
     gate.notify_one();
-    let claim = h.runtime.attach(&s, Attach::claiming()).await.unwrap();
-    assert_eq!(h.runtime.observer_counts(&s).unwrap().claiming, 1);
-    assert_eq!(kinds(&h.journal(&s).await), ["observer_attached"]);
+    eventually("the session is let go", || {
+        h.runtime.observer_counts(&s).is_none()
+    })
+    .await;
+    // A detach would be written after the observer is taken off, so wait
+    // long enough for one to be journaled before checking that none was.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(kinds(&h.journal(&s).await), Vec::<&str>::new());
+}
+
+/// A claim is dropped while its attach event is being appended, and the
+/// store then refuses the event. The session's live run has the Cancel
+/// liveness policy, but it never sees the claim: no attach, detach, lost
+/// claim or stop is journaled, and the run goes on.
+#[tokio::test]
+async fn a_claim_dropped_mid_append_and_refused_does_not_stop_the_live_run() {
+    let gate = Arc::new(Notify::new());
+    let never = Arc::new(Notify::new());
+    let h = harness_refusing_at_gate(
+        TestPreparer::new(&["a"], vec![Prepared::Fake(vec![Step::Wait(never)])]),
+        &gate,
+        observer_attached,
+    );
+    let s = session("s1");
+    let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    eventually("the run is running", || {
+        h.runtime
+            .facts(&run)
+            .is_some_and(|facts| facts.run().status == RunStatus::Running)
+    })
+    .await;
+
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(20),
+        h.runtime.attach(&s, Attach::claiming()),
+    )
+    .await;
+    assert!(dropped.is_err(), "the attach was still appending its event");
     gate.notify_one();
-    claim.detach().await;
+    eventually("the observer is taken off", || {
+        h.runtime
+            .observer_counts(&s)
+            .is_some_and(|counts| counts.claiming == 0)
+    })
+    .await;
+    // A detach or a stop would be written after the observer is taken off,
+    // so wait long enough for one to be journaled before checking that none
+    // was.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let events = h.journal(&s).await;
+    assert!(
+        kinds(&events).iter().all(|kind| ![
+            "observer_attached",
+            "observer_detached",
+            "claims_exhausted",
+            "stop_requested"
+        ]
+        .contains(kind)),
+        "{:?}",
+        kinds(&events)
+    );
+    assert_eq!(
+        h.runtime.facts(&run).map(|facts| facts.run().status),
+        Some(RunStatus::Running),
+        "the run goes on"
+    );
+    h.runtime.drain(Duration::ZERO).await;
+}
+
+/// A claim dropped while its attach event is being appended comes off the
+/// session at once. So a claimed start on the session in the meantime is
+/// not refused because of that claim. The dropped attach and its detach are
+/// journaled, and the start's own attach comes after them.
+#[tokio::test]
+async fn a_claim_dropped_mid_append_does_not_refuse_a_claimed_start_meanwhile() {
+    let gate = Arc::new(Notify::new());
+    let never = Arc::new(Notify::new());
+    let h = harness_gating(
+        TestPreparer::new(&["a"], vec![Prepared::Fake(vec![Step::Wait(never)])]),
+        DEFAULT_RETENTION,
+        &gate,
+        observer_attached,
+    );
+    let s = session("s1");
+
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(20),
+        h.runtime.attach(&s, Attach::claiming()),
+    )
+    .await;
+    assert!(dropped.is_err(), "the attach was still appending its event");
+    assert_eq!(
+        h.runtime
+            .observer_counts(&s)
+            .map_or(0, |counts| counts.claiming),
+        0,
+        "the claim goes with the dropped attach"
+    );
+    let start = tokio::spawn({
+        let runtime = Arc::clone(&h.runtime);
+        async move {
+            runtime
+                .start_attached(on_session("s1", "q"), Attach::claiming())
+                .await
+        }
+    });
+    eventually("the claimed start's observer is registered", || {
+        h.runtime
+            .observer_counts(&s)
+            .is_some_and(|counts| counts.claiming == 1)
+    })
+    .await;
+
+    gate.notify_one();
+    h.journaled(&s, "observer_detached").await;
+    gate.notify_one();
+    let admitted = tokio::time::timeout(PATIENCE, start)
+        .await
+        .expect("the claimed start is written")
+        .unwrap()
+        .expect("the claimed start is not refused");
+    let events = h.journal(&s).await;
+    let observer_events: Vec<&Arc<SessionEvent>> = events
+        .iter()
+        .filter(|event| kind(event).starts_with("observer_"))
+        .collect();
+    assert_eq!(
+        observer_events
+            .iter()
+            .map(|event| kind(event))
+            .collect::<Vec<_>>(),
+        [
+            "observer_attached",
+            "observer_detached",
+            "observer_attached"
+        ]
+    );
+    assert_eq!(
+        observer_named(observer_events[2]),
+        &admitted.subscription.observer().id
+    );
+    h.runtime.drain(Duration::ZERO).await;
+}
+
+/// A claim on a live run with the Cancel liveness policy is dropped while
+/// its attach event is being appended. Once the attach is journaled, the
+/// runtime acts on the lost claim: the stream shows the attach, the detach
+/// and the lost claim, and the run is stopped as `Unclaimed`.
+#[tokio::test]
+async fn a_claim_dropped_mid_append_that_lands_stops_the_live_run_as_unclaimed() {
+    let gate = Arc::new(Notify::new());
+    let never = Arc::new(Notify::new());
+    let h = harness_gating(
+        TestPreparer::new(&["a"], vec![Prepared::Fake(vec![Step::Wait(never)])]),
+        DEFAULT_RETENTION,
+        &gate,
+        observer_attached,
+    );
+    let s = session("s1");
+    let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    eventually("the run is running", || {
+        h.runtime
+            .facts(&run)
+            .is_some_and(|facts| facts.run().status == RunStatus::Running)
+    })
+    .await;
+
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(20),
+        h.runtime.attach(&s, Attach::claiming()),
+    )
+    .await;
+    assert!(dropped.is_err(), "the attach was still appending its event");
+    gate.notify_one();
+
+    let facts = h.ended(run).await;
+    assert_eq!(facts.run().status, RunStatus::Cancelled);
+    let events = h.journal(&s).await;
+    let after_the_run_started: Vec<&str> = kinds(&events)
+        .into_iter()
+        .filter(|kind| {
+            [
+                "observer_attached",
+                "observer_detached",
+                "claims_exhausted",
+                "stop_requested",
+            ]
+            .contains(kind)
+        })
+        .collect();
+    assert_eq!(
+        after_the_run_started,
+        [
+            "observer_attached",
+            "observer_detached",
+            "claims_exhausted",
+            "stop_requested"
+        ]
+    );
+    match last_lifecycle(&events) {
+        LifecycleEvent::Cancelled {
+            cause: CancelCause::Unclaimed,
+            ..
+        } => {}
+        other => panic!("not cancelled as unclaimed: {other:?}"),
+    }
+}
+
+/// While a dropped attach is still being appended, the runtime does not let
+/// go of its session. So an attach in the meantime joins the same journal
+/// instead of opening a second one for the session. Its event comes after
+/// the dropped attach and its detach, and no append is refused as another
+/// writer's.
+#[tokio::test]
+async fn a_session_is_not_reopened_under_a_dropped_attach_still_landing() {
+    let gate = Arc::new(Notify::new());
+    let h = harness_gating(
+        TestPreparer::new(&["a"], vec![]),
+        DEFAULT_RETENTION,
+        &gate,
+        observer_attached,
+    );
+    let s = session("s1");
+
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(20),
+        h.runtime.attach(&s, Attach::claiming()),
+    )
+    .await;
+    assert!(dropped.is_err(), "the attach was still appending its event");
+    assert!(
+        h.runtime.observer_counts(&s).is_some(),
+        "the session is held while the dropped attach lands"
+    );
+    let next = tokio::spawn({
+        let runtime = Arc::clone(&h.runtime);
+        let s = s.clone();
+        async move { runtime.attach(&s, Attach::collecting()).await }
+    });
+    eventually("the next attach is registered", || {
+        h.runtime
+            .observer_counts(&s)
+            .is_some_and(|counts| counts.collecting == 1)
+    })
+    .await;
+
+    gate.notify_one();
+    h.journaled(&s, "observer_detached").await;
+    gate.notify_one();
+    let next = tokio::time::timeout(PATIENCE, next)
+        .await
+        .expect("the next attach is written")
+        .unwrap()
+        .expect("the next attach is not refused");
+    let events = h.journal(&s).await;
+    assert_eq!(
+        kinds(&events),
+        [
+            "observer_attached",
+            "observer_detached",
+            "observer_attached"
+        ]
+    );
+    assert_eq!(observer_named(&events[2]), &next.observer().id);
+    let numbers: Vec<u64> = events.iter().map(|event| event.seq.get()).collect();
+    assert_eq!(numbers, [1, 2, 3], "one journal numbered the three");
+    drop(next);
 }
 
 /// A harness whose runtime writes events through a journal store that holds
@@ -664,6 +1047,27 @@ pub(super) fn harness_gating(
     retention: Duration,
     gate: &Arc<Notify>,
     gates: fn(&SessionEventPayload) -> bool,
+) -> Harness {
+    harness_over_gated_store(preparer, retention, gate, gates, false)
+}
+
+/// A harness whose runtime writes events through a journal store that holds
+/// the appends the given check picks until the given gate is notified, and
+/// then refuses them.
+fn harness_refusing_at_gate(
+    preparer: TestPreparer,
+    gate: &Arc<Notify>,
+    gates: fn(&SessionEventPayload) -> bool,
+) -> Harness {
+    harness_over_gated_store(preparer, DEFAULT_RETENTION, gate, gates, true)
+}
+
+fn harness_over_gated_store(
+    preparer: TestPreparer,
+    retention: Duration,
+    gate: &Arc<Notify>,
+    gates: fn(&SessionEventPayload) -> bool,
+    refuses: bool,
 ) -> Harness {
     let runs = Arc::new(InMemoryRunStore::new());
     let journals = Arc::new(InMemoryJournalStore::new());
@@ -676,13 +1080,15 @@ pub(super) fn harness_gating(
             inner: Arc::clone(&journals),
             gate: Arc::clone(gate),
             gates,
+            refuses,
         }),
         journals,
     )
 }
 
-/// An attach waiting on a stalled journal write does not hold up a start,
-/// and the run it started still appends `Started` after the attach.
+/// An attach waiting on a stalled journal write does not hold up a start.
+/// The started run appends its `Accepted`, and then `Started`, after the
+/// attach.
 #[tokio::test]
 async fn a_stalled_attach_does_not_hold_up_a_start() {
     let gate = Arc::new(Notify::new());
@@ -712,31 +1118,70 @@ async fn a_stalled_attach_does_not_hold_up_a_start() {
 
     gate.notify_one();
     let claim = attach.await.unwrap();
-    assert_eq!(h.ended(run).await.run.status, RunStatus::Finished);
+    assert_eq!(h.ended(run).await.run().status, RunStatus::Finished);
     let events = h.journal(&s).await;
-    assert_eq!(kinds(&events)[..2], ["observer_attached", "started"]);
+    assert_eq!(
+        kinds(&events)[..3],
+        ["observer_attached", "accepted", "started"]
+    );
     assert_eq!(events[0].run_id, None, "no run had started at the attach");
     drop(claim);
 }
 
-/// A run's wait before opening its stream covers the attaches counted before
-/// the wait began, not one counted after it that is still waiting its turn.
-/// That later attach still lands before `Started`, since it was counted
-/// before the stream opened.
+/// An attach to a session whose live run has not yet journaled its
+/// `Accepted` waits for that `Accepted`. The attach event then has the
+/// run's id, and the run's `Accepted` comes first on the session's stream.
+#[tokio::test]
+async fn an_attach_waits_for_the_live_runs_accepted() {
+    let h = harness(TestPreparer::new(
+        &["a"],
+        vec![Prepared::Scripted(vec![ScriptedTurn::text("hello")])],
+    ));
+    let s = session("s1");
+
+    let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    assert_eq!(
+        h.runtime.facts(&run),
+        None,
+        "the run's task has not yet journaled its `Accepted`"
+    );
+    let observer = h.runtime.attach(&s, Attach::collecting()).await.unwrap();
+    h.ended(run).await;
+
+    let events = h.journal(&s).await;
+    assert_eq!(
+        kinds(&events)[..3],
+        ["accepted", "observer_attached", "started"]
+    );
+    assert_eq!(events[1].run_id, Some(run), "the attach names the live run");
+    drop(observer);
+}
+
+/// Before it opens its stream, a run waits for the attaches counted before
+/// that wait began. It does not wait for an attach counted after, which is
+/// still waiting its turn. That later attach is still journaled before
+/// `Started`, since it was counted before the stream opened.
+///
+/// A stalled attach holds the session's journal, so the run is accepted
+/// before the first attach stalls, and its agent is prepared after.
 #[tokio::test]
 async fn a_run_does_not_wait_for_an_attach_counted_after_it() {
     let gate = Arc::new(Notify::new());
+    let preparing = Arc::new(Notify::new());
     let h = harness_gating(
         TestPreparer::new(
             &["a"],
             vec![Prepared::Fake(vec![Step::Wait(Arc::new(Notify::new()))])],
-        ),
+        )
+        .gated(Arc::clone(&preparing)),
         DEFAULT_RETENTION,
         &gate,
         observer_attached,
     );
     let s = session("s1");
 
+    let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    eventually("the run is accepted", || h.runtime.facts(&run).is_some()).await;
     let mut first = Box::pin(h.runtime.attach(&s, Attach::claiming()));
     assert!(
         tokio::time::timeout(Duration::from_millis(20), first.as_mut())
@@ -744,7 +1189,7 @@ async fn a_run_does_not_wait_for_an_attach_counted_after_it() {
             .is_err(),
         "the first attach is waiting on its write"
     );
-    let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    preparing.notify_one();
     eventually("the run's agent is prepared", || {
         !h.preparer.prepared.lock().unwrap().is_empty()
     })
@@ -771,8 +1216,13 @@ async fn a_run_does_not_wait_for_an_attach_counted_after_it() {
         .unwrap();
     h.journaled(&s, "started").await;
     assert_eq!(
-        kinds(&h.journal(&s).await)[..3],
-        ["observer_attached", "observer_attached", "started"]
+        kinds(&h.journal(&s).await)[..4],
+        [
+            "accepted",
+            "observer_attached",
+            "observer_attached",
+            "started"
+        ]
     );
     drop(collecting);
     drop(claim);
@@ -781,18 +1231,25 @@ async fn a_run_does_not_wait_for_an_attach_counted_after_it() {
 /// A run stopped after its agent was prepared, while it waits behind an
 /// attach being written, ends without a `Started` event and never opens its
 /// stream.
+///
+/// A stalled attach holds the session's journal, so the run is accepted
+/// before the attach stalls, and its agent is prepared after.
 #[tokio::test]
 async fn a_run_stopped_while_waiting_behind_an_attach_writes_no_started() {
     let gate = Arc::new(Notify::new());
+    let preparing = Arc::new(Notify::new());
     let never = Arc::new(Notify::new());
     let h = harness_gating(
-        TestPreparer::new(&["a"], vec![Prepared::Fake(vec![Step::Wait(never)])]),
+        TestPreparer::new(&["a"], vec![Prepared::Fake(vec![Step::Wait(never)])])
+            .gated(Arc::clone(&preparing)),
         DEFAULT_RETENTION,
         &gate,
         observer_attached,
     );
     let s = session("s1");
 
+    let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    eventually("the run is accepted", || h.runtime.facts(&run).is_some()).await;
     let attach = h.runtime.attach(&s, Attach::collecting());
     tokio::pin!(attach);
     assert!(
@@ -801,7 +1258,7 @@ async fn a_run_stopped_while_waiting_behind_an_attach_writes_no_started() {
             .is_err(),
         "the attach is waiting on its write"
     );
-    let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    preparing.notify_one();
     eventually("the run's agent is prepared", || {
         !h.preparer.prepared.lock().unwrap().is_empty()
     })
@@ -810,10 +1267,15 @@ async fn a_run_stopped_while_waiting_behind_an_attach_writes_no_started() {
 
     gate.notify_one();
     let observer = attach.await.unwrap();
-    assert_eq!(h.ended(run).await.run.status, RunStatus::Cancelled);
+    assert_eq!(h.ended(run).await.run().status, RunStatus::Cancelled);
     assert_eq!(
         kinds(&h.journal(&s).await),
-        ["observer_attached", "cancelled"]
+        [
+            "accepted",
+            "observer_attached",
+            "stop_requested",
+            "cancelled"
+        ]
     );
     assert!(
         h.preparer.attended.lock().unwrap().is_empty(),
@@ -855,10 +1317,15 @@ async fn a_detach_while_the_stream_opens_comes_before_started() {
     detaching.notify_one();
     finish.notify_one();
 
-    assert_eq!(h.ended(run).await.run.status, RunStatus::Finished);
+    assert_eq!(h.ended(run).await.run().status, RunStatus::Finished);
     assert_eq!(
-        kinds(&h.journal(&s).await)[..3],
-        ["observer_attached", "observer_detached", "started"]
+        kinds(&h.journal(&s).await)[..4],
+        [
+            "observer_attached",
+            "accepted",
+            "observer_detached",
+            "started"
+        ]
     );
 }
 
@@ -889,7 +1356,7 @@ async fn a_run_unclaimed_while_its_stream_opens_writes_no_started() {
     tokio::time::sleep(Duration::from_millis(20)).await;
     detaching.notify_one();
 
-    assert_eq!(h.ended(run).await.run.status, RunStatus::Cancelled);
+    assert_eq!(h.ended(run).await.run().status, RunStatus::Cancelled);
     let kinds = kinds(&h.journal(&s).await);
     assert!(!kinds.contains(&"started"), "{kinds:?}");
 }
@@ -1005,14 +1472,15 @@ async fn losing_the_claim_stops_the_run_before_the_detach_is_written() {
     );
 
     journal_gate.notify_one();
-    assert_eq!(h.ended(run).await.run.status, RunStatus::Cancelled);
+    assert_eq!(h.ended(run).await.run().status, RunStatus::Cancelled);
     let events = h.journal(&s).await;
-    let tail: Vec<_> = kinds(&events).into_iter().rev().take(4).collect();
+    let tail: Vec<_> = kinds(&events).into_iter().rev().take(5).collect();
     assert_eq!(
         tail,
         [
             "cancelled",
             "usage",
+            "stop_requested",
             "claims_exhausted",
             "observer_detached"
         ]
@@ -1154,7 +1622,7 @@ async fn a_claim_given_up_and_retaken_journals_in_order() {
     );
 
     gate.notify_one();
-    assert_eq!(h.ended(run).await.run.status, RunStatus::Finished);
+    assert_eq!(h.ended(run).await.run().status, RunStatus::Finished);
     drop(second);
 }
 
