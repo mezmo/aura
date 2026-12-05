@@ -162,8 +162,7 @@ impl JournalStore for EpochSqliteJournalStore {
         limit: usize,
     ) -> Result<Vec<JournalEntry>, SessionStoreError> {
         let key = session.to_string();
-        let start = from.get();
-        let range = StreamSequence::new(start).expect("a sequence number is nonzero")
+        let range = StreamSequence::new(from.get()).expect("a sequence number is nonzero")
             ..=StreamSequence::new(to.get()).expect("a sequence number is nonzero");
         let page = self
             .streams
@@ -171,15 +170,12 @@ impl JournalStore for EpochSqliteJournalStore {
             .await
             .map_err(map_load_error)?;
         Ok(page
-            .records()
+            .entries()
             .iter()
-            .enumerate()
-            .map(|(offset, record)| {
-                // The store keeps every position of the stream, so the
-                // offset from the page's start is the entry's own.
-                let seq = SequenceNumber::try_from(start + offset as u64)
+            .map(|entry| {
+                let seq = SequenceNumber::try_from(entry.position().get())
                     .expect("a stored position is nonzero");
-                decode_entry(record.event(), seq)
+                decode_entry(entry.record().event(), seq)
             })
             .collect())
     }
