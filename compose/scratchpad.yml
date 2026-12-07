@@ -43,7 +43,7 @@ services:
     build:
       context: ../tests/integration/scratchpad-mcp
     ports:
-      - "8083:8083"  # Scratchpad test MCP server
+      - "127.0.0.1:8083:8083"  # Scratchpad test MCP server
     healthcheck:
       test: >
         curl -sf http://localhost:8083/mcp -X POST

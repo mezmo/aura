@@ -26,7 +26,7 @@ services:
     build:
       context: ../tests/integration/k8s-sre-mcp
     ports:
-      - "8082:8082"  # K8s SRE MCP server
+      - "127.0.0.1:8082:8082"  # K8s SRE MCP server
     environment:
       - VERBOSE_MODE=${VERBOSE_MODE:-false}
     healthcheck:
