@@ -37,7 +37,7 @@ use futures::StreamExt;
 #[tokio::test]
 async fn explicit_memory_database_is_volatile() {
     let config = SessionStoreConfig::Sqlite(SqliteSessionStoreConfig {
-        path: ":memory:".to_owned(),
+        path: ":memory:".into(),
     });
     let session = session();
     let events = seeded_events(&session, seed_run());
@@ -71,11 +71,7 @@ const READ_DEADLINE: Duration = Duration::from_secs(5);
 #[cfg(feature = "session-store-sqlite")]
 fn sqlite_config(dir: &tempfile::TempDir) -> SessionStoreConfig {
     SessionStoreConfig::Sqlite(SqliteSessionStoreConfig {
-        path: dir
-            .path()
-            .join("a1-replay.db")
-            .to_string_lossy()
-            .into_owned(),
+        path: dir.path().join("a1-replay.db"),
     })
 }
 
@@ -397,7 +393,7 @@ async fn configured_factory_runtime_replays_after_reopen() {
 #[tokio::test]
 async fn feature_off_factory_refuses_the_sqlite_backend() {
     let config = SessionStoreConfig::Sqlite(SqliteSessionStoreConfig {
-        path: "/nonexistent-dir/a1-feature-off.db".to_owned(),
+        path: "/nonexistent-dir/a1-feature-off.db".into(),
     });
     match build_session_store(&config).await {
         Err(SessionStoreError::BackendUnavailable { backend, feature }) => {

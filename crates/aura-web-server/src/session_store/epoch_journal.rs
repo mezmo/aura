@@ -4,6 +4,7 @@
 //! `aura-journal` category. A stored payload is a serialized
 //! [`SessionEvent`] value.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -60,7 +61,7 @@ pub struct EpochSqliteJournalStore {
 }
 
 impl EpochSqliteJournalStore {
-    pub async fn connect(path: &str) -> Result<Self, SessionStoreError> {
+    pub async fn connect(path: &Path) -> Result<Self, SessionStoreError> {
         let streams = SqliteEventStreams::<String, JournalRecord>::open(path, JOURNAL_CATEGORY)
             .await
             .map_err(|error| SessionStoreError::Connect {
