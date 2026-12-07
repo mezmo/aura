@@ -388,6 +388,11 @@ impl Progress {
     }
 
     /// A zero total counts as complete.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a float-to-int `as` saturates, and min(100.0) bounds it above"
+    )]
     pub fn percent(&self) -> Option<u8> {
         self.total.map(|total| {
             if total == 0.0 {

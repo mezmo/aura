@@ -14,6 +14,13 @@ pub mod permissions;
 pub mod repl;
 pub mod theme;
 pub mod tools;
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "terminal rows, columns and colour channels: float casts saturate \
+              and every row count fits a terminal"
+)]
 pub mod ui;
 #[cfg(feature = "webserver")]
 pub mod webserver;

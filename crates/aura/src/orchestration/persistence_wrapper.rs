@@ -419,7 +419,8 @@ pub fn add_reasoning_to_schema(schema: &mut Value) {
 fn extract_call_idx(extracted: Option<&Value>) -> usize {
     extracted_field(extracted, "call_idx")
         .and_then(Value::as_u64)
-        .unwrap_or(0) as usize
+        .and_then(|idx| usize::try_from(idx).ok())
+        .unwrap_or(0)
 }
 
 /// Extract reasoning from tool arguments, returning (reasoning, cleaned_args).

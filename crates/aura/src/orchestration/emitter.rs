@@ -187,7 +187,7 @@ mod tests {
                         .emit(AgentEvent::new(
                             EmittingAgent::coordinator(),
                             AgentEventPayload::Synthesizing {
-                                iteration: iteration as usize,
+                                iteration: usize::try_from(iteration).unwrap(),
                             },
                         ))
                         .await;
@@ -222,7 +222,7 @@ mod tests {
 
         let item_order = item_order.await.unwrap();
         let event_order = event_order.await.unwrap();
-        assert_eq!(item_order.len(), 2 * EACH as usize);
+        assert_eq!(item_order.len(), 2 * usize::try_from(EACH).unwrap());
         assert_eq!(item_order, event_order, "both streams carry one order");
     }
 

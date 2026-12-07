@@ -1142,7 +1142,7 @@ pub(super) fn handle_timed_tool_result(
         let since_call = state.tool_start_times.remove(&tool_result.id);
         let duration_ms = match duration {
             ToolDuration::SinceCall => since_call
-                .map(|start| start.elapsed().as_millis() as u64)
+                .map(|start| u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX))
                 .unwrap_or(0),
             ToolDuration::Reported(duration_ms) => duration_ms,
         };
@@ -1665,7 +1665,7 @@ pub(super) fn build_final_chunk(ctx: &TurnContext, state: &TurnState) -> Vec<Byt
         // is logically incomplete: the client owes us a tool result.
         FINISH_REASON_TOOL_CALLS
     } else if let (Some(max), Some(usage)) = (ctx.max_tokens, &state.usage_stats) {
-        if usage.completion_tokens >= max as u64 {
+        if usage.completion_tokens >= u64::from(max) {
             FINISH_REASON_LENGTH
         } else {
             FINISH_REASON_STOP

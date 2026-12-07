@@ -71,3 +71,6 @@ workspace-hack.workspace = true
 [dev-dependencies]
 tempfile = "3"
 aura-config = { path = "../aura-config", features = ["test_util"] }
+
+[lints]
+workspace = true

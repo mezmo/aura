@@ -324,8 +324,8 @@ impl SseProjector {
                 tokens_extracted,
             } => (
                 vec![frame(AuraStreamEvent::scratchpad_usage(
-                    tokens_intercepted.get() as usize,
-                    tokens_extracted.get() as usize,
+                    usize::try_from(tokens_intercepted.get()).unwrap_or(usize::MAX),
+                    usize::try_from(tokens_extracted.get()).unwrap_or(usize::MAX),
                     by_id(&event.agent),
                     self.ctx.correlation.clone(),
                 ))],

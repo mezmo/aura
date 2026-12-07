@@ -136,8 +136,11 @@ impl ApprovalStore for RedisApprovalStore {
         let mut pipe = redis::pipe();
         pipe.set_ex(&approval_key, payload, ttl).ignore();
         pipe.sadd(&req_key, record.decision_id.to_string()).ignore();
-        pipe.expire(&req_key, (ttl + REQ_INDEX_TTL_MARGIN_SECS) as i64)
-            .ignore();
+        pipe.expire(
+            &req_key,
+            i64::try_from(ttl.saturating_add(REQ_INDEX_TTL_MARGIN_SECS)).unwrap_or(i64::MAX),
+        )
+        .ignore();
         pipe.query_async::<()>(&mut conn).await.map_err(request_err)
     }
 
