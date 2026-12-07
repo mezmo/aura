@@ -1847,11 +1847,12 @@ dependencies = [
 
 [[package]]
 name = "epoch-journal"
-version = "0.2.0-beta.3"
+version = "0.2.0-beta.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d097f53b1709ed48e5d793c8b4a2353e2f3502e8d42070230ff59ecd1124ed5"
+checksum = "91273dfbc525c27dc8feafee12656769a5d43927d90b01403dc4061a81d55b8e"
 dependencies = [
  "async-trait",
+ "futures-timer",
  "rusty_ulid",
  "serde",
  "serde_json",

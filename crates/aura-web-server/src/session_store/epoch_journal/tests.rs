@@ -168,9 +168,9 @@ fn fixture_events(session: &SessionId) -> Vec<SessionEvent> {
 
 /// A fresh database file and its path, held together so the file
 /// outlives the stores opened over it.
-fn journal_file() -> (tempfile::NamedTempFile, String) {
+fn journal_file() -> (tempfile::NamedTempFile, std::path::PathBuf) {
     let file = tempfile::NamedTempFile::new().expect("a fresh temp file");
-    let path = file.path().to_str().expect("a utf8 path").to_owned();
+    let path = file.path().to_path_buf();
     (file, path)
 }
 
@@ -612,7 +612,7 @@ impl Event for LooseRecord {
 
 /// Insert one stored row directly, at a position the append path
 /// cannot reach.
-fn store_row(path: &str, session: &SessionId, position: u64, event: &SessionEvent) {
+fn store_row(path: &Path, session: &SessionId, position: u64, event: &SessionEvent) {
     let connection = rusqlite::Connection::open(path).expect("a fixture connection opens");
     connection
         .execute(

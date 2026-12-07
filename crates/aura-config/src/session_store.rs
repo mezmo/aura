@@ -20,6 +20,7 @@
 use crate::error::ConfigError;
 use std::fmt;
 use std::num::NonZeroU64;
+use std::path::PathBuf;
 use std::time::Duration;
 
 /// The session-state backend implementation.
@@ -107,7 +108,7 @@ pub struct FileSessionStoreConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SqliteSessionStoreConfig {
     /// SQLite database file path.
-    pub path: String,
+    pub path: PathBuf,
 }
 
 const DEFAULT_KEY_PREFIX: &str = "aura";
@@ -201,7 +202,7 @@ impl SqliteSessionStoreConfig {
                 "AURA_SESSION_STORE=sqlite requires AURA_SESSION_STORE_SQLITE_PATH".to_string(),
             )
         })?;
-        Ok(Self { path })
+        Ok(Self { path: path.into() })
     }
 }
 
@@ -469,7 +470,7 @@ mod tests {
         assert_eq!(
             config.unwrap(),
             SessionStoreConfig::Sqlite(SqliteSessionStoreConfig {
-                path: "/var/lib/aura/journal.db".to_string(),
+                path: "/var/lib/aura/journal.db".into(),
             })
         );
     }
