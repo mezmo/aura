@@ -506,7 +506,7 @@ async fn forward_internal_tool_completed(
                 task_id,
                 tool_call_id: result.id.clone().into(),
                 tool_name: start.tool_name.into(),
-                duration_ms: start.at.elapsed().as_millis() as u64,
+                duration_ms: u64::try_from(start.at.elapsed().as_millis()).unwrap_or(u64::MAX),
                 outcome,
             },
         ))
@@ -1136,7 +1136,8 @@ impl Orchestrator {
                             task_id
                         ).into()
                     },
-                )? as usize;
+                )?;
+                let context_window = usize::try_from(context_window).unwrap_or(usize::MAX);
                 let (provider, model) = worker_build_context.llm.model_info();
                 let token_counter = scratchpad::token_counter_for_provider(provider, model);
                 let initial_used = scratchpad::estimate_scratchpad_overhead(&*token_counter, &[])
@@ -1180,7 +1181,7 @@ impl Orchestrator {
             scratchpad_budget = Some(
                 scratchpad::ContextBudget::new(
                     &worker_build_context.agent_labels(),
-                    window as usize,
+                    usize::try_from(window).unwrap_or(usize::MAX),
                     scratchpad::ScratchpadConfig::default().context_safety_margin,
                     initial_used,
                     token_counter,
@@ -3065,7 +3066,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
         let Some(sp_cfg) = sp_cfg else {
             let budget = scratchpad::ContextBudget::new(
                 &self.agent_build_context.agent_labels(),
-                window as usize,
+                usize::try_from(window).unwrap_or(usize::MAX),
                 scratchpad::ScratchpadConfig::default().context_safety_margin,
                 0,
                 token_counter,
@@ -3094,7 +3095,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
             storage_dir: &run_dir,
             read_root: Some(&read_root),
             scratchpad_tool_map: std::collections::HashMap::new(),
-            context_window: window as usize,
+            context_window: usize::try_from(window).unwrap_or(usize::MAX),
             initial_used: 0,
             token_counter,
             run: Arc::clone(run),
@@ -3975,7 +3976,8 @@ Assign tasks to the worker whose tools best match the required operations."#,
                         let result = self
                             .execute_task(task_id, &params, Some(emitter), None, None)
                             .await;
-                        let duration_ms = start_time.elapsed().as_millis() as u64;
+                        let duration_ms =
+                            u64::try_from(start_time.elapsed().as_millis()).unwrap_or(u64::MAX);
                         (task_id, result, duration_ms, worker_name, task_desc)
                     },
                 )
@@ -4580,7 +4582,8 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     reason, partial, ..
                 }) => {
                     let message = timed_out_message(&reason, &partial);
-                    let duration_ms = start_time.elapsed().as_millis() as u64;
+                    let duration_ms =
+                        u64::try_from(start_time.elapsed().as_millis()).unwrap_or(u64::MAX);
                     let error: StreamError = message.clone().into();
                     self.persist_worker_execution(
                         task_id,
@@ -4626,7 +4629,8 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     let structured = submit_result_decision.lock().await.take();
                     match structured {
                         Some(output) => {
-                            let duration_ms = start_time.elapsed().as_millis() as u64;
+                            let duration_ms =
+                                u64::try_from(start_time.elapsed().as_millis()).unwrap_or(u64::MAX);
                             self.persist_worker_execution(
                                 task_id,
                                 task_description,
@@ -4654,7 +4658,8 @@ Assign tasks to the worker whose tools best match the required operations."#,
                                 task_id,
                                 attempt
                             );
-                            let duration_ms = start_time.elapsed().as_millis() as u64;
+                            let duration_ms =
+                                u64::try_from(start_time.elapsed().as_millis()).unwrap_or(u64::MAX);
                             self.persist_worker_execution(
                                 task_id,
                                 task_description,
@@ -4688,7 +4693,8 @@ Assign tasks to the worker whose tools best match the required operations."#,
                             // Record this attempt's output now: if the retry
                             // dies on a hard error, it is what the task keeps,
                             // and the run directory should hold it.
-                            let duration_ms = start_time.elapsed().as_millis() as u64;
+                            let duration_ms =
+                                u64::try_from(start_time.elapsed().as_millis()).unwrap_or(u64::MAX);
                             self.record_worker_execution(
                                 task_id,
                                 task_description,
@@ -4712,7 +4718,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
         }
 
         // All attempts exhausted or hard error occurred
-        let duration_ms = start_time.elapsed().as_millis() as u64;
+        let duration_ms = u64::try_from(start_time.elapsed().as_millis()).unwrap_or(u64::MAX);
         if let Some(ref e) = last_error {
             self.persist_worker_execution(
                 task_id,
@@ -5314,7 +5320,8 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 Some(emitter),
             )
             .await?;
-        let initial_planning_ms = planning_start.elapsed().as_millis() as u64;
+        let initial_planning_ms =
+            u64::try_from(planning_start.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.record_routing_metric(&response);
 
         let result = match response {
@@ -5529,7 +5536,10 @@ Assign tasks to the worker whose tools best match the required operations."#,
         }
 
         // Record task count on the iteration span now that the plan is finalized
-        tracing::Span::current().record("orchestration.task_count", plan.tasks.len() as i64);
+        tracing::Span::current().record(
+            "orchestration.task_count",
+            i64::try_from(plan.tasks.len()).unwrap_or(i64::MAX),
+        );
 
         // ----------------------------------------------------------------
         // EXECUTE: Run workers on tasks (parallel when possible)
@@ -5771,7 +5781,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
         // The continuation decision call doubles as the planning step for the
         // next iteration when it returns a new plan, so carry its latency
         // forward as that iteration's `planning_ms`.
-        let decision_latency_ms = decision_elapsed.as_millis() as u64;
+        let decision_latency_ms = u64::try_from(decision_elapsed.as_millis()).unwrap_or(u64::MAX);
         tracing::Span::current().record("orchestration.decision_latency_seconds", decision_latency);
 
         match routing {
@@ -6127,7 +6137,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
             .sum();
         let timings = IterationTimings {
             planning_ms,
-            execution_ms: execution_start.elapsed().as_millis() as u64,
+            execution_ms: u64::try_from(execution_start.elapsed().as_millis()).unwrap_or(u64::MAX),
             task_compute_ms,
             tool_ms,
         };

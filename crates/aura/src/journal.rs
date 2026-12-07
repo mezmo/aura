@@ -888,7 +888,10 @@ mod tests {
         let total = LIVE_CAPACITY as u64 + 8;
         let journal = open(
             "sess_1",
-            Arc::new(InMemoryJournalStore::with_bounds(total as usize, 8)),
+            Arc::new(InMemoryJournalStore::with_bounds(
+                usize::try_from(total).unwrap(),
+                8,
+            )),
         )
         .await;
         let run = RunId::mint();
@@ -959,7 +962,10 @@ mod tests {
         let total = LIVE_CAPACITY as u64 + 8;
         let journal = open(
             "sess_1",
-            Arc::new(InMemoryJournalStore::with_bounds(total as usize, 8)),
+            Arc::new(InMemoryJournalStore::with_bounds(
+                usize::try_from(total).unwrap(),
+                8,
+            )),
         )
         .await;
         let mut sub = journal.subscribe(Cursor::Live);
@@ -1109,7 +1115,7 @@ mod tests {
     async fn a_replay_the_broadcast_wraps_behind_catches_up_from_the_store() {
         let total = LIVE_CAPACITY as u64 + 50;
         let store = Arc::new(SlowStore {
-            inner: InMemoryJournalStore::with_bounds(total as usize, 8),
+            inner: InMemoryJournalStore::with_bounds(usize::try_from(total).unwrap(), 8),
             hold_first_read: AtomicBool::new(true),
             release: tokio::sync::Notify::new(),
         });
@@ -1142,7 +1148,10 @@ mod tests {
         let total = REPLAY_PAGE as u64 * 2 + 37;
         let journal = open(
             "sess_1",
-            Arc::new(InMemoryJournalStore::with_bounds(total as usize, 8)),
+            Arc::new(InMemoryJournalStore::with_bounds(
+                usize::try_from(total).unwrap(),
+                8,
+            )),
         )
         .await;
         say_times(&journal, RunId::mint(), total).await;
@@ -1184,7 +1193,10 @@ mod tests {
         let journal = Arc::new(
             open(
                 "sess_1",
-                Arc::new(InMemoryJournalStore::with_bounds(TOTAL as usize, 8)),
+                Arc::new(InMemoryJournalStore::with_bounds(
+                    usize::try_from(TOTAL).unwrap(),
+                    8,
+                )),
             )
             .await,
         );

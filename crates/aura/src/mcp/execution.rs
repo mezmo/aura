@@ -29,7 +29,7 @@ fn record_tool_call_input(span: &tracing::Span, args: &Value) {
         crate::logging::set_span_attribute(
             span,
             crate::logging::ATTR_TOOL_PARAMETERS_COUNT,
-            map.len() as i64,
+            i64::try_from(map.len()).unwrap_or(i64::MAX),
         );
     }
     if crate::logging::should_record_content() {
@@ -65,7 +65,7 @@ fn record_tool_call_result(span: &tracing::Span, result: &Result<String, anyhow:
             crate::logging::set_span_attribute(
                 span,
                 crate::logging::ATTR_TOOL_RESULT_LENGTH,
-                response.len() as i64,
+                i64::try_from(response.len()).unwrap_or(i64::MAX),
             );
             // MCP errors arrive as Ok("Tool returned an error: ...") —
             // detect these so the span shows ERROR in Phoenix / Jaeger.

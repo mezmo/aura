@@ -92,7 +92,7 @@ pub(crate) fn visual_row_count(text: &str) -> u32 {
     if chars == 0 || term_w == 0 {
         1
     } else {
-        chars.div_ceil(term_w as u32).max(1)
+        chars.div_ceil(u32::from(term_w)).max(1)
     }
 }
 
@@ -127,7 +127,7 @@ fn tree_gap_line_for(task_id: &str, rows: u32) -> Option<u32> {
         return None;
     }
     let (_, th) = term_size();
-    if rows > 3 || (total - at) + rows >= th as u32 {
+    if rows > 3 || (total - at) + rows >= u32::from(th) {
         return None;
     }
     Some(at)
@@ -462,7 +462,7 @@ fn upgrade_last_tool_to_mid(task_id: &str) {
     let (_, th) = term_size();
     let bullet_up = total_sb.saturating_sub(prev.bullet_line_num);
     let duration_up = total_sb.saturating_sub(prev.duration_line_num);
-    if bullet_up >= th as u32 || duration_up >= th as u32 {
+    if bullet_up >= u32::from(th) || duration_up >= u32::from(th) {
         return;
     }
 
@@ -536,7 +536,7 @@ pub fn finalize_orch_tool(tool_id: &str, duration_ms: Option<u64>, result: Optio
     let duration_up = total_scrollback.saturating_sub(tool_duration_line);
 
     let (_, th) = term_size();
-    let on_screen = bullet_up < th as u32 && duration_up < th as u32;
+    let on_screen = bullet_up < u32::from(th) && duration_up < u32::from(th);
 
     let is_last = if let Ok(guard) = ORCH_LAST_TOOL_LINES.lock() {
         guard
@@ -658,7 +658,7 @@ pub(crate) fn overwrite_orch_task_header_unlocked(
     let total_scrollback = ORCH_SCROLLBACK_COUNTER.load(Ordering::Relaxed);
     let up = total_scrollback.saturating_sub(header_line_num);
     let (_, th) = term_size();
-    if up >= th as u32 {
+    if up >= u32::from(th) {
         return;
     }
     let bullet_color = crate::ui::state::task_color_for(task_id);

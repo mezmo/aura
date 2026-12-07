@@ -32,6 +32,18 @@ authors = ["Mezmo <support@mezmo.com>"]
 license = "Apache-2.0"
 repository = "https://github.com/mezmo/aura"
 
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(aura_loom)'] }
+
+# An `as` cast that can lose or reinterpret a value. Convert with From or
+# TryFrom instead, or allow the one cast with a reason. `make lint` denies
+# every warning.
+[workspace.lints.clippy]
+cast_lossless = "warn"
+cast_possible_truncation = "warn"
+cast_possible_wrap = "warn"
+cast_sign_loss = "warn"
+
 [profile.release]
 # Stripping is the only size optimization worth its build cost; see #668 for
 # the lto / codegen-units measurements.

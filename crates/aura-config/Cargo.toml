@@ -37,3 +37,6 @@ workspace-hack.workspace = true
 
 [features]
 test_util = []
+
+[lints]
+workspace = true

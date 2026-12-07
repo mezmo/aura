@@ -782,7 +782,10 @@ pub fn set_retrieval_documents(span: &tracing::Span, _docs: &[RetrievedDocument<
 pub fn set_input_attributes(span: &tracing::Span, text: &str) {
     use tracing_opentelemetry::OpenTelemetrySpanExt;
     span.set_attribute(ATTR_INPUT_MIME_TYPE, "text/plain");
-    span.set_attribute(ATTR_INPUT_LENGTH, text.len() as i64);
+    span.set_attribute(
+        ATTR_INPUT_LENGTH,
+        i64::try_from(text.len()).unwrap_or(i64::MAX),
+    );
     if should_record_content() {
         span.set_attribute(ATTR_INPUT_VALUE, truncate_for_otel(text));
     }
@@ -798,7 +801,10 @@ pub fn set_input_attributes(span: &tracing::Span, _text: &str) {
 pub fn set_output_attributes(span: &tracing::Span, text: &str) {
     use tracing_opentelemetry::OpenTelemetrySpanExt;
     span.set_attribute(ATTR_OUTPUT_MIME_TYPE, "text/plain");
-    span.set_attribute(ATTR_OUTPUT_LENGTH, text.len() as i64);
+    span.set_attribute(
+        ATTR_OUTPUT_LENGTH,
+        i64::try_from(text.len()).unwrap_or(i64::MAX),
+    );
     if should_record_content() {
         span.set_attribute(ATTR_OUTPUT_VALUE, truncate_for_otel(text));
     }

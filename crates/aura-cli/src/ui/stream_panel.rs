@@ -487,10 +487,10 @@ pub(crate) fn render_stream_panel_in_place() {
     }
     let mut stdout = io::stdout();
 
-    let fl = FRAME_LINES.load(Ordering::Relaxed) as i32;
-    let cr = CURSOR_ROW.load(Ordering::Relaxed) as i32;
-    let sr = super::state::status_rows() as i32;
-    let sp = stream_panel_rows() as i32; // rows the panel needs (content + borders)
+    let fl = i32::from(FRAME_LINES.load(Ordering::Relaxed));
+    let cr = i32::from(CURSOR_ROW.load(Ordering::Relaxed));
+    let sr = i32::from(super::state::status_rows());
+    let sp = i32::from(stream_panel_rows()); // rows the panel needs (content + borders)
 
     // How many rows from the cursor to the bottom of where the panel ends:
     // frame lines below cursor (border) + status rows + panel rows
@@ -499,8 +499,8 @@ pub(crate) fn render_stream_panel_in_place() {
     // Check available space
     let (_, term_h) = term_size();
     let _ = stdout.flush();
-    let cur_row = cursor::position().map(|(_, r)| r as i32).unwrap_or(0);
-    let available_below = (term_h as i32) - cur_row; // rows from cursor to bottom
+    let cur_row = cursor::position().map(|(_, r)| i32::from(r)).unwrap_or(0);
+    let available_below = i32::from(term_h) - cur_row; // rows from cursor to bottom
     let need_scroll = (rows_below_cursor - available_below).max(0) as u16;
 
     if need_scroll > 0 {
@@ -652,9 +652,9 @@ pub(crate) fn clear_stream_panel_in_place() {
     // Record actual cursor row before navigating
     let start_row = cursor::position().map(|(_, r)| r).unwrap_or(0);
 
-    let fl = FRAME_LINES.load(Ordering::Relaxed) as i32;
-    let cr = CURSOR_ROW.load(Ordering::Relaxed) as i32;
-    let sr = super::state::status_rows() as i32;
+    let fl = i32::from(FRAME_LINES.load(Ordering::Relaxed));
+    let cr = i32::from(CURSOR_ROW.load(Ordering::Relaxed));
+    let sr = i32::from(super::state::status_rows());
     // Use the full panel height so we clear all rows that were rendered.
     let sp = (AURA_EVENT_PANEL_MAX_SHOWN as i32) + 2;
 

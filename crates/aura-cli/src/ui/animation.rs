@@ -36,9 +36,9 @@ pub(crate) fn pulse_color(base: Color, tick: u32) -> Color {
     let brightness = 0.4 + phase * 0.6;
     if let Color::Rgb { r, g, b } = base {
         Color::Rgb {
-            r: (r as f32 * brightness) as u8,
-            g: (g as f32 * brightness) as u8,
-            b: (b as f32 * brightness) as u8,
+            r: (f32::from(r) * brightness) as u8,
+            g: (f32::from(g) * brightness) as u8,
+            b: (f32::from(b) * brightness) as u8,
         }
     } else {
         base
@@ -148,8 +148,8 @@ pub fn tick_queued_wave() {
         drop(dir);
 
         let mut stdout = io::stdout();
-        let n = FRAME_LINES.load(Ordering::Relaxed) as i32;
-        let r = CURSOR_ROW.load(Ordering::Relaxed) as i32;
+        let n = i32::from(FRAME_LINES.load(Ordering::Relaxed));
+        let r = i32::from(CURSOR_ROW.load(Ordering::Relaxed));
         let _ = execute!(stdout, cursor::SavePosition);
         let down3 = n - r + 3;
         if down3 > 0 {
@@ -374,7 +374,7 @@ impl WaveAnimation {
                                     tool.duration_line_num.load(Ordering::Relaxed);
                                 let bullet_up = (total_sb + 3).saturating_sub(tool_bullet_line);
                                 let duration_up = (total_sb + 3).saturating_sub(tool_duration_line);
-                                if bullet_up >= th as u32 || duration_up >= th as u32 {
+                                if bullet_up >= u32::from(th) || duration_up >= u32::from(th) {
                                     continue;
                                 }
                                 let is_last = last_tool_map

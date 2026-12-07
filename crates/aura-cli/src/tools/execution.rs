@@ -60,8 +60,8 @@ fn execute_read(arguments: &str) -> Result<String> {
     let file_path = args["file_path"]
         .as_str()
         .ok_or_else(|| anyhow!("missing file_path"))?;
-    let offset = args["offset"].as_u64().unwrap_or(0) as usize;
-    let limit = args["limit"].as_u64().unwrap_or(500) as usize;
+    let offset = args["offset"].as_u64().map_or(0, saturating_usize);
+    let limit = args["limit"].as_u64().map_or(500, saturating_usize);
 
     let file = std::fs::File::open(file_path)?;
     let mut reader = BufReader::new(file);
@@ -427,8 +427,8 @@ fn execute_find_files(arguments: &str) -> Result<String> {
         .as_str()
         .ok_or_else(|| anyhow!("missing pattern"))?;
     let type_filter = args["type_filter"].as_str().unwrap_or("any");
-    let max_depth = args["max_depth"].as_u64().map(|d| d as usize);
-    let max_results = args["max_results"].as_u64().unwrap_or(200) as usize;
+    let max_depth = args["max_depth"].as_u64().map(saturating_usize);
+    let max_results = args["max_results"].as_u64().map_or(200, saturating_usize);
 
     let root = Path::new(path_str);
     if !root.exists() {
@@ -521,10 +521,10 @@ fn execute_search_files(arguments: &str) -> Result<String> {
         .ok_or_else(|| anyhow!("missing path"))?;
     let is_regex = args["regex"].as_bool().unwrap_or(false);
     let case_sensitive = args["case_sensitive"].as_bool().unwrap_or(true);
-    let lines_before = args["lines_before"].as_u64().unwrap_or(0) as usize;
-    let lines_after = args["lines_after"].as_u64().unwrap_or(0) as usize;
+    let lines_before = args["lines_before"].as_u64().map_or(0, saturating_usize);
+    let lines_after = args["lines_after"].as_u64().map_or(0, saturating_usize);
     let include_pattern = args["include_pattern"].as_str();
-    let max_results = args["max_results"].as_u64().unwrap_or(100) as usize;
+    let max_results = args["max_results"].as_u64().map_or(100, saturating_usize);
 
     // Build regex
     let regex_pattern = if is_regex {
@@ -696,6 +696,11 @@ pub(crate) fn format_size(bytes: u64) -> String {
     } else {
         format!("{:.1} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
     }
+}
+
+/// A count from tool arguments as a usize, capped at usize::MAX.
+fn saturating_usize(n: u64) -> usize {
+    usize::try_from(n).unwrap_or(usize::MAX)
 }
 
 #[cfg(test)]

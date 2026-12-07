@@ -217,9 +217,9 @@ fn complementary_text_color(content: &str) -> Color {
                     parts[2].parse::<u8>(),
                 )
             {
-                total_r += r as u64;
-                total_g += g as u64;
-                total_b += b as u64;
+                total_r += u64::from(r);
+                total_g += u64::from(g);
+                total_b += u64::from(b);
                 count += 1;
             }
             rest = &after[m_pos + 1..];
@@ -362,9 +362,9 @@ fn mute_color(color: Color, factor: f32) -> Color {
     const GRAY: f32 = 190.0;
     match color {
         Color::Rgb { r, g, b } => Color::Rgb {
-            r: (r as f32 + (GRAY - r as f32) * factor) as u8,
-            g: (g as f32 + (GRAY - g as f32) * factor) as u8,
-            b: (b as f32 + (GRAY - b as f32) * factor) as u8,
+            r: (f32::from(r) + (GRAY - f32::from(r)) * factor) as u8,
+            g: (f32::from(g) + (GRAY - f32::from(g)) * factor) as u8,
+            b: (f32::from(b) + (GRAY - f32::from(b)) * factor) as u8,
         },
         other => other,
     }
@@ -374,9 +374,9 @@ fn mute_color(color: Color, factor: f32) -> Color {
 fn scale_color(color: Color, factor: f32) -> Color {
     match color {
         Color::Rgb { r, g, b } => Color::Rgb {
-            r: (r as f32 * factor) as u8,
-            g: (g as f32 * factor) as u8,
-            b: (b as f32 * factor) as u8,
+            r: (f32::from(r) * factor) as u8,
+            g: (f32::from(g) * factor) as u8,
+            b: (f32::from(b) * factor) as u8,
         },
         other => other,
     }
@@ -442,9 +442,9 @@ fn scale_ansi_rgb_staggered(line: &str, line_idx: usize, global_t: f32) -> Strin
                 {
                     let brightness = staggered_brightness(line_idx, color_idx, global_t);
                     color_idx += 1;
-                    let sr = (r as f32 * brightness) as u8;
-                    let sg = (g as f32 * brightness) as u8;
-                    let sb = (b as f32 * brightness) as u8;
+                    let sr = (f32::from(r) * brightness) as u8;
+                    let sg = (f32::from(g) * brightness) as u8;
+                    let sb = (f32::from(b) * brightness) as u8;
                     result.push_str(&format!("\x1b[38;2;{};{};{}m", sr, sg, sb));
                     rest = &rest[seq_end..];
                     continue;

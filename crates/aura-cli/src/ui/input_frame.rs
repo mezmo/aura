@@ -91,7 +91,7 @@ fn adjust_frame_for_line_change(old_lines: u16, new_lines: u16, old_cursor_row: 
     // 1. Clear old border + status rows (stream panel is rendered in-place
     //    by the animation thread and is not part of the frame layout).
     let sr = status_rows();
-    let to_old_border = (old_lines as i32) - (old_cursor_row as i32);
+    let to_old_border = i32::from(old_lines) - i32::from(old_cursor_row);
     if to_old_border > 0 {
         let _ = execute!(stdout, cursor::MoveDown(to_old_border as u16));
     } else if to_old_border < 0 {
@@ -106,7 +106,7 @@ fn adjust_frame_for_line_change(old_lines: u16, new_lines: u16, old_cursor_row: 
 
     // 2. Navigate to new border position
     let total_cleared = 1 + sr;
-    let diff = (new_lines as i32) - (old_cursor_row as i32) - (total_cleared as i32);
+    let diff = i32::from(new_lines) - i32::from(old_cursor_row) - i32::from(total_cleared);
     if diff > 0 {
         let _ = execute!(stdout, cursor::MoveDown(diff as u16));
     } else if diff < 0 {
@@ -286,7 +286,7 @@ pub fn handle_resize_frame(old_width: u16) {
     let r = CURSOR_ROW.load(Ordering::Relaxed);
 
     let extra_per_border = if new_width > 0 && old_width > new_width {
-        (old_width as u32).div_ceil(new_width as u32) as u16 - 1
+        u32::from(old_width).div_ceil(u32::from(new_width)) as u16 - 1
     } else {
         0
     };

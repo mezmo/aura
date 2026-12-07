@@ -932,7 +932,10 @@ mod tests {
         let log = skill_log("sess-cap", "agent");
         for i in 0..(MAX_SKILL_RECORDS_PER_LOG + 5) {
             store
-                .record(&log, skill_record(&format!("s{i}"), i as u32, 0))
+                .record(
+                    &log,
+                    skill_record(&format!("s{i}"), u32::try_from(i).unwrap(), 0),
+                )
                 .await
                 .unwrap();
         }
@@ -1340,7 +1343,7 @@ mod tests {
                 agent: "agent".to_owned(),
                 status,
                 liveness: aura_events::run::Liveness::default(),
-                started_at: aura_events::Timestamp::from_unix_millis(n as u64),
+                started_at: aura_events::Timestamp::from_unix_millis(u64::try_from(n).unwrap()),
                 ended_at: None,
                 usage: aura_events::TokenUsage::default(),
                 first_event: None,
