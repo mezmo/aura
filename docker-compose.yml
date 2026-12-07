@@ -9,7 +9,7 @@ services:
       - webserver
       - --verbose
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     env_file: .env
     environment:
       HOST: "0.0.0.0"
@@ -55,7 +55,7 @@ services:
     image: ghcr.io/danny-avila/librechat:v0.8.6
     container_name: aura-qs-librechat
     ports:
-      - "3080:3080"
+      - "127.0.0.1:3080:3080"
     depends_on:
       aura:
         condition: service_healthy
@@ -84,8 +84,8 @@ services:
     image: arizephoenix/phoenix:latest
     container_name: aura-qs-phoenix
     ports:
-      - "6006:6006"   # UI
-      - "4317:4317"   # OTLP gRPC
+      - "127.0.0.1:6006:6006"   # UI
+      - "127.0.0.1:4317:4317"   # OTLP gRPC
     restart: unless-stopped
     networks:
       - aura-quickstart
