@@ -2997,42 +2997,44 @@ mod tests {
         );
     }
 
-    /// Governance reads `response_type` from the POST query. The unsigned POST
-    /// names it when the configured URL does not, and keeps the operator's value
-    /// and other query pairs when it does.
-    #[tokio::test]
-    async fn webhook_post_names_response_type_unless_configured() {
-        for (configured, expected) in [
-            (
-                "/authorize?tenant=a",
-                "/authorize?tenant=a&response_type=sync",
-            ),
-            (
-                "/authorize?response_type=poll",
-                "/authorize?response_type=poll",
-            ),
-        ] {
-            let (port, mut rx) = spawn_capturing_webhook(1).await;
-            let client = super::WebhookClient::new(
-                super::build_webhook_client(),
-                aura_config::WebhookUrl::new(format!("http://127.0.0.1:{port}{configured}"))
-                    .unwrap(),
-            );
-            let route = super::DecisionRoute::Webhook {
-                client,
-                timeout: std::time::Duration::from_secs(5),
-            };
-            let cancel = crate::request_cancellation::RequestCancelToken::unbound();
-            route
-                .decide(make_approval_request(), &cancel)
-                .await
-                .unwrap();
+    /// Send one unsigned approval POST to a capturing receiver at `path` and
+    /// return the captured request.
+    async fn captured_unsigned_post(path: &str) -> String {
+        let (port, mut rx) = spawn_capturing_webhook(1).await;
+        let client = super::WebhookClient::new(
+            super::build_webhook_client(),
+            aura_config::WebhookUrl::new(format!("http://127.0.0.1:{port}{path}")).unwrap(),
+        );
+        let route = super::DecisionRoute::Webhook {
+            client,
+            timeout: std::time::Duration::from_secs(5),
+        };
+        let cancel = crate::request_cancellation::RequestCancelToken::unbound();
+        route
+            .decide(make_approval_request(), &cancel)
+            .await
+            .unwrap();
+        rx.recv().await.unwrap()
+    }
 
-            let captured = rx.recv().await.unwrap();
-            assert!(
-                captured.starts_with(&format!("POST {expected} ")),
-                "configured {configured}, got: {captured}"
-            );
-        }
+    /// Governance reads `response_type` from the POST query and defaults it
+    /// itself. A URL that names none gets `sync`, after its other query pairs.
+    #[tokio::test]
+    async fn webhook_post_defaults_response_type_to_sync() {
+        let captured = captured_unsigned_post("/authorize?tenant=a").await;
+        assert!(
+            captured.starts_with("POST /authorize?tenant=a&response_type=sync "),
+            "got: {captured}"
+        );
+    }
+
+    /// An operator's `response_type` in the URL wins, sent once.
+    #[tokio::test]
+    async fn webhook_post_keeps_a_configured_response_type() {
+        let captured = captured_unsigned_post("/authorize?response_type=poll").await;
+        assert!(
+            captured.starts_with("POST /authorize?response_type=poll "),
+            "got: {captured}"
+        );
     }
 }
