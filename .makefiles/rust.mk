@@ -125,11 +125,12 @@ FEATURE_CHECK_SKIP := integration integration-stdio integration-a2a \
 	integration-scratchpad integration-session-store \
 	integration-hitl-header-forwarding
 
-# --no-dev-deps edits each Cargo.toml while it runs and restores it at the
-# end; a run killed outright leaves the edit for `git checkout` to undo.
+# Runs on a copy of the tree (scripts/check-features.sh): --no-dev-deps
+# rewrites each Cargo.toml while it runs.
 .PHONY: check-features
 check-features: $(DOCKER_ENV) $(CARGO_HACK_BIN) ## Check every package builds under each combination of its features
-	$(RUN) $(CARGO_HACK) check --workspace --feature-powerset --no-dev-deps \
+	$(RUN) scripts/check-features.sh $(TARGET_DIR)/check-features \
+		$(CARGO_HACK) check --workspace --feature-powerset --no-dev-deps \
 		--exclude-features "$(FEATURE_CHECK_SKIP)"
 
 .PHONY: update-lockfile

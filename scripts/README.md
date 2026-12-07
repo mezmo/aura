@@ -15,6 +15,7 @@ Release and install helpers.
 | [`sync-cloudsmith-downloads.sh`](sync-cloudsmith-downloads.sh) | Snapshot cumulative Cloudsmith package download totals into PostHog |
 | [`sync-docker-downloads.sh`](sync-docker-downloads.sh) | Snapshot cumulative Docker Hub pull totals into PostHog |
 | [`sync-docker-dvp-reports.sh`](sync-docker-dvp-reports.sh) | Snapshot Docker Verified Publisher pulls per tag into PostHog |
+| [`check-features.sh`](check-features.sh) | Run `make check-features` on a copy of the tree |
 | [`lint-deploy.sh`](lint-deploy.sh) | Lint compose ports, Helm keys and dashboard PromQL (`make lint-deploy`) |
 | [`lib/yaml-lint.rb`](lib/yaml-lint.rb) | Strict YAML checks `lint-deploy.sh` runs |
 | [`lib/posthog-snapshot.sh`](lib/posthog-snapshot.sh) | Shared machinery the snapshot scripts source |
