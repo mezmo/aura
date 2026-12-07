@@ -712,6 +712,8 @@ impl WebhookClient {
             };
             let status = resp.status();
             if status == reqwest::StatusCode::MULTI_STATUS {
+                // Measure again: the lookup itself used up part of `left`.
+                let left = deadline.saturating_duration_since(Instant::now());
                 tokio::time::sleep(PENDING_POLL.min(left)).await;
                 continue;
             }
@@ -2924,6 +2926,55 @@ mod tests {
         assert!(
             lookup.starts_with(&format!("GET /authorize?decision_id={decision_id} ")),
             "status lookup by decision id, got: {lookup}"
+        );
+    }
+
+    /// A status lookup that is slow to answer 207 must not push the wait past
+    /// the route timeout: the pause before the next lookup ends at the deadline.
+    #[tokio::test]
+    async fn webhook_slow_pending_lookup_times_out_at_the_deadline() {
+        use tokio::io::AsyncWriteExt;
+
+        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+        const SLOW_LOOKUP: std::time::Duration = std::time::Duration::from_millis(2500);
+        const MARGIN: std::time::Duration = std::time::Duration::from_millis(300);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for delay in [std::time::Duration::ZERO, SLOW_LOOKUP] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = read_full_request(&mut socket).await;
+                tokio::time::sleep(delay).await;
+                let body = "{\"approved\": false, \"reason\": null}";
+                let response = format!(
+                    "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let client = super::WebhookClient::new(
+            super::build_webhook_client(),
+            aura_config::WebhookUrl::new(format!("http://127.0.0.1:{port}/authorize")).unwrap(),
+        );
+        let route = super::DecisionRoute::Webhook {
+            client,
+            timeout: TIMEOUT,
+        };
+        let cancel = crate::request_cancellation::RequestCancelToken::unbound();
+        let started = std::time::Instant::now();
+        let outcome = route
+            .decide(make_approval_request(), &cancel)
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(outcome, ApprovalOutcome::TimedOut { waited: TIMEOUT });
+        assert!(
+            elapsed <= TIMEOUT + MARGIN,
+            "returned {elapsed:?} after a {TIMEOUT:?} timeout"
         );
     }
 }
