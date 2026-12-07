@@ -79,7 +79,7 @@ Make targets are composed from modular includes under `.makefiles/` (rust, docke
 | `make build`           | Build all workspace crates                     |
 | `make fmt`             | Format code with rustfmt                       |
 | `make fmt-check`       | Check formatting (CI mode)                     |
-| `make lint`            | Run clippy with warnings as errors, and `make lint-hakari` |
+| `make lint`            | Run clippy with warnings as errors, `make lint-hakari` and `make lint-deploy` |
 | `make ci`              | Run fmt-check and lint (the `test` hook is empty; run `cargo test --workspace` separately) |
 | `make coverage`        | Run the test suite with code coverage          |
 | `make lint-commits`    | Lint commits on the current branch against its base (`nightly`, or the change request's target branch in CI; override with `COMMITLINT_BASE`) |
@@ -89,6 +89,7 @@ Make targets are composed from modular includes under `.makefiles/` (rust, docke
 | `make start` / `make stop` | Start/stop the Docker Compose setup        |
 | `make hakari`          | Regenerate `crates/workspace-hack` after changing a dependency or its features |
 | `make lint-hakari`     | Fail when `crates/workspace-hack` is out of date |
+| `make lint-deploy`     | Fail when a compose port binds more than 127.0.0.1, a Helm values file or render repeats a key, or a dashboard expression does not parse in promtool; `ruby`, `helm` and `promtool` come from PATH or pinned images |
 
 ### Workspace hack
 

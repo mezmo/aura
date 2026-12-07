@@ -170,6 +170,12 @@ pipeline {
           }
         } // end workspace-hack
 
+        stage("Deploy Lint") {
+          steps {
+            sh "make lint-deploy"
+          }
+        } // end deploy lint
+
         stage("Docker Lint") {
           steps {
             withChecks('hadolint') {
