@@ -659,6 +659,7 @@ impl WebhookClient {
                 // 207: the receiver recorded the request but still reads it as waiting
                 // on a person. Mezmo Governance can answer so just after an approval
                 // wakes its sync wait; ask its status lookup until it has the decision.
+                // Holdover until true park (mezmo/aura#271); see `poll_pending`.
                 if status == reqwest::StatusCode::MULTI_STATUS {
                     return self
                         .poll_pending(&wire.decision_id.to_string(), deadline, timeout)
@@ -684,6 +685,11 @@ impl WebhookClient {
 impl WebhookClient {
     /// GET the webhook URL with `decision_id` as its only query, once a second,
     /// until it answers other than 207 or `deadline` passes.
+    ///
+    /// Compatibility holdover, not the design: Aura does not truly park a run
+    /// yet, so it holds the call open and polls. Remove this loop, and the 207
+    /// branch that calls it, when true park lands (mezmo/aura#271, blocked by
+    /// mezmo/aura#210 and mezmo/aura#1002).
     async fn poll_pending(
         &self,
         decision_id: &str,
