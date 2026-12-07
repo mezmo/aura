@@ -116,6 +116,26 @@ else
   bad "a second run empties the scratch dir it made" "${out}"
 fi
 
+# A tracked file deleted from disk is skipped, even as the last file git
+# lists: the copy pipeline must not fail on it.
+new_checkout
+printf 'gone\n' > "${checkout}/zzz-deleted.txt"
+git -C "${checkout}" add zzz-deleted.txt
+rm "${checkout}/zzz-deleted.txt"
+last="$(git -C "${checkout}" ls-files -z --cached --others --exclude-standard \
+  | tr '\0' '\n' | tail -n 1)"
+rm -f "${workdir}/ran-in"
+out="$("${checkout}/scripts/check-features.sh" "${workdir}/scratch-deleted" "${stub}" 2>&1)"
+status=$?
+if [ "${last}" = "zzz-deleted.txt" ] && [ "${status}" = 0 ] \
+  && [ -e "${workdir}/ran-in" ] && [ -f "${workdir}/scratch-deleted/notes.txt" ] \
+  && [ ! -e "${workdir}/scratch-deleted/zzz-deleted.txt" ]; then
+  ok "a tracked file deleted from disk, listed last, is skipped"
+else
+  bad "a tracked file deleted from disk, listed last, is skipped" \
+    "last listed: ${last}; exit ${status}: ${out}"
+fi
+
 # The scratch dir is emptied, so anything that is, or holds, the checkout
 # is refused, however the path is spelled.
 new_checkout

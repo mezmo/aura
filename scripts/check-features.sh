@@ -46,9 +46,12 @@ fi
 : > "$marker"
 find "$scratch" -mindepth 1 ! -path "$marker" -delete
 # A tracked file deleted in the checkout is listed but absent; skip it.
+# An `if`, not `&&`: a skipped last file must not fail the loop.
 git -C "$root" ls-files -z --cached --others --exclude-standard \
   | while IFS= read -r -d '' f; do
-    [[ -e $root/$f || -L $root/$f ]] && printf '%s\0' "$f"
+    if [[ -e $root/$f || -L $root/$f ]]; then
+      printf '%s\0' "$f"
+    fi
   done \
   | (cd "$root" && tar --null -T - -cf -) \
   | tar -xf - -C "$scratch"
