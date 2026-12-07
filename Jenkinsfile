@@ -172,7 +172,7 @@ pipeline {
 
         stage("Deploy Lint") {
           steps {
-            sh "make lint-deploy"
+            sh "make lint-deploy test-lint-deploy"
           }
         } // end deploy lint
 

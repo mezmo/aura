@@ -19,7 +19,7 @@ Release and install helpers.
 | [`lint-deploy.sh`](lint-deploy.sh) | Lint compose ports, Helm keys and dashboard PromQL (`make lint-deploy`) |
 | [`lib/yaml-lint.rb`](lib/yaml-lint.rb) | Strict YAML checks `lint-deploy.sh` runs |
 | [`lib/posthog-snapshot.sh`](lib/posthog-snapshot.sh) | Shared machinery the snapshot scripts source |
-| [`tests/`](tests) | Shell test suites, run by `make test-scripts` |
+| [`tests/`](tests) | Shell test suites, run by `make test-scripts`; those in `tests/deploy/` need deployment tools and run by `make test-lint-deploy` |
 
 `BRANCH_NAME` selects the release channel; see
 [the release channels design note](../docs/design/release-channels.md).

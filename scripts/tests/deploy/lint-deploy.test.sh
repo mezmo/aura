@@ -2,11 +2,15 @@
 # Tests for lint-deploy.sh: the repository itself, then throwaway trees
 # holding a copy of its chart and dashboards with one fault each.
 #
+# Needs what lint-deploy.sh needs (ruby, helm, promtool, or docker for
+# them) and jq, so it runs with make test-lint-deploy, not make
+# test-scripts.
+#
 # Usage: lint-deploy.test.sh
 
 set -uo pipefail
 
-repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 SCRIPT="${repo}/scripts/lint-deploy.sh"
 workdir="$(mktemp -d)"
 trap 'rm -rf "${workdir}"' EXIT

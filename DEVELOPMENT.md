@@ -89,6 +89,7 @@ Make targets are composed from modular includes under `.makefiles/` (rust, docke
 | `make start` / `make stop` | Start/stop the Docker Compose setup        |
 | `make hakari`          | Regenerate `crates/workspace-hack` after changing a dependency or its features |
 | `make lint-hakari`     | Fail when `crates/workspace-hack` is out of date |
+| `make test-lint-deploy` | Run the `make lint-deploy` test suite, which needs the same tools; `make test-scripts` runs only the suites that need bash, git and make |
 | `make check-features`  | Check every package under each combination of its features with [cargo-hack](https://github.com/taiki-e/cargo-hack) (`--feature-powerset --no-dev-deps`), the `integration*` test switches excepted; Make downloads the pinned version into `.bin/` |
 | `make lint-deploy`     | Fail when a compose port binds more than 127.0.0.1, a Helm values file or render repeats a key, or a dashboard expression does not parse in promtool; `ruby`, `helm` and `promtool` come from PATH or pinned images |
 
