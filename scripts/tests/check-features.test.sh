@@ -52,6 +52,7 @@ cat > "${stub}" <<STUB
 #!/usr/bin/env bash
 pwd -P > "${workdir}/ran-in"
 printf '%s\n' "\$*" > "${workdir}/args"
+printf '%s\n' "\${CARGO_TARGET_DIR:-}" > "${workdir}/target-dir"
 printf '\n# edited by the check\n' >> Cargo.toml
 STUB
 chmod +x "${stub}"
@@ -135,6 +136,30 @@ else
   bad "a tracked file deleted from disk, listed last, is skipped" \
     "last listed: ${last}; exit ${status}: ${out}"
 fi
+
+# CARGO_TARGET_DIR: unset is <root>/target; a relative one names a
+# directory under the checkout root, not under the copy the command runs
+# in; an absolute one stays as given.
+new_checkout
+target_dir_is() {
+  local name="$1" want="$2" got
+  got="$(cat "${workdir}/target-dir" 2>/dev/null)"
+  if [ "${got}" = "${want}" ]; then
+    ok "${name}"
+  else
+    bad "${name}" "CARGO_TARGET_DIR: ${got:-unset}, want ${want}"
+  fi
+}
+(cd "${checkout}" && env -u CARGO_TARGET_DIR \
+  scripts/check-features.sh "${workdir}/scratch-target" "${stub}") >/dev/null 2>&1
+target_dir_is "an unset target dir is the checkout's target" "${checkout}/target"
+(cd "${checkout}" && CARGO_TARGET_DIR=build/out \
+  scripts/check-features.sh "${workdir}/scratch-target" "${stub}") >/dev/null 2>&1
+target_dir_is "a relative target dir is under the checkout root" \
+  "${checkout}/build/out"
+(cd "${checkout}" && CARGO_TARGET_DIR="${workdir}/abs-target" \
+  scripts/check-features.sh "${workdir}/scratch-target" "${stub}") >/dev/null 2>&1
+target_dir_is "an absolute target dir stays" "${workdir}/abs-target"
 
 # The scratch dir is emptied, so anything that is, or holds, the checkout
 # is refused, however the path is spelled.

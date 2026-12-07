@@ -8,8 +8,8 @@
 # that window and leave its own edit behind when killed. So the tracked and
 # untracked, not ignored, files are copied into <scratch dir>, emptied first,
 # and the command runs there. The build output stays in the checkout's
-# target directory (CARGO_TARGET_DIR, default <root>/target), so the copy
-# reuses its cache.
+# target directory (CARGO_TARGET_DIR, default <root>/target, a relative
+# one taken from <root>), so the copy reuses its cache.
 set -euo pipefail
 
 if (($# < 2)); then
@@ -57,6 +57,11 @@ git -C "$root" ls-files -z --cached --others --exclude-standard \
   | tar -xf - -C "$scratch"
 
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$root/target}
+# A relative target dir names a directory under the checkout root; the
+# command runs in the copy, where it would name another one.
+if [[ $CARGO_TARGET_DIR != /* ]]; then
+  CARGO_TARGET_DIR=$root/$CARGO_TARGET_DIR
+fi
 # A command named by a relative path (.bin/cargo-hack-...) is relative to
 # the checkout, not to the copy.
 command=$1
