@@ -643,8 +643,17 @@ impl WebhookClient {
         timeout: Duration,
     ) -> Result<WebhookReply, ApprovalError> {
         let deadline = Instant::now() + timeout;
+        let mut url = reqwest::Url::parse(self.url.as_str())
+            .map_err(|e| ApprovalError::Transport(e.to_string()))?;
+        // Mezmo Governance reads `response_type` from the POST query. Name it so
+        // a change to its default does not change how Aura waits; a value in the
+        // configured URL wins.
+        if !url.query_pairs().any(|(name, _)| name == "response_type") {
+            url.query_pairs_mut()
+                .append_pair("response_type", DEFAULT_RESPONSE_TYPE);
+        }
         let builder = self
-            .apply_operator_headers(self.client.post(self.url.as_str()).json(wire))
+            .apply_operator_headers(self.client.post(url).json(wire))
             .timeout(timeout);
         match builder.send().await {
             Err(e) if e.is_timeout() => Ok(WebhookReply::TimedOut { waited: timeout }),
@@ -743,6 +752,10 @@ impl WebhookClient {
 
 /// How often [`WebhookClient::poll_pending`] asks again.
 const PENDING_POLL: Duration = Duration::from_secs(1);
+
+/// `response_type` the unsigned POST sends when the configured URL names none:
+/// Governance holds the POST open for a decision.
+const DEFAULT_RESPONSE_TYPE: &str = "sync";
 
 /// A configured webhook URL that would carry signed traffic in plaintext.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -2982,5 +2995,44 @@ mod tests {
             elapsed <= TIMEOUT + MARGIN,
             "returned {elapsed:?} after a {TIMEOUT:?} timeout"
         );
+    }
+
+    /// Governance reads `response_type` from the POST query. The unsigned POST
+    /// names it when the configured URL does not, and keeps the operator's value
+    /// and other query pairs when it does.
+    #[tokio::test]
+    async fn webhook_post_names_response_type_unless_configured() {
+        for (configured, expected) in [
+            (
+                "/authorize?tenant=a",
+                "/authorize?tenant=a&response_type=sync",
+            ),
+            (
+                "/authorize?response_type=poll",
+                "/authorize?response_type=poll",
+            ),
+        ] {
+            let (port, mut rx) = spawn_capturing_webhook(1).await;
+            let client = super::WebhookClient::new(
+                super::build_webhook_client(),
+                aura_config::WebhookUrl::new(format!("http://127.0.0.1:{port}{configured}"))
+                    .unwrap(),
+            );
+            let route = super::DecisionRoute::Webhook {
+                client,
+                timeout: std::time::Duration::from_secs(5),
+            };
+            let cancel = crate::request_cancellation::RequestCancelToken::unbound();
+            route
+                .decide(make_approval_request(), &cancel)
+                .await
+                .unwrap();
+
+            let captured = rx.recv().await.unwrap();
+            assert!(
+                captured.starts_with(&format!("POST {expected} ")),
+                "configured {configured}, got: {captured}"
+            );
+        }
     }
 }
