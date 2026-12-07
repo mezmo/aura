@@ -655,7 +655,7 @@ where
     T: RigTool<Args = Value, Output = String, Error = ToolError> + Send + Sync + Clone + 'static,
 {
     let start = Instant::now();
-    let elapsed_ms = move || start.elapsed().as_millis() as u64;
+    let elapsed_ms = move || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     let mut ctx = context_factory
         .as_ref()

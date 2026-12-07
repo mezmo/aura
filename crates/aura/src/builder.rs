@@ -569,7 +569,8 @@ impl PreparedAgent {
             || -> Box<dyn std::error::Error + Send + Sync> {
                 "Scratchpad enabled but [agent.llm].context_window is not set".into()
             },
-        )? as usize;
+        )?;
+        let context_window = usize::try_from(context_window).unwrap_or(usize::MAX);
         let memory_dir = build_context
             .effective_memory_dir()
             .map(str::to_owned)

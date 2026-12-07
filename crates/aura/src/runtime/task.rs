@@ -237,7 +237,7 @@ async fn execute(
             Arc::new(SkillInvocationRecorder::new(
                 Arc::clone(&shared.skill_store),
                 skill_log.clone(),
-                history.len() as u32 + 1,
+                u32::try_from(history.len()).unwrap_or(u32::MAX).saturating_add(1),
             ))
         });
 

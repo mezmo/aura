@@ -13,6 +13,12 @@ HAKARI_SHA256_LINUX_ARM64 ?= c92f6c556e84f00da1ea0a26217eea5be3d701f1ee9d24a0406
 HAKARI_SHA256_DARWIN ?= c1f84026b805cc7fb31c271e8b0720abadb8d9416d126c76d6fc50a2a147d7f9
 HAKARI_BIN = $(CARGO_BIN_DIR)/cargo-hakari-$(HAKARI_VERSION)-$(if $(filter true,$(ENABLE_DOCKER)),docker,native)
 HAKARI = $(if $(filter true,$(AURA_AUTO_DOWNLOAD)),$(HAKARI_BIN),cargo hakari)
+CARGO_HACK_VERSION ?= 0.6.47
+CARGO_HACK_SHA256_LINUX_AMD64 ?= 945daf11612057cb33e855aaabc1ff45a7096e2f25789fe8cea1f50c5881855f
+CARGO_HACK_SHA256_LINUX_ARM64 ?= 35689a4b7a8ef4ac0d7ff2db7e18e2b14ce8a502fc392da419c9b1a7caed97e3
+CARGO_HACK_SHA256_DARWIN ?= d47047052faa6fc7c8d1673e5206e548aa495d48226a9ebdd2bc498854958f33
+CARGO_HACK_BIN = $(CARGO_BIN_DIR)/cargo-hack-$(CARGO_HACK_VERSION)-$(if $(filter true,$(ENABLE_DOCKER)),docker,native)
+CARGO_HACK = $(if $(filter true,$(AURA_AUTO_DOWNLOAD)),$(CARGO_HACK_BIN) hack,cargo hack)
 PATH := $(CARGO_BIN_DIR):$(PATH)
 AURA_RELEASE :=
 
@@ -111,6 +117,21 @@ check-cli-http-only: $(DOCKER_ENV) ## Verify the HTTP-only (no-default-features)
 	$(RUN) cargo clippy -p aura-cli --no-default-features --all-targets -- -D warnings
 	$(RUN) cargo test -p aura-cli --no-default-features
 
+# Test-suite switches, not code paths: every one only gates test files.
+FEATURE_CHECK_SKIP := integration integration-stdio integration-a2a \
+	integration-streaming integration-header-forwarding integration-mcp \
+	integration-events integration-cancellation integration-progress \
+	integration-vector integration-orchestration integration-orchestration-sre \
+	integration-scratchpad integration-session-store \
+	integration-hitl-header-forwarding
+
+# --no-dev-deps edits each Cargo.toml while it runs and restores it at the
+# end; a run killed outright leaves the edit for `git checkout` to undo.
+.PHONY: check-features
+check-features: $(DOCKER_ENV) $(CARGO_HACK_BIN) ## Check every package builds under each combination of its features
+	$(RUN) $(CARGO_HACK) check --workspace --feature-powerset --no-dev-deps \
+		--exclude-features "$(FEATURE_CHECK_SKIP)"
+
 .PHONY: update-lockfile
 # cargo update only re-resolves Cargo.lock and never compiles, so strip any
 # sccache wrapper the CI env injects: the S3-backed cache would demand AWS
@@ -152,7 +173,7 @@ clean-profile: ## Clean artifacts left over from profiling
 
 .PHONY:clean-bin
 clean-bin: $(DOCKER_ENV) ## Cleanup the binaries added by aura
-	$(RUN_NO_ENV) rm -f $(NEXTEST_BIN) $(GRCOV_BIN) $(CARGO_BIN_DIR)/cargo-hakari-*
+	$(RUN_NO_ENV) rm -f $(NEXTEST_BIN) $(GRCOV_BIN) $(CARGO_BIN_DIR)/cargo-hakari-* $(CARGO_BIN_DIR)/cargo-hack-*
 
 .PHONY:fmt-rust
 fmt-rust:: $(REPORT_DIR)                 ## Format code with rustfmt
@@ -388,6 +409,14 @@ $(GRCOV_BIN): | $(CARGO_BIN_DIR)
 # file name separates native from container binaries.
 $(HAKARI_BIN): | $(CARGO_BIN_DIR)
 	@if [ "$(AURA_AUTO_DOWNLOAD)" = "true" ]; then \
-		$(RUN_NO_ENV) sh scripts/install-cargo-hakari.sh $(HAKARI_VERSION) $@ \
+		$(RUN_NO_ENV) sh scripts/install-cargo-tool.sh cargo-hakari \
+			"https://github.com/guppy-rs/guppy/releases/download/cargo-hakari-$(HAKARI_VERSION)/cargo-hakari-$(HAKARI_VERSION)-{target}.tar.gz" $@ \
 			$(HAKARI_SHA256_LINUX_AMD64) $(HAKARI_SHA256_LINUX_ARM64) $(HAKARI_SHA256_DARWIN); \
+	fi
+
+$(CARGO_HACK_BIN): | $(CARGO_BIN_DIR)
+	@if [ "$(AURA_AUTO_DOWNLOAD)" = "true" ]; then \
+		$(RUN_NO_ENV) sh scripts/install-cargo-tool.sh cargo-hack \
+			"https://github.com/taiki-e/cargo-hack/releases/download/v$(CARGO_HACK_VERSION)/cargo-hack-{target}.tar.gz" $@ \
+			$(CARGO_HACK_SHA256_LINUX_AMD64) $(CARGO_HACK_SHA256_LINUX_ARM64) $(CARGO_HACK_SHA256_DARWIN); \
 	fi

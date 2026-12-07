@@ -229,7 +229,7 @@ pub(crate) fn parse_request(
     let turn = TurnContext::new(
         format!("chatcmpl-{}", Uuid::new_v4()),
         format!("{provider}/{model}"),
-        Utc::now().timestamp() as u64,
+        u64::try_from(Utc::now().timestamp()).unwrap_or(0),
         req.max_tokens,
         chat.as_str(),
     );
@@ -906,7 +906,9 @@ pub async fn prepare_request(
         Arc::new(aura::skill_tool::SkillInvocationRecorder::new(
             data.session_store.skills(),
             skill_log.clone(),
-            chat_history.len() as u32 + 1,
+            u32::try_from(chat_history.len())
+                .unwrap_or(u32::MAX)
+                .saturating_add(1),
         ))
     });
 
@@ -984,7 +986,7 @@ pub async fn prepare_request(
     let (provider, model) = streaming_agent.get_provider_info();
     let model_str = format!("{provider}/{model}");
     let completion_id = format!("chatcmpl-{}", Uuid::new_v4());
-    let created_timestamp = Utc::now().timestamp() as u64;
+    let created_timestamp = u64::try_from(Utc::now().timestamp()).unwrap_or(0);
 
     let user_id = req.user.clone().filter(|u| !u.is_empty());
     let metadata_json = req
@@ -1412,7 +1414,7 @@ fn completion_response(
     (prompt_tokens, completion_tokens, total_tokens): (u64, u64, u64),
 ) -> ChatCompletionResponse {
     let finish_reason = if let Some(max) = max_tokens {
-        if completion_tokens >= max as u64 {
+        if completion_tokens >= u64::from(max) {
             "length"
         } else {
             "stop"
@@ -1795,7 +1797,7 @@ fn convert_tool_message(
 pub async fn health(State(state): State<Arc<AppState>>) -> Response {
     let ping_started = std::time::Instant::now();
     let ping = state.session_store.ping().await;
-    let ping_ms = ping_started.elapsed().as_millis() as u64;
+    let ping_ms = u64::try_from(ping_started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     Json(serde_json::json!({
         "status": if ping.is_ok() { "healthy" } else { "degraded" },

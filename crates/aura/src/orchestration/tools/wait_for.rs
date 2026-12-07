@@ -664,7 +664,10 @@ impl WaitForTool {
 
         let elapsed = start.elapsed();
         span.record("orchestration.poll_count", samples);
-        span.record("orchestration.elapsed_ms", elapsed.as_millis() as u64);
+        span.record(
+            "orchestration.elapsed_ms",
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+        );
         let (reason, last_observation, samples) = verdict?;
         span.record("orchestration.stop_reason", reason.to_string().as_str());
         Ok(WaitForOutput {

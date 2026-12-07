@@ -192,7 +192,7 @@ pub fn completed(
     ApprovalCompleted {
         decision_id: decision_id.to_string(),
         outcome: outcome_to_wire(outcome),
-        duration_ms: duration.as_millis() as u64,
+        duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
         scope: scope_to_wire(scope),
     }
 }
@@ -208,7 +208,7 @@ pub fn completed_error(
     ApprovalCompleted {
         decision_id: decision_id.to_string(),
         outcome: ApprovalOutcomeWire::Errored { message },
-        duration_ms: duration.as_millis() as u64,
+        duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
         scope: scope_to_wire(scope),
     }
 }
@@ -276,7 +276,7 @@ fn outcome_to_wire(outcome: &ApprovalOutcome) -> ApprovalOutcomeWire {
             }
         }
         ApprovalOutcome::TimedOut { waited } => ApprovalOutcomeWire::TimedOut {
-            waited_ms: waited.as_millis() as u64,
+            waited_ms: u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
         },
         ApprovalOutcome::Cancelled(CancelReason::ClientDisconnected) => {
             ApprovalOutcomeWire::Cancelled {
