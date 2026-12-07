@@ -88,6 +88,138 @@ r="$(new_tree long-loopback)"
 printf '      - target: 9090\n        host_ip: 127.0.0.1\n' >> "$r/compose/base.yml"
 expect "long syntax on loopback" "$r" 0
 
+# Anchors, aliases and merge keys: compose resolves them, so the port
+# check resolves them too, and a form it cannot resolve is a finding.
+# compose_file DIR: standard input becomes DIR's compose/base.yml.
+compose_file() { cat > "$1/compose/base.yml"; }
+
+r="$(new_tree merge-ports)"
+compose_file "$r" <<'YAML'
+x-defaults: &defaults
+  ports: ["8080:8080"]
+services:
+  example:
+    <<: *defaults
+    image: example.test/app:1
+YAML
+expect "ports inherited through a merge key" "$r" 1 \
+  'services.example publishes "8080:8080"'
+
+r="$(new_tree merge-list)"
+compose_file "$r" <<'YAML'
+x-image: &image
+  image: example.test/app:1
+x-ports: &ports
+  ports: ["8080:8080"]
+services:
+  example:
+    <<: [*image, *ports]
+YAML
+expect "ports inherited through a list of merge keys" "$r" 1 \
+  'services.example publishes "8080:8080"'
+
+r="$(new_tree nested-merge)"
+compose_file "$r" <<'YAML'
+x-base: &base
+  ports: ["8080:8080"]
+x-defaults: &defaults
+  <<: *base
+services:
+  example:
+    <<: *defaults
+YAML
+expect "ports inherited through a merge of a merge" "$r" 1 \
+  'services.example publishes "8080:8080"'
+
+r="$(new_tree merge-override)"
+compose_file "$r" <<'YAML'
+x-defaults: &defaults
+  ports: ["8080:8080"]
+services:
+  example:
+    <<: *defaults
+    ports: ["127.0.0.1:8080:8080"]
+YAML
+expect "a service's own ports win over merged ones" "$r" 0
+
+r="$(new_tree alias-ports)"
+compose_file "$r" <<'YAML'
+x-ports: &open ["8080:8080"]
+services:
+  example:
+    image: example.test/app:1
+    ports: *open
+YAML
+expect "a ports list given by an alias" "$r" 1 \
+  'services.example publishes "8080:8080"'
+
+r="$(new_tree alias-entry)"
+compose_file "$r" <<'YAML'
+x-port: &open "9090:9090"
+services:
+  example:
+    image: example.test/app:1
+    ports:
+      - "127.0.0.1:8080:8080"
+      - *open
+YAML
+expect "a port entry given by an alias" "$r" 1 \
+  'services.example publishes "9090:9090"'
+
+r="$(new_tree alias-services)"
+compose_file "$r" <<'YAML'
+x-services: &services
+  example:
+    image: example.test/app:1
+    ports: ["8080:8080"]
+services: *services
+YAML
+expect "services given by an alias" "$r" 1 \
+  'services.example publishes "8080:8080"'
+
+r="$(new_tree merge-host-ip)"
+compose_file "$r" <<'YAML'
+x-loopback: &loopback
+  host_ip: 127.0.0.1
+services:
+  example:
+    image: example.test/app:1
+    ports:
+      - <<: *loopback
+        target: 9090
+YAML
+expect "a host_ip merged into a long-syntax port" "$r" 0
+
+r="$(new_tree merge-scalar)"
+compose_file "$r" <<'YAML'
+x-text: &text "8080:8080"
+services:
+  example:
+    <<: *text
+    image: example.test/app:1
+YAML
+expect "a merge key that is not a mapping" "$r" 1 \
+  "merge key"
+
+r="$(new_tree merge-cycle)"
+compose_file "$r" <<'YAML'
+x-loop: &loop
+  <<: *loop
+services:
+  example:
+    <<: *loop
+YAML
+expect "a merge key that refers to itself" "$r" 1 "merge key refers to itself"
+
+r="$(new_tree unknown-alias)"
+compose_file "$r" <<'YAML'
+services:
+  example:
+    image: example.test/app:1
+    ports: *missing
+YAML
+expect "an alias with no anchor" "$r" 1 "unknown alias *missing"
+
 r="$(new_tree compose-dup)"
 printf '    image: example.test/other:1\n' >> "$r/compose/base.yml"
 expect "a compose key twice" "$r" 1 \
