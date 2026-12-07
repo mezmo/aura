@@ -257,5 +257,55 @@ r="$(new_tree promql-unknown-var)"
 set_first_expr "$r" 'rate(x[$__range_s])'
 expect "a variable that is not a duration stays" "$r" 1 "panel_expr_0"
 
+# Empty or malformed input is a finding, never a pass.
+r="$(new_tree dashboard-empty)"
+: > "$r/deployment/grafana/aura-overview.json"
+expect "an empty dashboard file" "$r" 1 \
+  "deployment/grafana/aura-overview.json is not one JSON object"
+
+r="$(new_tree dashboard-two)"
+printf '{}\n' >> "$r/deployment/grafana/aura-overview.json"
+expect "a dashboard file with two JSON values" "$r" 1 \
+  "deployment/grafana/aura-overview.json is not one JSON object"
+
+r="$(new_tree dashboard-array)"
+printf '[]\n' > "$r/deployment/grafana/aura-overview.json"
+expect "a dashboard file that is a list" "$r" 1 \
+  "deployment/grafana/aura-overview.json is not one JSON object"
+
+r="$(new_tree expr-number)"
+jq '[paths(type == "object" and has("expr"))][0] as $p
+  | setpath($p + ["expr"]; 12)' "$r/deployment/grafana/aura-overview.json" \
+  > "$r/ov.json"
+mv "$r/ov.json" "$r/deployment/grafana/aura-overview.json"
+expect "a numeric expr" "$r" 1 "is not a non-empty string"
+
+r="$(new_tree expr-empty)"
+set_first_expr "$r" ''
+expect "an empty expr" "$r" 1 "is not a non-empty string"
+
+r="$(new_tree compose-empty)"
+: > "$r/compose/base.yml"
+expect "an empty compose file" "$r" 1 "compose/base.yml: no YAML document"
+
+r="$(new_tree compose-list)"
+printf -- '- services\n' > "$r/compose/base.yml"
+expect "a compose file that is not a mapping" "$r" 1 \
+  "compose/base.yml:1: the document is not a mapping"
+
+r="$(new_tree compose-services-list)"
+printf 'services:\n  - example\n' > "$r/compose/base.yml"
+expect "services that are not a mapping" "$r" 1 \
+  "compose/base.yml:2: services is not a mapping"
+
+r="$(new_tree compose-service-scalar)"
+printf 'services:\n  example: "8080:8080"\n' > "$r/compose/base.yml"
+expect "a service that is not a mapping" "$r" 1 \
+  "compose/base.yml:2: services.example is not a mapping"
+
+r="$(new_tree helm-empty-render)"
+for t in "$r"/deployment/helm/aura/templates/*.yaml; do : > "$t"; done
+expect "a chart that renders nothing" "$r" 1 "renders no manifest"
+
 printf '%d passed, %d failed\n' "${passed}" "${failed}"
 [ "${failed}" = 0 ]

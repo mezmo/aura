@@ -134,13 +134,6 @@ class Resolver
   end
 end
 
-def service_pairs(resolver, doc)
-  services = resolver.value(doc.root, 'services')
-  return [] unless services.is_a?(Psych::Nodes::Mapping)
-
-  resolver.pairs(services).map { |name, (_key, service)| [name, service] }
-end
-
 # A short-syntax entry binds loopback only when it starts with the address;
 # a long-syntax entry when its host_ip is the address.
 def loopback_port?(resolver, entry)
@@ -182,10 +175,31 @@ def service_ports(resolver, name, service, label, findings)
   end
 end
 
+# A compose document is a mapping; services, when present, a mapping of
+# mappings. Any other shape is a finding: the port check would read it as
+# a file with no ports.
 def open_ports(doc, label, findings)
   resolver = Resolver.new(doc)
-  service_pairs(resolver, doc).each do |name, service|
-    service_ports(resolver, name, service, label, findings)
+  root = resolver.deref(doc.root)
+  unless root.is_a?(Psych::Nodes::Mapping)
+    findings << "#{label}:#{doc.root.start_line + 1}: the document is not a mapping"
+    return
+  end
+  services = resolver.value(root, 'services')
+  return if services.nil?
+
+  unless services.is_a?(Psych::Nodes::Mapping)
+    findings << "#{label}:#{services.start_line + 1}: services is not a mapping"
+    return
+  end
+  resolver.pairs(services).each do |name, (_key, value)|
+    service = resolver.deref(value)
+    if service.is_a?(Psych::Nodes::Mapping)
+      service_ports(resolver, name, service, label, findings)
+    else
+      findings << "#{label}:#{service.start_line + 1}: services.#{name} " \
+                  'is not a mapping'
+    end
   end
 rescue Unresolved => e
   findings << "#{label}:#{e.node.start_line + 1}: #{e.message}; " \
@@ -211,6 +225,10 @@ ARGV.each do |file|
   duplicate_keys(stream, '', label, findings)
   next unless mode == 'compose'
 
+  if stream.children.empty?
+    findings << "#{label}: no YAML document"
+    next
+  end
   stream.children.each { |doc| open_ports(doc, label, findings) }
 end
 

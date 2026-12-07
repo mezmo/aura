@@ -122,6 +122,11 @@ check_render() {
     fail "helm: $label does not render"
     return
   fi
+  # Output of only separators, comments and blank lines checks nothing.
+  if ! printf '%s\n' "$out" | grep -qvE '^(---.*|#.*|[[:space:]]*)$'; then
+    fail "helm: $label renders no manifest"
+    return
+  fi
   if ! printf '%s\n' "$out" | YAML_LINT_LABEL=$label run_ruby "$yaml_lint" dup -; then
     fail "helm: $label renders a repeated key"
   fi
@@ -153,6 +158,22 @@ check_helm() {
   fi
 }
 
+# Each target of dashboard $1 whose expr is present but not a non-empty
+# string, one line each: its path and the title of the innermost titled
+# object holding it, the panel.
+bad_exprs() {
+  jq -r '. as $d
+    | paths(type == "object" and has("expr")) as $p
+    | select(($d | getpath($p).expr) | type != "string" or . == "")
+    | ([range(0; ($p | length) + 1) as $i | $p[:$i] as $q
+        | ($d | getpath($q)) as $o
+        | select(($o | type) == "object" and ($o | has("title")))
+        | $q] | last) as $t
+    | "\($p | map(tostring) | join(".")).expr in panel \(
+        if $t then $d | getpath($t).title | tojson else "(untitled)" end)"
+  ' "$1"
+}
+
 # A rules file with one recording rule per panel expression of dashboard
 # $1, which promtool parses. jq writes each expression as a JSON string,
 # which YAML reads as a double-quoted scalar.
@@ -169,13 +190,29 @@ dashboard_rules() {
 }
 
 check_promql() {
-  local dashboard rules err checked=0 before=$failures
+  local dashboard rules err bad line checked=0 before=$failures
   collect deployment/grafana -name '*.json'
   if ((${#found[@]} == 0)); then
     echo "ok: promql: no dashboards"
     return
   fi
   for dashboard in "${found[@]}"; do
+    # jq reads an empty file as no input and exits 0, so the file must
+    # hold exactly one JSON value, an object.
+    if ! jq -e -s 'length == 1 and (.[0] | type == "object")' \
+      "$dashboard" >/dev/null 2>&1; then
+      fail "promql: $dashboard is not one JSON object"
+      continue
+    fi
+    if ! bad=$(bad_exprs "$dashboard"); then
+      fail "promql: $dashboard is not a dashboard jq can read"
+      continue
+    fi
+    if [[ -n $bad ]]; then
+      while IFS= read -r line; do
+        fail "promql: $dashboard: $line is not a non-empty string"
+      done <<< "$bad"
+    fi
     if ! rules=$(dashboard_rules "$dashboard"); then
       fail "promql: $dashboard is not a dashboard jq can read"
       continue
