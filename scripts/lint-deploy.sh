@@ -123,11 +123,13 @@ check_render() {
     return
   fi
   # Output of only separators, comments and blank lines checks nothing.
-  if ! printf '%s\n' "$out" | grep -qvE '^(---.*|#.*|[[:space:]]*)$'; then
+  # A here-string, not a pipe: grep -q stops at its first match, and
+  # under pipefail the writer's SIGPIPE would fail a large render.
+  if ! grep -qvE '^(---.*|#.*|[[:space:]]*)$' <<< "$out"; then
     fail "helm: $label renders no manifest"
     return
   fi
-  if ! printf '%s\n' "$out" | YAML_LINT_LABEL=$label run_ruby "$yaml_lint" dup -; then
+  if ! YAML_LINT_LABEL=$label run_ruby "$yaml_lint" dup - <<< "$out"; then
     fail "helm: $label renders a repeated key"
   fi
 }
@@ -158,12 +160,17 @@ check_helm() {
   fi
 }
 
+# The nodes that hold a panel expression: every object with an expr key,
+# the root included. The check and the rules file both walk these, so no
+# node reaches one and not the other.
+EXPR_NODES='def expr_nodes: .. | objects | select(has("expr"));'
+
 # Each target of dashboard $1 whose expr is present but not a non-empty
 # string, one line each: its path and the title of the innermost titled
 # object holding it, the panel.
 bad_exprs() {
-  jq -r '. as $d
-    | paths(type == "object" and has("expr")) as $p
+  jq -r "$EXPR_NODES"'. as $d
+    | path(expr_nodes) as $p
     | select(($d | getpath($p).expr) | type != "string" or . == "")
     | ([range(0; ($p | length) + 1) as $i | $p[:$i] as $q
         | ($d | getpath($q)) as $o
@@ -178,8 +185,8 @@ bad_exprs() {
 # $1, which promtool parses. jq writes each expression as a JSON string,
 # which YAML reads as a double-quoted scalar.
 dashboard_rules() {
-  jq -r --arg d "$GRAFANA_DURATION" '
-    [.. | objects | select(has("expr")) | .expr | select(type == "string")]
+  jq -r --arg d "$GRAFANA_DURATION" "$EXPR_NODES"'
+    [expr_nodes | .expr | select(type == "string")]
     | to_entries
     | "groups:\n- name: dashboard\n  rules:",
       (.[] | "  - record: panel_expr_\(.key)\n    expr: \(
@@ -217,7 +224,7 @@ check_promql() {
       fail "promql: $dashboard is not a dashboard jq can read"
       continue
     fi
-    if ! err=$(printf '%s\n' "$rules" | run_promtool check rules 2>&1 >/dev/null); then
+    if ! err=$(run_promtool check rules 2>&1 >/dev/null <<< "$rules"); then
       fail "promql: $dashboard has an expression promtool rejects" \
         "(panel_expr_N counts its expressions from 0):"
       printf '%s\n' "$err" >&2

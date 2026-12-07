@@ -307,5 +307,22 @@ r="$(new_tree helm-empty-render)"
 for t in "$r"/deployment/helm/aura/templates/*.yaml; do : > "$t"; done
 expect "a chart that renders nothing" "$r" 1 "renders no manifest"
 
+# A render larger than a pipe buffer: a reader that stops at its first
+# match must not turn a valid render into a failure.
+r="$(new_tree helm-large-render)"
+{
+  printf 'apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: big\n'
+  awk 'BEGIN { for (i = 0; i < 100000; i++) print "# padding" }'
+} > "$r/deployment/helm/aura/templates/big.yaml"
+expect "a render larger than a pipe buffer" "$r" 0 "ok: helm: 1 charts"
+
+# The dashboard root is a node too: the check and the rules walk the same
+# nodes, so an expr on the root is checked.
+r="$(new_tree dashboard-root-expr)"
+printf '{"expr": 12, "targets": [{"expr": "up"}]}\n' \
+  > "$r/deployment/grafana/aura-overview.json"
+expect "a numeric expr on the dashboard root" "$r" 1 \
+  "is not a non-empty string"
+
 printf '%d passed, %d failed\n' "${passed}" "${failed}"
 [ "${failed}" = 0 ]
