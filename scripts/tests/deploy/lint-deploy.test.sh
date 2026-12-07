@@ -12,7 +12,8 @@ set -uo pipefail
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 SCRIPT="${repo}/scripts/lint-deploy.sh"
-workdir="$(mktemp -d)"
+workdir="$(mktemp -d)" || exit 1
+[ -n "${workdir}" ] && [ -d "${workdir}" ] || exit 1
 trap 'rm -rf "${workdir}"' EXIT
 
 passed=0

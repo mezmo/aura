@@ -10,7 +10,8 @@
 set -uo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-workdir="$(mktemp -d)"
+workdir="$(mktemp -d)" || exit 1
+[ -n "${workdir}" ] && [ -d "${workdir}" ] || exit 1
 trap 'rm -rf "${workdir}"' EXIT
 
 for tool in docker helm ruby promtool jq; do
