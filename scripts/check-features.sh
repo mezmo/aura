@@ -17,26 +17,34 @@ if (($# < 2)); then
   exit 2
 fi
 
-root=$(cd "$(dirname "$0")/.." && pwd)
+refuse() {
+  echo "check-features: $*" >&2
+  exit 2
+}
+
+# Both paths are resolved through every symlink before they are compared:
+# a scratch dir that is a link to the checkout, or sits under a linked
+# target directory, is the directory it resolves to.
+root=$(cd "$(dirname "$0")/.." && pwd -P)
 scratch=$1
 shift
-
-# The scratch dir is emptied, so it must be a dedicated directory: never the
-# checkout, a parent of it, or the filesystem root.
 mkdir -p "$scratch"
-scratch=$(cd "$scratch" && pwd)
+scratch=$(cd "$scratch" && pwd -P)
+
+# The scratch dir is emptied, so it must be this script's own: never the
+# checkout or a directory holding it, and, once it has content, only a
+# directory an earlier run marked.
+marker=$scratch/.check-features-scratch
 case "$root/" in
-  "$scratch"/*)
-    echo "check-features: scratch dir $scratch holds the checkout" >&2
-    exit 2
-    ;;
+  "$scratch"/*) refuse "scratch dir $scratch holds the checkout" ;;
 esac
-if [[ $scratch == / ]]; then
-  echo "check-features: scratch dir is /" >&2
-  exit 2
+if [[ ! -f $marker || -L $marker ]] \
+  && [[ -n $(find "$scratch" -mindepth 1 -print -quit) ]]; then
+  refuse "scratch dir $scratch has content this script did not put there; empty it or name another"
 fi
 
-find "$scratch" -mindepth 1 -delete
+: > "$marker"
+find "$scratch" -mindepth 1 ! -path "$marker" -delete
 # A tracked file deleted in the checkout is listed but absent; skip it.
 git -C "$root" ls-files -z --cached --others --exclude-standard \
   | while IFS= read -r -d '' f; do
