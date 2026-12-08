@@ -70,6 +70,8 @@ impl ChatRequest {
 /// from the request.
 pub(crate) struct StartedRun {
     pub(crate) run_id: aura::RunId,
+    /// The runtime session the run is on: one of the chat's lanes.
+    pub(crate) session: aura::RunSession,
     pub(crate) followed_run: FollowedRun,
     /// The turn the response renders.
     pub(crate) turn: TurnContext,
@@ -77,9 +79,14 @@ pub(crate) struct StartedRun {
     pub(crate) chat: aura::SessionId,
 }
 
-/// A streaming completion served from the runtime: the SSE body, and the
-/// session id for the `x-chat-session-id` header.
+/// A streaming completion served from the runtime: the SSE body and the ids
+/// for its response headers.
 pub struct ChatStream {
+    /// The request's chat id.
+    pub(crate) chat: aura::SessionId,
+    /// The run that answers the request.
+    pub(crate) run_id: aura::RunId,
+    /// The runtime session the run is on.
     pub(crate) session_id: aura::SessionId,
     pub(crate) bytes: BoxStream<'static, Result<Bytes, std::io::Error>>,
 }
@@ -402,7 +409,9 @@ pub(crate) async fn start_run(
         )
         .await;
     let Admitted {
-        run, subscription, ..
+        run,
+        session,
+        subscription,
     } = match admitted {
         Ok(admitted) => admitted,
         Err(refused) => {
@@ -421,6 +430,7 @@ pub(crate) async fn start_run(
     match read_to_started(&mut followed_run, run).await {
         Ok(()) => Ok(StartedRun {
             run_id: run,
+            session,
             followed_run,
             turn,
             chat,
@@ -622,6 +632,7 @@ pub async fn stream_chat(
     );
     let StartedRun {
         run_id,
+        session: run_session,
         followed_run,
         turn,
         chat,
@@ -647,7 +658,9 @@ pub async fn stream_chat(
         timeouts,
     );
     Ok(ChatStream {
-        session_id: chat,
+        chat,
+        run_id,
+        session_id: run_session.id(),
         bytes,
     })
 }
@@ -671,6 +684,7 @@ pub async fn complete_chat(
         followed_run,
         turn,
         chat,
+        ..
     } = start_run(
         state,
         request,
@@ -759,8 +773,12 @@ async fn serve_from_runtime(
         {
             Ok(stream) => {
                 let ChatStream {
-                    session_id, bytes, ..
+                    chat,
+                    run_id,
+                    session_id,
+                    bytes,
                 } = stream;
+                let run_id = run_id.to_string();
                 (
                     StatusCode::OK,
                     [
@@ -772,6 +790,16 @@ async fn serve_from_runtime(
                         ),
                         (
                             axum::http::HeaderName::from_static("x-chat-session-id"),
+                            chat.as_str(),
+                        ),
+                        (
+                            axum::http::HeaderName::from_static(aura_events::header_names::RUN_ID),
+                            run_id.as_str(),
+                        ),
+                        (
+                            axum::http::HeaderName::from_static(
+                                aura_events::header_names::SESSION_ID,
+                            ),
                             session_id.as_str(),
                         ),
                     ],
@@ -4418,6 +4446,33 @@ source = '{}'
             let (_, message, kind) = refusal(response).await;
             assert_eq!(message, every_lane_busy("solo", &lanes));
             assert_eq!(kind, "session_busy");
+        }
+
+        /// A streamed response names its run and the runtime session the
+        /// run is on. A client can then follow the run's events on the
+        /// runtime API.
+        #[tokio::test]
+        async fn a_streamed_response_names_its_run_and_session() {
+            let state = state_over(vec![config("solo")], |_, run| saying_hello(run));
+
+            let response = send(&state, chat(None, true)).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let headers = response.headers().clone();
+            body_text(response).await;
+
+            let runs = runs_of(&state, "solo").await;
+            let [run] = runs.as_slice() else {
+                panic!("one run: {runs:?}");
+            };
+            assert_eq!(
+                headers[aura_events::header_names::RUN_ID],
+                run.run().run_id.to_string()
+            );
+            assert_eq!(
+                headers[aura_events::header_names::SESSION_ID],
+                run.session().id().as_str()
+            );
+            state.runtime.drain(Duration::ZERO).await;
         }
 
         /// While a request on a chat id is still running, a second streaming
