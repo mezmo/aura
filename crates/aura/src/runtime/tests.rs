@@ -2701,7 +2701,7 @@ async fn an_ended_run_is_kept_for_the_retention_window() {
     );
     let mut late = journal.subscribe(crate::journal::Cursor::From(facts.run().first_event.seq));
     let mut seen = Vec::new();
-    while let Some(crate::journal::JournalItem::Event(event)) = late.next().await {
+    while let Some(crate::journal::JournalItem::Recorded(event)) = late.next().await {
         let ended = event.ends_run();
         seen.push(event);
         if ended {
@@ -3571,7 +3571,7 @@ async fn a_refused_ending_is_appended_again_until_the_journal_takes_it() {
     tokio::time::timeout(PATIENCE, async {
         loop {
             match watching.next().await {
-                Some(crate::journal::JournalItem::Event(event))
+                Some(crate::journal::JournalItem::Recorded(event))
                     if event.run_id == Some(run) && kind(&event) == "finished" =>
                 {
                     return;

@@ -950,7 +950,7 @@ impl AgentRuntime {
 /// kept, since they are places in the stream.
 fn skip_events_with_no_run_id(items: JournalSubscription) -> JournalSubscription {
     Box::pin(items.filter(|item| {
-        std::future::ready(!matches!(item, JournalItem::Event(event) if event.run_id.is_none()))
+        std::future::ready(!matches!(item, JournalItem::Recorded(event) if event.run_id.is_none()))
     }))
 }
 
@@ -967,7 +967,7 @@ fn until_run_ends(
     Box::pin(async_stream::stream! {
         while let Some(item) = items.next().await {
             let ends_run = match &item {
-                JournalItem::Event(event) => event.run_id == Some(run) && event.ends_run(),
+                JournalItem::Recorded(event) => event.run_id == Some(run) && event.ends_run(),
                 // The projection applies each of the run's events to its
                 // facts before a later event reaches any reader, so an
                 // ending this gap passed is already in them.

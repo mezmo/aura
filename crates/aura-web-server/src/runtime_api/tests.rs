@@ -431,7 +431,7 @@ async fn ending_of(state: &Arc<AppState>, session: &str, run: RunId) -> Lifecycl
         .expect("the witness attaches");
     tokio::time::timeout(PATIENCE, async {
         while let Some(item) = futures_util::StreamExt::next(&mut witness).await {
-            if let JournalItem::Event(event) = item
+            if let JournalItem::Recorded(event) = item
                 && event.run_id == Some(run)
                 && let SessionEventPayload::Lifecycle(lifecycle) = &event.payload
                 && lifecycle.ends_run()
@@ -3099,7 +3099,7 @@ mod sse_body {
     /// One line naming the item.
     fn named_frame(item: &JournalItem) -> Option<Bytes> {
         let line = match item {
-            JournalItem::Event(event) => format!("event {}\n", event.seq),
+            JournalItem::Recorded(event) => format!("event {}\n", event.seq),
             JournalItem::Gap { resumed_at } => format!("gap {resumed_at}\n"),
             JournalItem::Unknown { seq, .. } => format!("unknown {seq}\n"),
         };

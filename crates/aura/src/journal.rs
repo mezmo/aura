@@ -70,18 +70,14 @@ impl Cursor {
 /// What a subscriber reads.
 #[derive(Debug, Clone)]
 pub enum JournalItem {
-    Event(Arc<SessionEvent>),
+    /// An event the journal store holds, with its id and number.
+    Recorded(Arc<SessionEvent>),
     /// The subscriber missed events; `resumed_at` is the first one it sees
     /// again.
-    Gap {
-        resumed_at: SequenceNumber,
-    },
+    Gap { resumed_at: SequenceNumber },
     /// A stored entry this binary cannot decode — a newer variant after a
     /// rollback. `raw` is kept for a reader that can.
-    Unknown {
-        seq: SequenceNumber,
-        raw: Bytes,
-    },
+    Unknown { seq: SequenceNumber, raw: Bytes },
 }
 
 impl JournalItem {
@@ -89,7 +85,7 @@ impl JournalItem {
     /// or the one a gap resumes at.
     pub fn seq(&self) -> SequenceNumber {
         match self {
-            Self::Event(event) => event.seq,
+            Self::Recorded(event) => event.seq,
             Self::Gap { resumed_at } => *resumed_at,
             Self::Unknown { seq, .. } => *seq,
         }
@@ -298,7 +294,7 @@ impl SessionJournal {
                     while let Some(item) = stored.next().await {
                         expected = match &item {
                             JournalItem::Gap { resumed_at } => *resumed_at,
-                            JournalItem::Event(_) | JournalItem::Unknown { .. } => {
+                            JournalItem::Recorded(_) | JournalItem::Unknown { .. } => {
                                 item.seq().next()
                             }
                         };
@@ -309,7 +305,7 @@ impl SessionJournal {
                     if let Some(gap) = advance(&mut expected, event.seq) {
                         yield gap;
                     }
-                    yield JournalItem::Event(event);
+                    yield JournalItem::Recorded(event);
                 }
 
                 match live.recv().await {
@@ -326,7 +322,7 @@ impl SessionJournal {
                     }
                     Ok(event) => {
                         expected = event.seq.next();
-                        yield JournalItem::Event(event);
+                        yield JournalItem::Recorded(event);
                     }
                     // The next event received shows where the drop ends; a
                     // receiver that lagged still holds a full buffer after it.
@@ -515,7 +511,7 @@ pub(crate) fn read_range_from_store(
             let last_page = page.len() < REPLAY_PAGE;
             for entry in page {
                 let item = match entry {
-                    JournalEntry::Event(event) => JournalItem::Event(event),
+                    JournalEntry::Event(event) => JournalItem::Recorded(event),
                     JournalEntry::Undecodable { seq, raw } => JournalItem::Unknown { seq, raw },
                 };
                 if let Some(gap) = advance(&mut expected, item.seq()) {
@@ -726,7 +722,7 @@ mod tests {
     /// `event 3`, `gap→4`, `unknown 2`: the shape assertions compare.
     fn describe(item: &JournalItem) -> String {
         match item {
-            JournalItem::Event(event) => format!("event {}", event.seq),
+            JournalItem::Recorded(event) => format!("event {}", event.seq),
             JournalItem::Gap { resumed_at } => format!("gap→{resumed_at}"),
             JournalItem::Unknown { seq, .. } => format!("unknown {seq}"),
         }
@@ -865,7 +861,7 @@ mod tests {
         });
 
         for expected in 1..=3 {
-            let JournalItem::Event(event) = next(&mut follower).await else {
+            let JournalItem::Recorded(event) = next(&mut follower).await else {
                 panic!("expected an event");
             };
             assert_eq!(event.seq, seq(expected));
@@ -1145,7 +1141,7 @@ mod tests {
         let mut sub = journal.subscribe(Cursor::Start);
         let mut kinds = Vec::new();
         for _ in 0..4 {
-            let JournalItem::Event(event) = next(&mut sub).await else {
+            let JournalItem::Recorded(event) = next(&mut sub).await else {
                 panic!("every item is an event");
             };
             assert_eq!(event.run_id, Some(run));
@@ -1231,7 +1227,7 @@ mod tests {
         let mut sub = journal.subscribe(Cursor::Start);
         let mut words = Vec::new();
         for _ in 0..3 {
-            let JournalItem::Event(event) = next(&mut sub).await else {
+            let JournalItem::Recorded(event) = next(&mut sub).await else {
                 panic!("every item is an event");
             };
             let SessionEventPayload::Agent(agent) = &event.payload else {
@@ -1342,7 +1338,7 @@ mod tests {
         let mut expected = SequenceNumber::FIRST;
         for _ in 0..total {
             let item = next(&mut sub).await;
-            let JournalItem::Event(event) = &item else {
+            let JournalItem::Recorded(event) = &item else {
                 panic!("expected event {expected}, got {}", describe(&item));
             };
             assert_eq!(event.seq, expected);
@@ -1611,7 +1607,7 @@ mod tests {
         let mut expected = SequenceNumber::FIRST;
         for _ in 0..total {
             let item = next(&mut sub).await;
-            let JournalItem::Event(event) = &item else {
+            let JournalItem::Recorded(event) = &item else {
                 panic!("expected event {expected}, got {}", describe(&item));
             };
             assert_eq!(event.seq, expected);
@@ -1637,7 +1633,7 @@ mod tests {
         let mut sub = journal.subscribe(Cursor::Start);
         let mut expected = SequenceNumber::FIRST;
         for _ in 0..total {
-            let JournalItem::Event(event) = next(&mut sub).await else {
+            let JournalItem::Recorded(event) = next(&mut sub).await else {
                 panic!("replay is events only");
             };
             assert_eq!(event.seq, expected);
@@ -1705,7 +1701,7 @@ mod tests {
                 let mut seen = Vec::new();
                 loop {
                     match next(&mut sub).await {
-                        JournalItem::Event(event) => {
+                        JournalItem::Recorded(event) => {
                             seen.push(event.seq.get());
                             if event.seq.get() == TOTAL {
                                 break seen;
