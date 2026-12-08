@@ -35,8 +35,11 @@ this server never uses.
   adapter to inherit.
 - Durable journal replay does not reconstruct conversation history
   or run records.
-- A stored payload that is valid JSON but does not decode as a
-  `SessionEvent` returns in place as an undecodable entry carrying
+- A stored payload is read through the stored form that
+  `aura::session_store` gives every durable journal store: an older
+  version is upcast on each read and never rewritten. A payload of a
+  newer version, or valid JSON that does not decode as a
+  `SessionEvent`, returns in place as an undecodable entry carrying
   the stored JSON; a payload that is not valid JSON fails the read.
 - The standalone CLI keeps its in-memory store; `aura-cli` forwards
   the feature to the web-server crate for `aura webserver` only.
