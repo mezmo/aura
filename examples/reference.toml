@@ -19,6 +19,7 @@
 #   examples/complete/kubernetes-sre-orchestrated-multi-model.toml
 #                                                     - orchestration, per-worker LLM
 #   examples/complete/devops-assistant.toml           - GitHub MCP
+#   examples/complete/devops-floo.toml                - Floo MCP
 #   examples/complete/hidden-agent.toml               - alias + hidden from /v1/models
 #
 # Feature-focused configs:
