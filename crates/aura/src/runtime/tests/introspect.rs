@@ -897,7 +897,7 @@ async fn a_sessions_page_holds_the_sessions_the_run_stores_read_returned() {
         .expect("the page reads the run store in time");
 
     s1_run_gate.notify_one();
-    stored(&h, s1_run).await;
+    h.ended(s1_run).await;
     let s1_newer_run = h.runtime.start(on_session("s1", "q")).await.unwrap();
     stored(&h, s1_newer_run).await;
     let s0_run = h.runtime.start(on_session("s0", "q")).await.unwrap();
