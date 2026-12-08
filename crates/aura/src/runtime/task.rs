@@ -624,6 +624,14 @@ async fn drive(
                     // Keep the first error. Later ones follow from it.
                     Some(Err(error)) => {
                         outcome.error.get_or_insert_with(|| error.to_string());
+                        // The error after a client tool's marker is the yield.
+                        // Rig runs the next model turn if the stream is read
+                        // again, so drop it here.
+                        if outcome.yielded {
+                            items = None;
+                            close(&mut events);
+                            record.close_to_stops();
+                        }
                     }
                     Some(Ok(StreamItem::StreamUserItem(StreamedUserContent::ToolResult(result))))
                         if result.result.contains(PASSTHROUGH_MARKER) =>
