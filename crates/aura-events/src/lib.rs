@@ -1845,6 +1845,32 @@ mod tests {
     }
 
     #[test]
+    fn a_decision_without_a_reason_or_items_is_only_its_verdict() {
+        let approved = ApprovalDecisionWire {
+            approved: true,
+            reason: None,
+            decisions: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&approved).unwrap(),
+            r#"{"approved":true}"#
+        );
+        let denied = ApprovalDecisionWire {
+            approved: false,
+            reason: Some("not on prod".into()),
+            decisions: None,
+        };
+        let read: ApprovalDecisionWire =
+            serde_json::from_str(&serde_json::to_string(&denied).unwrap()).unwrap();
+        assert!(!read.approved);
+        assert_eq!(read.reason.as_deref(), Some("not on prod"));
+        assert!(
+            serde_json::from_str::<ApprovalDecisionWire>(r#"{"approved":true,"extra":1}"#).is_err(),
+            "a field the body does not have is refused"
+        );
+    }
+
+    #[test]
     fn approval_completed_error_roundtrip_and_event_name() {
         let event = AuraStreamEvent::ApprovalCompleted(ApprovalCompleted {
             decision_id: "019edead-beef-7000-8000-000000000001".to_string(),
@@ -2087,4 +2113,28 @@ pub struct ApprovalCompleted {
     pub outcome: ApprovalOutcomeWire,
     pub duration_ms: u64,
     pub scope: AgentScopeWire,
+}
+
+/// Wire form of a single decision: the `{ "approved": bool, "reason": ... }`
+/// body shared by the webhook response (Route A) and the decision ingress
+/// (Route B, `POST /v1/approvals/{decision_id}`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalDecisionWire {
+    pub approved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The receiver's verdict on each item of the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decisions: Option<Vec<ItemDecisionWire>>,
+}
+
+/// Wire form of one item's verdict inside [`ApprovalDecisionWire::decisions`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ItemDecisionWire {
+    /// The item's `id` as it was sent in the request.
+    pub id: u64,
+    pub approved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }

@@ -1,6 +1,7 @@
 //! Webhook wire protocol: the payload sent to an approval webhook (Route A) and
 //! the shape the conversational ingress mirrors.
 
+pub use aura_events::ApprovalDecisionWire;
 use aura_events::{AgentScopeWire, ApprovalOriginWire};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -49,31 +50,7 @@ pub struct ApprovalItem {
     pub tool_call_intent: Option<String>,
 }
 
-/// Wire form of a single decision: the `{ "approved": bool, "reason": ... }`
-/// body shared by the webhook response (Route A) and the decision ingress
-/// (Route B, `POST /v1/approvals/{decision_id}`). The boundary that turns the
-/// wire body into the domain [`ApprovalDecision`].
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApprovalDecisionWire {
-    pub approved: bool,
-    #[serde(default)]
-    pub reason: Option<String>,
-    /// The receiver's verdict on each item of the request.
-    #[serde(default)]
-    pub decisions: Option<Vec<ItemDecisionWire>>,
-}
-
-/// Wire form of one item's verdict inside [`ApprovalDecisionWire::decisions`].
-#[derive(Debug, Clone, Deserialize)]
-pub struct ItemDecisionWire {
-    /// The item's `id` as it was sent in the request.
-    pub id: u64,
-    pub approved: bool,
-    #[serde(default)]
-    pub reason: Option<String>,
-}
-
+/// The boundary that turns the wire body into the domain decision.
 impl From<ApprovalDecisionWire> for ApprovalDecision {
     fn from(wire: ApprovalDecisionWire) -> Self {
         if wire.approved {

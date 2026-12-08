@@ -11,8 +11,8 @@
 
 use std::sync::Arc;
 
+use aura_events::ApprovalDecisionWire;
 use reqwest::Client;
-use serde::Serialize;
 
 use crate::config::AppConfig;
 
@@ -24,9 +24,7 @@ use crate::config::AppConfig;
 /// reason about why the human said no.
 ///
 /// This is the CLI-side domain type; it converts to
-/// [`ApprovalDecisionBody`] for the wire form, which mirrors
-/// `aura::hitl::ApprovalDecisionWire` byte-identically without requiring
-/// a dependency on the `aura` crate.
+/// [`ApprovalDecisionWire`] for the wire form.
 #[derive(Debug, Clone)]
 pub enum ApprovalResponse {
     /// The human approved the tool call.
@@ -38,30 +36,18 @@ pub enum ApprovalResponse {
     },
 }
 
-/// The wire body for `POST /v1/approvals/{decision_id}`.
-///
-/// Semantically equivalent to `aura::hitl::ApprovalDecisionWire` — kept
-/// here so the CLI doesn't pull in the `aura` crate for one struct. The
-/// server deserializes with `ApprovalDecisionWire`, which uses
-/// `#[serde(deny_unknown_fields)]`; this struct serializes the same
-/// `approved` + optional `reason` shape.
-#[derive(Debug, Serialize)]
-struct ApprovalDecisionBody {
-    approved: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reason: Option<String>,
-}
-
-impl From<ApprovalResponse> for ApprovalDecisionBody {
+impl From<ApprovalResponse> for ApprovalDecisionWire {
     fn from(response: ApprovalResponse) -> Self {
         match response {
             ApprovalResponse::Approved => Self {
                 approved: true,
                 reason: None,
+                decisions: None,
             },
             ApprovalResponse::Denied { reason } => Self {
                 approved: false,
                 reason,
+                decisions: None,
             },
         }
     }
@@ -150,7 +136,7 @@ impl ApprovalPoster {
         response: ApprovalResponse,
     ) -> Result<PostOutcome, PostError> {
         let url = self.config.approvals_url(decision_id);
-        let body = ApprovalDecisionBody::from(response);
+        let body = ApprovalDecisionWire::from(response);
 
         let req = crate::api::client::apply_common_headers(
             &self.config,
