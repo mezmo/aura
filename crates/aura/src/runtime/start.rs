@@ -143,6 +143,17 @@ pub enum StartError {
     ShuttingDown,
     #[error(transparent)]
     Store(#[from] SessionStoreError),
+    /// A write to the session that the journal store refused while the
+    /// start's attach waited for its turn.
+    #[error("the session store refused a write to the session ahead of the start: {refusal}")]
+    BehindRefusedWrite {
+        /// The store's refusal.
+        refusal: SessionStoreError,
+    },
+    /// The run ended before its `Accepted` was journaled, with no refusal
+    /// from the journal store.
+    #[error("run `{run}` ended before its `Accepted` was journaled")]
+    RunEndedBeforeAccepted { run: RunId },
 }
 
 /// Why a lane could not take a start.

@@ -16,11 +16,11 @@ use std::pin::Pin;
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 
-use aura_events::SessionId;
 use aura_events::run::{
     CancelCause, DetachCause, LifecycleEvent, LivenessPolicy, Observer, ObserverId, ObserverKind,
     SessionEventPayload,
 };
+use aura_events::{RunId, SequenceNumber, SessionId};
 use futures::{FutureExt, Stream};
 use serde::Serialize;
 use tokio::sync::oneshot;
@@ -90,6 +90,17 @@ pub enum AttachError {
     ShuttingDown,
     #[error(transparent)]
     Store(#[from] SessionStoreError),
+    /// A write to the session that the journal store refused while the
+    /// attach waited for its turn.
+    #[error("the session store refused a write to the session ahead of the attach: {refusal}")]
+    BehindRefusedWrite {
+        /// The store's refusal.
+        refusal: SessionStoreError,
+    },
+    /// The run the attach went with ended before its `Accepted` was
+    /// journaled, with no refusal from the journal store.
+    #[error("run `{run}` ended before its `Accepted` was journaled")]
+    RunEndedBeforeAccepted { run: RunId },
 }
 
 /// How many observers a session has, by what each declared.
@@ -218,6 +229,23 @@ impl Subscription {
         &self.observer
     }
 
+    /// Whether the subscription has delivered every item through the given
+    /// number, or will never deliver the ones it has not: a gap it delivered
+    /// resumes after them. `None` names no number, which every subscription
+    /// has passed.
+    pub(super) fn has_passed(&self, number: Option<SequenceNumber>) -> bool {
+        let Some(number) = number else {
+            return true;
+        };
+        match self.next {
+            Cursor::After(delivered) => delivered >= number,
+            Cursor::From(first_undelivered) => first_undelivered > number,
+            // A live cursor is pinned to a number before the subscription
+            // is made, so `next` is never live.
+            Cursor::Start | Cursor::Live => false,
+        }
+    }
+
     /// Detaches the observer and waits until the session's stream records
     /// it. Dropping the subscription also detaches, but records it in the
     /// background.
@@ -231,20 +259,34 @@ impl Subscription {
 impl Stream for Subscription {
     type Item = JournalItem;
 
+    /// Reads the next item of the session's stream. When the session's
+    /// record has been replaced, the items the old journal already holds for
+    /// this reader go out first, and only then does the stream move to the
+    /// new journal. Every one of them is on the record, and handing them on
+    /// spares the reader a gap when the store no longer holds them.
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        while let Some(superseded) = &mut this.superseded
-            && superseded.as_mut().poll(cx).is_ready()
-        {
-            this.follow_reopen();
-        }
-        let item = std::task::ready!(this.events.as_mut().poll_next(cx));
+        let item = loop {
+            let superseded = this
+                .superseded
+                .as_mut()
+                .is_some_and(|superseded| superseded.as_mut().poll(cx).is_ready());
+            if !superseded {
+                break std::task::ready!(this.events.as_mut().poll_next(cx));
+            }
+            match this.events.as_mut().poll_next(cx) {
+                Poll::Ready(Some(item)) => break Some(item),
+                Poll::Ready(None) | Poll::Pending => this.follow_reopen(),
+            }
+        };
         if let Some(item) = &item {
-            this.next = match item {
-                JournalItem::Recorded(event) => Cursor::After(event.seq),
-                JournalItem::Gap { resumed_at } => Cursor::From(*resumed_at),
-                JournalItem::Unknown { seq, .. } => Cursor::After(*seq),
-            };
+            match item {
+                JournalItem::Recorded(event) => this.next = Cursor::After(event.seq),
+                JournalItem::Gap { resumed_at } => this.next = Cursor::From(*resumed_at),
+                JournalItem::Unknown { seq, .. } => this.next = Cursor::After(*seq),
+                // A read that failed reached no place to start again from.
+                JournalItem::StoreUnreadable { .. } => {}
+            }
         }
         Poll::Ready(item)
     }
@@ -431,49 +473,52 @@ impl Shared {
         })
     }
 
-    /// Appends `ObserverDetached` to the session's stream, then
+    /// Writes `ObserverDetached` to the session's stream, then
     /// `ClaimsExhausted` if the observer held the claim of a run that was
-    /// still going, and lets the session go if it is then idle. The appends
-    /// go to the session's current journal, which is a new one if the
-    /// session was reopened after a fence.
+    /// still going, and lets the session go if it is then idle. Both are
+    /// emitted at once, and each is written in its turn until the journal
+    /// store takes it (see [`SessionJournal::append_until_recorded`]). The
+    /// writes go to the session's current journal, which is a new one if the
+    /// session was reopened after a fence (two writers detected).
     ///
     /// Both events have the run's id, so they wait until the run is
     /// accepted or never will be. For a run never accepted, the detach has
-    /// no run id, and no `ClaimsExhausted` is appended.
+    /// no run id, and no `ClaimsExhausted` is written.
+    ///
+    /// [`SessionJournal::append_until_recorded`]: crate::journal::SessionJournal::append_until_recorded
     pub(super) async fn record_detach(&self, detached: Detached, because: DetachCause) {
         let live = match &detached.live {
             Some(live) => match live.wait_for_acceptance().await {
                 Acceptance::Accepted => Some(live),
-                Acceptance::Never { .. } => None,
+                Acceptance::Never => None,
             },
             None => None,
         };
-        detached.write.turn().await;
-        let journal = self.lock_sessions().get(&detached.session.id).map_or_else(
-            || Arc::clone(&detached.session.journal),
-            |open_session| Arc::clone(&open_session.journal),
-        );
+        let current_journal = || {
+            self.lock_sessions().get(&detached.session.id).map_or_else(
+                || Arc::clone(&detached.session.journal),
+                |open_session| Arc::clone(&open_session.journal),
+            )
+        };
+        let journal = current_journal();
         let run_id = live.map(|live| live.id);
         let event = LifecycleEvent::ObserverDetached {
             observer: detached.observer.clone(),
             because,
         };
-        if let Err(error) = journal
-            .append(run_id, SessionEventPayload::Lifecycle(event))
-            .await
-        {
-            tracing::warn!(session_id = %detached.session.id, %error, "the session journal refused the observer's detach");
-        }
-        if detached.claimant
-            && let Some(live) = live
-            && let Err(error) = journal
-                .append(
-                    Some(live.id),
-                    SessionEventPayload::Lifecycle(LifecycleEvent::ClaimsExhausted),
-                )
-                .await
-        {
-            tracing::warn!(run_id = %live.id, %error, "the session journal refused the run's ClaimsExhausted event");
+        let detach = journal.emit(run_id, SessionEventPayload::Lifecycle(event));
+        let claims_exhausted = live.filter(|_| detached.claimant).map(|live| {
+            journal.emit(
+                Some(live.id),
+                SessionEventPayload::Lifecycle(LifecycleEvent::ClaimsExhausted),
+            )
+        });
+        detached.write.turn().await;
+        let journal = current_journal();
+        // A write given up is logged by the journal.
+        let _ = journal.append_until_recorded(detach).await;
+        if let Some(claims_exhausted) = claims_exhausted {
+            let _ = journal.append_until_recorded(claims_exhausted).await;
         }
         let id = detached.session.id.clone();
         drop(detached);

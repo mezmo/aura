@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use aura::inactivity::{InactivityDeadline, STALL_MESSAGE};
 use aura::journal::JournalItem;
-use aura::runtime::{AgentRuntime, RunActivity, Subscription};
+use aura::runtime::{AgentRuntime, FollowedRun, FollowedRunItem, RunActivity};
+use aura::session_store::SessionStoreError;
 use aura_events::run::{CancelCause, LifecycleEvent, SessionEventPayload};
 use aura_events::{RunId, TokenUsage};
 use bytes::Bytes;
@@ -38,8 +39,8 @@ pub struct Timeouts {
 
 /// What woke the streaming body.
 enum Wake {
-    /// The subscription's next item, or its end.
-    Item(Option<JournalItem>),
+    /// The followed run's next item, or its end.
+    Item(Option<FollowedRunItem>),
     /// The run showed activity.
     Active,
     /// The first-chunk window elapsed. The value is the window's length.
@@ -51,8 +52,9 @@ enum Wake {
 }
 
 /// The SSE body of a streaming completion. It reads the projector's run from
-/// `subscription`, projects each event onto the wire, and enforces the
-/// windows and heartbeat in `timeouts`. The body ends when the run ends.
+/// the given followed run, projects each item onto the wire (see
+/// [`project_followed`]), and enforces the windows and heartbeat in
+/// `timeouts`. The body ends when the run ends.
 ///
 /// The first-chunk window starts when the body is built, because the run's
 /// `Started` event has already been read by then. The opening events do not
@@ -66,18 +68,18 @@ enum Wake {
 /// supplies the last frames. Heartbeats go out the whole time and never count
 /// as activity.
 ///
-/// The body drops the subscription before it yields the last frames, so the
-/// session's claim is released while a slow client is still reading them.
-/// If the subscription ends before the run's ending arrives, the body ends
-/// without sending anything more.
+/// The body drops the followed run, and the subscription it holds, before
+/// it yields the last frames, so the session's claim is released while a
+/// slow client is still reading them. If the followed run ends before the
+/// run's ending arrives, the body ends without sending anything more.
 pub fn sse_body(
     runtime: Arc<AgentRuntime>,
-    subscription: Subscription,
+    followed_run: FollowedRun,
     projector: SseProjector,
     timeouts: Timeouts,
 ) -> BoxStream<'static, Result<Bytes, std::io::Error>> {
     Box::pin(async_stream::stream! {
-        let mut subscription = subscription;
+        let mut followed_run = followed_run;
         let mut projector = projector;
         let run = projector.run();
         let mut first_chunk = timeouts
@@ -97,7 +99,7 @@ pub fn sse_body(
             // ready at the same time, the item goes out first.
             let wake = tokio::select! {
                 biased;
-                item = subscription.next() => Wake::Item(item),
+                item = followed_run.next() => Wake::Item(item),
                 () = active(&mut activity), if !stopping => Wake::Active,
                 window = expiry(&mut first_chunk), if !stopping => Wake::FirstChunk(window),
                 () = inactivity.expired(), if !stopping => Wake::Inactive,
@@ -111,7 +113,7 @@ pub fn sse_body(
                     );
                     break Vec::new();
                 }
-                Wake::Item(Some(item)) => match projector.project(&item) {
+                Wake::Item(Some(item)) => match project_followed(&mut projector, item) {
                     Projected::Nothing => {}
                     Projected::Frames { frames, pulse } => {
                         if pulse != Pulse::Opening {
@@ -170,11 +172,47 @@ pub fn sse_body(
             }
         };
 
-        drop(subscription);
+        drop(followed_run);
         for frame in last {
             yield Ok(frame);
         }
     })
+}
+
+/// Projects one item of the followed run for a streaming body:
+///
+/// - An item of the session's stream as [`SseProjector::project`] does.
+/// - An event of the run's emitted ending as a recorded one would be, and
+///   when it ends the run, a warning that the response ends from it.
+/// - A refusal that stopped the run, or an ending the store gave up, is
+///   logged (see [`StoreRefusedRun::log`]) and ends the response with a
+///   chunk that names the store in place of the rest of the answer. The
+///   followed run is read from past the run's `Started`, so such a refusal
+///   stopped the run after it started.
+fn project_followed(projector: &mut SseProjector, item: FollowedRunItem) -> Projected {
+    let run = projector.run();
+    match item {
+        FollowedRunItem::Journal(item) => projector.project(&item),
+        FollowedRunItem::Emitted(event) => {
+            let projected = projector.project_emitted(&event);
+            if let Projected::End { .. } = &projected {
+                tracing::warn!(
+                    run_id = %run,
+                    "the session store refused a write the run's ending waits on; \
+                     ending the response with the run's emitted ending"
+                );
+            }
+            projected
+        }
+        FollowedRunItem::StoppedByRefusal(refusal) => {
+            StoreRefusedRun::StoppedByRefusal(refusal).log(run);
+            projector.end_for_store_refusal()
+        }
+        FollowedRunItem::EndingGivenUp => {
+            StoreRefusedRun::EndingGivenUp.log(run);
+            projector.end_for_store_refusal()
+        }
+    }
 }
 
 /// What a non-streaming completion collected of its run.
@@ -188,48 +226,69 @@ pub struct CollectedRun {
 /// Collects the content and usage of the projector's run for a
 /// non-streaming completion, and the usage its terminal event carries. No
 /// first-chunk or inactivity window applies. Only the run's own deadline
-/// limits how long this waits. The subscription is dropped as soon as the
-/// run's ending has been read.
+/// limits how long this waits. The followed run, and the subscription it
+/// holds, are dropped as soon as the run's ending has been read.
+///
+/// The run's ending is read whether the store recorded it or the followed
+/// run gives it as emitted, and the usage it carries is what the run billed
+/// either way. A refusal by the store that stopped the run, or an ending
+/// the store gave up, is returned as the error. The followed run is read
+/// from past the run's `Started`, so such a refusal stopped the run after
+/// it started.
 pub async fn collect_body(
-    mut subscription: Subscription,
+    mut followed_run: FollowedRun,
     mut projector: SseProjector,
-) -> CollectedRun {
+) -> Result<CollectedRun, StoreRefusedRun> {
     let run = projector.run();
-    let mut billed_usage = None;
-    loop {
-        match subscription.next().await {
-            Some(item) => {
+    let billed_usage = loop {
+        let Some(item) = followed_run.next().await else {
+            tracing::warn!(run_id = %run, "the session's stream ended before the run did");
+            break None;
+        };
+        match item {
+            FollowedRunItem::Journal(item) => {
                 if let Projected::End { ending, .. } = projector.project(&item) {
                     tracing::debug!(run_id = %run, ?ending, "the run's collected stream ended");
-                    billed_usage = usage_of_ending(&item);
-                    break;
+                    break match &item {
+                        JournalItem::Recorded(event) => usage_of_ending(&event.payload),
+                        JournalItem::Gap { .. }
+                        | JournalItem::Unknown { .. }
+                        | JournalItem::StoreUnreadable { .. } => None,
+                    };
                 }
             }
-            None => {
-                tracing::warn!(run_id = %run, "the session's stream ended before the run did");
-                break;
+            FollowedRunItem::Emitted(event) => {
+                if let Projected::End { .. } = projector.project_emitted(&event) {
+                    tracing::warn!(
+                        run_id = %run,
+                        "the session store refused a write the run's ending waits on; \
+                         answering with the run's emitted ending"
+                    );
+                    break usage_of_ending(&event.payload);
+                }
             }
+            FollowedRunItem::StoppedByRefusal(refusal) => {
+                return Err(StoreRefusedRun::StoppedByRefusal(refusal));
+            }
+            FollowedRunItem::EndingGivenUp => return Err(StoreRefusedRun::EndingGivenUp),
         }
-    }
-    drop(subscription);
+    };
+    drop(followed_run);
 
     let state = projector.state();
-    CollectedRun {
+    Ok(CollectedRun {
         outcome: StreamOutcome {
             content: state.accumulated_content.clone(),
             usage: state.usage_stats.clone(),
         },
         billed_usage,
-    }
+    })
 }
 
-/// The usage on the given item when it is a run's terminal event, or `None`
-/// for any other item, a gap included.
-fn usage_of_ending(item: &JournalItem) -> Option<TokenUsage> {
-    let JournalItem::Recorded(event) = item else {
-        return None;
-    };
-    match &event.payload {
+/// The usage the given payload carries when it is a run's terminal event,
+/// or `None` for any other payload.
+fn usage_of_ending(payload: &SessionEventPayload) -> Option<TokenUsage> {
+    match payload {
         SessionEventPayload::Lifecycle(
             LifecycleEvent::Finished { usage }
             | LifecycleEvent::Parked { usage, .. }
@@ -237,6 +296,35 @@ fn usage_of_ending(item: &JournalItem) -> Option<TokenUsage> {
             | LifecycleEvent::Failed { usage, .. },
         ) => Some(*usage),
         _ => None,
+    }
+}
+
+/// Why a chat response is answered from the session store's refusal rather
+/// than from its run.
+#[derive(Debug)]
+pub enum StoreRefusedRun {
+    /// The store's refusal that stopped the run.
+    StoppedByRefusal(SessionStoreError),
+    /// Word that the run's ending was given up.
+    EndingGivenUp,
+}
+
+impl StoreRefusedRun {
+    /// Logs the store's refusal in full for the given run: at `warn!` for a
+    /// refusal a later try can land, and at `error!` for one none can and
+    /// for an ending given up.
+    pub(crate) fn log(&self, run: RunId) {
+        match self {
+            Self::StoppedByRefusal(refusal) if refusal.can_land_later() => {
+                tracing::warn!(run_id = %run, %refusal, "the session store refused one of the run's events, which stopped the run");
+            }
+            Self::StoppedByRefusal(refusal) => {
+                tracing::error!(run_id = %run, %refusal, "the session store refused one of the run's events for good, which stopped the run");
+            }
+            Self::EndingGivenUp => {
+                tracing::error!(run_id = %run, "the session store will not record the run's ending");
+            }
+        }
     }
 }
 
@@ -303,7 +391,8 @@ mod tests {
     use aura::journal::JournalItem;
     use aura::run_context::RunContext;
     use aura::runtime::{
-        AgentForRun, AgentRuntime, Attach, RunTarget, RuntimeStores, StartRun, Subscription,
+        AgentForRun, AgentRuntime, Attach, FollowedRun, RunTarget, RuntimeStores, StartRun,
+        Subscription,
     };
     use aura::streaming::{AgentRun, RunOptions};
     use aura::{Message, StreamError, StreamItem, StreamingAgent, ToolName, UsageState};
@@ -477,12 +566,13 @@ mod tests {
         SessionId::new(SESSION).expect("a session id")
     }
 
-    /// A started run. `subscription` is the one a body reads, already past
-    /// the run's `Started` event, as `start_run` leaves it. `ending` resolves
-    /// to the run's terminal event, read by a second, collecting observer.
+    /// A started run. `followed_run` is the run as a body follows it,
+    /// already past the run's `Started` event, as `start_run` leaves it.
+    /// `ending` resolves to the run's terminal event, read by a second,
+    /// collecting observer.
     struct Running {
         run: RunId,
-        subscription: Subscription,
+        followed_run: FollowedRun,
         ending: JoinHandle<LifecycleEvent>,
     }
 
@@ -508,7 +598,7 @@ mod tests {
         past_started(&mut subscription, run).await;
         Running {
             run,
-            subscription,
+            followed_run: runtime.follow_run(&run, subscription),
             ending: tokio::spawn(ending_of(witness, run)),
         }
     }
@@ -571,13 +661,13 @@ mod tests {
     ) -> Served {
         let Running {
             run,
-            subscription,
+            followed_run,
             ending,
         } = running;
         let clock = Instant::now();
         let body = sse_body(
             Arc::clone(runtime),
-            subscription,
+            followed_run,
             projector(run, custom_events),
             timeouts,
         )
@@ -1187,7 +1277,7 @@ mod tests {
             let runtime = runtime_over(steps, stores);
             let Running {
                 run,
-                subscription,
+                followed_run,
                 ending,
             } = start(&runtime, Attach::claiming().present(), None).await;
 
@@ -1197,7 +1287,7 @@ mod tests {
             assert_finished(&ending);
             let body = sse_body(
                 Arc::clone(&runtime),
-                subscription,
+                followed_run,
                 projector(run, true),
                 Timeouts::default(),
             )
@@ -1227,7 +1317,7 @@ mod tests {
             };
             let mut body = sse_body(
                 Arc::clone(&runtime),
-                running.subscription,
+                running.followed_run,
                 projector(running.run, false),
                 Timeouts::default(),
             );
@@ -1270,7 +1360,9 @@ mod tests {
             );
             let running = start(&runtime, Attach::claiming().present(), None).await;
 
-            let collected = collect_body(running.subscription, projector(running.run, false)).await;
+            let collected = collect_body(running.followed_run, projector(running.run, false))
+                .await
+                .expect("the store takes every write");
             let outcome = collected.outcome;
 
             assert_eq!(outcome.content, "Hello.");
@@ -1301,8 +1393,9 @@ mod tests {
             );
             let running = start(&runtime, Attach::claiming().present(), None).await;
 
-            let outcome = collect_body(running.subscription, projector(running.run, false))
+            let outcome = collect_body(running.followed_run, projector(running.run, false))
                 .await
+                .expect("the store takes every write")
                 .outcome;
 
             assert!(
@@ -1313,6 +1406,422 @@ mod tests {
                 outcome.content
             );
             assert!(outcome.usage.is_none());
+        }
+    }
+
+    /// Chat bodies while the session store refuses writes.
+    mod store_refusals {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use aura::session_store::{
+            InMemoryJournalStore, InMemoryRunStore, InMemorySkillInvocationStore, JournalEntry,
+            JournalStore, SessionStoreError, StoreFault,
+        };
+        use aura_events::run::SessionEvent;
+        use aura_events::{SequenceNumber, SessionEventId, Timestamp};
+
+        use super::super::StoreRefusedRun;
+        use super::*;
+
+        /// The chunk a body sends in place of the rest of the answer when
+        /// the store does not take the run's writes.
+        const STORE_MESSAGE: &str = "the session store is not taking writes";
+
+        /// A journal store that refuses, while armed, every append the given
+        /// check picks, with its refusal.
+        struct RefusingJournalStore {
+            inner: InMemoryJournalStore,
+            refuses: fn(&SessionEventPayload) -> bool,
+            refusal: SessionStoreError,
+            armed: AtomicBool,
+        }
+
+        #[async_trait]
+        impl JournalStore for RefusingJournalStore {
+            async fn append(
+                &self,
+                session: &SessionId,
+                expected: Option<SequenceNumber>,
+                id: SessionEventId,
+                run_id: Option<RunId>,
+                at: Timestamp,
+                payload: SessionEventPayload,
+            ) -> Result<Arc<SessionEvent>, SessionStoreError> {
+                if self.armed.load(Ordering::SeqCst) && (self.refuses)(&payload) {
+                    return Err(self.refusal.clone());
+                }
+                self.inner
+                    .append(session, expected, id, run_id, at, payload)
+                    .await
+            }
+
+            async fn read(
+                &self,
+                session: &SessionId,
+                from: SequenceNumber,
+                to: SequenceNumber,
+                limit: usize,
+            ) -> Result<Vec<JournalEntry>, SessionStoreError> {
+                self.inner.read(session, from, to, limit).await
+            }
+
+            async fn latest(
+                &self,
+                session: &SessionId,
+            ) -> Result<Option<SequenceNumber>, SessionStoreError> {
+                self.inner.latest(session).await
+            }
+        }
+
+        /// A runtime over the given steps whose journal store refuses every
+        /// append the given check picks once the returned flag is set, with
+        /// a refusal a later try can get through.
+        fn refusing_runtime(
+            steps: Vec<Step>,
+            refuses: fn(&SessionEventPayload) -> bool,
+        ) -> (Arc<AgentRuntime>, Arc<RefusingJournalStore>) {
+            refusing_runtime_with(
+                steps,
+                refuses,
+                SessionStoreError::Recoverable(StoreFault::new(std::io::Error::other(
+                    "disk on fire",
+                ))),
+            )
+        }
+
+        /// A runtime over the given steps whose journal store refuses every
+        /// append the given check picks with the given refusal once the
+        /// returned flag is set.
+        fn refusing_runtime_with(
+            steps: Vec<Step>,
+            refuses: fn(&SessionEventPayload) -> bool,
+            refusal: SessionStoreError,
+        ) -> (Arc<AgentRuntime>, Arc<RefusingJournalStore>) {
+            let store = Arc::new(RefusingJournalStore {
+                inner: InMemoryJournalStore::new(),
+                refuses,
+                refusal,
+                armed: AtomicBool::new(false),
+            });
+            let runtime = runtime_over(
+                steps,
+                RuntimeStores {
+                    runs: Arc::new(InMemoryRunStore::new()),
+                    journals: Arc::clone(&store) as Arc<dyn JournalStore>,
+                    skills: Arc::new(InMemorySkillInvocationStore::new()),
+                },
+            );
+            (runtime, store)
+        }
+
+        fn run_ending(payload: &SessionEventPayload) -> bool {
+            matches!(payload, SessionEventPayload::Lifecycle(lifecycle) if lifecycle.ends_run())
+        }
+
+        /// Whether the given payload is the second text of [`answered`].
+        fn second_text(payload: &SessionEventPayload) -> bool {
+            matches!(
+                payload,
+                SessionEventPayload::Agent(AgentEvent {
+                    payload: AgentEventPayload::TextDelta { content },
+                    ..
+                }) if content == "lo"
+            )
+        }
+
+        /// Whether the given payload is a run's closing `Usage` reading.
+        fn usage_reading(payload: &SessionEventPayload) -> bool {
+            matches!(
+                payload,
+                SessionEventPayload::Agent(AgentEvent {
+                    payload: AgentEventPayload::Usage { .. },
+                    ..
+                })
+            )
+        }
+
+        fn observer_detached(payload: &SessionEventPayload) -> bool {
+            matches!(
+                payload,
+                SessionEventPayload::Lifecycle(LifecycleEvent::ObserverDetached { .. })
+            )
+        }
+
+        fn answered() -> Vec<Step> {
+            vec![
+                text("Hel"),
+                text("lo"),
+                emit(AgentEventPayload::Completed {
+                    content: "Hello".to_string(),
+                    usage: TokenUsage {
+                        prompt_tokens: TokenCount::new(12),
+                        completion_tokens: TokenCount::new(7),
+                        total_tokens: TokenCount::new(19),
+                    },
+                }),
+            ]
+        }
+
+        /// The whole of a streaming body for the given run.
+        async fn streamed(runtime: &Arc<AgentRuntime>, running: Running) -> String {
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                sse_body(
+                    Arc::clone(runtime),
+                    running.followed_run,
+                    projector(running.run, false),
+                    Timeouts::default(),
+                )
+                .map(|chunk| {
+                    String::from_utf8(chunk.expect("a body chunk").to_vec()).expect("UTF-8")
+                })
+                .collect::<String>(),
+            )
+            .await
+            .expect("the body ends in time")
+        }
+
+        /// When the store refuses only the run's ending, the non-streaming
+        /// body answers from the emitted ending: the run's whole content,
+        /// its usage, and the usage its ending carries.
+        #[tokio::test(start_paused = true)]
+        async fn a_collected_run_whose_ending_is_refused_answers_from_the_emitted_ending() {
+            let (runtime, store) = refusing_runtime(answered(), run_ending);
+            store.armed.store(true, Ordering::SeqCst);
+            let running = start(&runtime, Attach::claiming(), None).await;
+
+            let collected = collect_body(running.followed_run, projector(running.run, false))
+                .await
+                .expect("the body answers from the emitted ending");
+
+            assert_eq!(collected.outcome.content, "Hello");
+            assert_eq!(
+                collected.outcome.usage.map(|usage| usage.total_tokens),
+                Some(19)
+            );
+            assert!(
+                collected.billed_usage.is_some(),
+                "the emitted ending's usage is read"
+            );
+        }
+
+        /// When the store gives up the run's ending, for a refusal no later
+        /// try can get through or because the journal is fenced (two
+        /// writers detected), the non-streaming body answers that the ending
+        /// is given up rather than from the emitted ending, and the
+        /// streaming body ends with the store message.
+        #[tokio::test(start_paused = true)]
+        async fn a_run_whose_ending_is_given_up_is_not_answered_from_the_emitted_ending() {
+            let refusals = [
+                SessionStoreError::Request {
+                    reason: "disk on fire".to_owned(),
+                },
+                SessionStoreError::Conflict {
+                    expected: None,
+                    actual: None,
+                },
+            ];
+            for refusal in refusals {
+                let (runtime, store) =
+                    refusing_runtime_with(answered(), run_ending, refusal.clone());
+                store.armed.store(true, Ordering::SeqCst);
+                let running = start(&runtime, Attach::claiming(), None).await;
+                match collect_body(running.followed_run, projector(running.run, false)).await {
+                    Err(StoreRefusedRun::EndingGivenUp) => {}
+                    Err(other) => panic!("{refusal}: not the ending given up: {other:?}"),
+                    Ok(_) => panic!("{refusal}: the body answered from the emitted ending"),
+                }
+
+                let (runtime, store) = refusing_runtime_with(answered(), run_ending, refusal);
+                store.armed.store(true, Ordering::SeqCst);
+                let running = start(&runtime, Attach::claiming().present(), None).await;
+                let body = streamed(&runtime, running).await;
+                assert!(content(&body).contains(STORE_MESSAGE), "{body}");
+                assert!(!body.contains("disk on fire"), "{body}");
+                assert_closed(&body);
+            }
+        }
+
+        /// A body that comes to a run after its ending was given up still
+        /// answers: with the given-up ending when it collects, and with the
+        /// store message when it streams.
+        #[tokio::test(start_paused = true)]
+        async fn a_body_that_comes_after_a_given_up_ending_answers_that_it_is_given_up() {
+            let request_failed = || SessionStoreError::Request {
+                reason: "disk on fire".to_owned(),
+            };
+            for streaming in [false, true] {
+                let (runtime, store) =
+                    refusing_runtime_with(answered(), run_ending, request_failed());
+                store.armed.store(true, Ordering::SeqCst);
+                let running = start(&runtime, Attach::collecting(), None).await;
+                runtime.idle().await;
+                let late = runtime
+                    .attach(&session(), Attach::collecting())
+                    .await
+                    .expect("the late reader attaches");
+                let late = runtime.follow_run(&running.run, late);
+
+                if streaming {
+                    let late_running = Running {
+                        run: running.run,
+                        followed_run: late,
+                        ending: running.ending,
+                    };
+                    let body = streamed(&runtime, late_running).await;
+                    assert!(content(&body).contains(STORE_MESSAGE), "{body}");
+                    assert_closed(&body);
+                } else {
+                    match collect_body(late, projector(running.run, false)).await {
+                        Err(StoreRefusedRun::EndingGivenUp) => {}
+                        Err(other) => panic!("not a given-up ending: {other:?}"),
+                        Ok(_) => panic!("the body answered from the run"),
+                    }
+                }
+            }
+        }
+
+        /// When the store refuses the run's own output, the run stops, and
+        /// the non-streaming body answers with the store's refusal, whether
+        /// a later try can land it or not.
+        #[tokio::test(start_paused = true)]
+        async fn a_collected_run_whose_output_is_refused_answers_with_the_refusal() {
+            let refusals = [
+                SessionStoreError::Recoverable(StoreFault::new(std::io::Error::other(
+                    "disk on fire",
+                ))),
+                SessionStoreError::Request {
+                    reason: "disk on fire".to_owned(),
+                },
+            ];
+            for refusal in refusals {
+                let (runtime, store) =
+                    refusing_runtime_with(answered(), second_text, refusal.clone());
+                store.armed.store(true, Ordering::SeqCst);
+                let running = start(&runtime, Attach::claiming(), None).await;
+
+                match collect_body(running.followed_run, projector(running.run, false)).await {
+                    Err(StoreRefusedRun::StoppedByRefusal(refused)) => {
+                        assert_eq!(refused, refusal);
+                    }
+                    Err(other) => panic!("not the output's refusal: {other:?}"),
+                    Ok(_) => panic!("the body answered from the run"),
+                }
+            }
+        }
+
+        /// A closing reading the store refuses for good is given up, and the
+        /// run's terminal event is still recorded: both bodies end as they
+        /// would with nothing refused.
+        #[tokio::test(start_paused = true)]
+        async fn a_closing_reading_given_up_still_ends_the_body_normally() {
+            let request_failed = || SessionStoreError::Request {
+                reason: "disk on fire".to_owned(),
+            };
+            let (runtime, store) =
+                refusing_runtime_with(answered(), usage_reading, request_failed());
+            store.armed.store(true, Ordering::SeqCst);
+            let running = start(&runtime, Attach::claiming(), None).await;
+            let collected = collect_body(running.followed_run, projector(running.run, false))
+                .await
+                .expect("the body answers from the run");
+            assert_eq!(collected.outcome.content, "Hello");
+            assert!(
+                collected.billed_usage.is_some(),
+                "the recorded ending's usage"
+            );
+
+            let (runtime, store) =
+                refusing_runtime_with(answered(), usage_reading, request_failed());
+            store.armed.store(true, Ordering::SeqCst);
+            let running = start(&runtime, Attach::claiming().present(), None).await;
+            let body = streamed(&runtime, running).await;
+            assert_eq!(content(&body), "Hello");
+            assert!(!body.contains(STORE_MESSAGE), "{body}");
+            assert_closed(&body);
+        }
+
+        /// When the store refuses only the run's ending, the streaming body
+        /// ends from the emitted ending as it would from a recorded one.
+        #[tokio::test(start_paused = true)]
+        async fn a_streamed_run_whose_ending_is_refused_ends_from_the_emitted_ending() {
+            let (runtime, store) = refusing_runtime(answered(), run_ending);
+            store.armed.store(true, Ordering::SeqCst);
+            let running = start(&runtime, Attach::claiming().present(), None).await;
+
+            let body = streamed(&runtime, running).await;
+
+            assert_eq!(content(&body), "Hello");
+            assert_closed(&body);
+            assert!(!body.contains(STORE_MESSAGE), "{body}");
+        }
+
+        /// When the store refuses the run's own output, the streaming body
+        /// sends the output recorded before the refusal, then ends with a
+        /// chunk that names the store, then the final chunk and `[DONE]`,
+        /// whether a later try can land the refusal or not. The store's
+        /// error text is not sent.
+        #[tokio::test(start_paused = true)]
+        async fn a_streamed_run_whose_output_is_refused_ends_with_the_store_message() {
+            let refusals = [
+                SessionStoreError::Recoverable(StoreFault::new(std::io::Error::other(
+                    "disk on fire",
+                ))),
+                SessionStoreError::Request {
+                    reason: "disk on fire".to_owned(),
+                },
+            ];
+            for refusal in refusals {
+                let (runtime, store) = refusing_runtime_with(answered(), second_text, refusal);
+                store.armed.store(true, Ordering::SeqCst);
+                let running = start(&runtime, Attach::claiming().present(), None).await;
+
+                let body = streamed(&runtime, running).await;
+
+                let content = content(&body);
+                assert!(content.starts_with("Hel"), "{body}");
+                assert!(!content.starts_with("Hello"), "{body}");
+                assert!(content.contains(STORE_MESSAGE), "{body}");
+                assert!(!body.contains("disk on fire"), "{body}");
+                assert_closed(&body);
+            }
+        }
+
+        /// Another client's detach that the store refuses, while the run is
+        /// still streaming, does not end the run's response: the response
+        /// carries the run's whole answer and ends normally.
+        #[tokio::test(start_paused = true)]
+        async fn another_clients_refused_detach_does_not_end_a_healthy_response() {
+            let (runtime, store) = refusing_runtime(
+                vec![text("Hel"), wait(5), text("lo"), wait(5)],
+                observer_detached,
+            );
+            let other_client = runtime
+                .attach(&session(), Attach::collecting())
+                .await
+                .expect("the other client attaches");
+            let running = start(&runtime, Attach::claiming().present(), None).await;
+            store.armed.store(true, Ordering::SeqCst);
+
+            let mut body = sse_body(
+                Arc::clone(&runtime),
+                running.followed_run,
+                projector(running.run, false),
+                Timeouts::default(),
+            )
+            .map(|chunk| String::from_utf8(chunk.expect("a body chunk").to_vec()).expect("UTF-8"));
+            let mut text = String::new();
+            while !content(&text).contains("Hel") {
+                text.push_str(&body.next().await.expect("the body goes on"));
+            }
+            drop(other_client);
+            while let Some(chunk) = body.next().await {
+                text.push_str(&chunk);
+            }
+
+            assert_eq!(content(&text), "Hello");
+            assert_closed(&text);
+            assert!(!text.contains(STORE_MESSAGE), "{text}");
         }
     }
 }

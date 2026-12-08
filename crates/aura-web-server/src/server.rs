@@ -787,11 +787,51 @@ async fn run(args: ServerArgs) -> std::io::Result<()> {
         }
     });
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
+    serve_until_shutdown(
+        listener,
+        app,
+        async {
             shutdown_rx.await.ok();
-        })
-        .await
+        },
+        shutdown_timeout,
+    )
+    .await
+}
+
+/// Serves the given app on the given listener until the given shutdown
+/// resolves, then waits for the connections still open to close, for at
+/// most the given deadline. A connection still open then, such as an
+/// events stream that has no end of its own, is cut once this returns, and
+/// a warning says so.
+async fn serve_until_shutdown(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+    deadline: Duration,
+) -> std::io::Result<()> {
+    let handed_over = CancellationToken::new();
+    let serving = axum::serve(listener, app).with_graceful_shutdown({
+        let handed_over = handed_over.clone();
+        async move {
+            shutdown.await;
+            handed_over.cancel();
+        }
+    });
+    let mut serving = std::pin::pin!(serving.into_future());
+    tokio::select! {
+        served = &mut serving => return served,
+        () = handed_over.cancelled() => {}
+    }
+    match timeout(deadline, serving).await {
+        Ok(served) => served,
+        Err(_) => {
+            warn!(
+                ?deadline,
+                "connections were still open when the shutdown deadline ran out; cutting them"
+            );
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1014,5 +1054,68 @@ mod parse_args_tests {
             .render_usage()
             .to_string();
         assert!(usage.contains("aura webserver"), "usage was: {usage}");
+    }
+}
+
+#[cfg(test)]
+mod final_wait_tests {
+    use std::time::Instant;
+
+    use axum::body::Body;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    /// A response body that never ends, as an events stream's has no end of
+    /// its own.
+    async fn endless() -> Body {
+        Body::from_stream(futures_util::stream::pending::<
+            Result<Vec<u8>, std::io::Error>,
+        >())
+    }
+
+    /// Once shutdown is handed over, a connection whose response never ends
+    /// does not keep the server serving past the deadline.
+    #[tokio::test]
+    async fn the_final_wait_ends_at_the_deadline_with_a_connection_still_open() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a free port");
+        let address = listener.local_addr().expect("the bound address");
+        let app = Router::new().route("/endless", get(endless));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let deadline = Duration::from_millis(200);
+        let serving = tokio::spawn(serve_until_shutdown(
+            listener,
+            app,
+            async {
+                shutdown_rx.await.ok();
+            },
+            deadline,
+        ));
+
+        let mut connection = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("the server accepts");
+        connection
+            .write_all(b"GET /endless HTTP/1.1\r\nhost: test\r\n\r\n")
+            .await
+            .expect("the request goes out");
+        let mut head = [0_u8; 12];
+        connection
+            .read_exact(&mut head)
+            .await
+            .expect("the response starts");
+        assert_eq!(&head, b"HTTP/1.1 200");
+
+        let handed_over_at = Instant::now();
+        shutdown_tx.send(()).expect("the server waits for shutdown");
+        tokio::time::timeout(Duration::from_secs(5), serving)
+            .await
+            .expect("the final wait ends")
+            .expect("the server task finishes")
+            .expect("serving ends cleanly");
+        assert!(handed_over_at.elapsed() >= deadline);
+        drop(connection);
     }
 }

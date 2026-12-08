@@ -13,11 +13,13 @@ use aura::runtime::{
 use aura::session_store::{
     InMemoryJournalStore, InMemoryRunStore, InMemorySkillInvocationStore, JournalEntry,
     JournalStore, RunFacts, RunFilter, RunStatus, RunStore, SessionFilter, SessionRuns,
-    SessionStoreError,
+    SessionStoreError, StoreFault,
 };
 use aura_events::agent::AgentEventPayload;
 use aura_events::run::{CancelCause, LifecycleEvent, SessionEventPayload, SessionEventRef};
-use aura_events::{EmittingAgent, RunId, SequenceNumber, SessionId, Timestamp, TokenUsage};
+use aura_events::{
+    EmittingAgent, RunId, SequenceNumber, SessionEventId, SessionId, Timestamp, TokenUsage,
+};
 use aura_test_utils::mock_agent::{MockAgent, Step, items};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -133,6 +135,7 @@ impl Stores {
                 .append(
                     &session_id(&format!("other-{n}")),
                     None,
+                    SessionEventId::mint(),
                     None,
                     Timestamp::from_unix_millis(1),
                     SessionEventPayload::Lifecycle(LifecycleEvent::ClaimsExhausted),
@@ -748,6 +751,19 @@ fn gap_resuming_at(resumed_at: u64) -> SseMessage {
 
 /// The sequence number of each of the given messages, as sent. A gap is
 /// given as `{"gap": n}`, where n is the number it resumes at.
+/// A `stream_closing` message with the given reason and the given event to
+/// resume after.
+fn stream_closing(reason: &str, resume_after: Option<Value>) -> SseMessage {
+    let mut data = json!({ "reason": reason });
+    if let Some(resume_after) = resume_after {
+        data["resume_after"] = resume_after;
+    }
+    SseMessage {
+        event: Some("stream_closing".to_owned()),
+        data,
+    }
+}
+
 fn message_numbers(messages: &[SseMessage]) -> Vec<Value> {
     messages
         .iter()
@@ -1319,6 +1335,7 @@ mod event_streams {
             .append(
                 &session_id("other"),
                 None,
+                SessionEventId::mint(),
                 None,
                 Timestamp::from_unix_millis(1),
                 SessionEventPayload::Lifecycle(LifecycleEvent::ClaimsExhausted),
@@ -1563,6 +1580,7 @@ mod event_streams {
             .append(
                 &session,
                 None,
+                SessionEventId::mint(),
                 Some(run),
                 Timestamp::from_unix_millis(1_763_568_000_001),
                 unknown(),
@@ -1574,6 +1592,7 @@ mod event_streams {
             .append(
                 &session,
                 Some(seq(1)),
+                SessionEventId::mint(),
                 None,
                 Timestamp::from_unix_millis(1_763_568_000_002),
                 unknown(),
@@ -2347,7 +2366,8 @@ mod event_streams {
 
     /// The server's first shutdown phase waits for the runtime to be idle
     /// and does not end a stream. With no run going, the stream ends once
-    /// the server is shutting down.
+    /// the server is shutting down, with one `stream_closing` message that
+    /// names the last event it sent.
     #[tokio::test]
     async fn shutdown_ends_a_stream_once_the_runtime_is_idle() {
         let stores = Stores::new();
@@ -2355,11 +2375,17 @@ mod event_streams {
         let run = start(&state, on_session("s1")).await;
         ended(&state, run).await;
         let mut reader = SseReader::new(get(&state, "/aura/sessions/s1/events").await);
-        reader.take(7).await;
+        let sent = reader.take(7).await;
         reader.is_quiet_for(Duration::from_millis(200)).await;
 
         state.shutdown_token.cancel();
-        assert_eq!(reader.rest().await, [], "nothing more is sent");
+        assert_eq!(
+            reader.rest().await,
+            [stream_closing(
+                "server_shutting_down",
+                Some(json!({ "id": sent[6].data["id"], "seq": 7 }))
+            )]
+        );
     }
 
     /// A run still going when the server starts shutting down keeps the
@@ -2379,9 +2405,10 @@ mod event_streams {
         state.shutdown_token.cancel();
         reader.is_quiet_for(Duration::from_millis(200)).await;
         gate.add_permits(1);
-        let messages = reader.rest().await;
+        let mut messages = reader.rest().await;
         let facts = ended(&state, run).await;
 
+        let closing = messages.pop();
         assert_eq!(
             messages.last().cloned().map(normalised),
             Some(envelope(
@@ -2389,6 +2416,14 @@ mod event_streams {
                 Some(run),
                 latest_event_of(&facts),
                 finished_payload()
+            ))
+        );
+        let ending_id = messages.last().map(|ending| ending.data["id"].clone());
+        assert_eq!(
+            closing,
+            Some(stream_closing(
+                "server_shutting_down",
+                Some(json!({ "id": ending_id, "seq": latest_event_of(&facts) }))
             ))
         );
     }
@@ -2631,6 +2666,7 @@ mod failed_runs {
             .append(
                 &session,
                 None,
+                SessionEventId::mint(),
                 Some(forgotten),
                 Timestamp::from_unix_millis(1_763_568_000_001),
                 SessionEventPayload::Lifecycle(LifecycleEvent::Failed {
@@ -3102,6 +3138,7 @@ mod sse_body {
             JournalItem::Recorded(event) => format!("event {}\n", event.seq),
             JournalItem::Gap { resumed_at } => format!("gap {resumed_at}\n"),
             JournalItem::Unknown { seq, .. } => format!("unknown {seq}\n"),
+            JournalItem::StoreUnreadable { from } => format!("unreadable from {from}\n"),
         };
         Some(Bytes::from(line))
     }
@@ -3149,11 +3186,32 @@ mod sse_body {
             EventsRoute::Run {
                 run,
                 last_number: Some(seq(3)),
+                ending_on_record: true,
             },
+            None,
             std::future::pending(),
             None,
         );
         assert_eq!(text_of(body).await, "event 1\nevent 2\nevent 3\n");
+    }
+
+    /// A stream opened with a gap resumes at the first item's number.
+    #[tokio::test]
+    async fn a_gap_opening_a_stream_resumes_at_the_first_item() {
+        let (state, run) = one_ended_run(&Stores::new()).await;
+        let body = sse_body(
+            super::super::events::opened_with_gap(reader_of(&state, "s1").await),
+            named_frame,
+            EventsRoute::Run {
+                run,
+                last_number: Some(seq(2)),
+                ending_on_record: true,
+            },
+            None,
+            std::future::pending(),
+            None,
+        );
+        assert_eq!(text_of(body).await, "gap 1\nevent 1\nevent 2\n");
     }
 
     /// The reader attaches while the run is going, so its own attach is
@@ -3171,7 +3229,9 @@ mod sse_body {
             EventsRoute::Run {
                 run,
                 last_number: None,
+                ending_on_record: true,
             },
+            None,
             std::future::pending(),
             None,
         );
@@ -3196,7 +3256,9 @@ mod sse_body {
             EventsRoute::Run {
                 run,
                 last_number: Some(seq(2)),
+                ending_on_record: true,
             },
+            None,
             std::future::pending(),
             None,
         );
@@ -3223,7 +3285,9 @@ mod sse_body {
             EventsRoute::Run {
                 run,
                 last_number: Some(seq(6)),
+                ending_on_record: true,
             },
+            None,
             std::future::pending(),
             None,
         );
@@ -3246,7 +3310,9 @@ mod sse_body {
             EventsRoute::Run {
                 run: first,
                 last_number: None,
+                ending_on_record: true,
             },
+            None,
             std::future::pending(),
             None,
         );
@@ -3274,7 +3340,9 @@ mod sse_body {
             EventsRoute::Run {
                 run: RunId::mint(),
                 last_number: Some(seq(5)),
+                ending_on_record: true,
             },
+            None,
             std::future::pending(),
             None,
         );
@@ -3292,6 +3360,7 @@ mod sse_body {
             reader_of(&state, "s_idle").await,
             named_frame,
             EventsRoute::Session,
+            None,
             std::future::pending(),
             None,
         );
@@ -3300,9 +3369,251 @@ mod sse_body {
         text_of(body).await;
     }
 
+    /// A live run read whose run's ending is not on the stream, as when it
+    /// was given up, and that then reaches the session's next run, ends
+    /// with `stream_closing` and `store_unavailable`, naming the last event
+    /// it sent. The next run's event is not sent.
+    #[tokio::test]
+    async fn a_live_run_read_that_reaches_the_next_run_without_the_ending_is_closed_as_unavailable()
+    {
+        let (state, first) = one_ended_run(&Stores::new()).await;
+        let second = start_next(&state, || on_session("s1")).await;
+        ended(&state, second).await;
+        let sent = first_recorded(&state, 5).await;
+        let JournalItem::Recorded(last_sent) = &sent[4] else {
+            panic!("not recorded: {:?}", sent[4]);
+        };
+        let items = reader_of(&state, "s1").await.filter(|item| {
+            let ending = matches!(item, JournalItem::Recorded(event) if event.ends_run());
+            std::future::ready(!ending)
+        });
+        let body = sse_body(
+            items,
+            named_frame,
+            EventsRoute::Run {
+                run: first,
+                last_number: None,
+                ending_on_record: false,
+            },
+            None,
+            std::future::pending(),
+            None,
+        );
+
+        let closing = closing_after(
+            &text_of(body).await,
+            "event 1\nevent 2\nevent 3\nevent 4\nevent 5\n",
+        );
+        assert_eq!(
+            closing.data,
+            json!({
+                "reason": "store_unavailable",
+                "resume_after": { "id": last_sent.id, "seq": 5 },
+            })
+        );
+    }
+
+    /// The recorded events a reader of the session `s1` from the start gets
+    /// first, the given number of them.
+    async fn first_recorded(state: &Arc<AppState>, count: usize) -> Vec<JournalItem> {
+        reader_of(state, "s1").await.take(count).collect().await
+    }
+
+    /// The `stream_closing` message a body ends with, read from the end of
+    /// its text after the given prefix.
+    fn closing_after(text: &str, prefix: &str) -> SseMessage {
+        let closing = text
+            .strip_prefix(prefix)
+            .unwrap_or_else(|| panic!("the body starts with {prefix:?}: {text:?}"));
+        let closing = message_of(closing);
+        assert_eq!(closing.event.as_deref(), Some("stream_closing"), "{text}");
+        closing
+    }
+
+    /// At shutdown, a body that sent an event names it as the event to
+    /// resume after, on the run route as on the session route.
+    #[tokio::test]
+    async fn at_shutdown_the_body_names_the_last_event_it_sent() {
+        let (state, run) = one_ended_run(&Stores::new()).await;
+        let sent = first_recorded(&state, 2).await;
+        let JournalItem::Recorded(second) = &sent[1] else {
+            panic!("not recorded: {:?}", sent[1]);
+        };
+        let second = json!({ "id": second.id, "seq": 2 });
+        for route in [
+            EventsRoute::Session,
+            EventsRoute::Run {
+                run,
+                last_number: None,
+                ending_on_record: true,
+            },
+        ] {
+            let items =
+                futures_util::stream::iter(sent.clone()).chain(futures_util::stream::pending());
+            let body = sse_body(
+                items,
+                named_frame,
+                route,
+                None,
+                std::future::ready(()),
+                None,
+            );
+
+            let closing = closing_after(&text_of(body).await, "event 1\nevent 2\n");
+            assert_eq!(
+                closing.data,
+                json!({ "reason": "server_shutting_down", "resume_after": second }),
+                "{route:?}"
+            );
+        }
+    }
+
+    /// At shutdown, a body that sent nothing names the event the stream
+    /// opened after, and names none when it opened from the start.
+    #[tokio::test]
+    async fn at_shutdown_a_body_that_sent_nothing_names_where_it_opened() {
+        let (state, run) = one_ended_run(&Stores::new()).await;
+        let sent = first_recorded(&state, 3).await;
+        let JournalItem::Recorded(third) = &sent[2] else {
+            panic!("not recorded: {:?}", sent[2]);
+        };
+        let opened_after = SessionEventRef::from(&**third);
+        let route = EventsRoute::Run {
+            run,
+            last_number: None,
+            ending_on_record: true,
+        };
+
+        let body = sse_body(
+            futures_util::stream::pending(),
+            named_frame,
+            route,
+            Some(opened_after),
+            std::future::ready(()),
+            None,
+        );
+        let closing = closing_after(&text_of(body).await, "");
+        assert_eq!(
+            closing.data,
+            json!({
+                "reason": "server_shutting_down",
+                "resume_after": { "id": third.id, "seq": 3 },
+            })
+        );
+
+        let body = sse_body(
+            futures_util::stream::pending(),
+            named_frame,
+            EventsRoute::Session,
+            None,
+            std::future::ready(()),
+            None,
+        );
+        let closing = closing_after(&text_of(body).await, "");
+        assert_eq!(closing.data, json!({ "reason": "server_shutting_down" }));
+    }
+
+    /// A store that could not be read ends the body with `stream_closing`
+    /// and `store_unavailable`, naming the last event sent, and with no gap.
+    #[tokio::test]
+    async fn a_store_that_could_not_be_read_ends_the_body_as_unavailable() {
+        let (state, run) = one_ended_run(&Stores::new()).await;
+        let sent = first_recorded(&state, 1).await;
+        let JournalItem::Recorded(first) = &sent[0] else {
+            panic!("not recorded: {:?}", sent[0]);
+        };
+        let items = futures_util::stream::iter(sent.clone()).chain(futures_util::stream::iter([
+            JournalItem::StoreUnreadable { from: seq(2) },
+            JournalItem::Gap { resumed_at: seq(4) },
+        ]));
+        let body = sse_body(
+            items,
+            named_frame,
+            EventsRoute::Run {
+                run,
+                last_number: Some(seq(6)),
+                ending_on_record: true,
+            },
+            None,
+            std::future::pending(),
+            None,
+        );
+
+        let closing = closing_after(&text_of(body).await, "event 1\n");
+        assert_eq!(
+            closing.data,
+            json!({
+                "reason": "store_unavailable",
+                "resume_after": { "id": first.id, "seq": 1 },
+            })
+        );
+    }
+
+    /// A run read whose items end before the run's ending ends with
+    /// `stream_closing` and `store_unavailable`. One whose last item is a gap
+    /// that lost the ending ends after the gap, as it always has.
+    #[tokio::test]
+    async fn a_run_read_that_ends_before_the_ending_is_closed_as_unavailable() {
+        let (state, run) = one_ended_run(&Stores::new()).await;
+        let sent = first_recorded(&state, 2).await;
+        let route = EventsRoute::Run {
+            run,
+            last_number: None,
+            ending_on_record: true,
+        };
+
+        let body = sse_body(
+            futures_util::stream::iter(sent.clone()),
+            named_frame,
+            route,
+            None,
+            std::future::pending(),
+            None,
+        );
+        let closing = closing_after(&text_of(body).await, "event 1\nevent 2\n");
+        assert_eq!(closing.data["reason"], "store_unavailable");
+
+        let items = futures_util::stream::iter(sent).chain(futures_util::stream::iter([
+            JournalItem::Gap { resumed_at: seq(9) },
+        ]));
+        let body = sse_body(
+            items,
+            named_frame,
+            route,
+            None,
+            std::future::pending(),
+            None,
+        );
+        assert_eq!(text_of(body).await, "event 1\nevent 2\ngap 9\n");
+    }
+
+    /// A run read whose items end while the server is shutting down, as a
+    /// drain's end does, says the server is shutting down rather than that
+    /// the store is unavailable.
+    #[tokio::test]
+    async fn a_run_read_whose_items_end_at_shutdown_says_shutting_down() {
+        let (state, run) = one_ended_run(&Stores::new()).await;
+        let sent = first_recorded(&state, 2).await;
+        let body = sse_body(
+            futures_util::stream::iter(sent),
+            named_frame,
+            EventsRoute::Run {
+                run,
+                last_number: None,
+                ending_on_record: true,
+            },
+            None,
+            std::future::ready(()),
+            None,
+        );
+
+        let closing = closing_after(&text_of(body).await, "event 1\nevent 2\n");
+        assert_eq!(closing.data["reason"], "server_shutting_down");
+    }
+
     /// The run's six events are in the store and the reader's own attach
     /// is on its way, so all seven are ready when the body is first read,
-    /// and all seven go out before the body ends.
+    /// and all seven go out before the body ends with `stream_closing`.
     #[tokio::test]
     async fn shutdown_ends_the_body_after_the_items_ready_at_the_same_time() {
         let (state, _) = one_ended_run(&Stores::new()).await;
@@ -3310,12 +3621,20 @@ mod sse_body {
             reader_of(&state, "s1").await,
             named_frame,
             EventsRoute::Session,
+            None,
             std::future::ready(()),
             None,
         );
 
+        let text = text_of(body).await;
         let expected: String = (1..=7).map(|n| format!("event {n}\n")).collect();
-        assert_eq!(text_of(body).await, expected);
+        let closing = text
+            .strip_prefix(&expected)
+            .unwrap_or_else(|| panic!("the seven events go out first: {text}"));
+        let closing = message_of(closing);
+        assert_eq!(closing.event.as_deref(), Some("stream_closing"));
+        assert_eq!(closing.data["reason"], "server_shutting_down");
+        assert_eq!(closing.data["resume_after"]["seq"], 7);
     }
 
     #[tokio::test(start_paused = true)]
@@ -3326,6 +3645,7 @@ mod sse_body {
             reader_of(&state, "s_idle").await,
             named_frame,
             EventsRoute::Session,
+            None,
             std::future::pending(),
             Some(Duration::from_secs(5)),
         );
@@ -3353,6 +3673,7 @@ mod sse_body {
             reader_of(&state, "s_idle").await,
             named_frame,
             EventsRoute::Session,
+            None,
             std::future::pending(),
             None,
         );
@@ -3369,5 +3690,455 @@ mod sse_body {
             !sent.iter().any(|chunk| chunk == HEARTBEAT.as_bytes()),
             "{sent:?}"
         );
+    }
+}
+
+/// The routes' answers while the session store refuses writes or reads.
+mod store_refusals {
+    use aura_events::run::SessionEvent;
+
+    use super::*;
+
+    /// The store's own words, which no answer may carry.
+    const STORE_TEXT: &str = "disk on fire";
+
+    /// A journal store that refuses with the given refusal every append the
+    /// given check picks, and fails every read with `read_refusal` while it
+    /// holds one.
+    struct RefusingJournalStore {
+        inner: InMemoryJournalStore,
+        refuses: fn(&SessionEventPayload) -> bool,
+        refusal: SessionStoreError,
+        read_refusal: std::sync::Mutex<Option<SessionStoreError>>,
+    }
+
+    #[async_trait::async_trait]
+    impl JournalStore for RefusingJournalStore {
+        async fn append(
+            &self,
+            session: &SessionId,
+            expected: Option<SequenceNumber>,
+            id: SessionEventId,
+            run_id: Option<RunId>,
+            at: Timestamp,
+            payload: SessionEventPayload,
+        ) -> Result<Arc<SessionEvent>, SessionStoreError> {
+            if (self.refuses)(&payload) {
+                return Err(self.refusal.clone());
+            }
+            self.inner
+                .append(session, expected, id, run_id, at, payload)
+                .await
+        }
+
+        async fn read(
+            &self,
+            session: &SessionId,
+            from: SequenceNumber,
+            to: SequenceNumber,
+            limit: usize,
+        ) -> Result<Vec<JournalEntry>, SessionStoreError> {
+            if let Some(refusal) = self.read_refusal.lock().unwrap().clone() {
+                return Err(refusal);
+            }
+            self.inner.read(session, from, to, limit).await
+        }
+
+        async fn latest(
+            &self,
+            session: &SessionId,
+        ) -> Result<Option<SequenceNumber>, SessionStoreError> {
+            self.inner.latest(session).await
+        }
+    }
+
+    /// A state over a journal store that refuses with the given refusal
+    /// every append the given check picks. Each run waits for a permit from
+    /// the given gate, then answers.
+    fn refusing_state(
+        refuses: fn(&SessionEventPayload) -> bool,
+        refusal: SessionStoreError,
+        gate: &Arc<Semaphore>,
+    ) -> (Arc<AppState>, Arc<RefusingJournalStore>) {
+        let store = Arc::new(RefusingJournalStore {
+            inner: InMemoryJournalStore::new(),
+            refuses,
+            refusal,
+            read_refusal: std::sync::Mutex::new(None),
+        });
+        let gate = Arc::clone(gate);
+        let state = state_over_runtime_stores(
+            vec![config(AGENT)],
+            RuntimeStores {
+                runs: Arc::new(InMemoryRunStore::new()),
+                journals: Arc::clone(&store) as Arc<dyn JournalStore>,
+                skills: Arc::new(InMemorySkillInvocationStore::new()),
+            },
+            move |_, run| gated(&gate, run, "an answer"),
+        );
+        (state, store)
+    }
+
+    fn store_request_failed() -> SessionStoreError {
+        SessionStoreError::Request {
+            reason: STORE_TEXT.to_owned(),
+        }
+    }
+
+    fn store_recoverable() -> SessionStoreError {
+        SessionStoreError::Recoverable(StoreFault::new(std::io::Error::other(STORE_TEXT)))
+    }
+
+    fn stop_requested(payload: &SessionEventPayload) -> bool {
+        matches!(
+            payload,
+            SessionEventPayload::Lifecycle(LifecycleEvent::StopRequested { .. })
+        )
+    }
+
+    fn observer_attached(payload: &SessionEventPayload) -> bool {
+        matches!(
+            payload,
+            SessionEventPayload::Lifecycle(LifecycleEvent::ObserverAttached { .. })
+        )
+    }
+
+    fn nothing(_: &SessionEventPayload) -> bool {
+        false
+    }
+
+    /// A cancel whose `StopRequested` the store refuses, with a refusal a
+    /// later try can land, is a 503 that says the stop is recorded once the
+    /// store recovers, without the store's words.
+    #[tokio::test]
+    async fn a_cancel_whose_stop_the_store_refuses_is_503_without_the_store_text() {
+        let gate = Arc::new(Semaphore::new(0));
+        let (state, _store) = refusing_state(stop_requested, store_recoverable(), &gate);
+        let run = start(&state, on_session("s1")).await;
+        running(&state, run).await;
+
+        let (status, message, kind) = refusal(cancel(&state, run).await).await;
+
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(kind, "service_unavailable");
+        assert_eq!(
+            message,
+            "The session store is not taking writes; the run was told to stop, and that is \
+             recorded once the store recovers"
+        );
+        state.runtime.drain(Duration::ZERO).await;
+    }
+
+    /// A cancel whose `StopRequested` a journal fenced (two writers
+    /// detected) refuses is a 500 that says the stop could not be
+    /// recorded, without the store's words.
+    #[tokio::test]
+    async fn a_cancel_whose_stop_a_fenced_journal_refuses_is_500_without_the_store_text() {
+        let gate = Arc::new(Semaphore::new(0));
+        let conflict = SessionStoreError::Conflict {
+            expected: Some(seq(3)),
+            actual: Some(seq(4)),
+        };
+        let (state, _store) = refusing_state(stop_requested, conflict, &gate);
+        let run = start(&state, on_session("s1")).await;
+        running(&state, run).await;
+
+        let (status, message, kind) = refusal(cancel(&state, run).await).await;
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(kind, "internal_error");
+        assert_eq!(message, "The session store could not record the stop");
+        state.runtime.drain(Duration::ZERO).await;
+    }
+
+    /// A cancel whose `StopRequested` the store refuses with a refusal no
+    /// later try can get through is a 500 that says the stop could not be
+    /// recorded, without the store's words: the stop is given up.
+    #[tokio::test]
+    async fn a_cancel_whose_stop_the_store_refuses_for_good_is_500_without_the_store_text() {
+        let gate = Arc::new(Semaphore::new(0));
+        let (state, _store) = refusing_state(stop_requested, store_request_failed(), &gate);
+        let run = start(&state, on_session("s1")).await;
+        running(&state, run).await;
+
+        let (status, message, kind) = refusal(cancel(&state, run).await).await;
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(kind, "internal_error");
+        assert_eq!(message, "The session store could not record the stop");
+        state.runtime.drain(Duration::ZERO).await;
+    }
+
+    /// A reader following a live run on the run route, whose ending the
+    /// store refuses with a refusal no later try can get through, is told
+    /// the store is unavailable, after the run's recorded events.
+    #[tokio::test]
+    async fn a_run_read_whose_ending_is_given_up_closes_as_unavailable() {
+        let gate = Arc::new(Semaphore::new(0));
+        let (state, _store) = refusing_state(run_ending, store_request_failed(), &gate);
+        let run = start(&state, on_session("s1")).await;
+        running(&state, run).await;
+        let mut reader = SseReader::new(get(&state, &format!("/aura/runs/{run}/events")).await);
+
+        gate.add_permits(1);
+        let messages = reader.rest().await;
+
+        let closing = messages.last().expect("the body sends a message");
+        assert_eq!(closing.event.as_deref(), Some("stream_closing"));
+        assert_eq!(closing.data["reason"], "store_unavailable");
+        assert!(
+            messages[..messages.len() - 1]
+                .iter()
+                .all(|message| message.event.is_none()),
+            "{messages:?}"
+        );
+    }
+
+    /// A reader that comes to a live run after its ending was given up
+    /// never sees that refusal, and another observer keeps the session's
+    /// journal open. The read ends anyway once the run settles with no
+    /// ending, with `stream_closing` and `store_unavailable`.
+    #[tokio::test]
+    async fn a_late_run_read_whose_ending_was_given_up_closes_as_unavailable() {
+        let gate = Arc::new(Semaphore::new(0));
+        let (state, _store) = refusing_state(run_ending, store_request_failed(), &gate);
+        let run = start(&state, on_session("s1")).await;
+        running(&state, run).await;
+        let s1 = session_id("s1");
+        let _holding_the_session = state
+            .runtime
+            .attach(&s1, Attach::collecting())
+            .await
+            .expect("the observer attaches");
+
+        gate.add_permits(1);
+        eventually("the run settles with no ending", || {
+            state.runtime.session_state(&s1) == Some(AgentState::Done)
+        })
+        .await;
+        let mut reader = SseReader::new(get(&state, &format!("/aura/runs/{run}/events")).await);
+        let messages = reader.rest().await;
+
+        let closing = messages.last().expect("the body sends a message");
+        assert_eq!(closing.event.as_deref(), Some("stream_closing"));
+        assert_eq!(closing.data["reason"], "store_unavailable");
+    }
+
+    /// A run read from the run store whose ending was given up ends its
+    /// replay at the run's last event, then says the store is unavailable.
+    #[tokio::test]
+    async fn a_replay_of_a_run_whose_ending_was_given_up_closes_as_unavailable() {
+        let gate = Arc::new(Semaphore::new(0));
+        let (state, _store) = refusing_state(run_ending, store_request_failed(), &gate);
+        let run = start(&state, on_session("s1")).await;
+        running(&state, run).await;
+        gate.add_permits(1);
+        let s1 = session_id("s1");
+        eventually("the run settles with no ending", || {
+            state.runtime.session_state(&s1) == Some(AgentState::Done)
+        })
+        .await;
+        state.runtime.drain(Duration::ZERO).await;
+
+        let mut reader = SseReader::new(get(&state, &format!("/aura/runs/{run}/events")).await);
+        let messages = reader.rest().await;
+
+        let closing = messages.last().expect("the body sends a message");
+        assert_eq!(
+            closing.event.as_deref(),
+            Some("stream_closing"),
+            "{messages:?}"
+        );
+        assert_eq!(closing.data["reason"], "store_unavailable");
+        assert!(
+            messages[..messages.len() - 1]
+                .iter()
+                .all(|message| message.event.is_none()),
+            "{messages:?}"
+        );
+    }
+
+    /// A reader that has read every recorded event of a run whose ending was
+    /// given up, and that the runtime no longer follows live, comes back
+    /// naming the run's last recorded event. The stream is one
+    /// `stream_closing` with `store_unavailable` that names that event to
+    /// resume after.
+    #[tokio::test]
+    async fn a_read_past_the_last_event_of_a_run_whose_ending_was_given_up_closes_as_unavailable() {
+        let gate = Arc::new(Semaphore::new(0));
+        let (state, _store) = refusing_state(run_ending, store_request_failed(), &gate);
+        let run = start(&state, on_session("s1")).await;
+        running(&state, run).await;
+        gate.add_permits(1);
+        let s1 = session_id("s1");
+        eventually("the run settles with no ending", || {
+            state.runtime.session_state(&s1) == Some(AgentState::Done)
+        })
+        .await;
+        state.runtime.drain(Duration::ZERO).await;
+        let last_event = stored_facts(&state, run)
+            .await
+            .expect("the run store holds the run")
+            .run()
+            .latest_event;
+
+        let mut reader = SseReader::new(
+            get(
+                &state,
+                &format!("/aura/runs/{run}/events?{}", after_query(last_event)),
+            )
+            .await,
+        );
+        let messages = reader.rest().await;
+
+        assert_eq!(
+            messages,
+            [stream_closing(
+                "store_unavailable",
+                Some(written_event(last_event))
+            )]
+        );
+    }
+
+    /// A reader whose last event comes after the ending of a run whose facts
+    /// hold its ending has nothing left to read, and its stream is empty.
+    #[tokio::test]
+    async fn a_read_past_the_ending_of_a_run_with_its_ending_recorded_is_empty() {
+        let gate = Arc::new(Semaphore::new(1));
+        let (state, _store) = refusing_state(nothing, store_request_failed(), &gate);
+        let run = start(&state, on_session("s1")).await;
+        ended(&state, run).await;
+        let s1 = session_id("s1");
+        let _attached_after_the_ending = state
+            .runtime
+            .attach(&s1, Attach::collecting())
+            .await
+            .expect("the observer attaches");
+        let last_seen = state
+            .runtime
+            .session(&s1)
+            .await
+            .expect("the session reads")
+            .expect("the runtime holds the session")
+            .latest_event()
+            .expect("the session has events");
+
+        let response = get(
+            &state,
+            &format!("/aura/runs/{run}/events?{}", after_query(last_seen)),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(body_text(response).await, "");
+    }
+
+    /// A run that ends normally on the run route sends no `stream_closing`.
+    #[tokio::test]
+    async fn a_run_read_that_reaches_the_ending_sends_no_stream_closing() {
+        let gate = Arc::new(Semaphore::new(0));
+        let (state, _store) = refusing_state(nothing, store_request_failed(), &gate);
+        let run = start(&state, on_session("s1")).await;
+        running(&state, run).await;
+        let mut reader = SseReader::new(get(&state, &format!("/aura/runs/{run}/events")).await);
+
+        gate.add_permits(1);
+        let messages = reader.rest().await;
+
+        assert!(
+            messages.iter().all(|message| message.event.is_none()),
+            "{messages:?}"
+        );
+        assert_eq!(
+            messages
+                .last()
+                .map(|ending| ending.data["payload"]["event"]["type"].clone()),
+            Some(json!("finished"))
+        );
+    }
+
+    fn run_ending(payload: &SessionEventPayload) -> bool {
+        matches!(payload, SessionEventPayload::Lifecycle(lifecycle) if lifecycle.ends_run())
+    }
+
+    fn usage_reading(payload: &SessionEventPayload) -> bool {
+        matches!(
+            payload,
+            SessionEventPayload::Agent(aura_events::agent::AgentEvent {
+                payload: aura_events::agent::AgentEventPayload::Usage { .. },
+                ..
+            })
+        )
+    }
+
+    /// A reader following a live run on the run route, whose closing
+    /// reading the store refuses with a refusal no later try can get
+    /// through, is not closed by that refusal: the run's terminal event is
+    /// still recorded and ends the read, with no `stream_closing`.
+    #[tokio::test]
+    async fn a_run_read_whose_closing_reading_is_given_up_ends_at_the_runs_ending() {
+        let gate = Arc::new(Semaphore::new(0));
+        let (state, _store) = refusing_state(usage_reading, store_request_failed(), &gate);
+        let run = start(&state, on_session("s1")).await;
+        running(&state, run).await;
+        let mut reader = SseReader::new(get(&state, &format!("/aura/runs/{run}/events")).await);
+
+        gate.add_permits(1);
+        let messages = reader.rest().await;
+
+        assert!(
+            messages.iter().all(|message| message.event.is_none()),
+            "{messages:?}"
+        );
+        assert_eq!(
+            messages
+                .last()
+                .map(|ending| ending.data["payload"]["event"]["type"].clone()),
+            Some(json!("finished"))
+        );
+    }
+
+    /// An attach whose event the store refuses is a 503 without the store's
+    /// words.
+    #[tokio::test]
+    async fn an_attach_the_store_refuses_is_503_without_the_store_text() {
+        let (state, _store) = refusing_state(
+            observer_attached,
+            store_recoverable(),
+            &Arc::new(Semaphore::new(1)),
+        );
+        let run = start(&state, on_session("s1")).await;
+        ended(&state, run).await;
+
+        let (status, message, kind) = refusal(get(&state, "/aura/sessions/s1/events").await).await;
+
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(kind, "service_unavailable");
+        assert!(!message.contains(STORE_TEXT), "{message}");
+    }
+
+    /// A store read that fails is a 503 when a later try can get through
+    /// and a 500 otherwise, neither with the store's words.
+    #[tokio::test]
+    async fn a_store_read_that_fails_is_503_or_500_without_the_store_text() {
+        let (state, store) = refusing_state(
+            nothing,
+            store_request_failed(),
+            &Arc::new(Semaphore::new(1)),
+        );
+        let run = start(&state, on_session("s1")).await;
+        ended(&state, run).await;
+
+        *store.read_refusal.lock().unwrap() = Some(store_recoverable());
+        let (status, message, kind) = refusal(get(&state, "/aura/sessions/s1").await).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(kind, "service_unavailable");
+        assert_eq!(message, "The session store is not available right now");
+
+        *store.read_refusal.lock().unwrap() = Some(store_request_failed());
+        let (status, message, kind) = refusal(get(&state, "/aura/sessions/s1").await).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(kind, "internal_error");
+        assert_eq!(message, "The session store failed");
     }
 }

@@ -336,6 +336,7 @@ async fn append_all(store: &EpochSqliteJournalStore, session: &SessionId, events
             .append(
                 session,
                 expected,
+                event.id,
                 event.run_id,
                 event.at,
                 event.payload.clone(),
@@ -479,6 +480,7 @@ async fn a_failed_append_keeps_both_numbers_and_mints_nothing() {
         .append(
             &session,
             Some(journal_seq(7)),
+            SessionEventId::mint(),
             Some(fixture_run()),
             fixture_at(9),
             text_delta("a stale writer's line"),
@@ -497,6 +499,7 @@ async fn a_failed_append_keeps_both_numbers_and_mints_nothing() {
         .append(
             &session,
             None,
+            SessionEventId::mint(),
             Some(fixture_run()),
             fixture_at(9),
             text_delta("a writer that saw nothing"),
@@ -526,6 +529,7 @@ async fn a_failed_append_keeps_both_numbers_and_mints_nothing() {
         .append(
             &session,
             Some(journal_seq(3)),
+            SessionEventId::mint(),
             Some(fixture_run()),
             fixture_at(4),
             text_delta("after the refusals"),
@@ -551,6 +555,7 @@ async fn independent_writers_racing_one_head_commit_exactly_one_event() {
                 .append(
                     &session,
                     Some(journal_seq(3)),
+                    SessionEventId::mint(),
                     Some(fixture_run()),
                     fixture_at(4),
                     text_delta("first writer"),
@@ -563,6 +568,7 @@ async fn independent_writers_racing_one_head_commit_exactly_one_event() {
                 .append(
                     &session,
                     Some(journal_seq(3)),
+                    SessionEventId::mint(),
                     Some(fixture_run()),
                     fixture_at(5),
                     text_delta("second writer"),
@@ -639,6 +645,7 @@ async fn sessions_number_and_read_independently() {
         .append(
             &second,
             Some(journal_seq(1)),
+            SessionEventId::mint(),
             None,
             fixture_at(6),
             observer_attached(),
@@ -686,6 +693,7 @@ async fn a_reopen_retains_events_and_continues_the_dense_sequence() {
         .append(
             &session,
             Some(journal_seq(3)),
+            SessionEventId::mint(),
             Some(fixture_run()),
             fixture_at(4),
             text_delta("after the reopen"),
@@ -718,6 +726,7 @@ async fn a_session_id_at_the_character_bound_supports_journal_operations() {
         .append(
             &sibling,
             None,
+            SessionEventId::mint(),
             Some(fixture_run()),
             fixture_at(2),
             text_delta("the sibling's own line"),
@@ -731,6 +740,7 @@ async fn a_session_id_at_the_character_bound_supports_journal_operations() {
         .append(
             &sibling,
             Some(journal_seq(1)),
+            SessionEventId::mint(),
             None,
             fixture_at(4),
             observer_attached(),
@@ -887,6 +897,7 @@ async fn an_undecodable_row_returns_in_place_with_its_json_and_the_read_continue
         .append(
             &session,
             None,
+            SessionEventId::mint(),
             first.run_id,
             first.at,
             first.payload.clone(),
@@ -911,6 +922,7 @@ async fn an_undecodable_row_returns_in_place_with_its_json_and_the_read_continue
         .append(
             &session,
             Some(journal_seq(2)),
+            SessionEventId::mint(),
             third.run_id,
             third.at,
             third.payload.clone(),
@@ -978,6 +990,7 @@ async fn an_appended_event_is_stored_at_the_current_version() {
         .append(
             &session,
             None,
+            SessionEventId::mint(),
             Some(fixture_run()),
             fixture_at(1),
             started("a prompt"),
@@ -1045,6 +1058,7 @@ async fn a_row_stored_before_events_had_ids_reads_with_the_same_id_every_time() 
         .append(
             &session,
             Some(journal_seq(1)),
+            SessionEventId::mint(),
             Some(fixture_run()),
             fixture_at(2),
             text_delta("after the old row"),
@@ -1111,6 +1125,7 @@ async fn the_last_representable_append_lands_and_exhaustion_refuses_without_a_ch
         .append(
             &session,
             Some(journal_seq(MAX_STORED_POSITION - 1)),
+            SessionEventId::mint(),
             last_expected.run_id,
             last_expected.at,
             last_expected.payload.clone(),
@@ -1123,6 +1138,7 @@ async fn the_last_representable_append_lands_and_exhaustion_refuses_without_a_ch
         .append(
             &session,
             Some(journal_seq(MAX_STORED_POSITION)),
+            SessionEventId::mint(),
             None,
             fixture_at(3),
             observer_attached(),
@@ -1196,6 +1212,7 @@ async fn a_stored_maximum_row_answers_reads_and_refuses_appends_beyond_the_ceili
         .append(
             &session,
             Some(journal_seq(MAX_STORED_POSITION)),
+            SessionEventId::mint(),
             Some(fixture_run()),
             fixture_at(2),
             text_delta("one append the storage cannot hold"),
@@ -1211,6 +1228,7 @@ async fn a_stored_maximum_row_answers_reads_and_refuses_appends_beyond_the_ceili
         .append(
             &session,
             Some(journal_seq(MAX_STORED_POSITION + 1)),
+            SessionEventId::mint(),
             Some(fixture_run()),
             fixture_at(3),
             text_delta("the first position past the ceiling"),
@@ -1251,6 +1269,7 @@ async fn an_at_ceiling_expectation_conflicts_with_the_head_the_store_actually_re
         .append(
             &unseen,
             Some(journal_seq(MAX_STORED_POSITION)),
+            SessionEventId::mint(),
             Some(fixture_run()),
             fixture_at(1),
             text_delta("a writer naming the ceiling of a stream it never saw"),
@@ -1277,6 +1296,7 @@ async fn an_at_ceiling_expectation_conflicts_with_the_head_the_store_actually_re
         .append(
             &low,
             Some(journal_seq(MAX_STORED_POSITION)),
+            SessionEventId::mint(),
             None,
             fixture_at(9),
             observer_attached(),

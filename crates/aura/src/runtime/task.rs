@@ -20,7 +20,7 @@ use tokio::time::Instant;
 use tracing::Instrument;
 
 use crate::hitl::DecisionId;
-use crate::journal::SessionJournal;
+use crate::journal::{RefusedWrite, SessionJournal, SessionRefusals};
 use crate::passthrough_tool::PASSTHROUGH_MARKER;
 use crate::provider_agent::{FinalResponseInfo, StreamError, StreamItem, StreamedUserContent};
 use crate::session_store::{SessionStoreError, SkillLogKey, decision_id_from_event_text};
@@ -30,7 +30,7 @@ use crate::streaming_request_hook::{BilledUsage, UsageState, resolve_billed_usag
 
 use super::otel::{RunMode, RunSpan};
 use super::prepare::{PrepareRequest, PreparedForRun};
-use super::record::{RunRecord, SessionRecord};
+use super::record::{EmittedEnding, RefusalThatStoppedRun, RunRecord, SessionRecord};
 use super::{Caller, Shared, StartRun};
 
 /// How long a stopped run's stream is given to end on its own.
@@ -39,14 +39,6 @@ pub(super) const STOP_GRACE: Duration = Duration::from_secs(5);
 /// How long a stopped run waits for its MCP calls to be cancelled and its
 /// connections closed.
 pub(super) const MCP_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// How long to wait before the first retry of an event of a run's ending
-/// that the journal refused.
-pub(super) const ENDING_RETRY_FIRST_WAIT: Duration = Duration::from_millis(50);
-
-/// The longest wait between two retries of an event of a run's ending that
-/// the journal refused.
-pub(super) const ENDING_RETRY_LONGEST_WAIT: Duration = Duration::from_secs(5);
 
 /// How a run's execution came out, before its terminal event is written.
 #[derive(Default)]
@@ -272,15 +264,14 @@ async fn execute(
                 )));
             }
         };
-        if let Err(journal_error) = session
+        if let Err(refused) = session
             .journal
-            .append(Some(record.id), SessionEventPayload::Lifecycle(accepted))
+            .append_returning_refused_write(Some(record.id), SessionEventPayload::Lifecycle(accepted))
             .await
         {
-            tracing::warn!(run_id = %record.id, %journal_error, "the session journal refused the run's Accepted event");
-            record.set_refusal_of_accepted_event(journal_error.clone());
+            tracing::warn!(run_id = %record.id, journal_error = %refused.error, "the session journal refused the run's Accepted event");
             return Err(Outcome {
-                journal_error: Some(journal_error),
+                journal_error: Some(keep_refusal_that_stopped_run(record, refused)),
                 ..Outcome::default()
             });
         }
@@ -411,13 +402,12 @@ async fn execute(
         // before `Started`. A run stopped after its agent was prepared, or
         // while it waited, ends here without a `Started` event and without
         // opening its stream. `Registered`'s `Drop` relies on this when a
-        // claimed start's attach fails.
-        session.session_writes_done().await;
-        if record.cancel.is_cancelled() {
-            return Outcome {
-                agent: Some(agent),
-                ..Outcome::default()
-            };
+        // claimed start's attach fails. The run follows the session's
+        // refusals first, so a refusal while it waits is not missed.
+        let mut refusals = session.journal.refusals();
+        let writes_done = session_writes_done_unless_refused(session, &mut refusals).await;
+        if let Some(outcome) = outcome_before_started(record, &agent, writes_done) {
+            return outcome;
         }
 
         // The timeout starts now, so preparing the agent does not count
@@ -475,13 +465,11 @@ async fn execute(
 
         // Opening the stream can yield, and an observer may attach or leave
         // meanwhile. Its event goes on the stream before `Started` as well,
-        // and a run stopped meanwhile ends without one.
-        session.session_writes_done().await;
-        if record.cancel.is_cancelled() {
-            return Outcome {
-                agent: Some(agent),
-                ..Outcome::default()
-            };
+        // and a run stopped meanwhile ends without one, as does a run whose
+        // session's journal store refused a write since the first wait.
+        let writes_done = session_writes_done_unless_refused(session, &mut refusals).await;
+        if let Some(outcome) = outcome_before_started(record, &agent, writes_done) {
+            return outcome;
         }
         let journal = &session.journal;
         let started = LifecycleEvent::Started {
@@ -491,13 +479,14 @@ async fn execute(
             liveness,
             continues,
         };
-        if let Err(journal_error) = journal
-            .append(Some(record.id), SessionEventPayload::Lifecycle(started))
+        if let Err(refused) = journal
+            .append_returning_refused_write(Some(record.id), SessionEventPayload::Lifecycle(started))
             .await
         {
+            tracing::warn!(run_id = %record.id, journal_error = %refused.error, "the session journal refused the run's Started event; the run does not start");
             return Outcome {
                 agent: Some(agent),
-                journal_error: Some(journal_error),
+                journal_error: Some(keep_refusal_that_stopped_run(record, refused)),
                 ..Outcome::default()
             };
         }
@@ -517,11 +506,11 @@ async fn execute(
         }
         for payload in opening {
             let event = AgentEvent::new(attribution.clone(), payload);
-            if let Err(journal_error) = append_agent_event(journal, record, event).await {
+            if let Err(refused) = append_agent_event(journal, record, event).await {
                 return Outcome {
                     agent: Some(agent),
                     started: Some(attribution),
-                    journal_error: Some(journal_error),
+                    journal_error: Some(keep_refusal_that_stopped_run(record, refused)),
                     ..Outcome::default()
                 };
             }
@@ -543,6 +532,67 @@ async fn execute(
     }
     .instrument(span)
     .await
+}
+
+/// Waits until every attach, detach and stop counted on the session before
+/// the wait began is finished, unless the session's journal store first
+/// refuses a write that holds up the writes in line behind it, and then
+/// returns that refused try. A refused write that is tried only once is
+/// over with its refusal, so it holds up nothing. The given refusals must
+/// be followed from before the wait begins.
+async fn session_writes_done_unless_refused(
+    session: &SessionRecord,
+    refusals: &mut SessionRefusals,
+) -> Result<(), RefusedWrite> {
+    tokio::select! {
+        biased;
+        Some(refused) = refusals.next_holding_up_the_line() => Err(refused),
+        () = session.session_writes_done() => Ok(()),
+    }
+}
+
+/// How the given run ends before its `Started`, after a wait for its
+/// session's writes, or `None` when it goes on to start. A stopped run ends
+/// as its stop says. Otherwise a refusal during the wait keeps the run from
+/// starting, and it ends failed with that refusal.
+fn outcome_before_started(
+    record: &RunRecord,
+    agent: &Arc<dyn StreamingAgent>,
+    writes_done: Result<(), RefusedWrite>,
+) -> Option<Outcome> {
+    if record.cancel.is_cancelled() {
+        return Some(Outcome {
+            agent: Some(Arc::clone(agent)),
+            ..Outcome::default()
+        });
+    }
+    let Err(refused) = writes_done else {
+        return None;
+    };
+    tracing::warn!(run_id = %record.id, journal_error = %refused.error, "the session journal refused a write while the run waited to start; the run does not start");
+    Some(Outcome {
+        agent: Some(Arc::clone(agent)),
+        journal_error: Some(keep_refusal_that_stopped_run(record, refused)),
+        ..Outcome::default()
+    })
+}
+
+/// Keeps the given refused try's refusal on the run's record as the refusal
+/// that stopped the run, with the newest number the session's journal had
+/// given at that refusal, and returns the refusal for the run's outcome.
+/// Every refusal that stops the run goes through here where it happens, so
+/// the record holds it before the run decides its ending.
+fn keep_refusal_that_stopped_run(record: &RunRecord, refused: RefusedWrite) -> SessionStoreError {
+    let RefusedWrite {
+        error,
+        newest_recorded_number,
+        ..
+    } = refused;
+    record.set_refusal_that_stopped_run(RefusalThatStoppedRun {
+        refusal: error.clone(),
+        newest_recorded_number,
+    });
+    error
 }
 
 /// Polls the run's item stream to its end, and appends every event the run
@@ -623,8 +673,8 @@ async fn drive(
                 if let Some(decisions) = parked_decisions(record.id, &event.payload) {
                     outcome.parked = Some(decisions);
                 }
-                if let Err(journal_error) = append_agent_event(journal, record, event).await {
-                    stop_for_refused_event(&mut outcome, record, &mut events, journal_error);
+                if let Err(refused) = append_agent_event(journal, record, event).await {
+                    stop_for_refused_event(&mut outcome, record, &mut events, refused);
                 }
             }
             // The run was stopped: cancel its MCP calls and start the grace.
@@ -700,15 +750,10 @@ async fn drive(
                                     usage: usage_so_far,
                                 },
                             );
-                            if let Err(journal_error) =
+                            if let Err(refused) =
                                 append_agent_event(journal, record, usage_recorded).await
                             {
-                                stop_for_refused_event(
-                                    &mut outcome,
-                                    record,
-                                    &mut events,
-                                    journal_error,
-                                );
+                                stop_for_refused_event(&mut outcome, record, &mut events, refused);
                             }
                         }
                     }
@@ -760,28 +805,30 @@ fn close(events: &mut Option<mpsc::Receiver<AgentEvent>>) {
 }
 
 /// Stops the run because the journal refused one of its events, so its
-/// events can no longer be kept. Keeps the refusal, which `end` fails the
-/// run with, and closes the run's event receiver.
+/// events can no longer be kept. Keeps the refusal for `end` to fail the
+/// run with, puts it on the run's record (see [`keep_refusal_that_stopped_run`]),
+/// and closes the run's event receiver.
 fn stop_for_refused_event(
     outcome: &mut Outcome,
     record: &RunRecord,
     events: &mut Option<mpsc::Receiver<AgentEvent>>,
-    journal_error: SessionStoreError,
+    refused: RefusedWrite,
 ) {
-    tracing::warn!(run_id = %record.id, %journal_error, "the session journal refused the run's event; stopping the run");
-    outcome.journal_error = Some(journal_error);
+    tracing::warn!(run_id = %record.id, journal_error = %refused.error, "the session journal refused the run's event; stopping the run");
+    outcome.journal_error = Some(keep_refusal_that_stopped_run(record, refused));
     record.cancel.cancel();
     close(events);
 }
 
-/// Appends one agent event of the run.
+/// Appends one agent event of the run, and returns a refusal as the
+/// refused try.
 async fn append_agent_event(
     journal: &SessionJournal,
     record: &RunRecord,
     event: AgentEvent,
-) -> Result<Arc<SessionEvent>, SessionStoreError> {
+) -> Result<Arc<SessionEvent>, RefusedWrite> {
     journal
-        .append(Some(record.id), SessionEventPayload::Agent(event))
+        .append_returning_refused_write(Some(record.id), SessionEventPayload::Agent(event))
         .await
 }
 
@@ -866,9 +913,12 @@ async fn end(
     let usage = billed.usage;
     let run_key = record.id.to_string();
 
-    let terminal = if let Some(journal_error) = &journal_error {
+    // The store's refusal is logged where it happened. The ending says only
+    // that the journal refused, since a start that fails before `Started`
+    // sends a run's error to its client.
+    let terminal = if journal_error.is_some() {
         LifecycleEvent::Failed {
-            error: format!("the session journal refused the run's events: {journal_error}"),
+            error: "the session journal refused the run's events".to_owned(),
             usage,
         }
     } else if let Some((cause, reason)) = record.stopped() {
@@ -972,18 +1022,22 @@ pub(super) async fn end_abandoned(shared: &Shared, session: &SessionRecord, reco
     finish_run(shared, session, record, false).await;
 }
 
-/// Appends the run's ending to the session's journal: the given closing
+/// Writes the run's ending to the session's journal: the given closing
 /// readings, then the given terminal event, which the journal's projection
-/// applies to the run's facts as part of the append. Each event is appended
-/// until the journal takes it (see [`append_until_journaled`]). So this
-/// returns only once the journal has the whole ending, or once a conflict
-/// shows the journal is fenced (two writers detected).
+/// applies to the run's facts as part of the append. All of them are emitted
+/// at once, before the ending waits for its turn, so a reader that falls
+/// back to them while the journal store refuses has the whole ending. They
+/// go on the run's record then too, as its emitted ending, with the newest
+/// number the journal has given, and replace any emitted ending the record
+/// held. Each is then written until the store takes it (see
+/// [`SessionJournal::append_until_recorded`]). So this returns only once
+/// the journal has taken or given up each event of the ending.
 ///
-/// In that second case the rest of the ending is not written, and a warning
-/// says the run's ending cannot be written. Another writer has the session,
-/// and this journal refuses every later append. The session's next start or
-/// attach opens a new journal after that writer's events (see
-/// `Shared::admit`).
+/// A closing reading given up leaves the terminal event to try, unless the
+/// journal is fenced (two writers detected). Then the rest of the ending is
+/// not written: another writer has the session, and this journal refuses
+/// every later append. The session's next start or attach opens a new
+/// journal after that writer's events (see `Shared::admit`).
 ///
 /// A run with no facts was never accepted, so it gets no ending. The stream
 /// mentions a run only from the run's `Accepted` on, and that event is what
@@ -997,77 +1051,40 @@ async fn journal_ending(
     if record.facts().is_none() {
         return;
     }
+    let journal = &session.journal;
+    let emitted_readings: Vec<_> = closing_readings
+        .into_iter()
+        .map(|reading| journal.emit(Some(record.id), SessionEventPayload::Agent(reading)))
+        .collect();
+    let emitted_terminal = journal.emit(Some(record.id), SessionEventPayload::Lifecycle(terminal));
+    record.set_emitted_ending(EmittedEnding {
+        events: emitted_readings
+            .iter()
+            .chain([&emitted_terminal])
+            .map(|write| Arc::clone(write.event()))
+            .collect(),
+        newest_recorded_number: journal.latest(),
+    });
 
-    let appended = async {
-        // Wait for any observer attach or detach, or the run's
-        // `StopRequested`, that is already counted. It goes on the stream
-        // first, so a claim given up or a stop asked for while the run was
-        // live shows before the run's ending.
-        session.session_writes_done().await;
-        for reading in closing_readings {
-            append_until_journaled(session, record, SessionEventPayload::Agent(reading)).await?;
-        }
-        // Also wait for one counted while the closing readings were
-        // appended.
-        session.session_writes_done().await;
-        append_until_journaled(session, record, SessionEventPayload::Lifecycle(terminal)).await
-    };
-    if let Err(FencedJournal { conflict }) = appended.await {
-        tracing::warn!(run_id = %record.id, session_id = %session.id, %conflict, "another writer has the session, so the run's ending cannot be written");
-    }
-}
-
-/// The refusal of an append by a session journal that another writer has
-/// fenced (two writers detected).
-struct FencedJournal {
-    conflict: SessionStoreError,
-}
-
-/// Appends the given event of the run's ending, and appends it again after
-/// each refusal until the journal takes it. The first wait is
-/// [`ENDING_RETRY_FIRST_WAIT`], and each later one doubles, up to
-/// [`ENDING_RETRY_LONGEST_WAIT`]. A warning is logged at the first refusal,
-/// and an info line once the journal takes the event after a refusal. So a
-/// long outage logs two lines for the event rather than one per try.
-///
-/// A conflict is returned at once and not tried again: another writer has
-/// the session, and the journal is fenced (two writers detected), so it
-/// would refuse every later try.
-///
-/// The waits are timers inside the caller's future, the run's task or a
-/// drain's ending, so aborting or dropping that future stops the tries.
-async fn append_until_journaled(
-    session: &SessionRecord,
-    record: &RunRecord,
-    payload: SessionEventPayload,
-) -> Result<(), FencedJournal> {
-    let mut attempts: u32 = 1;
-    let mut wait = ENDING_RETRY_FIRST_WAIT;
-    loop {
-        match session
-            .journal
-            .append(Some(record.id), payload.clone())
-            .await
+    // Wait for any observer attach or detach, or the run's `StopRequested`,
+    // that is already counted. It goes on the stream first, so a claim given
+    // up or a stop asked for while the run was live shows before the run's
+    // ending.
+    session.session_writes_done().await;
+    for reading in emitted_readings {
+        // The journal logs a reading it gives up. A journal fenced (two
+        // writers detected) refuses the rest of the ending as well, so the
+        // rest is not tried. A reading given up for any other refusal leaves
+        // the terminal event worth trying.
+        if let Err(refusal) = journal.append_until_recorded(reading).await
+            && (matches!(refusal, SessionStoreError::Conflict { .. }) || journal.is_fenced())
         {
-            Ok(_) => {
-                if attempts > 1 {
-                    tracing::info!(run_id = %record.id, attempts, "the session journal took the event of the run's ending after refusing it");
-                }
-                return Ok(());
-            }
-            Err(conflict @ SessionStoreError::Conflict { .. }) => {
-                return Err(FencedJournal { conflict });
-            }
-            Err(error) => {
-                if attempts == 1 {
-                    tracing::warn!(run_id = %record.id, %error, "the session journal refused an event of the run's ending; appending it again until the journal takes it");
-                }
-                attempts = attempts.saturating_add(1);
-                tokio::time::sleep(wait).await;
-                wait = wait.saturating_mul(2).min(ENDING_RETRY_LONGEST_WAIT);
-            }
+            return;
         }
     }
+    // Also wait for one counted while the closing readings were written.
+    session.session_writes_done().await;
+    let _ = journal.append_until_recorded(emitted_terminal).await;
 }
 
 /// Frees the session and makes the run its last run (see

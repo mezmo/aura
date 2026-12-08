@@ -127,6 +127,7 @@ impl JournalStore for EpochSqliteJournalStore {
         &self,
         session: &SessionId,
         expected: Option<SequenceNumber>,
+        id: SessionEventId,
         run_id: Option<RunId>,
         at: Timestamp,
         payload: SessionEventPayload,
@@ -156,7 +157,7 @@ impl JournalStore for EpochSqliteJournalStore {
         let event = SessionEvent {
             session_id: session.clone(),
             run_id,
-            id: SessionEventId::mint(),
+            id,
             seq,
             at,
             payload,

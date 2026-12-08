@@ -370,6 +370,7 @@ impl JournalStore for InMemoryJournalStore {
         &self,
         session: &SessionId,
         expected: Option<SequenceNumber>,
+        id: SessionEventId,
         run_id: Option<RunId>,
         at: aura_events::Timestamp,
         payload: SessionEventPayload,
@@ -384,7 +385,7 @@ impl JournalStore for InMemoryJournalStore {
         let event = Arc::new(SessionEvent {
             session_id: session.clone(),
             run_id,
-            id: SessionEventId::mint(),
+            id,
             seq,
             at,
             payload,
@@ -1149,6 +1150,7 @@ mod tests {
             .append(
                 session,
                 expected,
+                SessionEventId::mint(),
                 None,
                 aura_events::Timestamp::from_unix_millis(1),
                 SessionEventPayload::Lifecycle(aura_events::run::LifecycleEvent::ClaimsExhausted),
@@ -1304,33 +1306,48 @@ mod tests {
         assert_eq!(read_seqs(&store, "sess-b", 1, 9).await, vec![1, 2]);
     }
 
-    /// Each event the store takes gets an id of its own, and a session's ids
-    /// rise with its sequence numbers, so sorting by id gives the stream's
-    /// order.
+    /// The store keeps each event under the id it is given, and gives the
+    /// event its number: what the append returns and what a read returns
+    /// carry the given id.
     #[tokio::test]
-    async fn journal_store_mints_each_event_its_own_id_rising_with_its_number() {
+    async fn journal_store_keeps_the_id_each_event_is_given() {
         let store = InMemoryJournalStore::new();
         let session = SessionId::new("sess-1").unwrap();
-        let mut appended_events = Vec::new();
-        for _ in 0..64 {
+        let given_ids: Vec<SessionEventId> = (0..3).map(|_| SessionEventId::mint()).collect();
+        for id in &given_ids {
             let expected = store.latest(&session).await.unwrap();
-            appended_events.push(append_expecting(&store, &session, expected).await.unwrap());
+            let appended = store
+                .append(
+                    &session,
+                    expected,
+                    *id,
+                    None,
+                    aura_events::Timestamp::from_unix_millis(1),
+                    SessionEventPayload::Lifecycle(
+                        aura_events::run::LifecycleEvent::ClaimsExhausted,
+                    ),
+                )
+                .await
+                .unwrap();
+            assert_eq!(appended.id, *id);
         }
 
-        let distinct_ids: std::collections::HashSet<_> =
-            appended_events.iter().map(|event| event.id).collect();
-        assert_eq!(
-            distinct_ids.len(),
-            appended_events.len(),
-            "no two events share an id"
-        );
-
-        appended_events.sort_by_key(|event| event.id);
-        let numbers_in_id_order: Vec<u64> = appended_events
-            .iter()
-            .map(|event| event.seq.get())
+        let read_ids: Vec<SessionEventId> = store
+            .read(
+                &session,
+                SequenceNumber::FIRST,
+                SequenceNumber::try_from(9).unwrap(),
+                10,
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|entry| match entry {
+                JournalEntry::Event(event) => event.id,
+                JournalEntry::Undecodable { seq, .. } => panic!("undecodable at {seq}"),
+            })
             .collect();
-        assert_eq!(numbers_in_id_order, (1..=64).collect::<Vec<_>>());
+        assert_eq!(read_ids, given_ids);
     }
 
     /// An append expecting any number but the one the session is at is

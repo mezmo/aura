@@ -36,14 +36,15 @@ use axum::{Json, Router};
 use futures_util::stream::BoxStream;
 use futures_util::{Stream, StreamExt};
 
-use crate::handlers::{error_response, shutting_down_response};
+use crate::handlers::{error_response, shutting_down_response, store_refused_write_response};
 use crate::streaming::HEARTBEAT_INTERVAL;
 use crate::types::AppState;
 use events::EventsRoute;
 
 pub use wire::{
     CancelRunRequest, ListRunsQuery, ListRunsResponse, ListSessionsQuery, ListSessionsResponse,
-    RunEventsQuery, RunSummary, SessionEventsQuery, SessionSummary,
+    RunEventsQuery, RunSummary, SessionEventsQuery, SessionSummary, StreamClosing,
+    StreamClosingReason,
 };
 
 /// The last event a reader saw on a session's stream, and whether the
@@ -261,22 +262,20 @@ async fn get_run(
 /// `after_id` and `after_seq` point to.
 /// [`AgentRuntime::run_events`](aura::runtime::AgentRuntime::run_events)
 /// reads that part. When the reader has seen all of the run, the stream is
-/// empty. The pair is looked up as on [`session_events`]. When the journal
-/// has lost the run's events, the stream ends with one gap, as
-/// [`lost_events_response`] and [`events::sse_body`] describe. An
-/// unknown run is a 404.
+/// empty, or one `stream_closing` when the run's ending was given up (see
+/// [`run_read_through_response`]). The pair is looked up as on
+/// [`session_events`]. When the journal has lost the run's events, the
+/// stream ends with one gap, as [`lost_events_response`] and
+/// [`events::sse_body`] describe. An unknown run is a 404.
 async fn run_events(
     State(state): State<Arc<AppState>>,
     id: Result<Path<RunId>, PathRejection>,
     query: Result<Query<RunEventsQuery>, QueryRejection>,
 ) -> Response {
     match run_events_for_request(&state, id, query).await {
-        ControlFlow::Continue((run, last_seen, last_number, items)) => event_stream(
-            &state,
-            items,
-            last_seen,
-            EventsRoute::Run { run, last_number },
-        ),
+        ControlFlow::Continue((last_seen, route, items)) => {
+            event_stream(&state, items, last_seen, route)
+        }
         ControlFlow::Break(response) => response,
     }
 }
@@ -301,24 +300,18 @@ async fn head_run_events(
 /// - a run neither the runtime nor the run store holds,
 /// - a store fault,
 /// - one gap for a run whose events the journal lost,
-/// - an empty stream for a run with nothing left to read.
+/// - for a run with nothing left to read, what [`run_read_through_response`]
+///   answers.
 ///
-/// Otherwise returns `Continue` with the run, the reader's last event, the
-/// number of the last event to send (`None` when the read follows a live
-/// run to its ending), and the run's events.
+/// Otherwise returns `Continue` with the reader's last event, the route,
+/// which names the run, the number of the last event to send (`None` when
+/// the read follows a live run to its ending) and whether the run's facts
+/// hold its ending, and the run's events.
 async fn run_events_for_request(
     state: &AppState,
     id: Result<Path<RunId>, PathRejection>,
     query: Result<Query<RunEventsQuery>, QueryRejection>,
-) -> ControlFlow<
-    Response,
-    (
-        RunId,
-        LastSeenEvent,
-        Option<SequenceNumber>,
-        JournalSubscription,
-    ),
-> {
+) -> ControlFlow<Response, (LastSeenEvent, EventsRoute, JournalSubscription)> {
     let Path(run) = match id {
         Ok(id) => id,
         Err(rejection) => return ControlFlow::Break(refused_path(&rejection)),
@@ -360,10 +353,35 @@ async fn run_events_for_request(
         return ControlFlow::Break(response);
     }
     let Some(range) = snapshot.events_after(last_seen.number()) else {
-        return ControlFlow::Break(sse_response(Body::empty()));
+        return ControlFlow::Break(run_read_through_response(&snapshot, &last_seen));
     };
     let items = state.runtime.run_events(&snapshot, range);
-    ControlFlow::Continue((run, last_seen, range.to.map(|event| event.seq), items))
+    let route = EventsRoute::Run {
+        run,
+        last_number: range.to.map(|event| event.seq),
+        ending_on_record: snapshot.facts().run().status.is_terminal(),
+    };
+    ControlFlow::Continue((last_seen, route, items))
+}
+
+/// The response for a reader that has read the whole of the run the given
+/// snapshot shows, up to the given last event it saw. When the run's facts
+/// hold its ending, the stream is empty. Otherwise the run's ending was
+/// given up, and nothing on the stream will end the run, so the stream is
+/// one `stream_closing` with `store_unavailable` that names the reader's
+/// last event to resume after.
+fn run_read_through_response(snapshot: &RunSnapshot, last_seen: &LastSeenEvent) -> Response {
+    if snapshot.facts().run().status.is_terminal() {
+        return sse_response(Body::empty());
+    }
+    let resume_after = match last_seen {
+        LastSeenEvent::Found(event) => Some(SessionEventRef::from(&**event)),
+        LastSeenEvent::Nothing | LastSeenEvent::NotFound => None,
+    };
+    sse_response(Body::from(events::stream_closing_message(
+        StreamClosingReason::StoreUnavailable,
+        resume_after,
+    )))
 }
 
 /// The run's snapshot, or a 404 when neither the runtime nor the run store
@@ -385,6 +403,11 @@ async fn run_snapshot(state: &AppState, run: RunId) -> ControlFlow<Response, Run
 /// - 202 with the run's [`RunSummary`] for [`StopOutcome::Stopping`].
 /// - 200 with the run's [`RunSummary`] for [`StopOutcome::AlreadyEnded`].
 /// - 404 for [`StopOutcome::NotHere`].
+/// - 503 for [`StopOutcome::StopNotRecorded`] and
+///   [`StopOutcome::EndingNotRecorded`], and 500 for
+///   [`StopOutcome::StopGivenUp`] and [`StopOutcome::EndingGivenUp`], each
+///   with a message that names no store error. The store's refusal is
+///   logged here in full.
 async fn cancel_run(
     State(state): State<Arc<AppState>>,
     id: Result<Path<RunId>, PathRejection>,
@@ -410,9 +433,56 @@ async fn cancel_run(
             Json(RunSummary::from(&snapshot)).into_response()
         }
         Ok(StopOutcome::NotHere) => no_run(run),
+        Ok(StopOutcome::StopNotRecorded { refusal }) => {
+            tracing::warn!(run_id = %run, ?refusal, "the run took the stop, and the session store has not recorded it yet");
+            error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                STOP_NOT_RECORDED_MESSAGE,
+                "service_unavailable",
+            )
+        }
+        Ok(StopOutcome::EndingNotRecorded { refusal }) => {
+            tracing::warn!(run_id = %run, ?refusal, "the run has ended, and the session store has not recorded its ending yet");
+            error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                ENDING_NOT_RECORDED_MESSAGE,
+                "service_unavailable",
+            )
+        }
+        Ok(StopOutcome::StopGivenUp { refusal }) => {
+            tracing::error!(run_id = %run, ?refusal, "the run took the stop, and the session store will not record it");
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                STOP_GIVEN_UP_MESSAGE,
+                "internal_error",
+            )
+        }
+        Ok(StopOutcome::EndingGivenUp { refusal }) => {
+            tracing::error!(run_id = %run, ?refusal, "the run has ended, and the session store will not record its ending");
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ENDING_GIVEN_UP_MESSAGE,
+                "internal_error",
+            )
+        }
         Err(error) => store_fault(&error),
     }
 }
+
+/// The message of a 503 for a stop the session store has not recorded yet.
+const STOP_NOT_RECORDED_MESSAGE: &str = "The session store is not taking writes; the run was \
+    told to stop, and that is recorded once the store recovers";
+
+/// The message of a 503 for an ending the session store has not recorded
+/// yet.
+const ENDING_NOT_RECORDED_MESSAGE: &str = "The session store is not taking writes; the run has \
+    ended, and that is recorded once the store recovers";
+
+/// The message of a 500 for a stop the session store will not record.
+const STOP_GIVEN_UP_MESSAGE: &str = "The session store could not record the stop";
+
+/// The message of a 500 for an ending the session store will not record.
+const ENDING_GIVEN_UP_MESSAGE: &str = "The session store could not record the run's ending";
 
 /// The `reason` a cancel request gives, or the response that refuses it. A
 /// request with no content type and a body known to be empty gives no
@@ -464,6 +534,10 @@ fn event_stream(
     last_seen: LastSeenEvent,
     route: EventsRoute,
 ) -> Response {
+    let opened_after = match &last_seen {
+        LastSeenEvent::Found(event) => Some(SessionEventRef::from(&**event)),
+        LastSeenEvent::Nothing | LastSeenEvent::NotFound => None,
+    };
     let items: BoxStream<'static, JournalItem> = match last_seen {
         LastSeenEvent::NotFound => events::opened_with_gap(items).boxed(),
         LastSeenEvent::Nothing | LastSeenEvent::Found(_) => items.boxed(),
@@ -479,6 +553,7 @@ fn event_stream(
         items,
         events::envelope_frame,
         route,
+        opened_after,
         shutdown_with_no_run_going(state),
         Some(HEARTBEAT_INTERVAL),
     );
@@ -540,26 +615,45 @@ fn refused_body(rejection: &JsonRejection) -> Response {
     error_response(status, rejection.body_text(), "invalid_request_error")
 }
 
+/// The response to a refused attach. A refusal by the session store names
+/// no store error (see [`store_refused_write_response`]).
 fn refused_attach(error: &AttachError) -> Response {
     match error {
         AttachError::AlreadyClaimed { .. } => {
             error_response(StatusCode::CONFLICT, error.to_string(), "session_claimed")
         }
         AttachError::ShuttingDown => shutting_down_response(),
-        AttachError::Store(error) => store_fault(error),
-        other => error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            other.to_string(),
-            "internal_error",
-        ),
+        AttachError::Store(refusal) | AttachError::BehindRefusedWrite { refusal } => {
+            store_refused_write_response(refusal)
+        }
+        other => {
+            tracing::error!(error = %other, "the runtime refused an attach");
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "The attach failed",
+                "internal_error",
+            )
+        }
     }
 }
 
+/// The answer to a session store that failed a runtime API request, with a
+/// message that names no store error: a 503 when a later try can get
+/// through, and a 500 otherwise. The error is logged here in full, at
+/// `warn!` for the 503 and `error!` for the 500.
 fn store_fault(error: &SessionStoreError) -> Response {
+    if error.can_land_later() {
+        tracing::warn!(%error, "the session store failed a runtime API request; a later try can get through");
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The session store is not available right now",
+            "service_unavailable",
+        );
+    }
     tracing::error!(%error, "the session store failed a runtime API request");
     error_response(
         StatusCode::INTERNAL_SERVER_ERROR,
-        format!("the session store failed: {error}"),
+        "The session store failed",
         "internal_error",
     )
 }

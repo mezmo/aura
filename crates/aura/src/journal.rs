@@ -16,6 +16,11 @@
 //! follower gets it, and the runtime's projection builds every run's facts
 //! from those events alone.
 //!
+//! A subscriber reads only what the store can give again: its events, gaps,
+//! entries this binary cannot decode, and reads of the store that failed.
+//! Each try of a write that the store refuses is signalled apart from the
+//! stream, to the followers of the session's refusals inside the runtime.
+//!
 //! [`LifecycleEvent`]: aura_events::run::LifecycleEvent
 
 use std::panic::AssertUnwindSafe;
@@ -23,10 +28,11 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use aura_events::agent::AgentEvent;
-use aura_events::run::{SessionEvent, SessionEventPayload};
-use aura_events::{RunId, SequenceNumber, SessionId, Timestamp};
+use aura_events::run::{LifecycleEvent, SessionEvent, SessionEventPayload};
+use aura_events::{RunId, SequenceNumber, SessionEventId, SessionId, Timestamp};
 use bytes::Bytes;
 use futures::{FutureExt, Stream, StreamExt};
 use tokio::sync::{Mutex, OwnedMutexGuard, broadcast, mpsc};
@@ -38,8 +44,19 @@ use crate::session_store::{JournalEntry, JournalStore, SessionStoreError};
 /// Live events buffered for a subscriber before it falls back to the store.
 pub const LIVE_CAPACITY: usize = 1024;
 
+/// The refused tries buffered for each follower of a session's refusals.
+const REFUSALS_CAPACITY: usize = 64;
+
 /// Entries a replay reads from the store at a time.
 const REPLAY_PAGE: usize = 512;
+
+/// How long [`SessionJournal::append_until_recorded`] waits before its
+/// first retry.
+pub(crate) const RETRY_FIRST_WAIT: Duration = Duration::from_millis(50);
+
+/// The longest [`SessionJournal::append_until_recorded`] waits between two
+/// tries.
+pub(crate) const RETRY_LONGEST_WAIT: Duration = Duration::from_secs(5);
 
 /// Where in a session's stream a subscriber starts reading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,18 +95,232 @@ pub enum JournalItem {
     /// A stored entry this binary cannot decode — a newer variant after a
     /// rollback. `raw` is kept for a reader that can.
     Unknown { seq: SequenceNumber, raw: Bytes },
+    /// The journal store could not be read from this number on.
+    StoreUnreadable { from: SequenceNumber },
 }
 
 impl JournalItem {
     /// The position this item speaks for: an event's or unknown entry's own,
-    /// or the one a gap resumes at.
-    pub fn seq(&self) -> SequenceNumber {
+    /// or the one a gap resumes at. A read of the store that failed reached
+    /// no position.
+    pub fn seq(&self) -> Option<SequenceNumber> {
         match self {
-            Self::Recorded(event) => event.seq,
-            Self::Gap { resumed_at } => *resumed_at,
-            Self::Unknown { seq, .. } => *seq,
+            Self::Recorded(event) => Some(event.seq),
+            Self::Gap { resumed_at } => Some(*resumed_at),
+            Self::Unknown { seq, .. } => Some(*seq),
+            Self::StoreUnreadable { .. } => None,
         }
     }
+}
+
+/// An event of a session that the runtime emitted: every field of a
+/// [`SessionEvent`] but the sequence number.
+#[derive(Debug, Clone)]
+pub struct EmittedEvent {
+    pub session_id: SessionId,
+    pub run_id: Option<RunId>,
+    /// The event's id.
+    pub id: SessionEventId,
+    /// When the runtime emitted the event.
+    pub at: Timestamp,
+    pub payload: SessionEventPayload,
+}
+
+/// A try of a write to a session's journal that the journal store refused.
+#[derive(Debug, Clone)]
+pub(crate) struct RefusedWrite {
+    /// The run the refused event belongs to.
+    pub(crate) run_id: Option<RunId>,
+    /// What the refused event was.
+    pub(crate) kind: JournalEventKind,
+    /// The journal store's refusal.
+    pub(crate) error: SessionStoreError,
+    /// The newest number the session's journal had given at the refusal.
+    pub(crate) newest_recorded_number: Option<SequenceNumber>,
+}
+
+/// What an event written to a session's journal is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JournalEventKind {
+    /// A run's `Accepted`.
+    Accepted,
+    /// A run's `Started`.
+    Started,
+    /// An event a run's agent emitted.
+    AgentOutput,
+    /// One of the readings that close a run, just before its ending.
+    ClosingReading,
+    /// A run's terminal event.
+    Ending,
+    StopRequested,
+    ObserverAttached,
+    ObserverDetached,
+    ClaimsExhausted,
+    LivenessDecided,
+    /// A lifecycle event this binary has no kind for.
+    UnlistedLifecycleEvent,
+}
+
+impl JournalEventKind {
+    /// Whether an event of this kind is written until the journal store
+    /// takes it, so that a refused write of it holds up the session's writes
+    /// that wait in line behind it. An event of any other kind is tried once.
+    pub(crate) fn is_written_until_recorded(self) -> bool {
+        match self {
+            Self::ClosingReading
+            | Self::Ending
+            | Self::StopRequested
+            | Self::ObserverDetached
+            | Self::ClaimsExhausted => true,
+            Self::Accepted
+            | Self::Started
+            | Self::AgentOutput
+            | Self::ObserverAttached
+            | Self::LivenessDecided
+            | Self::UnlistedLifecycleEvent => false,
+        }
+    }
+
+    /// Whether an event of this kind waits its turn in the session's line of
+    /// writes and is then written until the journal store takes it, so that
+    /// a refused write of it holds up the writes in line behind it. A run's
+    /// closing readings and ending are written until the store takes them
+    /// too, but nothing waits in line behind them.
+    pub(crate) fn waits_in_session_line(self) -> bool {
+        match self {
+            Self::StopRequested | Self::ObserverDetached | Self::ClaimsExhausted => true,
+            Self::ClosingReading
+            | Self::Ending
+            | Self::Accepted
+            | Self::Started
+            | Self::AgentOutput
+            | Self::ObserverAttached
+            | Self::LivenessDecided
+            | Self::UnlistedLifecycleEvent => false,
+        }
+    }
+
+    /// The kind of the given event. An agent event counts as the given kind,
+    /// since a usage reading is the agent's output while its run works and a
+    /// closing reading at the run's end.
+    fn of(payload: &SessionEventPayload, agent_event_kind: Self) -> Self {
+        let SessionEventPayload::Lifecycle(lifecycle) = payload else {
+            return agent_event_kind;
+        };
+        if lifecycle.ends_run() {
+            return Self::Ending;
+        }
+        match lifecycle {
+            LifecycleEvent::Accepted { .. } => Self::Accepted,
+            LifecycleEvent::Started { .. } => Self::Started,
+            LifecycleEvent::ObserverAttached { .. } => Self::ObserverAttached,
+            LifecycleEvent::ObserverDetached { .. } => Self::ObserverDetached,
+            LifecycleEvent::ClaimsExhausted => Self::ClaimsExhausted,
+            LifecycleEvent::LivenessDecided { .. } => Self::LivenessDecided,
+            LifecycleEvent::StopRequested { .. } => Self::StopRequested,
+            // `LifecycleEvent` is `#[non_exhaustive]`; its endings are
+            // matched above.
+            _ => Self::UnlistedLifecycleEvent,
+        }
+    }
+}
+
+/// An event of a session that its journal minted and has not written yet.
+#[must_use = "an emitted event is recorded only by append_until_recorded"]
+#[derive(Debug)]
+pub(crate) struct EmittedWrite {
+    event: Arc<EmittedEvent>,
+    kind: JournalEventKind,
+}
+
+impl EmittedWrite {
+    /// The emitted event.
+    pub(crate) fn event(&self) -> &Arc<EmittedEvent> {
+        &self.event
+    }
+}
+
+/// Weak handles on a session journal's broadcast of recorded events and its
+/// broadcast of refused tries.
+struct WeakBroadcasts {
+    live: broadcast::WeakSender<Arc<SessionEvent>>,
+    refusals: broadcast::WeakSender<RefusedWrite>,
+}
+
+/// The tries of writes a session's journal store refuses.
+pub(crate) struct SessionRefusals(broadcast::Receiver<RefusedWrite>);
+
+impl SessionRefusals {
+    /// Waits for the next refused try. Returns `None` once the journal is
+    /// gone. A follower that fell behind skips to the oldest refused try
+    /// still buffered, so it does not see the ones dropped before it.
+    pub(crate) async fn next(&mut self) -> Option<RefusedWrite> {
+        loop {
+            match self.0.recv().await {
+                Ok(refused) => return Some(refused),
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    }
+
+    /// Waits for the next refused write that holds up the writes waiting in
+    /// the session's line behind it (see
+    /// [`JournalEventKind::waits_in_session_line`]). Returns `None` once the
+    /// journal is gone.
+    pub(crate) async fn next_holding_up_the_line(&mut self) -> Option<RefusedWrite> {
+        loop {
+            let refused = self.next().await?;
+            if refused.kind.waits_in_session_line() {
+                return Some(refused);
+            }
+        }
+    }
+
+    /// The oldest refused try already sent and not yet taken, without
+    /// waiting. Returns `None` when there is none, or once the journal is
+    /// gone. A follower that fell behind skips to the oldest refused try
+    /// still buffered.
+    pub(crate) fn take_sent(&mut self) -> Option<RefusedWrite> {
+        loop {
+            match self.0.try_recv() {
+                Ok(refused) => return Some(refused),
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(
+                    broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed,
+                ) => return None,
+            }
+        }
+    }
+
+    /// Drops every refused try already sent, so the next one waited for is
+    /// one sent after this call.
+    pub(crate) fn restart_from_now(&mut self) {
+        self.0 = self.0.resubscribe();
+    }
+
+    /// A follower of the same journal's refused tries that gets those sent
+    /// after this call.
+    pub(crate) fn follower_from_now(&self) -> Self {
+        Self(self.0.resubscribe())
+    }
+
+    /// The refusals of a journal that is gone: the follower ends at once.
+    #[cfg(test)]
+    pub(crate) fn of_no_journal() -> Self {
+        let (_, refusals) = broadcast::channel(1);
+        Self(refusals)
+    }
+}
+
+/// One event for a session's journal to write: what the store keeps of it,
+/// and what a refusal of it says it was.
+struct EventToWrite {
+    id: SessionEventId,
+    at: Timestamp,
+    run_id: Option<RunId>,
+    payload: SessionEventPayload,
+    kind: JournalEventKind,
 }
 
 /// The stream [`SessionJournal::subscribe`] returns.
@@ -108,7 +339,10 @@ pub trait JournalProjection: Send + Sync {
 /// [`JournalStore`] entries.
 pub struct SessionJournal {
     writer: Arc<JournalWriter>,
+    /// The session's recorded events.
     live: broadcast::Sender<Arc<SessionEvent>>,
+    /// The tries of writes the store refused.
+    refusals: broadcast::Sender<RefusedWrite>,
 }
 
 /// The lock of a session's journal, held for one append.
@@ -116,17 +350,16 @@ pub struct SessionJournal {
 pub struct AppendPermit {
     lock_guard: OwnedMutexGuard<()>,
     writer: Arc<JournalWriter>,
-    /// A weak handle on the journal's live broadcast.
-    live: broadcast::WeakSender<Arc<SessionEvent>>,
+    broadcasts: WeakBroadcasts,
 }
 
 /// The part of a session's journal that appends to its store.
 struct JournalWriter {
     session_id: SessionId,
     store: Arc<dyn JournalStore>,
-    /// Serializes mint → store → publish.
+    /// Serializes store → project → publish.
     append_lock: Arc<Mutex<()>>,
-    /// The newest sequence number the store has minted, zero for none.
+    /// The newest sequence number the store has given, zero for none.
     latest: AtomicU64,
     /// The conflict that showed another writer on the session.
     fenced: OnceLock<SessionStoreError>,
@@ -136,12 +369,12 @@ struct JournalWriter {
 
 impl SessionJournal {
     /// Opens the session's journal over `store`, reading the newest number the
-    /// store has minted for the session as where the stream stands. The store
-    /// mints, so a journal opened after another, here or on another instance,
-    /// continues the same sequence. A session the store remembers nothing of
-    /// starts at the first number, and a cursor taken from an earlier stream of
-    /// the same id names positions in this one. Every event the journal
-    /// appends goes to the given projection.
+    /// store has given the session as where the stream stands. The store
+    /// numbers, so a journal opened after another, here or on another
+    /// instance, continues the same sequence. A session the store remembers
+    /// nothing of starts at the first number, and a cursor taken from an
+    /// earlier stream of the same id names positions in this one. Every event
+    /// the journal appends goes to the given projection.
     pub async fn open(
         session_id: SessionId,
         store: Arc<dyn JournalStore>,
@@ -149,6 +382,7 @@ impl SessionJournal {
     ) -> Result<Self, SessionStoreError> {
         let latest = store.latest(&session_id).await?;
         let (live, _) = broadcast::channel(LIVE_CAPACITY);
+        let (refusals, _) = broadcast::channel(REFUSALS_CAPACITY);
         Ok(Self {
             writer: Arc::new(JournalWriter {
                 session_id,
@@ -159,6 +393,7 @@ impl SessionJournal {
                 projection,
             }),
             live,
+            refusals,
         })
     }
 
@@ -177,14 +412,17 @@ impl SessionJournal {
         self.writer.fenced.get().is_some()
     }
 
-    /// The one append path for the session's events, whose numbers the store
-    /// mints. `run_id` is the run the event belongs to, or `None` for an event
-    /// of the session itself. It is [`append_permit`](Self::append_permit),
-    /// then [`AppendPermit::append`].
+    /// Appends the given event once, for something that has not happened
+    /// yet or for a run's agent output. The journal mints the event's id,
+    /// and the store gives it the session's next number. `run_id` is the run
+    /// the event belongs to, or `None` for an event of the session itself.
+    /// It is [`append_permit`](Self::append_permit), then
+    /// [`AppendPermit::append`]. A refusal is returned to the caller, and
+    /// signalled to the followers of the session's refusals.
     ///
     /// The journal's lock is held across the store's append, so a second
     /// appender waits rather than interleaving and events reach subscribers
-    /// in the order their numbers were minted. Every event is stored, none
+    /// in the order their numbers were given. Every event is stored, none
     /// elided or coalesced.
     ///
     /// Once the store has the event and the journal's newest number has
@@ -198,16 +436,110 @@ impl SessionJournal {
     /// Each append tells the store the newest number this journal has seen,
     /// so a store that holds another refuses it: some other writer appended
     /// to the session since, here or on another instance. That conflict
-    /// fences the journal, and every later append returns it without reaching
-    /// the store. Its events have already happened and cannot be decided
-    /// again against what the other writer did, so retrying would only
-    /// interleave the two.
+    /// fences the journal (two writers detected), and every later append
+    /// returns it without reaching the store. Its events have already
+    /// happened and cannot be decided again against what the other writer
+    /// did, so retrying would only interleave the two.
     pub async fn append(
         &self,
         run_id: Option<RunId>,
         payload: SessionEventPayload,
     ) -> Result<Arc<SessionEvent>, SessionStoreError> {
         self.append_permit().await.append(run_id, payload).await
+    }
+
+    /// Appends the given event once, as [`append`](Self::append) does, and
+    /// returns a refusal as the refused try, which holds the newest number
+    /// the journal had given at the refusal.
+    pub(crate) async fn append_returning_refused_write(
+        &self,
+        run_id: Option<RunId>,
+        payload: SessionEventPayload,
+    ) -> Result<Arc<SessionEvent>, RefusedWrite> {
+        self.append_permit()
+            .await
+            .append_returning_refused_write(run_id, payload)
+            .await
+    }
+
+    /// Mints the given event of something that has happened and cannot be
+    /// taken back: a run's closing readings and its ending, a
+    /// `StopRequested`, an observer's detach, a `ClaimsExhausted`. The event
+    /// gets its id and its time now, and the returned write records it with
+    /// [`append_until_recorded`](Self::append_until_recorded), where it keeps
+    /// both and the store gives it its sequence number.
+    pub(crate) fn emit(&self, run_id: Option<RunId>, payload: SessionEventPayload) -> EmittedWrite {
+        let event = Arc::new(EmittedEvent {
+            session_id: self.writer.session_id.clone(),
+            run_id,
+            id: SessionEventId::mint(),
+            at: Timestamp::now(),
+            payload,
+        });
+        let kind = JournalEventKind::of(&event.payload, JournalEventKind::ClosingReading);
+        EmittedWrite { event, kind }
+    }
+
+    /// Appends the given emitted event, and appends it again after each
+    /// refusal until the store takes it, with the id and time it was emitted
+    /// with. The first wait is [`RETRY_FIRST_WAIT`], and each later one
+    /// doubles, up to [`RETRY_LONGEST_WAIT`]. Each refused try is signalled
+    /// to the followers of the session's refusals, as every refusal is. A
+    /// warning is logged at the first refusal and an info line once the
+    /// event lands after one, so a long outage logs two lines for the event
+    /// rather than one per try.
+    ///
+    /// A refusal no later try can get past (see
+    /// [`SessionStoreError::can_land_later`]) gives the event up: it is
+    /// logged at `error!`, since the event is lost, and returned, and not
+    /// tried again.
+    ///
+    /// The waits are timers inside the caller's future, so aborting or
+    /// dropping it stops the tries.
+    pub(crate) async fn append_until_recorded(
+        &self,
+        write: EmittedWrite,
+    ) -> Result<Arc<SessionEvent>, SessionStoreError> {
+        let EmittedWrite { event, kind } = write;
+        let EmittedEvent {
+            run_id,
+            id,
+            at,
+            ref payload,
+            ..
+        } = *event;
+        let mut attempts: u32 = 1;
+        let mut wait = RETRY_FIRST_WAIT;
+        loop {
+            let event_to_write = EventToWrite {
+                id,
+                at,
+                run_id,
+                payload: payload.clone(),
+                kind,
+            };
+            let written = self.append_permit().await.write(event_to_write).await;
+            match written.map_err(|refused| refused.error) {
+                Ok(event) => {
+                    if attempts > 1 {
+                        tracing::info!(session_id = %self.session_id(), ?run_id, ?kind, attempts, "the session journal recorded an event after refusing it");
+                    }
+                    return Ok(event);
+                }
+                Err(error) if !error.can_land_later() => {
+                    tracing::error!(session_id = %self.session_id(), ?run_id, ?kind, %error, "the session journal refused an event that has happened, and no later try can land it; giving it up");
+                    return Err(error);
+                }
+                Err(error) => {
+                    if attempts == 1 {
+                        tracing::warn!(session_id = %self.session_id(), ?run_id, ?kind, %error, "the session journal refused an event that has happened; appending it again until the store takes it");
+                    }
+                    attempts = attempts.saturating_add(1);
+                    tokio::time::sleep(wait).await;
+                    wait = wait.saturating_mul(2).min(RETRY_LONGEST_WAIT);
+                }
+            }
+        }
     }
 
     /// Waits for the journal's lock and returns the permit that holds it for
@@ -217,7 +549,10 @@ impl SessionJournal {
         AppendPermit {
             lock_guard: Arc::clone(&self.writer.append_lock).lock_owned().await,
             writer: Arc::clone(&self.writer),
-            live: self.live.downgrade(),
+            broadcasts: WeakBroadcasts {
+                live: self.live.downgrade(),
+                refusals: self.refusals.downgrade(),
+            },
         }
     }
 
@@ -225,6 +560,11 @@ impl SessionJournal {
     /// lock at the time of this call has finished.
     pub async fn wait_for_earlier_appends(&self) {
         drop(self.writer.append_lock.lock().await);
+    }
+
+    /// The tries of writes the store refuses from now on.
+    pub(crate) fn refusals(&self) -> SessionRefusals {
+        SessionRefusals(self.refusals.subscribe())
     }
 
     /// Appends every event `run` emits until its channel closes, as the one
@@ -258,11 +598,15 @@ impl SessionJournal {
     /// the broadcast drops when the subscriber falls behind it, which ends
     /// where the oldest event the buffer still holds begins. A live event the
     /// replay covered is dropped by sequence number. No lock is held across a
-    /// store read, so a store that awaits a round trip runs the same way, and a
-    /// subscriber that falls behind holds up neither the run nor any other
+    /// store read, so a store that awaits a round trip runs the same way, and
+    /// a subscriber that falls behind holds up neither the run nor any other
     /// subscriber. Whenever the next event to deliver is later than the one
-    /// expected — neither the buffer nor the store holds the ones between, or
-    /// the read failed — a [`JournalItem::Gap`] precedes it.
+    /// expected because neither the buffer nor the store holds the ones
+    /// between, a [`JournalItem::Gap`] precedes it. When a store read fails,
+    /// a [`JournalItem::StoreUnreadable`] does, and the subscriber goes on
+    /// live past what it could not read.
+    ///
+    /// Every item it gives is one the store can give again.
     pub fn subscribe(&self, cursor: Cursor) -> JournalSubscription {
         let mut live = self.live.subscribe();
         // Read after joining the broadcast: an event published before the join
@@ -292,12 +636,14 @@ impl SessionJournal {
                         to,
                     );
                     while let Some(item) = stored.next().await {
-                        expected = match &item {
-                            JournalItem::Gap { resumed_at } => *resumed_at,
-                            JournalItem::Recorded(_) | JournalItem::Unknown { .. } => {
-                                item.seq().next()
-                            }
-                        };
+                        match &item {
+                            JournalItem::Gap { resumed_at } => expected = *resumed_at,
+                            JournalItem::Recorded(event) => expected = event.seq.next(),
+                            JournalItem::Unknown { seq, .. } => expected = seq.next(),
+                            // The subscriber is told the store could not be
+                            // read, and goes on live past what it missed.
+                            JournalItem::StoreUnreadable { .. } => expected = to.next(),
+                        }
                         yield item;
                     }
                 }
@@ -336,9 +682,10 @@ impl SessionJournal {
 }
 
 impl AppendPermit {
-    /// Appends the given event under the permit's lock (see
-    /// [`SessionJournal::append`]). Returns a [`PendingAppend`] that resolves
-    /// to the event as stored, or to the store's refusal.
+    /// Appends the given event once under the permit's lock (see
+    /// [`SessionJournal::append`]), with an id the journal mints now and the
+    /// time now. Returns a [`PendingAppend`] that resolves to the event as
+    /// stored, or to the store's refusal.
     ///
     /// The append starts at once, on a task of its own that keeps the lock
     /// until the store write, the projection and the live send are done. So
@@ -349,52 +696,114 @@ impl AppendPermit {
     /// that awaits the [`PendingAppend`], as if the append had run there.
     ///
     /// The append's task does not keep the journal open. Once the journal is
-    /// dropped, its subscriptions end, and an append still under way skips
-    /// the live send.
+    /// dropped, its subscriptions and its refusals' followers end, and an
+    /// append still under way skips the send to either.
     pub fn append(self, run_id: Option<RunId>, payload: SessionEventPayload) -> PendingAppend {
+        PendingAppend(self.append_returning_refused_write(run_id, payload))
+    }
+
+    /// Appends the given event once under the permit's lock, as
+    /// [`append`](Self::append) does. The returned [`PendingWrite`]
+    /// resolves to a refusal as the refused try.
+    pub(crate) fn append_returning_refused_write(
+        self,
+        run_id: Option<RunId>,
+        payload: SessionEventPayload,
+    ) -> PendingWrite {
+        let kind = JournalEventKind::of(&payload, JournalEventKind::AgentOutput);
+        self.write(EventToWrite {
+            id: SessionEventId::mint(),
+            at: Timestamp::now(),
+            run_id,
+            payload,
+            kind,
+        })
+    }
+
+    /// Writes the given event under the permit's lock, as
+    /// [`append`](Self::append) describes. The journal's newest number is
+    /// read here, while the permit holds the lock, for a task cancelled
+    /// before it answers.
+    fn write(self, event_to_write: EventToWrite) -> PendingWrite {
         let Self {
             lock_guard,
             writer,
-            live,
+            broadcasts,
         } = self;
-        PendingAppend {
+        let run_id = event_to_write.run_id;
+        let kind = event_to_write.kind;
+        let newest_recorded_number = writer.latest();
+        PendingWrite {
             task: tokio::spawn(
                 async move {
                     writer
-                        .append_under_lock(lock_guard, run_id, payload, &live)
+                        .append_under_lock(lock_guard, event_to_write, &broadcasts)
                         .await
                 }
                 .in_current_span(),
             ),
+            run_id,
+            kind,
+            newest_recorded_number,
         }
     }
 }
 
 /// An append to a session's journal that is under way.
-pub struct PendingAppend {
-    task: JoinHandle<Result<Arc<SessionEvent>, SessionStoreError>>,
-}
+pub struct PendingAppend(PendingWrite);
 
 impl Future for PendingAppend {
     type Output = Result<Arc<SessionEvent>, SessionStoreError>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Poll::Ready(match std::task::ready!(Pin::new(&mut self.task).poll(cx)) {
-            Ok(appended) => appended,
-            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-            Err(_) => Err(SessionStoreError::Request {
-                reason: "the append's task was cancelled; the async runtime is shutting down"
-                    .to_owned(),
-            }),
-        })
+        Pin::new(&mut self.0)
+            .poll(cx)
+            .map(|written| written.map_err(|refused| refused.error))
     }
 }
 
 impl std::fmt::Debug for PendingAppend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PendingAppend")
-            .field("finished", &self.task.is_finished())
+            .field("finished", &self.0.task.is_finished())
             .finish()
+    }
+}
+
+/// An append to a session's journal that is under way, whose refusal is the
+/// refused try.
+pub(crate) struct PendingWrite {
+    task: JoinHandle<Result<Arc<SessionEvent>, RefusedWrite>>,
+    /// The run the event belongs to.
+    run_id: Option<RunId>,
+    /// What the event is.
+    kind: JournalEventKind,
+    /// The newest number the session's journal had given when the write
+    /// took the journal's lock.
+    newest_recorded_number: Option<SequenceNumber>,
+}
+
+impl Future for PendingWrite {
+    type Output = Result<Arc<SessionEvent>, RefusedWrite>;
+
+    /// The write's answer. A store that panicked panics here again. A task
+    /// cancelled because the async runtime is shutting down answers as a
+    /// refused try with the journal's newest number read when the write
+    /// took the lock.
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Poll::Ready(match std::task::ready!(Pin::new(&mut self.task).poll(cx)) {
+            Ok(written) => written,
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(_) => Err(RefusedWrite {
+                run_id: self.run_id,
+                kind: self.kind,
+                error: SessionStoreError::Request {
+                    reason: "the append's task was cancelled; the async runtime is shutting down"
+                        .to_owned(),
+                },
+                newest_recorded_number: self.newest_recorded_number,
+            }),
+        })
     }
 }
 
@@ -414,39 +823,64 @@ impl JournalWriter {
 
     /// The body of [`SessionJournal::append`], run while the given guard
     /// holds the journal's lock: the store write, the projection, and the
-    /// send to the given live broadcast while the journal still has it.
+    /// send of the stored event to the given live broadcast while the
+    /// journal still has it. A refusal is returned as the refused try, with
+    /// the journal's newest number at the refusal, read under the lock so
+    /// no later append can move it first. The refused try is also sent to
+    /// the given broadcast of refusals, once.
     async fn append_under_lock(
         &self,
         _lock_guard: OwnedMutexGuard<()>,
-        run_id: Option<RunId>,
-        payload: SessionEventPayload,
-        live: &broadcast::WeakSender<Arc<SessionEvent>>,
-    ) -> Result<Arc<SessionEvent>, SessionStoreError> {
-        if let Some(conflict) = self.fenced.get() {
-            return Err(conflict.clone());
-        }
-
-        let event = match self
-            .store
-            .append(
-                &self.session_id,
-                self.latest(),
-                run_id,
-                Timestamp::now(),
-                payload,
-            )
-            .await
-        {
-            Ok(event) => event,
-            Err(conflict @ SessionStoreError::Conflict { .. }) => {
-                tracing::warn!(
-                    session_id = %self.session_id, %conflict,
-                    "another writer appended to this session; the journal stops appending"
-                );
-                let _ = self.fenced.set(conflict.clone());
-                return Err(conflict);
+        event_to_write: EventToWrite,
+        broadcasts: &WeakBroadcasts,
+    ) -> Result<Arc<SessionEvent>, RefusedWrite> {
+        let EventToWrite {
+            id,
+            at,
+            run_id,
+            payload,
+            kind,
+        } = event_to_write;
+        let newest_recorded_number = self.latest();
+        let stored = match self.fenced.get() {
+            Some(conflict) => Err(conflict.clone()),
+            None => {
+                self.store
+                    .append(
+                        &self.session_id,
+                        newest_recorded_number,
+                        id,
+                        run_id,
+                        at,
+                        payload,
+                    )
+                    .await
             }
-            Err(error) => return Err(error),
+        };
+        let event = match stored {
+            Ok(event) => event,
+            Err(error) => {
+                if let SessionStoreError::Conflict { .. } = &error
+                    && self.fenced.set(error.clone()).is_ok()
+                {
+                    tracing::warn!(
+                        session_id = %self.session_id, conflict = %error,
+                        "another writer appended to this session; the journal stops appending"
+                    );
+                }
+                let refused = RefusedWrite {
+                    run_id,
+                    kind,
+                    error,
+                    newest_recorded_number,
+                };
+                // Nobody following is not an error, and neither is a journal
+                // that is gone.
+                if let Some(refusals) = broadcasts.refusals.upgrade() {
+                    let _ = refusals.send(refused.clone());
+                }
+                return Err(refused);
+            }
         };
 
         // Published after `latest` moves, so a subscriber that joined before
@@ -471,7 +905,7 @@ impl JournalWriter {
         }
         // Nobody subscribed is not an error, and neither is a journal that
         // is gone; the store has the event.
-        if let Some(live) = live.upgrade() {
+        if let Some(live) = broadcasts.live.upgrade() {
             let _ = live.send(Arc::clone(&event));
         }
         Ok(event)
@@ -485,8 +919,10 @@ impl JournalWriter {
 ///
 /// When an entry's number is later than the one expected, a
 /// [`JournalItem::Gap`] comes before that entry. When the store is missing
-/// the end of the range, or a read fails, the stream ends with a gap that
-/// resumes at the number after the last one.
+/// the end of the range, the stream ends with a gap that resumes at the
+/// number after the last one. When a read fails, the stream ends with a
+/// [`JournalItem::StoreUnreadable`] from the first number it could not read:
+/// the events there may only be unreadable for now.
 pub(crate) fn read_range_from_store(
     store: Arc<dyn JournalStore>,
     session_id: SessionId,
@@ -502,19 +938,20 @@ pub(crate) fn read_range_from_store(
                 Err(error) => {
                     tracing::warn!(
                         session_id = %session_id, from = %first, to = %last, %error,
-                        "journal replay could not read the store; the reader misses these events"
+                        "journal replay could not read the store"
                     );
-                    break;
+                    yield JournalItem::StoreUnreadable { from: first };
+                    return;
                 }
             };
             // A short page is the last one in range.
             let last_page = page.len() < REPLAY_PAGE;
             for entry in page {
-                let item = match entry {
-                    JournalEntry::Event(event) => JournalItem::Recorded(event),
-                    JournalEntry::Undecodable { seq, raw } => JournalItem::Unknown { seq, raw },
+                let (seq, item) = match entry {
+                    JournalEntry::Event(event) => (event.seq, JournalItem::Recorded(event)),
+                    JournalEntry::Undecodable { seq, raw } => (seq, JournalItem::Unknown { seq, raw }),
                 };
-                if let Some(gap) = advance(&mut expected, item.seq()) {
+                if let Some(gap) = advance(&mut expected, seq) {
                     yield gap;
                 }
                 yield item;
@@ -725,6 +1162,7 @@ mod tests {
             JournalItem::Recorded(event) => format!("event {}", event.seq),
             JournalItem::Gap { resumed_at } => format!("gap→{resumed_at}"),
             JournalItem::Unknown { seq, .. } => format!("unknown {seq}"),
+            JournalItem::StoreUnreadable { from } => format!("unreadable from {from}"),
         }
     }
 
@@ -740,12 +1178,15 @@ mod tests {
         range.map(|n| format!("event {n}")).collect()
     }
 
-    /// An in-memory store with faults a test switches on: appends that fail,
-    /// reads that fail, and entries it hands back undecoded.
+    /// An in-memory store with faults a test switches on: appends that fail
+    /// with a refusal a later try can get through, reads that fail, and
+    /// entries it hands back undecoded.
     #[derive(Default)]
     struct FaultyStore {
         inner: InMemoryJournalStore,
         fail_appends: AtomicBool,
+        /// How many appends it has refused.
+        refused_appends: std::sync::atomic::AtomicUsize,
         fail_reads: AtomicBool,
         undecodable: std::sync::Mutex<HashSet<u64>>,
     }
@@ -762,17 +1203,19 @@ mod tests {
             &self,
             session: &SessionId,
             expected: Option<SequenceNumber>,
+            id: SessionEventId,
             run_id: Option<RunId>,
             at: Timestamp,
             payload: SessionEventPayload,
         ) -> Result<Arc<SessionEvent>, SessionStoreError> {
             if self.fail_appends.load(Ordering::SeqCst) {
-                return Err(SessionStoreError::Request {
-                    reason: "append refused".to_string(),
-                });
+                self.refused_appends.fetch_add(1, Ordering::SeqCst);
+                return Err(SessionStoreError::Recoverable(
+                    crate::session_store::StoreFault::new(std::io::Error::other("append refused")),
+                ));
             }
             self.inner
-                .append(session, expected, run_id, at, payload)
+                .append(session, expected, id, run_id, at, payload)
                 .await
         }
 
@@ -1077,6 +1520,275 @@ mod tests {
             journal.append(None, said("kept")).await.unwrap().seq,
             seq(1)
         );
+    }
+
+    /// The next refused try a follower of the session's refusals gets, or
+    /// `None` when none comes within 50ms.
+    async fn next_refusal(refusals: &mut SessionRefusals) -> Option<RefusedWrite> {
+        tokio::time::timeout(Duration::from_millis(50), refusals.next())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// An event written until the store takes it is tried again after each
+    /// refusal, with the id and time it was minted with, until a try lands.
+    /// Each refused try is signalled to a follower of the session's
+    /// refusals as a refusal of its kind that a later try can pass, and the
+    /// event lands with the id and time it was minted with.
+    #[tokio::test(start_paused = true)]
+    async fn an_event_written_until_recorded_is_tried_again_until_it_lands_with_its_id_and_time() {
+        let store = Arc::new(FaultyStore::default());
+        let journal = Arc::new(open("sess_1", store.clone()).await);
+        let mut refusals = journal.refusals();
+        let run = RunId::mint();
+        FaultyStore::set(&store.fail_appends, true);
+
+        let emitted = journal.emit(Some(run), finished());
+        let (id, at) = (emitted.event().id, emitted.event().at);
+        let writing = tokio::spawn({
+            let journal = Arc::clone(&journal);
+            async move { journal.append_until_recorded(emitted).await }
+        });
+
+        for _ in 0..3 {
+            let refused = tokio::time::timeout(Duration::from_secs(10), refusals.next())
+                .await
+                .expect("a refused try within 10s")
+                .expect("the journal is open");
+            assert_eq!(refused.run_id, Some(run));
+            assert_eq!(refused.kind, JournalEventKind::Ending);
+            assert!(refused.error.can_land_later(), "{}", refused.error);
+        }
+        assert!(!writing.is_finished(), "the write goes on after refusals");
+
+        FaultyStore::set(&store.fail_appends, false);
+        let recorded = writing.await.unwrap().expect("the write lands");
+        assert_eq!((recorded.id, recorded.at, recorded.seq), (id, at, seq(1)));
+    }
+
+    /// While a write is refused and tried again, a subscriber gets only
+    /// recorded events, in order: the events before it, the write once it
+    /// lands, and the events after it.
+    #[tokio::test(start_paused = true)]
+    async fn a_subscriber_gets_only_recorded_events_while_a_write_is_tried_again() {
+        let store = Arc::new(FaultyStore::default());
+        let journal = Arc::new(open("sess_1", store.clone()).await);
+        let mut live = journal.subscribe(Cursor::Live);
+        let run = RunId::mint();
+        say_times(&journal, run, 2).await;
+        FaultyStore::set(&store.fail_appends, true);
+
+        let writing = tokio::spawn({
+            let journal = Arc::clone(&journal);
+            let emitted = journal.emit(Some(run), finished());
+            async move { journal.append_until_recorded(emitted).await }
+        });
+        assert_eq!(take(&mut live, 2).await, events(1..=2));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(
+            store.refused_appends.load(Ordering::SeqCst) >= 2,
+            "the write was refused and tried again"
+        );
+        assert!(
+            quiet(&mut live).await,
+            "a refused try puts nothing on the stream"
+        );
+
+        FaultyStore::set(&store.fail_appends, false);
+        writing.await.unwrap().expect("the write lands");
+        say_times(&journal, run, 1).await;
+
+        assert_eq!(take(&mut live, 2).await, events(3..=4));
+        assert!(quiet(&mut live).await);
+    }
+
+    /// Each refused try of a write tried again is signalled to a follower of
+    /// the session's refusals exactly once.
+    #[tokio::test(start_paused = true)]
+    async fn each_refused_try_is_signalled_once() {
+        let store = Arc::new(FaultyStore::default());
+        let journal = Arc::new(open("sess_1", store.clone()).await);
+        let mut refusals = journal.refusals();
+        FaultyStore::set(&store.fail_appends, true);
+
+        let writing = tokio::spawn({
+            let journal = Arc::clone(&journal);
+            let emitted = journal.emit(Some(RunId::mint()), finished());
+            async move { journal.append_until_recorded(emitted).await }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        FaultyStore::set(&store.fail_appends, false);
+        writing.await.unwrap().expect("the write lands");
+
+        let refused_tries = store.refused_appends.load(Ordering::SeqCst);
+        assert!(refused_tries >= 2, "{refused_tries}");
+        let mut signalled = 0;
+        while next_refusal(&mut refusals).await.is_some() {
+            signalled += 1;
+        }
+        assert_eq!(signalled, refused_tries);
+    }
+
+    /// A follower of the session's refusals that restarts from now does not
+    /// get a refused try sent before, and does get the next one.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusals_follower_that_restarts_from_now_skips_earlier_refusals() {
+        let store = Arc::new(FaultyStore::default());
+        let journal = open("sess_1", store.clone()).await;
+        let mut refusals = journal.refusals();
+        let run = RunId::mint();
+        FaultyStore::set(&store.fail_appends, true);
+        journal.append(Some(run), started()).await.unwrap_err();
+
+        refusals.restart_from_now();
+        assert!(next_refusal(&mut refusals).await.is_none());
+
+        journal.append(Some(run), said("lost")).await.unwrap_err();
+        let refused = next_refusal(&mut refusals)
+            .await
+            .expect("the refusal after the restart");
+        assert_eq!(refused.kind, JournalEventKind::AgentOutput);
+    }
+
+    /// A refused try holds the journal's newest number at the refusal, both
+    /// as its writer gets it back and as a follower of the session's
+    /// refusals gets it, whatever lands after it. A follower takes the
+    /// refused tries already sent without waiting, and none once it has
+    /// taken them.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_try_holds_the_newest_number_at_the_refusal() {
+        let store = Arc::new(FaultyStore::default());
+        let journal = open("sess_1", store.clone()).await;
+        let run = RunId::mint();
+        say_times(&journal, run, 2).await;
+        let mut refusals = journal.refusals();
+
+        FaultyStore::set(&store.fail_appends, true);
+        let refused = journal
+            .append_returning_refused_write(Some(run), said("refused"))
+            .await
+            .unwrap_err();
+        FaultyStore::set(&store.fail_appends, false);
+        journal.append(Some(run), said("after")).await.unwrap();
+
+        assert_eq!(refused.newest_recorded_number, Some(seq(2)));
+        let signalled = refusals.take_sent().expect("the refused try was sent");
+        assert_eq!(signalled.newest_recorded_number, Some(seq(2)));
+        assert!(refusals.take_sent().is_none());
+        assert_eq!(journal.latest(), Some(seq(3)));
+    }
+
+    /// Only a refused write that waits in the session's line holds up the
+    /// writes behind it. A refused ending of a run is skipped by a waiter in
+    /// that line, which hears of a refused `ClaimsExhausted` after it.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_ending_does_not_hold_up_the_session_line() {
+        let store = Arc::new(FaultyStore::default());
+        let journal = open("sess_1", store.clone()).await;
+        let mut refusals = journal.refusals();
+        let run = RunId::mint();
+        FaultyStore::set(&store.fail_appends, true);
+
+        journal.append(Some(run), finished()).await.unwrap_err();
+        journal
+            .append(
+                Some(run),
+                SessionEventPayload::Lifecycle(LifecycleEvent::ClaimsExhausted),
+            )
+            .await
+            .unwrap_err();
+
+        let holding_up =
+            tokio::time::timeout(Duration::from_secs(1), refusals.next_holding_up_the_line())
+                .await
+                .expect("a refusal in the line arrives")
+                .expect("the journal is open");
+        assert_eq!(holding_up.kind, JournalEventKind::ClaimsExhausted);
+    }
+
+    /// The kinds that wait in the session's line are the line's own writes,
+    /// not a run's closing readings or ending.
+    #[test]
+    fn only_the_lines_own_writes_wait_in_the_session_line() {
+        for kind in [
+            JournalEventKind::StopRequested,
+            JournalEventKind::ObserverDetached,
+            JournalEventKind::ClaimsExhausted,
+        ] {
+            assert!(kind.waits_in_session_line(), "{kind:?}");
+        }
+        for kind in [
+            JournalEventKind::Ending,
+            JournalEventKind::ClosingReading,
+            JournalEventKind::ObserverAttached,
+            JournalEventKind::Started,
+        ] {
+            assert!(!kind.waits_in_session_line(), "{kind:?}");
+        }
+    }
+
+    /// An event appended once that the store refuses is signalled once to a
+    /// follower of the session's refusals as a refused try of its kind, and
+    /// the refusal goes back to the caller, with no second try.
+    #[tokio::test(start_paused = true)]
+    async fn an_append_refused_is_signalled_once_and_not_tried_again() {
+        let store = Arc::new(FaultyStore::default());
+        let journal = open("sess_1", store.clone()).await;
+        let mut refusals = journal.refusals();
+        let run = RunId::mint();
+        FaultyStore::set(&store.fail_appends, true);
+
+        journal.append(Some(run), started()).await.unwrap_err();
+        journal.append(Some(run), said("lost")).await.unwrap_err();
+
+        let mut kinds = Vec::new();
+        while let Some(refused) = next_refusal(&mut refusals).await {
+            kinds.push((refused.run_id, refused.kind));
+        }
+        assert_eq!(
+            kinds,
+            [
+                (Some(run), JournalEventKind::Started),
+                (Some(run), JournalEventKind::AgentOutput),
+            ]
+        );
+        assert_eq!(
+            store.refused_appends.load(Ordering::SeqCst),
+            2,
+            "neither append is tried again"
+        );
+    }
+
+    /// An event written until the store takes it is given up at once on a
+    /// journal fenced (two writers detected): its one refused try is
+    /// signalled as a refusal no later try can land, no second try follows,
+    /// and nothing goes on the stream.
+    #[tokio::test(start_paused = true)]
+    async fn an_event_written_until_recorded_is_given_up_at_once_on_a_fenced_journal() {
+        let store: Arc<dyn JournalStore> = Arc::new(InMemoryJournalStore::new());
+        let first = open("sess_1", store.clone()).await;
+        let second = open("sess_1", store.clone()).await;
+        let run = RunId::mint();
+        first.append(Some(run), said("one")).await.unwrap();
+        second.append(Some(run), said("two")).await.unwrap_err();
+        let mut live = second.subscribe(Cursor::Live);
+        let mut refusals = second.refusals();
+
+        let started_at = tokio::time::Instant::now();
+        let given_up = second
+            .append_until_recorded(second.emit(Some(run), finished()))
+            .await
+            .unwrap_err();
+
+        assert!(!given_up.can_land_later(), "{given_up}");
+        assert_eq!(started_at.elapsed(), Duration::ZERO, "no retry waited");
+        let refused = next_refusal(&mut refusals)
+            .await
+            .expect("the refused try is signalled");
+        assert_eq!(refused.error, given_up);
+        assert!(next_refusal(&mut refusals).await.is_none());
+        assert!(quiet(&mut live).await);
     }
 
     /// A store that forgets a session a journal still has open, entries and
@@ -1520,10 +2232,12 @@ mod tests {
         assert!(quiet(&mut sub).await);
     }
 
-    /// A store that cannot be read is a store whose entries the subscriber
-    /// missed. Silence would read as a quiet session.
+    /// A store that cannot be read is said so, from the first number the
+    /// read failed at, rather than as a gap, which would say the events are
+    /// gone. Silence would read as a quiet session. The subscriber then goes
+    /// on live.
     #[tokio::test]
-    async fn a_failed_read_is_reported_as_a_gap_not_silence() {
+    async fn a_failed_read_is_reported_as_unreadable_not_as_a_gap() {
         let store = Arc::new(FaultyStore::default());
         let journal = open("sess_1", store.clone()).await;
         let run = RunId::mint();
@@ -1531,11 +2245,33 @@ mod tests {
         FaultyStore::set(&store.fail_reads, true);
 
         let mut sub = journal.subscribe(Cursor::Start);
-        assert_eq!(take(&mut sub, 1).await, ["gap→4"]);
+        assert_eq!(take(&mut sub, 1).await, ["unreadable from 1"]);
         assert!(quiet(&mut sub).await);
 
         say_times(&journal, run, 1).await;
         assert_eq!(take(&mut sub, 1).await, events(4..=4));
+    }
+
+    /// A range read whose store read fails ends with the store unreadable
+    /// from where it failed, and with no gap after it.
+    #[tokio::test]
+    async fn a_range_read_that_fails_ends_unreadable_without_a_gap() {
+        let store = Arc::new(FaultyStore::default());
+        let journal = open("sess_1", store.clone()).await;
+        say_times(&journal, RunId::mint(), 3).await;
+        FaultyStore::set(&store.fail_reads, true);
+
+        let items: Vec<String> = read_range_from_store(
+            store.clone(),
+            journal.session_id().clone(),
+            Cursor::Start,
+            seq(3),
+        )
+        .map(|item| describe(&item))
+        .collect()
+        .await;
+
+        assert_eq!(items, ["unreadable from 1"]);
     }
 
     /// A store whose first read holds until released, standing in for one
@@ -1552,12 +2288,13 @@ mod tests {
             &self,
             session: &SessionId,
             expected: Option<SequenceNumber>,
+            id: SessionEventId,
             run_id: Option<RunId>,
             at: Timestamp,
             payload: SessionEventPayload,
         ) -> Result<Arc<SessionEvent>, SessionStoreError> {
             self.inner
-                .append(session, expected, run_id, at, payload)
+                .append(session, expected, id, run_id, at, payload)
                 .await
         }
 
@@ -1737,12 +2474,13 @@ mod tests {
             &self,
             session: &SessionId,
             expected: Option<SequenceNumber>,
+            id: SessionEventId,
             run_id: Option<RunId>,
             at: Timestamp,
             payload: SessionEventPayload,
         ) -> Result<Arc<SessionEvent>, SessionStoreError> {
             self.inner
-                .append(session, expected, run_id, at, payload)
+                .append(session, expected, id, run_id, at, payload)
                 .await
         }
         async fn read(

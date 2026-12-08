@@ -8,7 +8,7 @@ use serde::Deserialize;
 
 use crate::conversation::RunSession;
 use crate::journal::Cursor;
-use crate::session_store::{RunFacts, RunStatus};
+use crate::session_store::{RunFacts, RunStatus, SessionStoreError};
 
 use super::observe::ObserverCounts;
 use super::record::RunRecord;
@@ -319,6 +319,26 @@ pub enum StopOutcome {
     AlreadyEnded(RunSnapshot),
     /// No run with the id is here.
     NotHere,
+    /// A stop the run took that the journal store does not hold yet.
+    StopNotRecorded {
+        /// The store's refusal.
+        refusal: Option<SessionStoreError>,
+    },
+    /// A stop the run took that the journal store will not hold.
+    StopGivenUp {
+        /// The store's refusal.
+        refusal: Option<SessionStoreError>,
+    },
+    /// A run's ending that the journal store does not hold yet.
+    EndingNotRecorded {
+        /// The store's refusal.
+        refusal: Option<SessionStoreError>,
+    },
+    /// A run's ending that the journal store will not hold.
+    EndingGivenUp {
+        /// The store's refusal.
+        refusal: Option<SessionStoreError>,
+    },
 }
 
 #[cfg(test)]
