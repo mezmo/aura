@@ -164,8 +164,9 @@ impl StreamingAgent for FakeAgent {
                         yield Err(error);
                     }
                     // The passthrough tool returns its marker, and the agent's
-                    // hook then ends the stream with an error so the client
-                    // can run the tool.
+                    // hook then cancels the next turn so the client can run
+                    // the tool. Rig yields that as an error, and runs the
+                    // turn anyway if the stream is polled again.
                     Step::ClientToolCall => {
                         yield Ok(StreamItem::StreamUserItem(StreamedUserContent::ToolResult(
                             ToolResult {
@@ -177,7 +178,6 @@ impl StreamingAgent for FakeAgent {
                         )));
                         let error: StreamError = "prompt cancelled".into();
                         yield Err(error);
-                        return;
                     }
                     Step::Item(item) => yield Ok(*item),
                     // As the streaming hook and rig do for a turn that
@@ -2859,8 +2859,8 @@ async fn retiring_a_run_keeps_a_reopened_session_record() {
 // Endings the stream decides
 // ---------------------------------------------------------------------------
 
-/// A run that calls a tool its client executes yields to the client: the
-/// agent's hook ends the stream with an error, and the run finishes.
+/// A run that calls a tool its client executes yields to the client and
+/// finishes on the yield's error.
 #[tokio::test]
 async fn a_run_that_yields_to_a_client_tool_finishes() {
     let h = harness(TestPreparer::new(
@@ -2881,6 +2881,28 @@ async fn a_run_that_yields_to_a_client_tool_finishes() {
         ),
         "finished"
     );
+}
+
+/// A run that yields to a client tool reads nothing after the yield.
+#[tokio::test]
+async fn a_run_that_yields_to_a_client_tool_takes_no_further_turn() {
+    let h = harness(TestPreparer::new(
+        &["a"],
+        vec![Prepared::Fake(vec![
+            Step::ClientToolCall,
+            Step::Emit(Box::new(AgentEventPayload::TextDelta {
+                content: "a reply to the placeholder".to_owned(),
+            })),
+        ])],
+    ));
+
+    let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    let facts = h.ended(run).await;
+
+    assert_eq!(facts.run.status, RunStatus::Finished);
+    let journal = h.journal(&SessionId::new("s1").unwrap()).await;
+    let kinds = kinds(&journal);
+    assert!(!kinds.contains(&"text_delta"), "{kinds:?}");
 }
 
 /// A run whose task panics fails like any other error, so the session is
