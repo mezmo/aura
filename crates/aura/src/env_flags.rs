@@ -21,18 +21,7 @@
 //!
 //! [`BoolishValueParser`]: clap::builder::BoolishValueParser
 
-/// Parse a string as a boolean using the canonical truthy/falsy vocabulary.
-///
-/// Returns `None` for unrecognized values (including empty strings) so
-/// callers can decide how to surface the ambiguity. See the module
-/// docs for the accepted vocabulary.
-pub fn parse_bool(value: &str) -> Option<bool> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "t" | "yes" | "y" | "on" => Some(true),
-        "0" | "false" | "f" | "no" | "n" | "off" => Some(false),
-        _ => None,
-    }
-}
+pub use aura_events::env_flags::parse_bool;
 
 /// Read a boolean environment variable using the canonical vocabulary.
 ///
@@ -67,40 +56,6 @@ mod tests {
     // Locking around env mutation: `std::env::set_var` is process-global,
     // so concurrent tests touching the same var can race and read each
     // other's writes. Each test owns a unique var name to avoid the lock.
-
-    #[test]
-    fn parse_bool_truthy_canonical_set() {
-        for v in [
-            "1", "true", "t", "yes", "y", "on", "TRUE", "True", "Yes", "ON", "On", "T",
-        ] {
-            assert_eq!(parse_bool(v), Some(true), "expected truthy: {v:?}");
-        }
-    }
-
-    #[test]
-    fn parse_bool_falsy_canonical_set() {
-        for v in [
-            "0", "false", "f", "no", "n", "off", "FALSE", "False", "No", "OFF", "Off", "F",
-        ] {
-            assert_eq!(parse_bool(v), Some(false), "expected falsy: {v:?}");
-        }
-    }
-
-    #[test]
-    fn parse_bool_trims_whitespace() {
-        assert_eq!(parse_bool("  true  "), Some(true));
-        assert_eq!(parse_bool("\tfalse\n"), Some(false));
-        assert_eq!(parse_bool(" 1 "), Some(true));
-    }
-
-    #[test]
-    fn parse_bool_unrecognized_returns_none() {
-        for v in [
-            "", " ", "tru", "yess", "2", "-1", "enabled", "disabled", "banana",
-        ] {
-            assert_eq!(parse_bool(v), None, "expected None for: {v:?}");
-        }
-    }
 
     #[test]
     fn bool_env_unset_returns_default() {

@@ -32,6 +32,7 @@ use aura_web_server::types::{
 
 use crate::api::stream::{StreamHandler, StreamResult, process_sse_events};
 use crate::api::types::{Message, ModelEntry, ToolCallInfo, ToolDefinition};
+use crate::chat_path::ChatCompletionsPath;
 use crate::ui::prompt::get_selected_model;
 
 /// Factory for `additional_tools` registered on every standalone agent.
@@ -47,32 +48,6 @@ use crate::ui::prompt::get_selected_model;
 /// wired into the CLI binary.
 fn additional_tools_factory() -> Arc<dyn Fn() -> Vec<Box<dyn aura::ToolDyn>> + Send + Sync> {
     Arc::new(Vec::new)
-}
-
-/// The variable that selects the runtime path for chat completions.
-const RUNTIME_CHAT_COMPLETIONS_VAR: &str = "AURA_RUNTIME_CHAT_COMPLETIONS";
-
-/// Reads `AURA_RUNTIME_CHAT_COMPLETIONS` to decide whether chat completions
-/// in standalone mode use the runtime path. The value is parsed with
-/// `aura::env_flags::parse_bool`, the same way the server parses it. An
-/// unset, empty or unrecognised value means off. The CLI has no command-line
-/// flag for this setting.
-///
-/// An unrecognised value is also printed as a warning on stderr, because the
-/// CLI's tracing output is dropped unless a log file is set.
-fn runtime_chat_completions_from_env() -> bool {
-    let value = std::env::var(RUNTIME_CHAT_COMPLETIONS_VAR).unwrap_or_default();
-    if value.is_empty() {
-        return false;
-    }
-    aura::env_flags::parse_bool(&value).unwrap_or_else(|| {
-        let warning = format!(
-            "{RUNTIME_CHAT_COMPLETIONS_VAR}={value:?} is not a boolean (expected 1/0, true/false, yes/no, on/off, t/f, y/n); chat completions use the request-bound path"
-        );
-        tracing::warn!("{warning}");
-        eprintln!("warning: {warning}");
-        false
-    })
 }
 
 /// Direct backend — holds AppState with loaded configs and CLI tool factory.
@@ -161,7 +136,8 @@ impl DirectBackend {
             tool_result_mode: ToolResultMode::Aura,
             tool_result_max_length: 0,
             streaming_buffer_size: 400,
-            runtime_chat_completions: runtime_chat_completions_from_env(),
+            runtime_chat_completions: ChatCompletionsPath::from_env()
+                == ChatCompletionsPath::Runtime,
             aura_custom_events: true,
             aura_emit_reasoning: true,
             debug_provider_errors: true,
