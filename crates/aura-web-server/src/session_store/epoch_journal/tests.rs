@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use aura::session_store::STORED_EVENT_VERSION;
 use aura_events::agent::{AgentEvent, AgentEventPayload};
 use aura_events::run::{LifecycleEvent, Liveness, Observer, ObserverId, ObserverKind};
 use epoch::streams::{
@@ -24,16 +25,169 @@ fn conflict(expected: ExpectedVersion, actual: StreamVersion) -> AppendError<Sql
 }
 
 #[test]
-fn lock_timeout_maps_to_request_not_conflict() {
+fn lock_timeout_maps_to_recoverable_not_conflict() {
     let mapped = map_append_error(AppendError::LockTimeout(Duration::from_secs(5)));
-    assert!(matches!(mapped, SessionStoreError::Request { .. }));
+    assert!(
+        matches!(mapped, SessionStoreError::Recoverable(_)),
+        "{mapped:?}"
+    );
+    assert!(mapped.can_land_later());
 }
 
+/// A driver failure that is not one SQLite reports is the driver refusing
+/// the request itself, which a later try sends again.
 #[test]
-fn backend_append_error_maps_to_request() {
+fn a_driver_failure_sqlite_did_not_report_maps_to_request() {
     let backend_fault = SqliteStreamsError::Connection(rusqlite::Error::InvalidQuery);
     let mapped = map_append_error(AppendError::Backend(backend_fault));
     assert!(matches!(mapped, SessionStoreError::Request { .. }));
+}
+
+/// The failure SQLite reports with the given result code.
+fn sqlite_failure(code: std::os::raw::c_int) -> SqliteStreamsError {
+    SqliteStreamsError::Connection(rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(code),
+        None,
+    ))
+}
+
+/// Each SQLite result code is classed by whether a later try can get past
+/// it, the same on the append path and the read path.
+#[test]
+fn sqlite_failures_are_classed_by_whether_a_later_try_can_pass() {
+    use rusqlite::ffi;
+    let classes = [
+        (ffi::SQLITE_PERM, true),
+        (ffi::SQLITE_READONLY, true),
+        (ffi::SQLITE_FULL, true),
+        (ffi::SQLITE_CANTOPEN, true),
+        (ffi::SQLITE_IOERR, true),
+        (ffi::SQLITE_BUSY, true),
+        (ffi::SQLITE_LOCKED, true),
+        (ffi::SQLITE_ABORT, true),
+        (ffi::SQLITE_NOMEM, true),
+        (ffi::SQLITE_INTERRUPT, true),
+        (ffi::SQLITE_NOTFOUND, false),
+        (ffi::SQLITE_PROTOCOL, true),
+        (ffi::SQLITE_SCHEMA, true),
+        (ffi::SQLITE_MISMATCH, false),
+        (ffi::SQLITE_NOLFS, false),
+        (ffi::SQLITE_AUTH, false),
+        (ffi::SQLITE_RANGE, false),
+        (ffi::SQLITE_ERROR, false),
+        (ffi::SQLITE_ERROR_RETRY, true),
+        (ffi::SQLITE_READONLY_DBMOVED, false),
+        (ffi::SQLITE_CORRUPT, false),
+        (ffi::SQLITE_NOTADB, false),
+        (ffi::SQLITE_TOOBIG, false),
+        (ffi::SQLITE_CONSTRAINT, false),
+        (ffi::SQLITE_MISUSE, false),
+        (ffi::SQLITE_INTERNAL, false),
+    ];
+    for (code, can_pass) in classes {
+        for mapped in [
+            map_append_error(AppendError::Backend(sqlite_failure(code))),
+            map_load_error(sqlite_failure(code)),
+        ] {
+            assert_eq!(mapped.can_land_later(), can_pass, "code {code}: {mapped:?}");
+            if can_pass {
+                assert!(
+                    matches!(mapped, SessionStoreError::Recoverable(_)),
+                    "{mapped:?}"
+                );
+            } else {
+                assert!(
+                    matches!(mapped, SessionStoreError::Request { .. }),
+                    "{mapped:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A recoverable refusal keeps Epoch's own error, and its message is that
+/// error's.
+#[test]
+fn a_recoverable_refusal_keeps_the_backends_message() {
+    let mapped = map_append_error(AppendError::Backend(sqlite_failure(
+        rusqlite::ffi::SQLITE_FULL,
+    )));
+    let backend_message = sqlite_failure(rusqlite::ffi::SQLITE_FULL).to_string();
+    match &mapped {
+        SessionStoreError::Recoverable(fault) => assert_eq!(fault.to_string(), backend_message),
+        other => panic!("not recoverable: {other:?}"),
+    }
+    assert!(mapped.to_string().ends_with(&backend_message), "{mapped}");
+}
+
+/// On the read path, a lock wait that ran out of time is recoverable, and an
+/// event that does not decode is a decode failure.
+#[test]
+fn read_failures_are_classed_like_append_failures() {
+    let timed_out = map_load_error(SqliteStreamsError::LockTimeout(Duration::from_secs(5)));
+    assert!(
+        matches!(timed_out, SessionStoreError::Recoverable(_)),
+        "{timed_out:?}"
+    );
+    let undecodable = serde_json::from_str::<Value>("not json").expect_err("not JSON");
+    let decoded = map_load_error(SqliteStreamsError::Serialization(undecodable));
+    assert!(
+        matches!(decoded, SessionStoreError::Decode { .. }),
+        "{decoded:?}"
+    );
+}
+
+/// An event that does not encode is a failed request on the append path: a
+/// later try encodes the same event.
+#[test]
+fn an_event_that_does_not_encode_maps_to_request() {
+    let unencodable = serde_json::from_str::<Value>("not json").expect_err("not JSON");
+    let mapped = map_append_error(AppendError::Backend(SqliteStreamsError::Serialization(
+        unencodable,
+    )));
+    assert!(
+        matches!(mapped, SessionStoreError::Request { .. }),
+        "{mapped:?}"
+    );
+}
+
+/// A journal file that is there but cannot be written fails the connect.
+/// SQLite would open it read-only and refuse every write.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_journal_file_that_is_read_only_at_start_fails_the_connect() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let path = dir.path().join("journal.db");
+    drop(
+        EpochSqliteJournalStore::connect(&path)
+            .await
+            .expect("a writable file connects"),
+    );
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444))
+        .expect("the file is made read-only");
+    // A process that may write any file, such as root, still opens it for
+    // writing, so the file is not read-only to it.
+    if std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .is_ok()
+    {
+        eprintln!(
+            "skipped: this process can open a 0444 file for writing, so it cannot \
+             make a journal file read-only"
+        );
+        return;
+    }
+
+    let refused = EpochSqliteJournalStore::connect(&path).await;
+
+    assert!(
+        matches!(refused, Err(SessionStoreError::Connect { .. })),
+        "{:?}",
+        refused.err()
+    );
 }
 
 #[test]
@@ -151,6 +305,7 @@ fn expected_event(
     SessionEvent {
         session_id: session.clone(),
         run_id: run,
+        id: SessionEventId::mint(),
         seq: journal_seq(seq),
         at: fixture_at(at),
         payload,
@@ -181,6 +336,7 @@ async fn append_all(store: &EpochSqliteJournalStore, session: &SessionId, events
             .append(
                 session,
                 expected,
+                event.id,
                 event.run_id,
                 event.at,
                 event.payload.clone(),
@@ -324,6 +480,7 @@ async fn a_failed_append_keeps_both_numbers_and_mints_nothing() {
         .append(
             &session,
             Some(journal_seq(7)),
+            SessionEventId::mint(),
             Some(fixture_run()),
             fixture_at(9),
             text_delta("a stale writer's line"),
@@ -342,6 +499,7 @@ async fn a_failed_append_keeps_both_numbers_and_mints_nothing() {
         .append(
             &session,
             None,
+            SessionEventId::mint(),
             Some(fixture_run()),
             fixture_at(9),
             text_delta("a writer that saw nothing"),
@@ -371,6 +529,7 @@ async fn a_failed_append_keeps_both_numbers_and_mints_nothing() {
         .append(
             &session,
             Some(journal_seq(3)),
+            SessionEventId::mint(),
             Some(fixture_run()),
             fixture_at(4),
             text_delta("after the refusals"),
@@ -396,6 +555,7 @@ async fn independent_writers_racing_one_head_commit_exactly_one_event() {
                 .append(
                     &session,
                     Some(journal_seq(3)),
+                    SessionEventId::mint(),
                     Some(fixture_run()),
                     fixture_at(4),
                     text_delta("first writer"),
@@ -408,6 +568,7 @@ async fn independent_writers_racing_one_head_commit_exactly_one_event() {
                 .append(
                     &session,
                     Some(journal_seq(3)),
+                    SessionEventId::mint(),
                     Some(fixture_run()),
                     fixture_at(5),
                     text_delta("second writer"),
@@ -484,6 +645,7 @@ async fn sessions_number_and_read_independently() {
         .append(
             &second,
             Some(journal_seq(1)),
+            SessionEventId::mint(),
             None,
             fixture_at(6),
             observer_attached(),
@@ -531,6 +693,7 @@ async fn a_reopen_retains_events_and_continues_the_dense_sequence() {
         .append(
             &session,
             Some(journal_seq(3)),
+            SessionEventId::mint(),
             Some(fixture_run()),
             fixture_at(4),
             text_delta("after the reopen"),
@@ -563,6 +726,7 @@ async fn a_session_id_at_the_character_bound_supports_journal_operations() {
         .append(
             &sibling,
             None,
+            SessionEventId::mint(),
             Some(fixture_run()),
             fixture_at(2),
             text_delta("the sibling's own line"),
@@ -576,6 +740,7 @@ async fn a_session_id_at_the_character_bound_supports_journal_operations() {
         .append(
             &sibling,
             Some(journal_seq(1)),
+            SessionEventId::mint(),
             None,
             fixture_at(4),
             observer_attached(),
@@ -624,7 +789,9 @@ fn store_row(path: &Path, session: &SessionId, position: u64, event: &SessionEve
                 session.to_string(),
                 JOURNAL_EVENT_TYPE,
                 i64::try_from(position).expect("a representable stored position"),
-                serde_json::to_string(event).expect("the fixture envelope serializes"),
+                stored_json_from_event(event)
+                    .expect("the fixture envelope serializes")
+                    .to_string(),
                 "{}",
             ],
         )
@@ -730,6 +897,7 @@ async fn an_undecodable_row_returns_in_place_with_its_json_and_the_read_continue
         .append(
             &session,
             None,
+            SessionEventId::mint(),
             first.run_id,
             first.at,
             first.payload.clone(),
@@ -754,6 +922,7 @@ async fn an_undecodable_row_returns_in_place_with_its_json_and_the_read_continue
         .append(
             &session,
             Some(journal_seq(2)),
+            SessionEventId::mint(),
             third.run_id,
             third.at,
             third.payload.clone(),
@@ -807,6 +976,96 @@ async fn an_undecodable_row_returns_in_place_with_its_json_and_the_read_continue
             panic!("the limited read skipped the undecodable row: {event:?}")
         }
     }
+}
+
+#[tokio::test]
+async fn an_appended_event_is_stored_at_the_current_version() {
+    let (_file, path) = journal_file();
+    let store = EpochSqliteJournalStore::connect(&path)
+        .await
+        .expect("the journal store connects");
+    let session = fixture_session("sess_version");
+
+    store
+        .append(
+            &session,
+            None,
+            SessionEventId::mint(),
+            Some(fixture_run()),
+            fixture_at(1),
+            started("a prompt"),
+        )
+        .await
+        .expect("the append lands");
+
+    let event_data: String = rusqlite::Connection::open(&path)
+        .expect("a fixture connection opens")
+        .query_row(
+            "SELECT event_data FROM stream_events WHERE stream_key = ?1",
+            [session.to_string()],
+            |row| row.get(0),
+        )
+        .expect("the appended row is there");
+    let stored: Value = serde_json::from_str(&event_data).expect("the stored row is JSON");
+    assert_eq!(stored["version"], STORED_EVENT_VERSION);
+}
+
+/// A row as this store wrote it before events had ids: the event's JSON
+/// with no `version` and no `id`.
+#[tokio::test]
+async fn a_row_stored_before_events_had_ids_reads_with_the_same_id_every_time() {
+    let (_file, path) = journal_file();
+    let store = EpochSqliteJournalStore::connect(&path)
+        .await
+        .expect("the journal store connects");
+    let loose = SqliteEventStreams::<String, LooseRecord>::open(&path, JOURNAL_CATEGORY)
+        .await
+        .expect("the loose writer opens the same file");
+    let session = fixture_session("sess_before_ids");
+    let event = expected_event(
+        &session,
+        1,
+        Some(fixture_run()),
+        1,
+        started("a prompt stored before ids"),
+    );
+    let mut row = serde_json::to_value(&event).expect("a session event serializes");
+    row.as_object_mut()
+        .expect("a session event is a JSON object")
+        .remove("id");
+    loose
+        .append(
+            ExpectedVersion::NoStream,
+            &session.to_string(),
+            &EventBatch::new(vec![LooseRecord(row)]).expect("a single record is nonempty"),
+        )
+        .await
+        .expect("the row lands");
+
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let entries = store
+            .read(&session, journal_seq(1), journal_seq(1), usize::MAX)
+            .await
+            .expect("the page read succeeds");
+        let read = stored_event(&entries[0]);
+        assert_envelope(read, &event);
+        ids.push(read.id);
+    }
+    assert_eq!(ids[0], ids[1], "each read gives the row the same id");
+
+    let next = store
+        .append(
+            &session,
+            Some(journal_seq(1)),
+            SessionEventId::mint(),
+            Some(fixture_run()),
+            fixture_at(2),
+            text_delta("after the old row"),
+        )
+        .await
+        .expect("an append after the old row lands");
+    assert_eq!(next.seq, journal_seq(2));
 }
 
 #[tokio::test]
@@ -866,6 +1125,7 @@ async fn the_last_representable_append_lands_and_exhaustion_refuses_without_a_ch
         .append(
             &session,
             Some(journal_seq(MAX_STORED_POSITION - 1)),
+            SessionEventId::mint(),
             last_expected.run_id,
             last_expected.at,
             last_expected.payload.clone(),
@@ -878,6 +1138,7 @@ async fn the_last_representable_append_lands_and_exhaustion_refuses_without_a_ch
         .append(
             &session,
             Some(journal_seq(MAX_STORED_POSITION)),
+            SessionEventId::mint(),
             None,
             fixture_at(3),
             observer_attached(),
@@ -951,6 +1212,7 @@ async fn a_stored_maximum_row_answers_reads_and_refuses_appends_beyond_the_ceili
         .append(
             &session,
             Some(journal_seq(MAX_STORED_POSITION)),
+            SessionEventId::mint(),
             Some(fixture_run()),
             fixture_at(2),
             text_delta("one append the storage cannot hold"),
@@ -966,6 +1228,7 @@ async fn a_stored_maximum_row_answers_reads_and_refuses_appends_beyond_the_ceili
         .append(
             &session,
             Some(journal_seq(MAX_STORED_POSITION + 1)),
+            SessionEventId::mint(),
             Some(fixture_run()),
             fixture_at(3),
             text_delta("the first position past the ceiling"),
@@ -1006,6 +1269,7 @@ async fn an_at_ceiling_expectation_conflicts_with_the_head_the_store_actually_re
         .append(
             &unseen,
             Some(journal_seq(MAX_STORED_POSITION)),
+            SessionEventId::mint(),
             Some(fixture_run()),
             fixture_at(1),
             text_delta("a writer naming the ceiling of a stream it never saw"),
@@ -1032,6 +1296,7 @@ async fn an_at_ceiling_expectation_conflicts_with_the_head_the_store_actually_re
         .append(
             &low,
             Some(journal_seq(MAX_STORED_POSITION)),
+            SessionEventId::mint(),
             None,
             fixture_at(9),
             observer_attached(),

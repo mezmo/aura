@@ -47,6 +47,10 @@ workspace-hack.workspace = true
 # Default features stay off: Epoch's defaults pull esdb and redis backends
 # this server never uses.
 epoch-journal = { version = "0.2.0-beta.4", default-features = false, features = ["sqlite"], optional = true }
+# SQLite's error codes, which the journal adapter classes by whether a
+# later try can get through. The same version and SQLite build Epoch's
+# sqlite feature uses.
+rusqlite = { version = "0.37", features = ["bundled"], optional = true }
 
 [features]
 default = ["otel"]
@@ -59,7 +63,7 @@ session-store-redis = ["dep:redis"]
 # SQLite journal session-store backend (`AURA_SESSION_STORE=sqlite`).
 # Durable session journals over Epoch's SQLite streams; approvals, tasks,
 # skills, runs and the bus stay in memory on this backend.
-session-store-sqlite = ["dep:epoch-journal"]
+session-store-sqlite = ["dep:epoch-journal", "dep:rusqlite"]
 
 # Integration test feature flags
 # Parent flag - enables all integration tests

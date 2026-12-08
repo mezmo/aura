@@ -1,7 +1,7 @@
 //! Turns one run's events, read from its session's stream, into the SSE
 //! frames of a chat completion: OpenAI chunks and `aura.*` events.
 
-use aura::journal::JournalItem;
+use aura::journal::{EmittedEvent, JournalItem};
 use aura::stream_events::{AuraStreamEvent, CorrelationContext, EmittingAgent};
 use aura::{RunId, ToolCall, ToolResult, ToolResultKind};
 use aura_events::TokenCount;
@@ -24,6 +24,11 @@ const DONE_FRAME: &[u8] = b"data: [DONE]\n\n";
 /// stream has lost events.
 const GAP_MESSAGE: &str = "This response fell behind the agent and lost part of its output, \
     so it ends here. Please try again.";
+
+/// The text the client gets in place of the rest of the answer when the
+/// session store does not take the run's writes.
+const STORE_REFUSED_MESSAGE: &str =
+    "The run stopped because the session store is not taking writes.";
 
 /// Turns one run's events into SSE frames, and keeps the turn's state
 /// (content, usage, tool calls) between events.
@@ -68,6 +73,8 @@ pub enum Ending {
     Run(RunEnding),
     /// The subscription missed events the session's store no longer holds.
     Gap,
+    /// The session store did not take the run's writes.
+    StoreRefused,
 }
 
 impl SseProjector {
@@ -95,26 +102,15 @@ impl SseProjector {
 
     /// Projects one item of the session's stream. Items from other runs, the
     /// session's own events, and entries this binary cannot decode give
-    /// [`Projected::Nothing`]. A gap ends the stream.
+    /// [`Projected::Nothing`]. A gap ends the stream, and so does a store
+    /// that could not be read, which ends it the same way: the response has
+    /// lost part of the run's output.
     pub fn project(&mut self, item: &JournalItem) -> Projected {
         match item {
-            JournalItem::Event(event) if event.run_id == Some(self.run) => match &event.payload {
-                SessionEventPayload::Agent(agent_event) => self.project_agent_event(agent_event),
-                // `Started` was read before the projector was built. Observer
-                // and liveness events concern the session, not this response.
-                SessionEventPayload::Lifecycle(lifecycle) => match lifecycle.ending() {
-                    Some(ending) => self.end(Ending::Run(ending)),
-                    None => Projected::Nothing,
-                },
-                other => {
-                    tracing::debug!(
-                        payload = ?std::mem::discriminant(other),
-                        "a session event this projection does not know reached no frame"
-                    );
-                    Projected::Nothing
-                }
-            },
-            JournalItem::Event(_) => Projected::Nothing,
+            JournalItem::Recorded(event) if event.run_id == Some(self.run) => {
+                self.project_payload(&event.payload)
+            }
+            JournalItem::Recorded(_) => Projected::Nothing,
             JournalItem::Gap { resumed_at } => {
                 tracing::warn!(
                     run_id = %self.run,
@@ -123,11 +119,57 @@ impl SseProjector {
                 );
                 self.end(Ending::Gap)
             }
+            JournalItem::StoreUnreadable { from } => {
+                tracing::warn!(
+                    run_id = %self.run,
+                    %from,
+                    "the session's store could not be read for the response; ending it"
+                );
+                self.end(Ending::Gap)
+            }
             JournalItem::Unknown { seq, .. } => {
                 tracing::debug!(
                     run_id = %self.run,
                     %seq,
                     "an entry this binary cannot decode reached no frame"
+                );
+                Projected::Nothing
+            }
+        }
+    }
+
+    /// Projects an event of the run that the session store has not recorded,
+    /// as [`project`](Self::project) projects a recorded one. An event of
+    /// another run gives [`Projected::Nothing`].
+    pub fn project_emitted(&mut self, event: &EmittedEvent) -> Projected {
+        if event.run_id == Some(self.run) {
+            self.project_payload(&event.payload)
+        } else {
+            Projected::Nothing
+        }
+    }
+
+    /// The last frames of a response whose run's writes the session store
+    /// did not take: a chunk that says so in place of the rest of the
+    /// answer, then the closing frames.
+    pub fn end_for_store_refusal(&mut self) -> Projected {
+        self.end(Ending::StoreRefused)
+    }
+
+    /// Projects the payload of one of the run's events.
+    fn project_payload(&mut self, payload: &SessionEventPayload) -> Projected {
+        match payload {
+            SessionEventPayload::Agent(agent_event) => self.project_agent_event(agent_event),
+            // `Started` was read before the projector was built. Observer
+            // and liveness events concern the session, not this response.
+            SessionEventPayload::Lifecycle(lifecycle) => match lifecycle.ending() {
+                Some(ending) => self.end(Ending::Run(ending)),
+                None => Projected::Nothing,
+            },
+            other => {
+                tracing::debug!(
+                    payload = ?std::mem::discriminant(other),
+                    "a session event this projection does not know reached no frame"
                 );
                 Projected::Nothing
             }
@@ -384,14 +426,19 @@ impl SseProjector {
                 let frames = handle_stream_error(&self.config, &self.ctx, &mut self.state, error);
                 self.closing(frames)
             }
-            Ending::Gap => {
-                self.state.accumulated_content.push_str(GAP_MESSAGE);
-                let chunk = build_text_chunk(&self.ctx, GAP_MESSAGE, self.state.is_first_chunk);
-                let frames = format_sse_chunk(&chunk).into_iter().collect();
-                self.closing(frames)
-            }
+            Ending::Gap => self.closing_with_message(GAP_MESSAGE),
+            Ending::StoreRefused => self.closing_with_message(STORE_REFUSED_MESSAGE),
         };
         Projected::End { frames, ending }
+    }
+
+    /// A text chunk with the given message in place of the rest of the
+    /// answer, then the closing frames.
+    fn closing_with_message(&mut self, message: &str) -> Vec<Bytes> {
+        self.state.accumulated_content.push_str(message);
+        let chunk = build_text_chunk(&self.ctx, message, self.state.is_first_chunk);
+        let frames = format_sse_chunk(&chunk).into_iter().collect();
+        self.closing(frames)
     }
 
     /// Returns `frames` followed by the run's closing usage readings, the
@@ -455,7 +502,8 @@ mod tests {
         CancelCause, CheckpointRef, LifecycleEvent, RunEnding, SessionEvent, SessionEventPayload,
     };
     use aura_events::{
-        EmittingAgent, RunId, SequenceNumber, SessionId, Timestamp, TokenCount, TokenUsage,
+        EmittingAgent, RunId, SequenceNumber, SessionEventId, SessionId, Timestamp, TokenCount,
+        TokenUsage,
     };
     use aura_test_utils::sse::{SseEvent, events_by_type, parse_sse_stream};
     use bytes::Bytes;
@@ -494,9 +542,10 @@ mod tests {
     /// `payload` wrapped as a journal item, as the session's stream
     /// delivers it.
     fn item(run: Option<RunId>, payload: SessionEventPayload) -> JournalItem {
-        JournalItem::Event(Arc::new(SessionEvent {
+        JournalItem::Recorded(Arc::new(SessionEvent {
             session_id: SessionId::new(SESSION_ID).expect("a session id"),
             run_id: run,
+            id: SessionEventId::mint(),
             seq: SequenceNumber::try_from(1).expect("a sequence starts at 1"),
             at: Timestamp::from_unix_millis(1_700_000_000_000),
             payload,
@@ -1204,6 +1253,30 @@ mod tests {
                 assert_eq!(frames.len(), 2, "the final chunk, then [DONE]");
             }
         }
+
+        /// A `UsageRecorded` event produces no frame, when it arrives or at
+        /// the ending, because only the billed reading becomes
+        /// `aura.usage`. It still counts as activity.
+        #[test]
+        fn the_usage_so_far_reaches_no_frame() {
+            for custom_events in [true, false] {
+                let mut projector = projector(custom_events);
+                let (frames, pulse) = frames_of(
+                    &mut projector,
+                    single(AgentEventPayload::UsageRecorded {
+                        usage: TokenUsage {
+                            prompt_tokens: TokenCount::new(120),
+                            completion_tokens: TokenCount::new(30),
+                            total_tokens: TokenCount::new(150),
+                        },
+                    }),
+                );
+                assert!(frames.is_empty());
+                assert_eq!(pulse, Pulse::Activity);
+                let (frames, _) = end_of(&mut projector, finished());
+                assert_eq!(frames.len(), 2, "the final chunk, then [DONE]");
+            }
+        }
     }
 
     /// The request-bound `run_events` suite, written as the run's events.
@@ -1388,6 +1461,7 @@ mod tests {
                 (
                     LifecycleEvent::Parked {
                         checkpoint: CheckpointRef::new("run:parked").expect("a checkpoint"),
+                        decision_ids: Vec::new(),
                         usage: TokenUsage::default(),
                     },
                     RunEnding::Parked,
@@ -1599,6 +1673,24 @@ mod tests {
             ] {
                 nothing(&mut projector, &lifecycle_item(run, event));
             }
+        }
+
+        /// A `StopRequested` event produces no frame and no pulse for the
+        /// timers. The run's ending reports how the run stopped.
+        #[test]
+        fn a_stop_asked_for_is_nothing() {
+            let mut projector = projector(true);
+            let run = projector.run();
+            nothing(
+                &mut projector,
+                &lifecycle_item(
+                    run,
+                    LifecycleEvent::StopRequested {
+                        cause: CancelCause::External,
+                        reason: Some("stop".to_owned()),
+                    },
+                ),
+            );
         }
 
         #[test]

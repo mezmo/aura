@@ -1,22 +1,27 @@
 //! What the runtime holds in memory for each session and each run. Nothing
 //! here is serialized; what crosses to a caller is a snapshot of
-//! [`RunFacts`] or an [`AgentState`](super::AgentState).
+//! [`RunFacts`] or an [`AgentState`](super::AgentState). A run's record holds
+//! its facts as the runtime's journal projection last set them, and nothing
+//! else writes them.
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
-use aura_events::run::{CancelCause, Liveness};
-use aura_events::{RunId, SessionId, TokenCount, TokenUsage};
+use aura_events::run::{CancelCause, LifecycleEvent, Liveness, SessionEventPayload};
+use aura_events::{RunId, SequenceNumber, SessionId, TokenCount, TokenUsage};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::journal::SessionJournal;
+use crate::conversation::RunSession;
+use crate::journal::{EmittedEvent, SessionJournal, SessionRefusals};
 use crate::run_context::{Attendance, RunContext};
-use crate::session_store::{RunFacts, RunStatus};
+use crate::session_store::{RunFacts, RunStatus, SessionStoreError};
 use crate::streaming_request_hook::UsageState;
 
+use super::Shared;
 use super::observe::ObserverSet;
+use super::recorder::Chore;
 
 /// One session the runtime holds.
 pub(crate) struct SessionRecord {
@@ -25,20 +30,21 @@ pub(crate) struct SessionRecord {
     state: Mutex<SessionState>,
     /// Signals that a reopened record has replaced this one.
     pub(super) superseded: CancellationToken,
-    /// The session's observer attaches and detaches still being written.
-    observer_writes: Arc<ObserverWrites>,
+    /// The session's observer attaches and detaches, and its runs' stops,
+    /// still being written to its stream.
+    session_writes: Arc<SessionWrites>,
 }
 
-/// Observer attaches and detaches under way on a session, not yet on its
-/// stream.
+/// Observer attaches and detaches, and runs' `StopRequested` events, under
+/// way on a session, not yet on its stream.
 #[derive(Default)]
-struct ObserverWrites {
+pub(super) struct SessionWrites {
     queue: Mutex<WriteQueue>,
     /// Signals that one of them is no longer being written.
     ended: Notify,
 }
 
-/// The numbers given to a session's observer writes, and the ones still
+/// The numbers given to a session's writes, and the ones still
 /// unfinished.
 #[derive(Default)]
 struct WriteQueue {
@@ -47,24 +53,39 @@ struct WriteQueue {
     unfinished: BTreeSet<u64>,
 }
 
-impl ObserverWrites {
+impl SessionWrites {
     fn queue(&self) -> MutexGuard<'_, WriteQueue> {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// Counts one more write as under way, and returns it numbered after
+    /// every write counted before it.
+    fn begin(self: &Arc<Self>) -> SessionWrite {
+        let mut queue = self.queue();
+        let number = queue.next;
+        queue.next += 1;
+        queue.unfinished.insert(number);
+        drop(queue);
+        SessionWrite {
+            writes: Arc::clone(self),
+            number,
+            finished: false,
+        }
+    }
 }
 
-/// One attach or detach counted among a session's observer writes.
-pub(super) struct ObserverWrite {
-    writes: Arc<ObserverWrites>,
+/// One attach, detach or stop counted among a session's writes.
+pub(super) struct SessionWrite {
+    writes: Arc<SessionWrites>,
     /// The write's place in the session's order.
     number: u64,
     finished: bool,
 }
 
-impl ObserverWrite {
+impl SessionWrite {
     /// Waits until every write counted before this one is finished, so the
-    /// session's attaches and detaches reach its stream in the order they
-    /// were counted.
+    /// session's attaches, detaches and stops reach its stream in the order
+    /// they were counted.
     pub(super) async fn turn(&self) {
         loop {
             let notified = self.writes.ended.notified();
@@ -88,7 +109,7 @@ impl ObserverWrite {
     }
 }
 
-impl Drop for ObserverWrite {
+impl Drop for SessionWrite {
     fn drop(&mut self) {
         self.finish();
     }
@@ -118,14 +139,16 @@ impl SessionRecord {
                 observers: ObserverSet::default(),
             }),
             superseded: CancellationToken::new(),
-            observer_writes: Arc::default(),
+            session_writes: Arc::default(),
         }
     }
 
-    /// A record for `fenced`'s session over a new journal. It takes over the
-    /// fenced record's last run and observers, and shares its count of
-    /// observer writes under way, since those writes now go to the new
-    /// journal and the session must not be let go before they finish.
+    /// A record for the same session as the given record, over a new
+    /// journal. The given record's journal is fenced (two writers detected).
+    /// The new record takes over the old record's last run and observers. It
+    /// shares the old record's count of writes under way, since those writes
+    /// go to the new journal and the session must not be let go before they
+    /// finish.
     pub(super) fn reopening(fenced: &Self, journal: SessionJournal) -> Self {
         let mut from = fenced.lock();
         Self {
@@ -138,7 +161,7 @@ impl SessionRecord {
                 observers: std::mem::take(&mut from.observers),
             }),
             superseded: CancellationToken::new(),
-            observer_writes: Arc::clone(&fenced.observer_writes),
+            session_writes: Arc::clone(&fenced.session_writes),
         }
     }
 
@@ -147,43 +170,42 @@ impl SessionRecord {
     }
 
     /// Whether the session holds nothing: no live run, no retained run, no
-    /// observers, and no attach or detach still being written.
+    /// observers, and no attach, detach or stop still being written.
     pub(super) fn is_idle(&self) -> bool {
         let state = self.lock();
         state.live.is_none()
             && state.retained == 0
             && state.observers.is_empty()
-            && self.observer_writes.queue().unfinished.is_empty()
+            && self.session_writes.queue().unfinished.is_empty()
     }
 
     /// Counts one more attach or detach as being written, and returns it
     /// numbered after every write counted before it. Called with the
     /// session's state locked, alongside the change it records.
-    pub(super) fn begin_observer_write(&self) -> ObserverWrite {
-        let mut queue = self.observer_writes.queue();
-        let number = queue.next;
-        queue.next += 1;
-        queue.unfinished.insert(number);
-        drop(queue);
-        ObserverWrite {
-            writes: Arc::clone(&self.observer_writes),
-            number,
-            finished: false,
-        }
+    pub(super) fn begin_session_write(&self) -> SessionWrite {
+        self.session_writes.begin()
     }
 
-    /// Waits until every attach and detach counted before the wait began is
-    /// finished. Later ones are not waited for: each counts its write before
-    /// checking whether a run is still going, so none of them can name a run
+    /// The session's count of writes under way, which a run on the session
+    /// adds its stop to.
+    pub(super) fn session_writes(&self) -> &Arc<SessionWrites> {
+        &self.session_writes
+    }
+
+    /// Waits until every attach, detach and stop counted before the wait
+    /// began is finished. Writes counted later are not waited for. An attach
+    /// or detach counts its write before it checks whether a run is still
+    /// going, and a stop counts its write while the run can still be
+    /// stopped. So a write counted later never has the id of a run that is
     /// already past stopping.
-    pub(super) async fn observer_writes_done(&self) {
-        let until = self.observer_writes.queue().next;
+    pub(super) async fn session_writes_done(&self) {
+        let until = self.session_writes.queue().next;
         loop {
-            let notified = self.observer_writes.ended.notified();
+            let notified = self.session_writes.ended.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             let done = self
-                .observer_writes
+                .session_writes
                 .queue()
                 .unfinished
                 .range(..until)
@@ -200,18 +222,49 @@ impl SessionRecord {
 /// One run the runtime holds.
 pub(crate) struct RunRecord {
     pub(super) id: RunId,
+    /// The session the run was admitted on.
+    session: RunSession,
+    /// The liveness policy the run was started with.
+    liveness: Liveness,
     /// The token that stops the run.
     pub(super) cancel: CancellationToken,
     stops: Mutex<Stops>,
-    /// The run's live usage counters.
-    usage: OnceLock<UsageState>,
-    facts: watch::Sender<RunFacts>,
+    /// The count of writes under way on the run's session.
+    session_writes: Arc<SessionWrites>,
+    /// The runtime that holds the run.
+    runtime: Weak<Shared>,
+    /// The run's usage counters, as its agent keeps them.
+    counters: OnceLock<UsageState>,
+    /// The run's usage so far, summed over every model turn.
+    usage_so_far: OnceLock<UsageState>,
+    facts: watch::Sender<Option<RunFacts>>,
     task: Mutex<Option<JoinHandle<()>>>,
     ending: watch::Sender<Ending>,
+    /// The run's ending as the run decided it.
+    emitted_ending: watch::Sender<Option<Arc<EmittedEnding>>>,
+    /// The journal store's refusal that stopped the run.
+    refusal_that_stopped_run: watch::Sender<Option<Arc<RefusalThatStoppedRun>>>,
+    /// The refused tries of the journal the run was admitted on.
+    journal_refusals: SessionRefusals,
     /// The run's context.
     context: Mutex<Option<Arc<RunContext>>>,
     /// How many of the run's stream items have shown activity.
     activity: watch::Sender<u64>,
+}
+
+/// A run's ending as the run decided it.
+pub(crate) struct EmittedEnding {
+    /// The closing readings, then the terminal event.
+    pub(crate) events: Vec<Arc<EmittedEvent>>,
+    /// The newest number the session's journal had given.
+    pub(crate) newest_recorded_number: Option<SequenceNumber>,
+}
+
+/// The journal store's refusal that stopped a run.
+pub(crate) struct RefusalThatStoppedRun {
+    pub(crate) refusal: SessionStoreError,
+    /// The newest number the session's journal had given.
+    pub(crate) newest_recorded_number: Option<SequenceNumber>,
 }
 
 /// Follows one run's activity.
@@ -226,6 +279,63 @@ impl RunActivity {
         if self.0.changed().await.is_err() {
             std::future::pending::<()>().await;
         }
+    }
+}
+
+/// Whether a run was accepted on its session.
+#[derive(Debug)]
+pub(super) enum Acceptance {
+    /// The run was accepted.
+    Accepted,
+    /// The run was never accepted.
+    Never,
+}
+
+/// The `StopRequested` of a run's first stop, counted among its session's
+/// writes and not yet on its stream.
+pub(super) struct StopRequestedWrite {
+    record: Arc<RunRecord>,
+    write: SessionWrite,
+    cause: CancelCause,
+    reason: Option<String>,
+}
+
+impl StopRequestedWrite {
+    /// Emits the run's `StopRequested` once the run is accepted, and writes
+    /// it to the session's journal, once every write counted before this
+    /// one is finished, until the journal store takes it (see
+    /// [`SessionJournal::append_until_recorded`]). A run never accepted gets
+    /// no `StopRequested`.
+    pub(super) async fn journal(self, shared: &Shared) {
+        let Acceptance::Accepted = self.record.wait_for_acceptance().await else {
+            return;
+        };
+        // The run's ending waits for this write, so its session is still
+        // held while the run is live. A session whose journal is fenced (two
+        // writers detected) can be reopened meanwhile, so the write goes to the
+        // journal the session has once its turn comes.
+        let session_id = self.record.session().id();
+        let current_journal = || {
+            shared
+                .lock_sessions()
+                .get(&session_id)
+                .map(|session| Arc::clone(&session.journal))
+        };
+        let Some(journal) = current_journal() else {
+            return;
+        };
+        let stop_requested = LifecycleEvent::StopRequested {
+            cause: self.cause,
+            reason: self.reason.clone(),
+        };
+        let emitted = journal.emit(
+            Some(self.record.id),
+            SessionEventPayload::Lifecycle(stop_requested),
+        );
+        self.write.turn().await;
+        let journal = current_journal().unwrap_or(journal);
+        // A write given up is logged by the journal.
+        let _ = journal.append_until_recorded(emitted).await;
     }
 }
 
@@ -261,18 +371,47 @@ enum Ending {
 }
 
 impl RunRecord {
-    pub(super) fn new(facts: RunFacts) -> Self {
+    /// The record of the given run, admitted on the given session with the
+    /// given liveness policy. Its stop is counted among the given writes
+    /// under way on the session, and written by the given runtime's
+    /// recorder. It holds no facts until the journal's projection applies
+    /// the run's `Accepted`. It keeps the given refusals of the session's
+    /// journal, which it hands out from now on request (see
+    /// [`journal_refusals_from_now`](Self::journal_refusals_from_now)).
+    pub(super) fn new(
+        id: RunId,
+        session: RunSession,
+        liveness: Liveness,
+        session_writes: Arc<SessionWrites>,
+        runtime: Weak<Shared>,
+        journal_refusals: SessionRefusals,
+    ) -> Self {
         Self {
-            id: facts.run.run_id,
+            id,
+            session,
+            liveness,
             cancel: CancellationToken::new(),
             stops: Mutex::new(Stops::default()),
-            usage: OnceLock::new(),
-            facts: watch::Sender::new(facts),
+            session_writes,
+            runtime,
+            counters: OnceLock::new(),
+            usage_so_far: OnceLock::new(),
+            facts: watch::Sender::new(None),
             task: Mutex::new(None),
             ending: watch::Sender::new(Ending::Unclaimed),
+            emitted_ending: watch::Sender::new(None),
+            refusal_that_stopped_run: watch::Sender::new(None),
+            journal_refusals,
             context: Mutex::new(None),
             activity: watch::Sender::new(0),
         }
+    }
+
+    /// A follower of the refused tries of the journal the run was admitted
+    /// on, from now. It follows that journal even after the session is
+    /// reopened on another, and ends with it.
+    pub(super) fn journal_refusals_from_now(&self) -> SessionRefusals {
+        self.journal_refusals.follower_from_now()
     }
 
     /// Records that the run showed activity.
@@ -316,59 +455,136 @@ impl RunRecord {
         }
     }
 
+    /// The session the run was admitted on.
+    pub(super) fn session(&self) -> &RunSession {
+        &self.session
+    }
+
     pub(super) fn liveness(&self) -> Liveness {
-        self.facts.borrow().run.liveness
+        self.liveness
     }
 
-    /// The run's facts. A live run's usage is read from its counters now,
-    /// since the stored facts only get usage once the run ends.
-    pub(super) fn facts(&self) -> RunFacts {
-        let mut facts = self.facts.borrow().clone();
-        if !facts.run.status.is_terminal()
-            && let Some(usage) = self.usage.get()
-        {
-            facts.run.usage = token_usage(usage);
+    /// The run's facts, or `None` before its `Accepted` is applied.
+    pub(super) fn facts(&self) -> Option<RunFacts> {
+        self.facts.borrow().clone()
+    }
+
+    /// Sets the run's facts to the given ones and wakes whoever watches
+    /// them. Only the journal's projection calls this, with the fold of the
+    /// run's events.
+    pub(super) fn publish_facts(&self, facts: RunFacts) {
+        self.facts.send_replace(Some(facts));
+    }
+
+    /// Waits until the run has facts that pass the given test, or the run
+    /// settles, whichever comes first.
+    pub(super) async fn wait_for_facts_or_settling(&self, test: impl Fn(&RunFacts) -> bool) {
+        let mut facts = self.facts.subscribe();
+        tokio::select! {
+            // The record owns the sender, so the wait cannot fail while it
+            // runs.
+            _ = facts.wait_for(|facts| facts.as_ref().is_some_and(&test)) => {}
+            () = self.settled() => {}
         }
-        facts
-    }
-
-    /// Changes the run's facts and wakes whoever watches them.
-    pub(super) fn update(&self, change: impl FnOnce(&mut RunFacts)) {
-        self.facts.send_modify(change);
     }
 
     /// A receiver that sees every change to the run's facts.
     #[cfg(test)]
-    pub(super) fn watch(&self) -> watch::Receiver<RunFacts> {
+    pub(super) fn watch(&self) -> watch::Receiver<Option<RunFacts>> {
         self.facts.subscribe()
     }
 
-    /// Keeps the run's usage counters, which the run writes as it goes.
-    pub(super) fn track_usage(&self, usage: UsageState) {
-        let _ = self.usage.set(usage);
+    /// Waits until the run is accepted or never will be, and returns which.
+    ///
+    /// A run is accepted once it has facts. Only the journal's projection
+    /// gives a run facts, from its journaled `Accepted`. A run that settles
+    /// without facts was never accepted, and a run that has facts by the
+    /// time it settles counts as accepted.
+    pub(super) async fn wait_for_acceptance(&self) -> Acceptance {
+        self.wait_for_facts_or_settling(|_| true).await;
+        if self.facts.borrow().is_some() {
+            return Acceptance::Accepted;
+        }
+        Acceptance::Never
     }
 
-    /// The run's usage counters. `None` until the agent starts streaming the
-    /// run.
+    /// Keeps the run's two sets of usage counters: the ones its agent writes
+    /// as it goes, and the ones the run's usage so far is added up in.
+    pub(super) fn track_usage(&self, counters: UsageState, usage_so_far: UsageState) {
+        let _ = self.counters.set(counters);
+        let _ = self.usage_so_far.set(usage_so_far);
+    }
+
+    /// The run's usage counters, as its agent keeps them. `None` until the
+    /// agent starts streaming the run.
     pub(super) fn counters(&self) -> Option<&UsageState> {
-        self.usage.get()
+        self.counters.get()
+    }
+
+    /// The counters the run's usage so far is added up in. `None` until the
+    /// agent starts streaming the run.
+    pub(super) fn usage_so_far(&self) -> Option<&UsageState> {
+        self.usage_so_far.get()
+    }
+
+    /// Adds one model turn's usage, and its prompt-cache split, to the run's
+    /// usage so far, and returns the run's usage so far.
+    pub(super) fn add_turn_usage(
+        &self,
+        turn: &rig::completion::Usage,
+        cache: Option<rig::completion::CacheUsage>,
+    ) -> TokenUsage {
+        let usage_so_far = self.usage_so_far.get_or_init(UsageState::new);
+        usage_so_far.accumulate_usage(turn.input_tokens, turn.output_tokens);
+        if let Some(cache) = cache {
+            usage_so_far.store_cache_usage(
+                cache.cache_read_input_tokens,
+                cache.cache_creation_input_tokens,
+            );
+        }
+        token_usage(usage_so_far)
     }
 
     fn stops(&self) -> MutexGuard<'_, Stops> {
         self.stops.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Stops the run for `cause` and returns whether it did. The first
-    /// cause given is the one the run ends with, and a later stop does not
-    /// change it. Returns `false` once the run's stream has ended, because
-    /// by then the run's ending is already decided.
-    pub(super) fn stop(&self, cause: CancelCause, reason: Option<String>) -> bool {
-        let mut stops = self.stops();
-        if stops.closed {
-            return false;
+    /// Stops the run for the given cause and reason, and returns whether it
+    /// did. Returns `false` once the run's stream has ended, because by then
+    /// the run's ending is already decided.
+    ///
+    /// The run ends with the first stop's cause and reason, and only the
+    /// first stop is journaled. The first stop is counted among the
+    /// session's writes while the run can still be stopped, so the run's
+    /// ending waits for it. The runtime's recorder writes it as the run's
+    /// `StopRequested`. A later stop stops the run too, and changes nothing
+    /// else.
+    pub(super) fn stop(self: &Arc<Self>, cause: CancelCause, reason: Option<String>) -> bool {
+        let first_stop = {
+            let mut stops = self.stops();
+            if stops.closed {
+                return false;
+            }
+            let first_stop = stops.stopped_with.is_none().then(|| {
+                stops.stopped_with = Some((cause, reason.clone()));
+                StopRequestedWrite {
+                    record: Arc::clone(self),
+                    write: self.session_writes.begin(),
+                    cause,
+                    reason,
+                }
+            });
+            self.cancel.cancel();
+            first_stop
+        };
+        // A stop the recorder will not write, because the runtime or its
+        // recorder is gone, is dropped. Dropping it finishes its counted
+        // write.
+        if let Some(first_stop) = first_stop
+            && let Some(shared) = self.runtime.upgrade()
+        {
+            shared.hand_off(Chore::StopRequested(first_stop));
         }
-        stops.stopped_with.get_or_insert((cause, reason));
-        self.cancel.cancel();
         true
     }
 
@@ -377,7 +593,8 @@ impl RunRecord {
         !self.stops().closed
     }
 
-    /// Refuses every later stop.
+    /// Refuses every later stop. A run not stopped by then never journals a
+    /// `StopRequested`.
     pub(super) fn close_to_stops(&self) {
         self.stops().closed = true;
     }
@@ -447,6 +664,46 @@ impl RunRecord {
         let _ = ending.wait_for(|ending| *ending == Ending::Settled).await;
     }
 
+    /// Sets the run's emitted ending to the given one and wakes whoever
+    /// watches it.
+    pub(super) fn set_emitted_ending(&self, ending: EmittedEnding) {
+        self.emitted_ending.send_replace(Some(Arc::new(ending)));
+    }
+
+    /// The run's ending as the run decided it, or `None` before it decides.
+    pub(super) fn emitted_ending(&self) -> Option<Arc<EmittedEnding>> {
+        self.emitted_ending.borrow().as_ref().map(Arc::clone)
+    }
+
+    /// A receiver that sees every change to the run's emitted ending.
+    pub(super) fn watch_emitted_ending(&self) -> watch::Receiver<Option<Arc<EmittedEnding>>> {
+        self.emitted_ending.subscribe()
+    }
+
+    /// Sets the refusal that stopped the run to the given one and wakes
+    /// whoever watches it.
+    pub(super) fn set_refusal_that_stopped_run(&self, refusal: RefusalThatStoppedRun) {
+        self.refusal_that_stopped_run
+            .send_replace(Some(Arc::new(refusal)));
+    }
+
+    /// The journal store's refusal that stopped the run, or `None` while
+    /// none has.
+    pub(super) fn refusal_that_stopped_run(&self) -> Option<Arc<RefusalThatStoppedRun>> {
+        self.refusal_that_stopped_run
+            .borrow()
+            .as_ref()
+            .map(Arc::clone)
+    }
+
+    /// A receiver that sees every change to the refusal that stopped the
+    /// run.
+    pub(super) fn watch_refusal_that_stopped_run(
+        &self,
+    ) -> watch::Receiver<Option<Arc<RefusalThatStoppedRun>>> {
+        self.refusal_that_stopped_run.subscribe()
+    }
+
     /// Aborts the run's task, whatever it is doing.
     pub(super) fn abort_task(&self) {
         if let Some(handle) = &*self.task() {
@@ -456,11 +713,11 @@ impl RunRecord {
 
     /// The run's usage so far.
     pub(super) fn usage(&self) -> TokenUsage {
-        self.usage.get().map(token_usage).unwrap_or_default()
+        self.usage_so_far.get().map(token_usage).unwrap_or_default()
     }
 }
 
-/// The cumulative provider-billed token totals from a run's usage counters.
+/// The cumulative token totals summed on the given usage counters.
 fn token_usage(usage: &UsageState) -> TokenUsage {
     let (prompt, completion, total) = usage.get_final_usage();
     TokenUsage {

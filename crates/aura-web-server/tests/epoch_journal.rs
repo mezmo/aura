@@ -27,7 +27,9 @@ use aura_events::run::{
     DetachCause, LifecycleEvent, Liveness, ObserverKind, SessionEvent, SessionEventPayload,
 };
 #[cfg(feature = "session-store-sqlite")]
-use aura_events::{RunId, SequenceNumber, SessionId, Timestamp, TokenCount, TokenUsage};
+use aura_events::{
+    RunId, SequenceNumber, SessionEventId, SessionId, Timestamp, TokenCount, TokenUsage,
+};
 #[cfg(feature = "session-store-sqlite")]
 use aura_web_server::types::build_runtime;
 #[cfg(feature = "session-store-sqlite")]
@@ -125,6 +127,7 @@ fn seeded_events(session: &SessionId, run: RunId) -> Vec<SessionEvent> {
         SessionEvent {
             session_id: session.clone(),
             run_id: Some(run),
+            id: SessionEventId::mint(),
             seq: seq(1),
             at: at(1_700_000_000_000),
             payload: SessionEventPayload::Lifecycle(LifecycleEvent::Started {
@@ -138,6 +141,7 @@ fn seeded_events(session: &SessionId, run: RunId) -> Vec<SessionEvent> {
         SessionEvent {
             session_id: session.clone(),
             run_id: Some(run),
+            id: SessionEventId::mint(),
             seq: seq(2),
             at: at(1_700_000_000_001),
             payload: SessionEventPayload::Agent(AgentEvent::single_agent(
@@ -149,6 +153,7 @@ fn seeded_events(session: &SessionId, run: RunId) -> Vec<SessionEvent> {
         SessionEvent {
             session_id: session.clone(),
             run_id: Some(run),
+            id: SessionEventId::mint(),
             seq: seq(3),
             at: at(1_700_000_000_002),
             payload: SessionEventPayload::Lifecycle(LifecycleEvent::Finished { usage: usage() }),
@@ -165,14 +170,22 @@ fn assert_event(actual: &SessionEvent, expected: &SessionEvent, label: &str) {
     );
 }
 
+/// Appends each fixture event and returns the events as stored, each with
+/// the id the store minted for it.
 #[cfg(feature = "session-store-sqlite")]
-async fn seed(handle: &Arc<dyn JournalStore>, session: &SessionId, events: &[SessionEvent]) {
+async fn seed(
+    handle: &Arc<dyn JournalStore>,
+    session: &SessionId,
+    events: &[SessionEvent],
+) -> Vec<SessionEvent> {
     let mut expected = None;
+    let mut seeded = Vec::new();
     for event in events {
         let stored = handle
             .append(
                 session,
                 expected,
+                event.id,
                 event.run_id,
                 event.at,
                 event.payload.clone(),
@@ -183,9 +196,15 @@ async fn seed(handle: &Arc<dyn JournalStore>, session: &SessionId, events: &[Ses
             stored.seq, event.seq,
             "the store mints the fixture's sequence"
         );
-        assert_event(&stored, event, "a seeded event as stored");
+        let event = SessionEvent {
+            id: stored.id,
+            ..event.clone()
+        };
+        assert_event(&stored, &event, "a seeded event as stored");
         expected = Some(event.seq);
+        seeded.push(event);
     }
+    seeded
 }
 
 #[cfg(feature = "session-store-sqlite")]
@@ -195,11 +214,12 @@ async fn next_event(subscription: &mut Subscription) -> Arc<SessionEvent> {
         .expect("the session's stream stalled before every expected event arrived")
         .expect("the session's stream ended before every expected event arrived");
     match item {
-        JournalItem::Event(event) => event,
+        JournalItem::Recorded(event) => event,
         JournalItem::Gap { resumed_at } => {
             panic!("the replay skipped positions before {resumed_at}");
         }
         JournalItem::Unknown { seq, .. } => panic!("an entry the store cannot decode sat at {seq}"),
+        JournalItem::StoreUnreadable { from } => panic!("the store could not be read from {from}"),
     }
 }
 
@@ -208,15 +228,13 @@ async fn next_event(subscription: &mut Subscription) -> Arc<SessionEvent> {
 async fn configured_factory_runtime_replays_after_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let session = session();
-    let seeded = seeded_events(&session, seed_run());
-
-    {
+    let seeded = {
         let store = build_session_store(&sqlite_config(&dir))
             .await
             .expect("the sqlite store opens over a fresh database file");
         let handle = store.journals();
-        seed(&handle, &session, &seeded).await;
-    }
+        seed(&handle, &session, &seeded_events(&session, seed_run())).await
+    };
 
     // The runtime serves observation only here, so no agent config is
     // needed.
@@ -291,6 +309,7 @@ async fn configured_factory_runtime_replays_after_reopen() {
     let continuation = SessionEvent {
         session_id: session.clone(),
         run_id: Some(continuation_run()),
+        id: SessionEventId::mint(),
         seq: seq(6),
         at: at(1_700_000_000_003),
         payload: SessionEventPayload::Lifecycle(LifecycleEvent::Started {
@@ -305,6 +324,7 @@ async fn configured_factory_runtime_replays_after_reopen() {
         .append(
             &session,
             Some(head),
+            SessionEventId::mint(),
             continuation.run_id,
             continuation.at,
             continuation.payload.clone(),
@@ -316,6 +336,10 @@ async fn configured_factory_runtime_replays_after_reopen() {
         seq(6),
         "the continuation lands at the head plus one"
     );
+    let continuation = SessionEvent {
+        id: stored.id,
+        ..continuation
+    };
     assert_event(&stored, &continuation, "the continuation event as stored");
 
     let entries = handle

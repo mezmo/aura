@@ -6,7 +6,8 @@
 
 use std::fmt;
 
-use aura_events::{InvalidSessionId, SessionId};
+use aura_events::run::{ChatLane, LifecycleEvent, Liveness};
+use aura_events::{InvalidSessionId, RunId, SessionId};
 use serde::{Deserialize, Serialize};
 
 /// The most lanes one conversation has.
@@ -146,6 +147,48 @@ impl RunSession {
             Self::Lane(lane) => Some(lane),
         }
     }
+
+    /// The `Accepted` event that opens a run on this session, for a run of
+    /// the given agent with the given liveness, continuing the given run if
+    /// any. On a lane, the event records the lane's chat id and number.
+    ///
+    /// Returns an error for a run on a lane whose conversation runs another
+    /// agent. The fold would refuse that event on replay, so it is never
+    /// built.
+    pub(crate) fn accepted_event(
+        &self,
+        agent: &str,
+        liveness: Liveness,
+        continues: Option<RunId>,
+    ) -> Result<LifecycleEvent, LaneAgentMismatch> {
+        if let Some(lane) = self.lane()
+            && lane.conversation().agent() != agent
+        {
+            return Err(LaneAgentMismatch {
+                lane: lane.session_id(),
+                lane_agent: lane.conversation().agent().to_owned(),
+                run_agent: agent.to_owned(),
+            });
+        }
+        Ok(LifecycleEvent::Accepted {
+            agent: agent.to_owned(),
+            liveness,
+            continues,
+            lane: self.lane().map(|lane| ChatLane {
+                chat: lane.conversation().chat().clone(),
+                number: lane.number().get(),
+            }),
+        })
+    }
+}
+
+/// A run of one agent on a lane whose conversation runs another agent.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("lane `{lane}` runs agent `{lane_agent}`, not `{run_agent}`")]
+pub(crate) struct LaneAgentMismatch {
+    lane: SessionId,
+    lane_agent: String,
+    run_agent: String,
 }
 
 /// A lane's place in its conversation, below [`LANES_PER_CONVERSATION`].
@@ -316,6 +359,66 @@ mod tests {
         }
         assert_eq!(lanes, chats.len() * agents.len() * LANES_PER_CONVERSATION);
         assert_eq!(ids.len(), lanes);
+    }
+
+    /// A reader of an `Accepted` event rebuilds the lane from the event's
+    /// chat id, lane number and agent. The rebuilt lane has the same session
+    /// id as the run's lane.
+    #[test]
+    fn an_accepted_event_names_a_lane_by_its_chat_and_number() {
+        let liveness = Liveness {
+            policy: aura_events::run::LivenessPolicy::Continue,
+            grace: std::time::Duration::from_secs(30),
+        };
+        let continued_run = RunId::mint();
+        let lane_session = RunSession::Lane(lane("chat-1", "a:b", 2));
+        let LifecycleEvent::Accepted {
+            agent,
+            liveness: event_liveness,
+            continues,
+            lane: Some(chat_lane),
+        } = lane_session
+            .accepted_event("a:b", liveness, Some(continued_run))
+            .unwrap()
+        else {
+            panic!("expected an `Accepted` that names a lane");
+        };
+        assert_eq!(agent, "a:b");
+        assert_eq!(event_liveness, liveness);
+        assert_eq!(continues, Some(continued_run));
+        let lane_from_event = Lane::new(
+            Conversation::new(chat_lane.chat, agent).unwrap(),
+            LaneNumber::new(chat_lane.number).unwrap(),
+        );
+        assert_eq!(lane_from_event.session_id(), lane_session.id());
+
+        let plain_session = RunSession::Plain(SessionId::new("sess-1").unwrap());
+        let LifecycleEvent::Accepted {
+            agent,
+            continues,
+            lane,
+            ..
+        } = plain_session
+            .accepted_event("math", Liveness::default(), None)
+            .unwrap()
+        else {
+            panic!("expected an `Accepted`");
+        };
+        assert_eq!(agent, "math");
+        assert_eq!(continues, None);
+        assert_eq!(lane, None);
+
+        assert_eq!(
+            lane_session
+                .accepted_event("sre", Liveness::default(), None)
+                .unwrap_err(),
+            LaneAgentMismatch {
+                lane: lane_session.id(),
+                lane_agent: "a:b".to_owned(),
+                run_agent: "sre".to_owned(),
+            },
+            "a lane is run by its conversation's agent only"
+        );
     }
 
     #[test]

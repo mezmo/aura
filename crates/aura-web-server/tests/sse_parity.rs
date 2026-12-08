@@ -27,8 +27,8 @@ use std::time::Duration;
 
 use aura::hitl::PendingApprovals;
 use aura::runtime::{
-    Admitted, AgentForRun, AgentRuntime, Attach, Caller, RunTarget, RuntimeStores, StartRun,
-    Subscription,
+    Admitted, AgentForRun, AgentRuntime, Attach, Caller, FollowedRun, FollowedRunItem, RunTarget,
+    RuntimeStores, StartRun,
 };
 use aura::stream_events::{CorrelationContext, EmittingAgent, McpServerStatus};
 use aura::test_span_capture::CapturedSpans;
@@ -1384,13 +1384,13 @@ async fn runtime_backed(runtime: Arc<AgentRuntime>, script: Script, variant: Var
     let captured = CapturedSpans::default();
     let _subscriber = captured.install();
 
-    let (subscription, run) = start_claimed(&runtime).await;
+    let (followed_run, run) = start_claimed(&runtime).await;
     let projector = SseProjector::new(script.stream_config(variant), script.turn(), run);
     let body = tokio::time::timeout(
         BODY_DEADLINE,
         sse_body(
             Arc::clone(&runtime),
-            subscription,
+            followed_run,
             projector,
             Timeouts::default(),
         )
@@ -1409,19 +1409,19 @@ async fn runtime_backed(runtime: Arc<AgentRuntime>, script: Script, variant: Var
     }
 }
 
-/// Renders only the runtime path's span. The test reads the session's
-/// stream itself until the run ends, instead of handing it to `sse_body`.
+/// Renders only the runtime path's span. The test reads the followed run
+/// itself until the run ends, instead of handing it to `sse_body`.
 async fn runtime_span(runtime: Arc<AgentRuntime>, script: Script) -> String {
     let captured = CapturedSpans::default();
     let _subscriber = captured.install();
 
-    let (mut subscription, run) = start_claimed(&runtime).await;
+    let (mut followed_run, run) = start_claimed(&runtime).await;
     loop {
-        let item = tokio::time::timeout(BODY_DEADLINE, subscription.next())
+        let item = tokio::time::timeout(BODY_DEADLINE, followed_run.next())
             .await
             .expect("the run ended")
-            .expect("the session's stream ended before the run did");
-        if let aura::journal::JournalItem::Event(event) = item
+            .expect("the followed run ended before the run did");
+        if let FollowedRunItem::Journal(aura::journal::JournalItem::Recorded(event)) = item
             && event.run_id == Some(run)
             && event.ends_run()
         {
@@ -1429,21 +1429,20 @@ async fn runtime_span(runtime: Arc<AgentRuntime>, script: Script) -> String {
         }
     }
     span_closed(&captured).await;
-    drop(subscription);
+    drop(followed_run);
     render_spans(&captured, run, script.ending, Side::Runtime)
 }
 
 /// Starts the run as the streaming handler does: one `start_attached` on a
 /// lane of the parity chat's conversation, claiming the lane with presence,
-/// with an `agent.stream` span for the runtime to record `run.id` on. Reads
-/// the lane's stream up to the run's `Started` event, and panics if the run
-/// ends, or the stream ends or skips ahead, before that.
-async fn start_claimed(runtime: &AgentRuntime) -> (Subscription, RunId) {
+/// with an `agent.stream` span for the runtime to record `run.id` on, and
+/// follows the run on the subscription it returns. Reads the followed run up
+/// to the run's `Started` event, and panics if the run ends, or the stream
+/// ends or skips ahead, before that.
+async fn start_claimed(runtime: &AgentRuntime) -> (FollowedRun, RunId) {
     let span = tracing::info_span!(parent: None, "agent.stream", run.id = tracing::field::Empty);
     let Admitted {
-        run,
-        mut subscription,
-        ..
+        run, subscription, ..
     } = runtime
         .start_attached(
             StartRun {
@@ -1459,20 +1458,23 @@ async fn start_claimed(runtime: &AgentRuntime) -> (Subscription, RunId) {
         )
         .await
         .expect("the start is admitted");
+    let mut followed_run = runtime.follow_run(&run, subscription);
     loop {
-        let item = subscription
+        let item = followed_run
             .next()
             .await
-            .expect("the session's stream ended before the run started");
-        let aura::journal::JournalItem::Event(event) = item else {
-            panic!("the session's stream skipped ahead before the run started");
+            .expect("the followed run ended before the run started");
+        let FollowedRunItem::Journal(aura::journal::JournalItem::Recorded(event)) = item else {
+            panic!(
+                "the followed run gave something other than a recorded event before the run started"
+            );
         };
         if event.run_id != Some(run) {
             continue;
         }
         match &event.payload {
             SessionEventPayload::Lifecycle(LifecycleEvent::Started { .. }) => {
-                return (subscription, run);
+                return (followed_run, run);
             }
             SessionEventPayload::Lifecycle(ending) if ending.ends_run() => {
                 panic!("the run ended before it started: {ending:?}")

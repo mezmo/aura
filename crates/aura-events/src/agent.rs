@@ -174,6 +174,12 @@ pub enum AgentEventPayload {
         cache_creation_input_tokens: Option<TokenCount>,
     },
 
+    /// Cumulative provider-billed tokens across the run's turns so far.
+    UsageRecorded {
+        #[serde(flatten)]
+        usage: TokenUsage,
+    },
+
     /// The run's answer, and what the provider billed for producing it.
     Completed {
         content: String,
@@ -353,6 +359,15 @@ mod tests {
                 ..
             }
         ));
+
+        let so_far = roundtrip(AgentEventPayload::UsageRecorded {
+            usage: TokenUsage {
+                prompt_tokens: TokenCount::new(1),
+                completion_tokens: TokenCount::new(2),
+                total_tokens: TokenCount::new(3),
+            },
+        });
+        assert!(matches!(so_far, AgentEventPayload::UsageRecorded { .. }));
     }
 
     #[test]

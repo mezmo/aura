@@ -45,9 +45,11 @@
 //! under `event`, so no field of any event can collide with the envelope's tag.
 //! A lifecycle event is internally tagged by `type`, as
 //! [`AgentEventPayload`](crate::agent::AgentEventPayload) is, so a lifecycle
-//! field named `type` — or `cause`, which [`CancelCause`] flattens into
-//! [`LifecycleEvent::Cancelled`] — would collide; the roundtrip test over
-//! every variant is what catches one.
+//! field named `type` would collide with the tag. So would a field named
+//! `cause` in [`LifecycleEvent::Cancelled`] or
+//! [`LifecycleEvent::StopRequested`], since [`CancelCause`] is flattened
+//! into both and is tagged by `cause`. The roundtrip test over every variant
+//! catches such a collision.
 //!
 //! A reader older than its producer meets variants it does not know. Every
 //! tagged enum here reads any other tag as its `Unknown` variant, so the event
@@ -76,7 +78,10 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::agent::AgentEvent;
-use crate::{nonempty_string_newtype, RunId, SequenceNumber, SessionId, Timestamp, TokenUsage};
+use crate::{
+    nonempty_string_newtype, RunId, SequenceNumber, SessionEventId, SessionId, Timestamp,
+    TokenUsage,
+};
 
 nonempty_string_newtype! {
     /// Identifier for one observer of a session, unique among its observers.
@@ -198,6 +203,16 @@ impl std::fmt::Display for CancelCause {
     }
 }
 
+/// One lane of a conversation, identified by the conversation's chat id and
+/// the lane's number. The conversation is that chat id and the run's agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatLane {
+    /// The chat id the conversation runs under.
+    pub chat: SessionId,
+    /// The lane's place in its conversation, from 0.
+    pub number: u8,
+}
+
 /// What happened to a session's run, or to the session itself, as distinct
 /// from what its agent did.
 ///
@@ -207,6 +222,20 @@ impl std::fmt::Display for CancelCause {
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum LifecycleEvent {
+    /// The runtime accepted the run.
+    Accepted {
+        /// The configured agent that runs, matching
+        /// [`AgentInfo::id`](crate::AgentInfo::id).
+        agent: String,
+        liveness: Liveness,
+        /// The run this one continues, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        continues: Option<RunId>,
+        /// Which lane of a conversation the run's session is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lane: Option<ChatLane>,
+    },
+
     Started {
         /// The configured agent running, matching
         /// [`AgentInfo::id`](crate::AgentInfo::id).
@@ -242,9 +271,21 @@ pub enum LifecycleEvent {
         policy: LivenessPolicy,
     },
 
+    /// The run was asked to stop.
+    StopRequested {
+        #[serde(flatten)]
+        cause: CancelCause,
+        /// Text from the caller, for diagnostics only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+
     /// The run stopped resumable.
     Parked {
         checkpoint: CheckpointRef,
+        /// The approvals the run waits on, by decision id.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        decision_ids: Vec<String>,
         /// As [`Finished`](Self::Finished)'s.
         #[serde(flatten)]
         usage: TokenUsage,
@@ -354,6 +395,7 @@ pub struct SessionEvent {
     pub session_id: SessionId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<RunId>,
+    pub id: SessionEventId,
     pub seq: SequenceNumber,
     pub at: Timestamp,
     pub payload: SessionEventPayload,
@@ -369,6 +411,23 @@ impl SessionEvent {
     }
 }
 
+/// A reference to one event on a session's stream: its id and its sequence
+/// number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionEventRef {
+    pub id: SessionEventId,
+    pub seq: SequenceNumber,
+}
+
+impl From<&SessionEvent> for SessionEventRef {
+    fn from(event: &SessionEvent) -> Self {
+        Self {
+            id: event.id,
+            seq: event.seq,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,15 +436,21 @@ mod tests {
     use serde_json::json;
 
     const RUN: &str = "0191e8c0-1111-7000-8000-000000000001";
+    const EVENT: &str = "0191e8c0-2222-7000-8000-000000000001";
 
     fn run_id() -> RunId {
         RUN.parse().expect("a well-formed UUID")
+    }
+
+    fn event_id() -> SessionEventId {
+        EVENT.parse().expect("a well-formed UUID")
     }
 
     fn envelope(seq: u64, run: Option<RunId>, payload: SessionEventPayload) -> SessionEvent {
         SessionEvent {
             session_id: SessionId::new("sess_1").unwrap(),
             run_id: run,
+            id: event_id(),
             seq: SequenceNumber::try_from(seq).expect("a sequence starts at 1"),
             at: Timestamp::from_unix_millis(1_700_000_000_000),
             payload,
@@ -437,6 +502,7 @@ mod tests {
             json!({
                 "session_id": "sess_1",
                 "run_id": RUN,
+                "id": EVENT,
                 "seq": 3,
                 "at": 1_700_000_000_000_u64,
                 "payload": {
@@ -516,6 +582,24 @@ mod tests {
     #[test]
     fn every_lifecycle_variant_survives_a_roundtrip() {
         let variants = vec![
+            LifecycleEvent::Accepted {
+                agent: "sre".to_string(),
+                liveness: Liveness::default(),
+                continues: None,
+                lane: None,
+            },
+            LifecycleEvent::Accepted {
+                agent: "math".to_string(),
+                liveness: Liveness {
+                    policy: LivenessPolicy::Continue,
+                    grace: Duration::from_secs(30),
+                },
+                continues: Some(run_id()),
+                lane: Some(ChatLane {
+                    chat: SessionId::new("chat-1").unwrap(),
+                    number: 2,
+                }),
+            },
             LifecycleEvent::Started {
                 agent: "sre".to_string(),
                 prompt: "hi".to_string(),
@@ -542,8 +626,27 @@ mod tests {
             LifecycleEvent::LivenessDecided {
                 policy: LivenessPolicy::Park,
             },
+            LifecycleEvent::StopRequested {
+                cause: CancelCause::Deadline {
+                    after: Duration::from_millis(1500),
+                },
+                reason: None,
+            },
+            LifecycleEvent::StopRequested {
+                cause: CancelCause::External,
+                reason: Some("operator stopped it".to_string()),
+            },
             LifecycleEvent::Parked {
                 checkpoint: CheckpointRef::new("memory/sess_1/parked/run_1.json").unwrap(),
+                decision_ids: Vec::new(),
+                usage: usage(),
+            },
+            LifecycleEvent::Parked {
+                checkpoint: CheckpointRef::new("memory/sess_1/parked/run_1.json").unwrap(),
+                decision_ids: vec![
+                    "0191e8c0-3333-7000-8000-000000000001".to_string(),
+                    "0191e8c0-3333-7000-8000-000000000002".to_string(),
+                ],
                 usage: usage(),
             },
             LifecycleEvent::Finished { usage: usage() },
@@ -730,6 +833,7 @@ mod tests {
         let parsed: SessionEvent = serde_json::from_value(json!({
             "session_id": "sess_1",
             "run_id": RUN,
+            "id": EVENT,
             "seq": 1,
             "at": 0,
             "payload": {
@@ -788,6 +892,7 @@ mod tests {
         let terminal = [
             LifecycleEvent::Parked {
                 checkpoint: CheckpointRef::new("c").unwrap(),
+                decision_ids: Vec::new(),
                 usage: usage(),
             },
             LifecycleEvent::Finished { usage: usage() },
@@ -877,6 +982,59 @@ mod tests {
         assert!(err.to_string().contains("nil UUID"), "got: {err}");
     }
 
+    /// An event id refuses the nil UUID, as a run id does, whether it comes
+    /// from a string, a `uuid::Uuid` or JSON.
+    #[test]
+    fn the_nil_uuid_is_not_a_session_event_id() {
+        const NIL: &str = "00000000-0000-0000-0000-000000000000";
+
+        assert_eq!(
+            NIL.parse::<SessionEventId>(),
+            Err(crate::InvalidSessionEventId::Nil)
+        );
+        assert_eq!(
+            SessionEventId::try_from(uuid::Uuid::nil()),
+            Err(crate::InvalidSessionEventId::Nil)
+        );
+        let err = serde_json::from_value::<SessionEventId>(json!(NIL)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("the nil UUID is not a valid event id"),
+            "got: {err}"
+        );
+    }
+
+    /// An event id goes on the wire as its UUID string and reads back as the
+    /// same id.
+    #[test]
+    fn a_session_event_id_round_trips_as_a_uuid_string() {
+        assert_eq!(serde_json::to_value(event_id()).unwrap(), json!(EVENT));
+        assert_eq!(
+            serde_json::from_value::<SessionEventId>(json!(EVENT)).unwrap(),
+            event_id()
+        );
+        assert_eq!(event_id().to_string(), EVENT);
+
+        let minted_id = SessionEventId::mint();
+        assert_eq!(
+            minted_id.to_string().parse::<SessionEventId>(),
+            Ok(minted_id)
+        );
+        assert!(serde_json::from_value::<SessionEventId>(json!("evt_1")).is_err());
+    }
+
+    /// Every event carries its id on the wire, beside its number, and reads
+    /// back with it.
+    #[test]
+    fn a_session_event_serializes_with_its_id() {
+        let event = lifecycle(4, LifecycleEvent::ClaimsExhausted);
+        let json = serde_json::to_value(&event).unwrap();
+
+        assert_eq!(json["id"], EVENT);
+        assert_eq!(json["seq"], 4);
+        assert_eq!(roundtrip(&event).id, event_id());
+    }
+
     /// An observer or checkpoint named by a blank string names nothing, so
     /// neither the constructor nor deserialization will build one. Whitespace
     /// is blank too, as it is for a chat session id.
@@ -960,6 +1118,7 @@ mod tests {
     fn an_event_naming_an_empty_observer_does_not_parse() {
         let parsed = serde_json::from_value::<SessionEvent>(json!({
             "session_id": "sess_1",
+            "id": EVENT,
             "seq": 1,
             "at": 0,
             "payload": {
@@ -994,6 +1153,7 @@ mod tests {
             (
                 LifecycleEvent::Parked {
                     checkpoint: CheckpointRef::new("c").unwrap(),
+                    decision_ids: Vec::new(),
                     usage: usage(),
                 },
                 RunEnding::Parked,
@@ -1024,6 +1184,16 @@ mod tests {
         }
 
         let ongoing = [
+            LifecycleEvent::Accepted {
+                agent: "sre".to_string(),
+                liveness: Liveness::default(),
+                continues: None,
+                lane: None,
+            },
+            LifecycleEvent::StopRequested {
+                cause: CancelCause::External,
+                reason: None,
+            },
             LifecycleEvent::Started {
                 agent: "sre".to_string(),
                 prompt: "hi".to_string(),
@@ -1055,6 +1225,7 @@ mod tests {
         let ending = [
             LifecycleEvent::Parked {
                 checkpoint: CheckpointRef::new("c").unwrap(),
+                decision_ids: Vec::new(),
                 usage: usage(),
             },
             LifecycleEvent::Finished { usage: usage() },
@@ -1074,6 +1245,16 @@ mod tests {
         }
 
         let ongoing = [
+            LifecycleEvent::Accepted {
+                agent: "sre".to_string(),
+                liveness: Liveness::default(),
+                continues: None,
+                lane: None,
+            },
+            LifecycleEvent::StopRequested {
+                cause: CancelCause::External,
+                reason: None,
+            },
             LifecycleEvent::Started {
                 agent: "sre".to_string(),
                 prompt: "hi".to_string(),
@@ -1134,6 +1315,7 @@ mod tests {
             8,
             LifecycleEvent::Parked {
                 checkpoint: CheckpointRef::new("memory/sess_1/parked/run_1.json").unwrap(),
+                decision_ids: Vec::new(),
                 usage: usage(),
             },
         );
@@ -1159,6 +1341,7 @@ mod tests {
         let event: SessionEvent = serde_json::from_value(json!({
             "session_id": "sess_1",
             "run_id": RUN,
+            "id": EVENT,
             "seq": 7,
             "at": 0,
             "payload": {
@@ -1253,6 +1436,7 @@ mod tests {
     fn an_unknown_payload_kind_is_refused() {
         let parsed = serde_json::from_value::<SessionEvent>(json!({
             "session_id": "sess_1",
+            "id": EVENT,
             "seq": 1,
             "at": 0,
             "payload": { "kind": "telemetry", "event": {} }

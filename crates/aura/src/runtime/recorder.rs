@@ -1,7 +1,14 @@
-//! The runtime's recorder: one task that does the async work a `Drop` cannot
-//! do itself. A dropped subscription hands it the observer's detach to write,
-//! and a dropped attach hands it the session to let go. Each chore runs on
-//! its own, so a write that stalls on one session holds up no other.
+//! The runtime's recorder: one task that does the async work a `Drop` or a
+//! synchronous call cannot do itself. It is handed:
+//!
+//! - an observer's detach to write, by a dropped subscription
+//! - a session to let go, by a dropped attach whose event was never appended
+//! - the append of an attach event to settle, by a dropped attach whose
+//!   event was being appended
+//! - a run's `StopRequested` to write, by the run's first stop
+//!
+//! Each chore runs on a task of its own, so a write that stalls on one
+//! session holds up no other.
 
 use std::sync::{Arc, Weak};
 
@@ -11,7 +18,8 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinSet};
 
 use super::Shared;
-use super::observe::Detached;
+use super::observe::{Detached, DroppedAttach};
+use super::record::StopRequestedWrite;
 
 /// Work handed to the recorder.
 pub(super) enum Chore {
@@ -22,6 +30,11 @@ pub(super) enum Chore {
     },
     /// A session to let go if it holds nothing.
     LetGo(SessionId),
+    /// An attach whose caller went while its event was being appended, to
+    /// settle (see `Shared::settle_dropped_attach`).
+    DroppedAttach(DroppedAttach),
+    /// A run's first stop, to write to its session's stream.
+    StopRequested(StopRequestedWrite),
 }
 
 impl Chore {
@@ -32,6 +45,8 @@ impl Chore {
                 let _ = recorded.send(());
             }
             Self::LetGo(id) => shared.let_go_if_idle(&id),
+            Self::DroppedAttach(dropped) => shared.settle_dropped_attach(dropped).await,
+            Self::StopRequested(stop) => stop.journal(&shared).await,
         }
     }
 }

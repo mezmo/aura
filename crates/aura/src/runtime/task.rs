@@ -1,6 +1,7 @@
-//! The task that executes one run. It prepares the agent, streams the run,
-//! appends everything the run emits to the session's journal, and records
-//! how the run ended.
+//! The task that executes one run. It journals the run's `Accepted`,
+//! prepares the agent, streams the run, appends everything the run emits to
+//! the session's journal, and journals how the run ended. The journal's
+//! projection builds the run's facts from those events.
 
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -11,7 +12,7 @@ use aura_events::agent::{AgentEvent, AgentEventPayload};
 use aura_events::run::{
     CancelCause, CheckpointRef, LifecycleEvent, SessionEvent, SessionEventPayload,
 };
-use aura_events::{EmittingAgent, RunId, TokenCount, TokenUsage};
+use aura_events::{EmittingAgent, RunId, TokenCount};
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt};
 use tokio::sync::mpsc;
@@ -19,17 +20,17 @@ use tokio::time::Instant;
 use tracing::Instrument;
 
 use crate::hitl::DecisionId;
-use crate::journal::SessionJournal;
+use crate::journal::{RefusedWrite, SessionJournal, SessionRefusals};
 use crate::passthrough_tool::PASSTHROUGH_MARKER;
 use crate::provider_agent::{FinalResponseInfo, StreamError, StreamItem, StreamedUserContent};
-use crate::session_store::{RunFacts, RunStatus, SessionStoreError, SkillLogKey};
+use crate::session_store::{SessionStoreError, SkillLogKey, decision_id_from_event_text};
 use crate::skill_tool::SkillInvocationRecorder;
 use crate::streaming::{RunOptions, StreamingAgent, tee_run_events};
 use crate::streaming_request_hook::{BilledUsage, UsageState, resolve_billed_usage};
 
 use super::otel::{RunMode, RunSpan};
 use super::prepare::{PrepareRequest, PreparedForRun};
-use super::record::{RunRecord, SessionRecord};
+use super::record::{EmittedEnding, RefusalThatStoppedRun, RunRecord, SessionRecord};
 use super::{Caller, Shared, StartRun};
 
 /// How long a stopped run's stream is given to end on its own.
@@ -75,10 +76,11 @@ impl Outcome {
 /// After the run's span closes, the tracer is flushed, and only then is the
 /// run held for the retention window.
 ///
-/// If executing the run panics, the run fails as it would on any other
-/// error: its ending is written and the session freed. If writing the ending
-/// panics before the session is freed, it is freed without an ending, and
-/// the run is retired like any other ended run.
+/// If executing the run panics, [`end`] ends it as it ends any other failed
+/// run, and frees the session. If writing the ending panics before the
+/// session is freed, [`fail_after_ending_panicked`] journals a `Failed`
+/// ending for it and frees the session, and the run is retired like any
+/// other ended run.
 pub(super) async fn run(
     shared: Arc<Shared>,
     session: Arc<SessionRecord>,
@@ -120,8 +122,9 @@ pub(super) async fn run(
         Ok(true) => shared.retire(&session, &record).await,
         Ok(false) => {}
         Err(panic) => {
-            tracing::error!(run_id = %record.id, "ending the run panicked: {}", panic_message(&*panic));
-            fail_without_ending(&shared, &session, &record);
+            let error = format!("ending the run panicked: {}", panic_message(&*panic));
+            tracing::error!(run_id = %record.id, "{error}");
+            fail_after_ending_panicked(&shared, &session, &record, error).await;
             record.settle();
             shared.retire(&session, &record).await;
         }
@@ -129,7 +132,7 @@ pub(super) async fn run(
 }
 
 /// The panic's message, or "no message" when its payload is not a string.
-fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
+pub(super) fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
     panic
         .downcast_ref::<&str>()
         .copied()
@@ -137,25 +140,47 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
         .unwrap_or("no message")
 }
 
-/// Frees the session from a run whose ending panicked before `release` freed
-/// it, and marks the run failed in memory only. Nothing is written to the
-/// journal or the run store. The run counts as retained, like any other ended
-/// run, so `retire` lets it go the same way.
+/// Ends a run whose ending panicked before `finish_run` freed its session.
+/// Journals a `Failed` ending for it through [`journal_ending`], with the
+/// given error and the run's usage so far, which the journal's projection
+/// applies to the run's facts. The ending is appended until the journal
+/// takes it, as any run's is. The panic may have come from the journal
+/// store, so a panic here is only logged. Then frees the session, makes the
+/// run its last run (see [`set_last_run`]), and counts the run as retained,
+/// like any other ended run, so `retire` lets it go the same way.
 ///
-/// A panic after `release` changes nothing: the run already has the ending
-/// it reached, and `release` already counted it.
-fn fail_without_ending(shared: &Shared, session: &SessionRecord, record: &RunRecord) {
-    let mut state = session.lock();
-    if !free(shared, &mut state, record) {
+/// A panic after `finish_run` freed the session changes nothing: the run
+/// already has the ending it reached, and `finish_run` already counted it.
+async fn fail_after_ending_panicked(
+    shared: &Shared,
+    session: &SessionRecord,
+    record: &RunRecord,
+    error: String,
+) {
+    let live = session
+        .lock()
+        .live
+        .as_ref()
+        .is_some_and(|live| live.id == record.id);
+    if !live {
         return;
     }
-    state.retained += 1;
-    state.last_run = Some((record.id, RunStatus::Failed));
-    record.update(|facts| {
-        facts.run.status = RunStatus::Failed;
-        facts.run.ended_at = Some(aura_events::Timestamp::now());
-    });
-    record.unbind_context();
+    let failed = LifecycleEvent::Failed {
+        error,
+        usage: record.usage(),
+    };
+    let journaled = AssertUnwindSafe(journal_ending(session, record, Vec::new(), failed))
+        .catch_unwind()
+        .await;
+    if let Err(panic) = journaled {
+        tracing::error!(run_id = %record.id, "journaling the failed run's ending panicked: {}", panic_message(&*panic));
+    }
+    let mut state = session.lock();
+    if free(shared, &mut state, record) {
+        state.retained += 1;
+        set_last_run(&mut state, record);
+        record.unbind_context();
+    }
 }
 
 /// If `record` is the session's live run, clears it from the session and
@@ -179,12 +204,18 @@ struct Deadline {
     after: Duration,
 }
 
-/// Writes the run to the run store, prepares the agent, and streams the run.
+/// Journals the run's `Accepted`, prepares the agent, and streams the run.
 /// Appends `Started`, then the agent's session info, the skills rehydrated
 /// into its history and its MCP status, then every event the run emits. For
 /// a single agent, the item stream also passes through `tee_run_events`,
 /// which copies the agent's content and tool results onto the run's event
 /// channel. Returns how the run came out. [`end`] writes the ending.
+///
+/// The `Accepted` is the run's first event. The task appends it without
+/// waiting for any observer write, so an attach, detach or stop that is
+/// waiting for the `Accepted` never holds it up. If the journal refuses the
+/// `Accepted`, or the event cannot be built because the lane's conversation
+/// runs another agent, the run fails without preparing its agent.
 ///
 /// Preparing the agent runs inside the `preparing` span, so what it logs
 /// belongs to the caller's trace. Once the agent is prepared, the run's span
@@ -195,7 +226,7 @@ struct Deadline {
 async fn execute(
     shared: &Shared,
     session: &SessionRecord,
-    record: &RunRecord,
+    record: &Arc<RunRecord>,
     config: &Config,
     start: StartRun,
     preparing: tracing::Span,
@@ -218,16 +249,32 @@ async fn execute(
     // The agent, the skill log and the span see the chat id, not the lane's
     // session id, so all lanes of a conversation share them. The journal,
     // the run store and the claim stay on the lane's session.
-    let run_session = record.facts().session;
+    let run_session = record.session().clone();
     let chat = run_session.lane().map_or_else(
         || session.id.clone(),
         |lane| lane.conversation().chat().clone(),
     );
 
     let ready: Result<_, Outcome> = async {
-        // Write the run as `Preparing` before preparing the agent, so the
-        // store lists it from the start.
-        put_facts(shared, record).await;
+        let accepted = match run_session.accepted_event(&agent_id, liveness, continues) {
+            Ok(accepted) => accepted,
+            Err(mismatch) => {
+                return Err(Outcome::failed(format!(
+                    "the run cannot be accepted on its session: {mismatch}"
+                )));
+            }
+        };
+        if let Err(refused) = session
+            .journal
+            .append_returning_refused_write(Some(record.id), SessionEventPayload::Lifecycle(accepted))
+            .await
+        {
+            tracing::warn!(run_id = %record.id, journal_error = %refused.error, "the session journal refused the run's Accepted event");
+            return Err(Outcome {
+                journal_error: Some(keep_refusal_that_stopped_run(record, refused)),
+                ..Outcome::default()
+            });
+        }
 
         // A later run of the same agent rehydrates the skill invocations
         // logged here. Each one is anchored at this turn's position: after
@@ -350,17 +397,17 @@ async fn execute(
     *traced = Some(attributes);
 
     async {
-        // An observer attach or detach already counted goes on the stream
-        // first. A run stopped after its agent was prepared, or while
-        // it waited, ends here without a `Started` event and without opening
-        // its stream. `Registered`'s `Drop` relies on this when a claimed
-        // start's attach fails.
-        session.observer_writes_done().await;
-        if record.cancel.is_cancelled() {
-            return Outcome {
-                agent: Some(agent),
-                ..Outcome::default()
-            };
+        // Wait for any observer attach or detach, or the run's
+        // `StopRequested`, that is already counted, so it goes on the stream
+        // before `Started`. A run stopped after its agent was prepared, or
+        // while it waited, ends here without a `Started` event and without
+        // opening its stream. `Registered`'s `Drop` relies on this when a
+        // claimed start's attach fails. The run follows the session's
+        // refusals first, so a refusal while it waits is not missed.
+        let mut refusals = session.journal.refusals();
+        let writes_done = session_writes_done_unless_refused(session, &mut refusals).await;
+        if let Some(outcome) = outcome_before_started(record, &agent, writes_done) {
+            return outcome;
         }
 
         // The timeout starts now, so preparing the agent does not count
@@ -385,7 +432,16 @@ async fn execute(
                 &record.id.to_string(),
             )
             .await;
-        record.track_usage(run.usage().clone());
+        // A single agent's usage counters miss the turns that only called
+        // tools, so `drive` sums its usage so far from every turn's usage. An
+        // orchestrated run's orchestrator adds every turn to its counters.
+        let counters = run.usage().clone();
+        let usage_so_far = if attribution.is_single_agent() {
+            UsageState::new()
+        } else {
+            counters.clone()
+        };
+        record.track_usage(counters, usage_so_far);
         let context = run.run_context().cloned();
         if let Some(context) = &context {
             // Under the session lock, so no attach or detach lands between
@@ -409,13 +465,11 @@ async fn execute(
 
         // Opening the stream can yield, and an observer may attach or leave
         // meanwhile. Its event goes on the stream before `Started` as well,
-        // and a run stopped meanwhile ends without one.
-        session.observer_writes_done().await;
-        if record.cancel.is_cancelled() {
-            return Outcome {
-                agent: Some(agent),
-                ..Outcome::default()
-            };
+        // and a run stopped meanwhile ends without one, as does a run whose
+        // session's journal store refused a write since the first wait.
+        let writes_done = session_writes_done_unless_refused(session, &mut refusals).await;
+        if let Some(outcome) = outcome_before_started(record, &agent, writes_done) {
+            return outcome;
         }
         let journal = &session.journal;
         let started = LifecycleEvent::Started {
@@ -425,25 +479,17 @@ async fn execute(
             liveness,
             continues,
         };
-        let started = match journal
-            .append(Some(record.id), SessionEventPayload::Lifecycle(started))
+        if let Err(refused) = journal
+            .append_returning_refused_write(Some(record.id), SessionEventPayload::Lifecycle(started))
             .await
         {
-            Ok(started) => started,
-            Err(journal_error) => {
-                return Outcome {
-                    agent: Some(agent),
-                    journal_error: Some(journal_error),
-                    ..Outcome::default()
-                };
-            }
-        };
-        record.update(|facts| {
-            facts.run.status = RunStatus::Running;
-            facts.run.first_event = Some(started.seq);
-            facts.run.latest_event = Some(started.seq);
-        });
-        put_facts(shared, record).await;
+            tracing::warn!(run_id = %record.id, journal_error = %refused.error, "the session journal refused the run's Started event; the run does not start");
+            return Outcome {
+                agent: Some(agent),
+                journal_error: Some(keep_refusal_that_stopped_run(record, refused)),
+                ..Outcome::default()
+            };
+        }
 
         // These go in the order the request-bound path's stream opens with.
         let (provider, model) = agent.get_provider_info();
@@ -460,21 +506,21 @@ async fn execute(
         }
         for payload in opening {
             let event = AgentEvent::new(attribution.clone(), payload);
-            if let Err(journal_error) = append_agent_event(journal, record, event).await {
+            if let Err(refused) = append_agent_event(journal, record, event).await {
                 return Outcome {
                     agent: Some(agent),
                     started: Some(attribution),
-                    journal_error: Some(journal_error),
+                    journal_error: Some(keep_refusal_that_stopped_run(record, refused)),
                     ..Outcome::default()
                 };
             }
         }
 
         let mut outcome = drive(
-            shared,
             journal,
             record,
             agent.as_ref(),
+            &attribution,
             events,
             items,
             deadline,
@@ -488,12 +534,73 @@ async fn execute(
     .await
 }
 
+/// Waits until every attach, detach and stop counted on the session before
+/// the wait began is finished, unless the session's journal store first
+/// refuses a write that holds up the writes in line behind it, and then
+/// returns that refused try. A refused write that is tried only once is
+/// over with its refusal, so it holds up nothing. The given refusals must
+/// be followed from before the wait begins.
+async fn session_writes_done_unless_refused(
+    session: &SessionRecord,
+    refusals: &mut SessionRefusals,
+) -> Result<(), RefusedWrite> {
+    tokio::select! {
+        biased;
+        Some(refused) = refusals.next_holding_up_the_line() => Err(refused),
+        () = session.session_writes_done() => Ok(()),
+    }
+}
+
+/// How the given run ends before its `Started`, after a wait for its
+/// session's writes, or `None` when it goes on to start. A stopped run ends
+/// as its stop says. Otherwise a refusal during the wait keeps the run from
+/// starting, and it ends failed with that refusal.
+fn outcome_before_started(
+    record: &RunRecord,
+    agent: &Arc<dyn StreamingAgent>,
+    writes_done: Result<(), RefusedWrite>,
+) -> Option<Outcome> {
+    if record.cancel.is_cancelled() {
+        return Some(Outcome {
+            agent: Some(Arc::clone(agent)),
+            ..Outcome::default()
+        });
+    }
+    let Err(refused) = writes_done else {
+        return None;
+    };
+    tracing::warn!(run_id = %record.id, journal_error = %refused.error, "the session journal refused a write while the run waited to start; the run does not start");
+    Some(Outcome {
+        agent: Some(Arc::clone(agent)),
+        journal_error: Some(keep_refusal_that_stopped_run(record, refused)),
+        ..Outcome::default()
+    })
+}
+
+/// Keeps the given refused try's refusal on the run's record as the refusal
+/// that stopped the run, with the newest number the session's journal had
+/// given at that refusal, and returns the refusal for the run's outcome.
+/// Every refusal that stops the run goes through here where it happens, so
+/// the record holds it before the run decides its ending.
+fn keep_refusal_that_stopped_run(record: &RunRecord, refused: RefusedWrite) -> SessionStoreError {
+    let RefusedWrite {
+        error,
+        newest_recorded_number,
+        ..
+    } = refused;
+    record.set_refusal_that_stopped_run(RefusalThatStoppedRun {
+        refusal: error.clone(),
+        newest_recorded_number,
+    });
+    error
+}
+
 /// Polls the run's item stream to its end, and appends every event the run
 /// emits to the journal, in the order emitted. Polling the stream is what
 /// makes the agent do its work.
 ///
 /// Content reaches the event channel as it streams, so items are checked
-/// for only four things:
+/// for only five things:
 ///
 /// - An error. The first one is kept as what the run failed with.
 /// - A tool result holding the passthrough tool's marker. That means the run
@@ -502,9 +609,15 @@ async fn execute(
 ///   as a yield, not a failure.
 /// - A `RunParked` event. A park can arrive as an item rather than on the
 ///   run's channel, and it decides how the run ends. It is observed, not
-///   appended: the run's `Parked` ending records it.
+///   appended: the run's `Parked` ending lists the decisions it waits on.
 /// - The final response. The run's span records its content as the run's
 ///   answer. Its usage, if it reports any, is what the run billed.
+/// - A single agent's `TurnUsage`, which ends each of its model turns,
+///   including a turn that only called tools. Its usage is added to the
+///   run's usage so far, and the new total is appended as `UsageRecorded`,
+///   attributed to the given agent. This loop appends it directly rather
+///   than sending it on the run's channel, since this loop is that
+///   channel's only reader.
 ///
 /// The event channel never closes on its own, because the prepared agent
 /// keeps a sender. So when the item stream ends, the receiver is closed and
@@ -523,16 +636,15 @@ async fn execute(
 /// ended [`STOP_GRACE`] after the stop, the stream is dropped, and the
 /// provider request with it.
 async fn drive(
-    shared: &Shared,
     journal: &SessionJournal,
-    record: &RunRecord,
+    record: &Arc<RunRecord>,
     agent: &dyn StreamingAgent,
+    attribution: &EmittingAgent,
     mut events: Option<mpsc::Receiver<AgentEvent>>,
     items: BoxStream<'static, Result<StreamItem, StreamError>>,
     deadline: Option<Deadline>,
 ) -> Outcome {
     let mut outcome = Outcome::default();
-    let mut approvals = Approvals::default();
     let mut items = Some(items);
     let mut deadline_armed = deadline.is_some();
     let mut stop_seen = false;
@@ -558,20 +670,11 @@ async fn drive(
                 if outcome.journal_error.is_some() {
                     continue;
                 }
-                let pending_changed = approvals.observe(record.id, &event.payload);
-                if let Err(journal_error) = append_agent_event(journal, record, event).await {
-                    // The run's events can no longer be kept, so stop the
-                    // run. `end` fails it with the journal error.
-                    tracing::warn!(run_id = %record.id, %journal_error, "the session journal refused the run's event; stopping the run");
-                    outcome.journal_error = Some(journal_error);
-                    record.cancel.cancel();
-                    close(&mut events);
-                    continue;
+                if let Some(decisions) = parked_decisions(record.id, &event.payload) {
+                    outcome.parked = Some(decisions);
                 }
-                if pending_changed {
-                    let pending = approvals.pending.clone();
-                    record.update(|facts| facts.run.pending_approvals = pending);
-                    put_facts(shared, record).await;
+                if let Err(refused) = append_agent_event(journal, record, event).await {
+                    stop_for_refused_event(&mut outcome, record, &mut events, refused);
                 }
             }
             // The run was stopped: cancel its MCP calls and start the grace.
@@ -633,10 +736,26 @@ async fn drive(
                     Some(Ok(StreamItem::AgentEvent(event)))
                         if matches!(event.payload, AgentEventPayload::RunParked { .. }) =>
                     {
-                        approvals.observe(record.id, &event.payload);
+                        outcome.parked = parked_decisions(record.id, &event.payload);
                     }
                     Some(Ok(StreamItem::Final(response))) => {
                         outcome.response = Some(response);
+                    }
+                    Some(Ok(StreamItem::TurnUsage(turn, cache))) if attribution.is_single_agent() => {
+                        let usage_so_far = record.add_turn_usage(&turn, cache);
+                        if outcome.journal_error.is_none() {
+                            let usage_recorded = AgentEvent::new(
+                                attribution.clone(),
+                                AgentEventPayload::UsageRecorded {
+                                    usage: usage_so_far,
+                                },
+                            );
+                            if let Err(refused) =
+                                append_agent_event(journal, record, usage_recorded).await
+                            {
+                                stop_for_refused_event(&mut outcome, record, &mut events, refused);
+                            }
+                        }
                     }
                     Some(Ok(_)) => {}
                 }
@@ -645,7 +764,6 @@ async fn drive(
         }
     }
 
-    outcome.parked = approvals.parked;
     outcome
 }
 
@@ -686,105 +804,74 @@ fn close(events: &mut Option<mpsc::Receiver<AgentEvent>>) {
     }
 }
 
-/// Appends one agent event and records its sequence number as the run's
-/// latest.
+/// Stops the run because the journal refused one of its events, so its
+/// events can no longer be kept. Keeps the refusal for `end` to fail the
+/// run with, puts it on the run's record (see [`keep_refusal_that_stopped_run`]),
+/// and closes the run's event receiver.
+fn stop_for_refused_event(
+    outcome: &mut Outcome,
+    record: &RunRecord,
+    events: &mut Option<mpsc::Receiver<AgentEvent>>,
+    refused: RefusedWrite,
+) {
+    tracing::warn!(run_id = %record.id, journal_error = %refused.error, "the session journal refused the run's event; stopping the run");
+    outcome.journal_error = Some(keep_refusal_that_stopped_run(record, refused));
+    record.cancel.cancel();
+    close(events);
+}
+
+/// Appends one agent event of the run, and returns a refusal as the
+/// refused try.
 async fn append_agent_event(
     journal: &SessionJournal,
     record: &RunRecord,
     event: AgentEvent,
-) -> Result<Arc<SessionEvent>, SessionStoreError> {
-    let stamped = journal
-        .append(Some(record.id), SessionEventPayload::Agent(event))
-        .await?;
-    record.update(|facts| facts.run.latest_event = Some(stamped.seq));
-    Ok(stamped)
+) -> Result<Arc<SessionEvent>, RefusedWrite> {
+    journal
+        .append_returning_refused_write(Some(record.id), SessionEventPayload::Agent(event))
+        .await
 }
 
-/// Writes the run's facts to the run store. This process reads the facts
-/// from the in-memory record, so a store failure is only logged.
-async fn put_facts(shared: &Shared, record: &RunRecord) {
-    if let Err(error) = shared.run_store.put(&record.facts()).await {
-        tracing::warn!(run_id = %record.id, %error, "the run store refused the run's facts");
+/// The decisions the given run's `RunParked` event waits on, or `None` for
+/// any other event. Each is read by [`decision_id_from_event_text`].
+fn parked_decisions(run: RunId, payload: &AgentEventPayload) -> Option<Vec<DecisionId>> {
+    match payload {
+        AgentEventPayload::RunParked { decision_ids, .. } => Some(
+            decision_ids
+                .iter()
+                .filter_map(|id| decision_id_from_event_text(run, id))
+                .collect(),
+        ),
+        _ => None,
     }
-}
-
-/// The approvals a run is waiting on.
-#[derive(Default)]
-struct Approvals {
-    /// Requested and not yet completed.
-    pending: Vec<DecisionId>,
-    /// The decisions the run's `RunParked` event named.
-    parked: Option<Vec<DecisionId>>,
-}
-
-impl Approvals {
-    /// Updates the approvals from one event, and returns whether `pending`
-    /// changed.
-    fn observe(&mut self, run: RunId, payload: &AgentEventPayload) -> bool {
-        match payload {
-            AgentEventPayload::ApprovalRequested(requested) => {
-                match decision_id(run, &requested.decision_id) {
-                    Some(id) if !self.pending.contains(&id) => {
-                        self.pending.push(id);
-                        true
-                    }
-                    _ => false,
-                }
-            }
-            AgentEventPayload::ApprovalCompleted(completed) => {
-                let before = self.pending.len();
-                if let Some(id) = decision_id(run, &completed.decision_id) {
-                    self.pending.retain(|pending| *pending != id);
-                }
-                self.pending.len() != before
-            }
-            AgentEventPayload::RunParked { decision_ids, .. } => {
-                self.parked = Some(
-                    decision_ids
-                        .iter()
-                        .filter_map(|id| decision_id(run, id))
-                        .collect(),
-                );
-                false
-            }
-            _ => false,
-        }
-    }
-}
-
-/// Parses a decision id from an approval event. One that is not a UUID is
-/// logged and skipped.
-fn decision_id(run: RunId, raw: &str) -> Option<DecisionId> {
-    DecisionId::parse(raw)
-        .inspect_err(|error| {
-            tracing::warn!(run_id = %run, decision_id = raw, %error, "an approval event carries a decision id that is not a UUID; ignoring it");
-        })
-        .ok()
 }
 
 /// Writes the run's ending, in three steps:
 ///
-/// - Appends the run's closing readings, then its terminal event.
-/// - Publishes the run's final facts and frees the session for its next run.
-/// - Writes the facts to the run store and cancels the run's leftover
-///   approvals.
+/// - Appends the run's closing readings, then its terminal event, which the
+///   journal's projection applies to the run's facts. Each is appended until
+///   the journal takes it (see [`journal_ending`]).
+/// - Frees the session for its next run.
+/// - Cancels the run's leftover approvals.
 ///
-/// Returns `true` when it wrote the ending. Returns `false` and does nothing
-/// if a drain abandoned the run first, because in that case the drain writes
-/// the ending.
+/// Returns `true` when the task ended the run. Returns `false` and does
+/// nothing if a drain abandoned the run first, because in that case the
+/// drain writes the ending.
 ///
 /// What the run billed is worked out once, from its final response and its
-/// usage counters. The `Usage` reading, the terminal event and the facts all
-/// use that result, so they carry the same numbers.
+/// usage so far. The `Usage` reading and the terminal event both carry that
+/// result, and the facts take it from the terminal event.
 ///
-/// The first of these that applies decides the ending:
+/// The ending is decided before any of its events is appended. So if the
+/// journal refuses a closing reading or the terminal event for a while, the
+/// ending does not change. The first of these that applies decides it:
 ///
-/// 1. The journal refused one of the run's events, including its closing
-///    readings: `Failed`.
+/// 1. The journal refused one of the run's events while the run worked,
+///    which stopped the run: `Failed`.
 /// 2. The run was stopped: `Cancelled`, with the stop's cause.
 /// 3. The run yielded to a client tool: `Finished`.
 /// 4. The run's stream returned an error: `Failed`.
-/// 5. The run parked: `Parked`.
+/// 5. The run parked: `Parked`, listing the decisions it waits on.
 /// 6. Otherwise: `Finished`.
 ///
 /// A stopped run's stream ends with an error, and so does a yield's. That is
@@ -808,47 +895,52 @@ async fn end(
         agent,
         started,
         error,
-        mut journal_error,
+        journal_error,
         parked,
         yielded,
         response,
     } = outcome;
     let no_counters = UsageState::new();
-    let billed = resolve_billed_usage(response.as_ref(), record.counters().unwrap_or(&no_counters));
-    // Skip the closing readings if the run never started, since there is no
-    // stream for them to close. Skip them too if the journal already refused
-    // an event, because it would refuse these as well.
-    if let Some(attribution) = &started
-        && journal_error.is_none()
-        && let Err(refused) =
-            append_closing_readings(session, record, attribution, agent.as_deref(), &billed).await
-    {
-        tracing::warn!(run_id = %record.id, %refused, "the session journal refused the run's closing readings");
-        journal_error = Some(refused);
-    }
+    let billed = resolve_billed_usage(
+        response.as_ref(),
+        record.usage_so_far().unwrap_or(&no_counters),
+    );
+    // A run that never started has no stream, so it gets no closing
+    // readings.
+    let closing_readings = started.as_ref().map_or_else(Vec::new, |attribution| {
+        closing_readings(record, attribution, agent.as_deref(), &billed)
+    });
     let usage = billed.usage;
     let run_key = record.id.to_string();
 
-    let (terminal, status) = if let Some(journal_error) = &journal_error {
-        failed(
-            format!("the session journal refused the run's events: {journal_error}"),
+    // The store's refusal is logged where it happened. The ending says only
+    // that the journal refused, since a start that fails before `Started`
+    // sends a run's error to its client.
+    let terminal = if journal_error.is_some() {
+        LifecycleEvent::Failed {
+            error: "the session journal refused the run's events".to_owned(),
             usage,
-        )
+        }
     } else if let Some((cause, reason)) = record.stopped() {
-        cancelled(cause, reason, usage)
+        LifecycleEvent::Cancelled {
+            cause,
+            reason,
+            usage,
+        }
     } else if yielded {
-        (LifecycleEvent::Finished { usage }, RunStatus::Finished)
+        LifecycleEvent::Finished { usage }
     } else if let Some(error) = error {
-        failed(error, usage)
-    } else if parked.is_some() {
+        LifecycleEvent::Failed { error, usage }
+    } else if let Some(decisions) = parked {
         let checkpoint = CheckpointRef::new(crate::orchestration::run_owner_id(&run_key))
             .expect("a run's owner id starts with \"run:\", so it is not empty");
-        (
-            LifecycleEvent::Parked { checkpoint, usage },
-            RunStatus::Parked,
-        )
+        LifecycleEvent::Parked {
+            checkpoint,
+            decision_ids: decisions.iter().map(ToString::to_string).collect(),
+            usage,
+        }
     } else {
-        (LifecycleEvent::Finished { usage }, RunStatus::Finished)
+        LifecycleEvent::Finished { usage }
     };
     if let Some((attributes, span)) = traced
         && let Some(ending) = terminal.ending()
@@ -856,17 +948,17 @@ async fn end(
         let answer = response.as_ref().map(|response| response.content.as_str());
         attributes.record_output(span, &ending, answer);
     }
-    let (stamped, facts) = journal_ending(session, record, terminal, status, parked, usage).await;
-    release(shared, session, record, stamped, facts, true).await;
+    journal_ending(session, record, closing_readings, terminal).await;
+    finish_run(shared, session, record, true).await;
     // Drop the agent now that its run has ended. For a single agent this
     // also drops the prepared agent and closes its MCP connections.
     drop(agent);
     true
 }
 
-/// Appends the readings that close a started run, just before its ending.
-/// They go in the order the request-bound path sends them after its stream
-/// has ended:
+/// The readings that close a started run, just before its ending. They go
+/// in the order the request-bound path sends them after its stream has
+/// ended:
 ///
 /// - What the run billed, as a `Usage` event attributed like the run's other
 ///   events.
@@ -874,151 +966,158 @@ async fn end(
 ///   as a `ContextUsage` event. It is left out if the provider reported no
 ///   context tokens. An orchestrated run's agents report their own context
 ///   usage as they go.
-///
-/// Any observer attach or detach already counted goes on the stream first.
-/// One counted after that can still land between the readings and the
-/// ending.
-async fn append_closing_readings(
-    session: &SessionRecord,
+fn closing_readings(
     record: &RunRecord,
     attribution: &EmittingAgent,
     agent: Option<&dyn StreamingAgent>,
     billed: &BilledUsage,
-) -> Result<(), SessionStoreError> {
-    session.observer_writes_done().await;
+) -> Vec<AgentEvent> {
     let billed = AgentEventPayload::Usage {
         usage: billed.usage,
         cache_read_input_tokens: billed.cache.map(|cache| cache.read),
         cache_creation_input_tokens: billed.cache.map(|cache| cache.creation),
     };
-    append_agent_event(
-        &session.journal,
-        record,
-        AgentEvent::new(attribution.clone(), billed),
-    )
-    .await?;
+    let mut readings = vec![AgentEvent::new(attribution.clone(), billed)];
 
     let (context_tokens, response_tokens) = record
         .counters()
         .map_or((0, 0), UsageState::get_context_usage);
-    if !attribution.is_single_agent() || context_tokens == 0 {
-        return Ok(());
+    if attribution.is_single_agent() && context_tokens > 0 {
+        let occupancy = AgentEventPayload::ContextUsage {
+            context_tokens: TokenCount::new(context_tokens),
+            response_tokens: TokenCount::new(response_tokens),
+            context_window: agent
+                .and_then(|agent| agent.context_window())
+                .map(TokenCount::new),
+        };
+        readings.push(AgentEvent::new(EmittingAgent::single_agent(), occupancy));
     }
-    let occupancy = AgentEventPayload::ContextUsage {
-        context_tokens: TokenCount::new(context_tokens),
-        response_tokens: TokenCount::new(response_tokens),
-        context_window: agent
-            .and_then(|agent| agent.context_window())
-            .map(TokenCount::new),
-    };
-    append_agent_event(
-        &session.journal,
-        record,
-        AgentEvent::new(EmittingAgent::single_agent(), occupancy),
-    )
-    .await?;
-    Ok(())
+    readings
 }
 
 /// Writes the ending for a run after a drain aborted its task. The ending is
 /// `Cancelled` with the cause the run was first stopped for, which is what
 /// the run would have written itself if it had stopped in time. If that stop
 /// came without a reason, the reason says the run did not stop within the
-/// grace period.
+/// grace period. The run has no final response to report what it billed, so
+/// the ending carries its usage so far. It is appended until the journal
+/// takes it (see [`journal_ending`]), for as long as the drain waits.
+///
+/// Appends the aborted task had begun, its `Accepted` among them, finish
+/// even without the task. So the ending first waits for the journal's
+/// earlier appends. By then the run's facts show whether the run was
+/// accepted.
 pub(super) async fn end_abandoned(shared: &Shared, session: &SessionRecord, record: &RunRecord) {
+    session.journal.wait_for_earlier_appends().await;
     record.close_to_stops();
-    let usage = record.usage();
     let (cause, reason) = record.stopped().unwrap_or((CancelCause::Shutdown, None));
     let reason = reason
         .unwrap_or_else(|| "the run did not stop within the shutdown grace period".to_owned());
-    let (terminal, status) = cancelled(cause, Some(reason), usage);
-    let (stamped, facts) = journal_ending(session, record, terminal, status, None, usage).await;
-    release(shared, session, record, stamped, facts, false).await;
+    let terminal = LifecycleEvent::Cancelled {
+        cause,
+        reason: Some(reason),
+        usage: record.usage(),
+    };
+    journal_ending(session, record, Vec::new(), terminal).await;
+    finish_run(shared, session, record, false).await;
 }
 
-/// Appends `terminal` to the session's journal, and returns the appended
-/// event, or `None` if the journal refused it, with the run's final facts.
-/// `waiting` is the approvals a parked run waits on. `usage` is the run's
-/// total cost, the same value `terminal` carries.
+/// Writes the run's ending to the session's journal: the given closing
+/// readings, then the given terminal event, which the journal's projection
+/// applies to the run's facts as part of the append. All of them are emitted
+/// at once, before the ending waits for its turn, so a reader that falls
+/// back to them while the journal store refuses has the whole ending. They
+/// go on the run's record then too, as its emitted ending, with the newest
+/// number the journal has given, and replace any emitted ending the record
+/// held. Each is then written until the store takes it (see
+/// [`SessionJournal::append_until_recorded`]). So this returns only once
+/// the journal has taken or given up each event of the ending.
+///
+/// A closing reading given up leaves the terminal event to try, unless the
+/// journal is fenced (two writers detected). Then the rest of the ending is
+/// not written: another writer has the session, and this journal refuses
+/// every later append. The session's next start or attach opens a new
+/// journal after that writer's events (see `Shared::admit`).
+///
+/// A run with no facts was never accepted, so it gets no ending. The stream
+/// mentions a run only from the run's `Accepted` on, and that event is what
+/// gives the run facts.
 async fn journal_ending(
     session: &SessionRecord,
     record: &RunRecord,
+    closing_readings: Vec<AgentEvent>,
     terminal: LifecycleEvent,
-    status: RunStatus,
-    waiting: Option<Vec<DecisionId>>,
-    usage: TokenUsage,
-) -> (Option<Arc<SessionEvent>>, RunFacts) {
-    let checkpoint = match &terminal {
-        LifecycleEvent::Parked { checkpoint, .. } => Some(checkpoint.clone()),
-        _ => None,
-    };
-    // An observer detach already counted goes on the stream first, so a
-    // claim that went while the run was live shows before the run's ending.
-    session.observer_writes_done().await;
-    let stamped = session
-        .journal
-        .append(Some(record.id), SessionEventPayload::Lifecycle(terminal))
-        .await
-        .inspect_err(|error| {
-            tracing::warn!(run_id = %record.id, %error, "the session journal refused the run's terminal event");
-        })
-        .ok();
-
-    let mut facts = record.facts();
-    facts.run.status = status;
-    facts.run.ended_at = Some(aura_events::Timestamp::now());
-    facts.run.usage = usage;
-    facts.run.pending_approvals = waiting.unwrap_or_default();
-    facts.run.checkpoint = checkpoint;
-    if let Some(stamped) = &stamped {
-        facts.run.latest_event = Some(stamped.seq);
+) {
+    if record.facts().is_none() {
+        return;
     }
-    (stamped, facts)
+    let journal = &session.journal;
+    let emitted_readings: Vec<_> = closing_readings
+        .into_iter()
+        .map(|reading| journal.emit(Some(record.id), SessionEventPayload::Agent(reading)))
+        .collect();
+    let emitted_terminal = journal.emit(Some(record.id), SessionEventPayload::Lifecycle(terminal));
+    record.set_emitted_ending(EmittedEnding {
+        events: emitted_readings
+            .iter()
+            .chain([&emitted_terminal])
+            .map(|write| Arc::clone(write.event()))
+            .collect(),
+        newest_recorded_number: journal.latest(),
+    });
+
+    // Wait for any observer attach or detach, or the run's `StopRequested`,
+    // that is already counted. It goes on the stream first, so a claim given
+    // up or a stop asked for while the run was live shows before the run's
+    // ending.
+    session.session_writes_done().await;
+    for reading in emitted_readings {
+        // The journal logs a reading it gives up. A journal fenced (two
+        // writers detected) refuses the rest of the ending as well, so the
+        // rest is not tried. A reading given up for any other refusal leaves
+        // the terminal event worth trying.
+        if let Err(refusal) = journal.append_until_recorded(reading).await
+            && (matches!(refusal, SessionStoreError::Conflict { .. }) || journal.is_fenced())
+        {
+            return;
+        }
+    }
+    // Also wait for one counted while the closing readings were written.
+    session.session_writes_done().await;
+    let _ = journal.append_until_recorded(emitted_terminal).await;
 }
 
-/// Frees the session and records the run as its last run. Then writes the
-/// run's final `facts` to the run store, with `finish` when the journal took
-/// the ending (`stamped`) and `put` when it did not, cancels any approvals
-/// still waiting under the run's id, as the server does when a request ends,
-/// and marks the run's ending settled.
+/// Frees the session and makes the run its last run (see
+/// [`set_last_run`]). If the caller asks, also counts the run as held for
+/// the retention window. Then cancels any approvals still waiting under the
+/// run's id, as the server does when a request ends, and marks the run's
+/// ending settled.
 ///
-/// Callers journal the ending first, so the next run's `Started` cannot land
-/// ahead of it. The session is freed before the store write and the
-/// approvals, which are keyed by this run's id, so a client that starts its
-/// next turn as soon as it reads the ending is not refused while they
-/// finish.
+/// Callers call this once [`journal_ending`] returns: when the journal has
+/// taken the run's ending, or when the journal is fenced (two writers
+/// detected). Until then the run keeps its session. So a start there is
+/// refused as [`StartError::RunInProgress`](super::StartError::RunInProgress),
+/// the next run's `Accepted` cannot be appended before the ending, and
+/// `idle()` waits for the run. An ending the journal took is in the run's
+/// facts by the time the session is freed. A run whose journal was fenced
+/// (two writers detected) before its ending was written keeps the facts its
+/// journaled events gave it, so its row in the run store still shows it as
+/// live.
 ///
-/// The final facts are published while the session lock is held, so a
-/// reader never sees the session free while the run still looks live, or
-/// the reverse. `retained` says whether the run is held for the retention
-/// window.
-async fn release(
-    shared: &Shared,
-    session: &SessionRecord,
-    record: &RunRecord,
-    stamped: Option<Arc<SessionEvent>>,
-    facts: RunFacts,
-    retained: bool,
-) {
+/// The session is freed before the approvals, which are keyed by this run's
+/// id, so a client that starts its next turn as soon as it reads the ending
+/// is not refused while they are cancelled.
+async fn finish_run(shared: &Shared, session: &SessionRecord, record: &RunRecord, retained: bool) {
     {
         let mut state = session.lock();
         free(shared, &mut state, record);
-        state.last_run = Some((record.id, facts.run.status));
+        set_last_run(&mut state, record);
         if retained {
             state.retained += 1;
         }
-        // The record keeps its own copy; the store write below reads these too.
-        record.update(|current| *current = facts.clone());
         record.unbind_context();
     }
 
-    let written = match &stamped {
-        Some(stamped) => shared.run_store.finish(stamped, &facts).await,
-        None => shared.run_store.put(&facts).await,
-    };
-    if let Err(error) = written {
-        tracing::warn!(run_id = %record.id, %error, "the run store refused the run's final facts");
-    }
     shared
         .pending_approvals
         .cancel_request(&record.id.to_string())
@@ -1026,23 +1125,18 @@ async fn release(
     record.settle();
 }
 
-fn failed(error: String, usage: TokenUsage) -> (LifecycleEvent, RunStatus) {
-    (LifecycleEvent::Failed { error, usage }, RunStatus::Failed)
-}
-
-fn cancelled(
-    cause: CancelCause,
-    reason: Option<String>,
-    usage: TokenUsage,
-) -> (LifecycleEvent, RunStatus) {
-    (
-        LifecycleEvent::Cancelled {
-            cause,
-            reason,
-            usage,
-        },
-        RunStatus::Cancelled,
-    )
+/// Makes the given run the session's last run, with the status its facts
+/// ended with. If the run's facts have no ending, because its `Accepted` or
+/// its ending was never journaled, the last run stays as it was. The
+/// session's state then comes from the run before it, if there was one.
+fn set_last_run(state: &mut super::record::SessionState, record: &RunRecord) {
+    let ending_status = record
+        .facts()
+        .map(|facts| facts.run().status)
+        .filter(|status| status.is_terminal());
+    if let Some(status) = ending_status {
+        state.last_run = Some((record.id, status));
+    }
 }
 
 /// The reason sent to MCP servers when a stopped run's calls are cancelled.

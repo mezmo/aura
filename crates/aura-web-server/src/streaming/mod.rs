@@ -46,8 +46,13 @@ pub use handlers::{
 pub use otel::StreamOtelContext;
 
 // The runtime-backed chat path
-pub use body::{HEARTBEAT_INTERVAL, Timeouts, collect_body, sse_body};
+pub use body::{
+    CollectedRun, HEARTBEAT_INTERVAL, StoreRefusedRun, Timeouts, collect_body, sse_body,
+};
+pub(crate) use body::{HEARTBEAT_FRAME, heartbeat, tick};
 pub use projection::{Ending, Projected, Pulse, SseProjector};
+
+pub(crate) use handlers::client_error_message;
 
 // Streaming configuration and context
 pub use types::{StreamConfig, ToolResultMode, TurnContext};
