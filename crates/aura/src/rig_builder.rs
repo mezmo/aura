@@ -94,6 +94,7 @@ impl RigBuilder {
 
         AgentBuildContext {
             llm: self.config.agent.llm.clone(),
+            config_agent: self.config.agent_id().to_owned(),
             agent,
             vector_stores: self.config.vector_stores.clone(),
             mcp: self.config.mcp.clone(),
@@ -387,6 +388,30 @@ mod tests {
             McpServerConfig::HttpStreamable { headers, .. } => headers,
             _ => panic!("expected HttpStreamable"),
         }
+    }
+
+    /// The series `declare_config` creates for an aliased config are the
+    /// ones its agent records into.
+    #[test]
+    fn an_aliased_config_s_agent_is_labelled_as_declared() {
+        let config: aura_config::Config = toml::from_str(
+            r#"
+[agent]
+name = "Declared Agent"
+alias = "declared"
+system_prompt = "declare"
+
+[agent.llm]
+provider = "openai"
+api_key = "test"
+model = "gpt-4o"
+"#,
+        )
+        .expect("config");
+        let labels = RigBuilder::new(config, PendingApprovals::new())
+            .build_context()
+            .agent_labels();
+        assert_eq!(labels, crate::metrics::AgentLabels::main("declared"));
     }
 
     #[test]

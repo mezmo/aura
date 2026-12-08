@@ -8,6 +8,7 @@ members = [
     "crates/aura-web-server",
     "crates/aura-test-utils",
     "crates/aura-cli",
+    "crates/workspace-hack",
 ]
 default-members = [
     "crates/aura",
@@ -25,11 +26,23 @@ exclude = ["rig"]
 resolver = "3"
 
 [workspace.package]
-version = "0.2.20"
+version = "0.3.0"
 edition = "2024"
 authors = ["Mezmo <support@mezmo.com>"]
 license = "Apache-2.0"
 repository = "https://github.com/mezmo/aura"
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(aura_loom)'] }
+
+# An `as` cast that can lose or reinterpret a value. Convert with From or
+# TryFrom instead, or allow the one cast with a reason. `make lint` denies
+# every warning.
+[workspace.lints.clippy]
+cast_lossless = "warn"
+cast_possible_truncation = "warn"
+cast_possible_wrap = "warn"
+cast_sign_loss = "warn"
 
 [profile.release]
 # Stripping is the only size optimization worth its build cost; see #668 for
@@ -37,6 +50,7 @@ repository = "https://github.com/mezmo/aura"
 strip = "symbols"
 
 [workspace.dependencies]
+workspace-hack = { path = "crates/workspace-hack" }
 rig-core = { git = "https://github.com/mezmo/rig.git", rev = "097d08d6188c76debabedddd2ac65ca5bffd2863", default-features = false, features = ["rmcp", "reqwest-rustls"] }
 # The fork's vendored copy (versioned "0.3.10" but carrying prompt-caching
 # support beyond the crates.io release of that number), building against the
@@ -69,6 +83,8 @@ opentelemetry = "0.27"
 opentelemetry_sdk = { version = "0.27", features = ["rt-tokio"] }
 opentelemetry-otlp = { version = "0.27", features = ["tonic", "tls-roots", "http-proto", "reqwest-client"] }
 tracing-opentelemetry = "0.28"
+opentelemetry-prometheus = "0.27"
+prometheus = { version = "0.13", default-features = false }
 # Matches the tonic version opentelemetry-otlp 0.27 resolves to. Direct
 # dependency only for `ClientTlsConfig`, which opentelemetry-otlp takes in
 # its public API without re-exporting.

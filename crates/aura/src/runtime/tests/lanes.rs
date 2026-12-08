@@ -15,7 +15,7 @@ fn chat(name: &str) -> SessionId {
 }
 
 fn conversation(chat_id: &str, agent: &str) -> Conversation {
-    Conversation::new(chat(chat_id), agent)
+    Conversation::new(chat(chat_id), agent).unwrap()
 }
 
 fn lane(chat_id: &str, agent: &str, number: u8) -> Lane {
@@ -82,6 +82,27 @@ fn assert_stopped_by_a_failed_start(events: &[Arc<SessionEvent>]) {
         ),
         other => panic!("not cancelled by the failed start: {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn an_overlong_lane_id_is_refused_before_admission() {
+    let h = harness(TestPreparer::new(&["a"], vec![]));
+    let id = "é".repeat(SessionId::MAX_CHARS);
+    let refused = h.runtime.start(on_chat(&id, "q")).await;
+    assert!(matches!(
+        refused,
+        Err(StartError::InvalidSessionId(
+            aura_events::InvalidSessionId::TooLong
+        ))
+    ));
+    assert!(
+        h.runtime
+            .list(&RunFilter::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(h.journal(&chat(&id)).await.is_empty());
 }
 
 /// The first start on a conversation takes its home lane. That lane's
@@ -237,7 +258,7 @@ async fn a_start_on_a_conversation_with_every_lane_busy_is_refused() {
         ],
     ));
 
-    let held = h
+    let first = h
         .runtime
         .start_attached(on_chat("c1", "q"), Attach::claiming())
         .await
@@ -249,14 +270,14 @@ async fn a_start_on_a_conversation_with_every_lane_busy_is_refused() {
         .unwrap();
     let third = h.runtime.start(on_chat("c1", "q")).await.unwrap();
     let fourth = h.runtime.start(on_chat("c1", "q")).await.unwrap();
-    assert_eq!(h.lane_of(held.run), 0);
+    assert_eq!(h.lane_of(first.run), 0);
     assert_eq!(h.lane_of(third), 2);
     assert_eq!(h.lane_of(fourth), 3);
 
     let expected = [
         BusyLane::RunningAndClaimed {
-            run: held.run,
-            by: held.subscription.observer().id.clone(),
+            run: first.run,
+            by: first.subscription.observer().id.clone(),
         },
         BusyLane::Claimed {
             by: claim.observer().id.clone(),
@@ -283,8 +304,8 @@ async fn a_start_on_a_conversation_with_every_lane_busy_is_refused() {
                      lane 0 running `{}`, claimed by observer `{}`; \
                      lane 1 claimed by observer `{}`; \
                      lane 2 running `{third}`; lane 3 running `{fourth}`",
-                    held.run,
-                    held.subscription.observer().id,
+                    first.run,
+                    first.subscription.observer().id,
                     claim.observer().id,
                 )
             );

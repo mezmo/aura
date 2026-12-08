@@ -30,6 +30,7 @@ use crate::streaming::{
     collect_stream_to_completion, process_sse_stream_full, sse_body,
 };
 use crate::types::*;
+use aura::metrics::{AgentRole, Ingress, RunMeasure};
 
 // ---------------------------------------------------------------------------
 // The runtime-backed chat path.
@@ -113,6 +114,7 @@ pub enum StartChatError {
 impl StartChatError {
     /// The HTTP response for the refusal, in the OpenAI error envelope:
     ///
+    /// - 400 when the conversation's lane id exceeds the session key bound.
     /// - 409 `session_busy` when every lane of the request's chat is busy,
     ///   with why each lane is. A start on one named session gets 409 too
     ///   when the session has a live run or another client holds its claim.
@@ -125,6 +127,11 @@ impl StartChatError {
     ///   this crate does not know.
     pub fn into_http_response(self) -> Response {
         match &self {
+            Self::Start(StartError::InvalidSessionId(error)) => error_response(
+                StatusCode::BAD_REQUEST,
+                error.to_string(),
+                "invalid_request_error",
+            ),
             Self::Start(busy @ StartError::ConversationBusy { .. }) => error_response(
                 StatusCode::CONFLICT,
                 format!("{busy}; wait for a lane to finish or use another chat_session_id"),
@@ -228,7 +235,7 @@ pub(crate) fn parse_request(
     let turn = TurnContext::new(
         format!("chatcmpl-{}", Uuid::new_v4()),
         format!("{provider}/{model}"),
-        Utc::now().timestamp() as u64,
+        u64::try_from(Utc::now().timestamp()).unwrap_or(0),
         req.max_tokens,
         chat.as_str(),
     );
@@ -905,7 +912,9 @@ pub async fn prepare_request(
         Arc::new(aura::skill_tool::SkillInvocationRecorder::new(
             data.session_store.skills(),
             skill_log.clone(),
-            chat_history.len() as u32 + 1,
+            u32::try_from(chat_history.len())
+                .unwrap_or(u32::MAX)
+                .saturating_add(1),
         ))
     });
 
@@ -983,7 +992,7 @@ pub async fn prepare_request(
     let (provider, model) = streaming_agent.get_provider_info();
     let model_str = format!("{provider}/{model}");
     let completion_id = format!("chatcmpl-{}", Uuid::new_v4());
-    let created_timestamp = Utc::now().timestamp() as u64;
+    let created_timestamp = u64::try_from(Utc::now().timestamp()).unwrap_or(0);
 
     let user_id = req.user.clone().filter(|u| !u.is_empty());
     let metadata_json = req
@@ -1043,7 +1052,16 @@ pub async fn chat_completions(
         );
     }
 
-    let chat_session_id = chat_session_id(req.metadata.as_ref(), &headers);
+    let chat_session_id = match chat_session_id(req.metadata.as_ref(), &headers) {
+        Ok(id) => id,
+        Err(error) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                error.to_string(),
+                "invalid_request_error",
+            );
+        }
+    };
 
     // Convert HeaderMap to HashMap for framework-agnostic passing
     let req_headers_map: HashMap<String, String> = headers
@@ -1149,13 +1167,15 @@ pub async fn execute_completion(
     config: CompletionConfig,
     delivery: DeliveryMode,
 ) {
-    let _active_guard = ActiveRequestGuard::new(config.active_requests.clone());
+    let _active_guard = ActiveRequestGuard::new(config.active_requests.clone(), Ingress::Http);
 
     let _resource_guard =
         RequestResourceGuard::new(config.request_id.clone(), config.pending_approvals.clone());
 
     let invocation_parameters = aura::logging::llm_invocation_parameters(&setup.config.agent.llm);
     let orchestration_enabled = setup.config.orchestration_enabled();
+    let agent_name = setup.config.agent_id().to_owned();
+    let started = tokio::time::Instant::now();
 
     // Destructure to move chat_history instead of cloning
     let RequestSetup {
@@ -1187,6 +1207,7 @@ pub async fn execute_completion(
         .await;
     let cancel_tx = run.cancel_token();
     let usage_state = run.usage().clone();
+    let work_end = run.work_end();
 
     // The run's events are buffered from the moment it starts, so taking the
     // receiver after `stream` returns loses nothing it already emitted.
@@ -1226,6 +1247,12 @@ pub async fn execute_completion(
             let (outcome, termination) =
                 collect_stream_to_completion(&config.stream_config, &config.turn_context, stream)
                     .await;
+            let termination = collected_termination(
+                termination,
+                &config.stream_shutdown_token,
+                started.elapsed(),
+                config.timeout_duration,
+            );
 
             if outcome.usage.is_some() && !outcome.content.is_empty() {
                 response_content.set(outcome.content.clone());
@@ -1253,7 +1280,7 @@ pub async fn execute_completion(
                 rehydrated_skills,
             };
 
-            process_sse_stream_full(
+            let termination = process_sse_stream_full(
                 &config.stream_config,
                 &config.turn_context,
                 stream,
@@ -1265,11 +1292,32 @@ pub async fn execute_completion(
                 config.inactivity_timeout,
                 callbacks,
             )
-            .await
+            .await;
+            collected_termination(
+                termination,
+                &config.stream_shutdown_token,
+                started.elapsed(),
+                config.timeout_duration,
+            )
         }
     };
 
+    let duration = run_duration(started, work_end.as_ref(), &config.stream_shutdown_token).await;
     otel_ctx.record_output(&termination);
+    aura::metrics::record_run(RunMeasure {
+        agent: &agent_name,
+        ingress: Ingress::Http,
+        role: AgentRole::Main,
+        orchestration: orchestration_enabled,
+        error_type: termination.error_type(),
+        duration,
+        inference_calls: Some(usage_state.llm_turns()),
+        // An orchestrated run gets no per-run tool count: the hook that
+        // counts them is only on a single agent's stream, and worker and
+        // coordinator tool calls are measured per tool in
+        // gen_ai.execute_tool.duration instead.
+        tool_calls: (!orchestration_enabled).then(|| usage_state.tool_calls()),
+    });
 
     match &termination {
         StreamTermination::Complete => {
@@ -1290,6 +1338,63 @@ pub async fn execute_completion(
     }
 
     aura::logging::flush_tracer().await;
+}
+
+/// How long a run's reader waits for the run's work to end before recording
+/// the run, once its stream has ended (`AgentRun::work_end`).
+pub(crate) const WORK_END_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Reads how long a run took as its stream ended, then waits for the run's
+/// work to end (`WorkEnd::wait`), so the usage the caller reads next holds
+/// what that work recorded and the duration leaves the wait out. A task
+/// that is stopped drops its streams on the way out, and what their meters
+/// record then lands before the caller records the run. A worker stuck in a
+/// tool holds the task past the grace, and the caller goes on without it.
+/// The wait ends once `drain`, the server's stream drain, begins, since the
+/// drain aborts the caller a few seconds later and a caller that waited
+/// through it would lose the run's record.
+pub(crate) async fn run_duration(
+    started: tokio::time::Instant,
+    work_end: Option<&aura::streaming::WorkEnd>,
+    drain: &tokio_util::sync::CancellationToken,
+) -> std::time::Duration {
+    let duration = started.elapsed();
+    if let Some(work_end) = work_end {
+        work_end.wait(WORK_END_GRACE, drain).await;
+    }
+    duration
+}
+
+/// How a run ended, for the run metric, from how its stream ended. A run
+/// the server's drain or its deadline stops ends its stream with an error,
+/// or with no item at all when an orchestrated run is cancelled, so read
+/// off the stream alone it is a provider failure or a normal end: the
+/// collecting path has no timers of its own, and the SSE path's can lose
+/// the race to such an ending. A cancelled shutdown token names the drain,
+/// and a run at or past its deadline names the timeout.
+fn collected_termination(
+    from_stream: StreamTermination,
+    shutdown: &tokio_util::sync::CancellationToken,
+    elapsed: std::time::Duration,
+    timeout: Option<std::time::Duration>,
+) -> StreamTermination {
+    run_cut(shutdown, elapsed, timeout).unwrap_or(from_stream)
+}
+
+/// `Shutdown` once the drain has begun, `Timeout` for a run that ran for
+/// its deadline or past it, and `None` for a run neither stopped.
+pub(crate) fn run_cut(
+    shutdown: &tokio_util::sync::CancellationToken,
+    elapsed: std::time::Duration,
+    timeout: Option<std::time::Duration>,
+) -> Option<StreamTermination> {
+    if shutdown.is_cancelled() {
+        return Some(StreamTermination::Shutdown);
+    }
+    if timeout.is_some_and(|timeout| elapsed >= timeout) {
+        return Some(StreamTermination::Timeout);
+    }
+    None
 }
 
 /// Build the final JSON response for non-streaming completions.
@@ -1324,7 +1429,7 @@ fn completion_response(
     (prompt_tokens, completion_tokens, total_tokens): (u64, u64, u64),
 ) -> ChatCompletionResponse {
     let finish_reason = if let Some(max) = max_tokens {
-        if completion_tokens >= max as u64 {
+        if completion_tokens >= u64::from(max) {
             "length"
         } else {
             "stop"
@@ -1707,7 +1812,7 @@ fn convert_tool_message(
 pub async fn health(State(state): State<Arc<AppState>>) -> Response {
     let ping_started = std::time::Instant::now();
     let ping = state.session_store.ping().await;
-    let ping_ms = ping_started.elapsed().as_millis() as u64;
+    let ping_ms = u64::try_from(ping_started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     Json(serde_json::json!({
         "status": if ping.is_ok() { "healthy" } else { "degraded" },
@@ -1960,19 +2065,21 @@ pub async fn resolve_approval(
 fn chat_session_id(
     metadata: Option<&HashMap<String, String>>,
     headers: &HeaderMap,
-) -> aura::SessionId {
+) -> Result<aura::SessionId, aura_events::InvalidSessionId> {
     let header = |name: &str| {
         headers
             .get(name)
             .and_then(|value| value.to_str().ok())
-            .and_then(aura::SessionId::non_empty)
+            .filter(|value| !value.trim().is_empty())
     };
     metadata
         .and_then(|m| m.get("chat_session_id"))
-        .and_then(aura::SessionId::non_empty)
+        .map(String::as_str)
+        .filter(|value| !value.trim().is_empty())
         .or_else(|| header("X-Chat-Session-Id"))
         .or_else(|| header("x-openwebui-chat-id"))
-        .unwrap_or_else(generate_chat_session_id)
+        .map(aura::SessionId::new)
+        .unwrap_or_else(|| Ok(generate_chat_session_id()))
 }
 
 /// Generate a chat session ID (simple GUID)
@@ -2101,6 +2208,84 @@ fn error_response(
 
 #[cfg(test)]
 mod tests {
+    /// A run's duration stops as its stream ends, whatever the wait for its
+    /// work adds, and the server's drain cuts that wait short so the run is
+    /// recorded before the drain aborts its reader.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_s_duration_leaves_out_the_wait_for_its_work() {
+        use std::time::Duration;
+        use tokio_util::sync::CancellationToken;
+
+        let stuck = aura::streaming::AgentRun::new(
+            Box::pin(futures_util::stream::empty()),
+            CancellationToken::new(),
+            aura::UsageState::new(),
+        )
+        .ending_with(CancellationToken::new());
+        let work_end = stuck.work_end();
+        let drain = CancellationToken::new();
+
+        let started = tokio::time::Instant::now();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let duration = super::run_duration(started, work_end.as_ref(), &drain).await;
+        assert_eq!(duration, Duration::from_secs(2));
+        assert_eq!(
+            started.elapsed(),
+            Duration::from_secs(2) + super::WORK_END_GRACE
+        );
+
+        drain.cancel();
+        let started = tokio::time::Instant::now();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let duration = super::run_duration(started, work_end.as_ref(), &drain).await;
+        assert_eq!(duration, Duration::from_secs(2));
+        assert_eq!(
+            started.elapsed(),
+            Duration::from_secs(2),
+            "the drain waits for nothing"
+        );
+    }
+
+    /// The collecting path reads a stopped run off its stream as a failure
+    /// or a normal end; the drain and the deadline name it instead.
+    #[test]
+    fn a_collected_run_s_ending_names_the_drain_or_the_deadline() {
+        use super::StreamTermination as T;
+        use super::collected_termination as ending;
+        use std::time::Duration;
+
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let limit = Some(Duration::from_secs(30));
+        let early = Duration::from_secs(1);
+        let late = Duration::from_secs(30);
+        let error = || T::StreamError("x".into());
+        assert!(matches!(
+            ending(T::Complete, &shutdown, early, limit),
+            T::Complete
+        ));
+        assert!(matches!(
+            ending(error(), &shutdown, early, limit),
+            T::StreamError(_)
+        ));
+        assert!(matches!(
+            ending(T::Complete, &shutdown, late, limit),
+            T::Timeout
+        ));
+        assert!(matches!(
+            ending(error(), &shutdown, late, limit),
+            T::Timeout
+        ));
+        assert!(matches!(
+            ending(T::Complete, &shutdown, late, None),
+            T::Complete
+        ));
+        shutdown.cancel();
+        assert!(matches!(
+            ending(T::Complete, &shutdown, early, None),
+            T::Shutdown
+        ));
+    }
+
     use super::*;
     use crate::types::{ChatMessage, ChatMessageFunctionCall, ChatMessageToolCall, Role};
     use aura::skill_tool::{LOAD_SKILL_TOOL_NAME, READ_SKILL_FILE_TOOL_NAME};
@@ -2130,13 +2315,14 @@ mod tests {
             let id = chat_session_id(
                 Some(&metadata("from-metadata")),
                 &headers(&[("X-Chat-Session-Id", "from-header")]),
-            );
+            )
+            .unwrap();
             assert_eq!(id, "from-metadata");
         }
 
         #[test]
         fn the_openwebui_header_is_the_last_given_source() {
-            let id = chat_session_id(None, &headers(&[("x-openwebui-chat-id", "owui-1")]));
+            let id = chat_session_id(None, &headers(&[("x-openwebui-chat-id", "owui-1")])).unwrap();
             assert_eq!(id, "owui-1");
         }
 
@@ -2145,18 +2331,37 @@ mod tests {
             let id = chat_session_id(
                 Some(&metadata("  ")),
                 &headers(&[("X-Chat-Session-Id", ""), ("x-openwebui-chat-id", "owui-1")]),
-            );
+            )
+            .unwrap();
             assert_eq!(id, "owui-1");
         }
 
         #[test]
         fn only_blank_values_get_a_fresh_id_each_time() {
             let blank = headers(&[("X-Chat-Session-Id", "")]);
-            let first = chat_session_id(Some(&metadata("")), &blank);
-            let second = chat_session_id(Some(&metadata("")), &blank);
+            let first = chat_session_id(Some(&metadata("")), &blank).unwrap();
+            let second = chat_session_id(Some(&metadata("")), &blank).unwrap();
 
             assert!(first.as_str().starts_with("cs_"), "got: {first}");
             assert_ne!(first, second);
+        }
+
+        #[test]
+        fn overlong_values_are_rejected_instead_of_replaced() {
+            let overlong = "a".repeat(aura::SessionId::MAX_CHARS + 1);
+            assert_eq!(
+                chat_session_id(Some(&metadata(&overlong)), &HeaderMap::new()),
+                Err(aura_events::InvalidSessionId::TooLong)
+            );
+            let mut headers = HeaderMap::new();
+            for name in ["x-chat-session-id", "x-openwebui-chat-id"] {
+                headers.clear();
+                headers.insert(name, HeaderValue::from_str(&overlong).unwrap());
+                assert_eq!(
+                    chat_session_id(None, &headers),
+                    Err(aura_events::InvalidSessionId::TooLong)
+                );
+            }
         }
     }
 
@@ -3780,7 +3985,7 @@ source = '{}'
         fn lane(agent: &str, n: usize) -> Lane {
             let n = u8::try_from(n).expect("a lane number fits a u8");
             Lane::new(
-                Conversation::new(session(), agent),
+                Conversation::new(session(), agent).unwrap(),
                 LaneNumber::new(n).expect("a lane number below the cap"),
             )
         }
@@ -3791,7 +3996,7 @@ source = '{}'
             state
                 .runtime
                 .list(&RunFilter {
-                    conversation: Some(Conversation::new(session(), agent)),
+                    conversation: Some(Conversation::new(session(), agent).unwrap()),
                     ..RunFilter::default()
                 })
                 .await
@@ -4046,11 +4251,11 @@ source = '{}'
         #[tokio::test]
         async fn a_second_request_on_a_busy_chat_streams_a_full_body() {
             let gate = Arc::new(tokio::sync::Semaphore::new(0));
-            let held = Arc::clone(&gate);
+            let gate_for_first_run = Arc::clone(&gate);
             let runs = AtomicUsize::new(0);
             let mut state = runtime_state(vec![config("solo")], move |_, run| {
                 match runs.fetch_add(1, Ordering::SeqCst) {
-                    0 => gated(&held, run, "answer 1"),
+                    0 => gated(&gate_for_first_run, run, "answer 1"),
                     _ => gated(&Arc::new(tokio::sync::Semaphore::new(1)), run, "answer 2"),
                 }
             });
@@ -4402,6 +4607,16 @@ source = '{}'
             assert_eq!(lanes, [Some(0), Some(0)]);
         }
 
+        #[tokio::test]
+        async fn an_invalid_lane_id_is_a_bad_request() {
+            let error = super::super::StartChatError::Start(
+                aura::runtime::StartError::InvalidSessionId(aura_events::InvalidSessionId::TooLong),
+            );
+            let (status, _, kind) = refusal(error.into_http_response()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(kind, "invalid_request_error");
+        }
+
         /// A start on one named session is 409 when the session has a live
         /// run or another client holds its claim, each with its own message.
         /// A chat request starts on a conversation and never gets either,
@@ -4529,9 +4744,9 @@ source = '{}'
         #[tokio::test]
         async fn a_non_streaming_client_that_leaves_does_not_stop_the_run() {
             let gate = Arc::new(tokio::sync::Semaphore::new(0));
-            let held = Arc::clone(&gate);
+            let gate_for_run = Arc::clone(&gate);
             let state = state_over(vec![config("solo")], move |_, run| {
-                gated(&held, run, "late answer")
+                gated(&gate_for_run, run, "late answer")
             });
 
             let mut request = Box::pin(send(&state, chat(None, false)));

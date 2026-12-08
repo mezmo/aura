@@ -94,7 +94,8 @@ impl SkillInvocationStore for RedisSkillInvocationStore {
         let mut pipe = redis::pipe();
         pipe.hset_nx(&key, dedup_key, payload).ignore();
         if let Some(ttl) = self.ttl_secs {
-            pipe.expire(&key, ttl.get() as i64).ignore();
+            pipe.expire(&key, i64::try_from(ttl.get()).unwrap_or(i64::MAX))
+                .ignore();
         }
         pipe.query_async::<()>(&mut conn).await.map_err(request_err)
     }

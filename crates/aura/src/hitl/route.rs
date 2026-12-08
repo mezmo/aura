@@ -642,8 +642,18 @@ impl WebhookClient {
         wire: &ApprovalRequestWire<'_>,
         timeout: Duration,
     ) -> Result<WebhookReply, ApprovalError> {
+        let deadline = Instant::now() + timeout;
+        let mut url = reqwest::Url::parse(self.url.as_str())
+            .map_err(|e| ApprovalError::Transport(e.to_string()))?;
+        // Mezmo Governance reads `response_type` from the POST query. Name it so
+        // a change to its default does not change how Aura waits; a value in the
+        // configured URL wins.
+        if !url.query_pairs().any(|(name, _)| name == "response_type") {
+            url.query_pairs_mut()
+                .append_pair("response_type", DEFAULT_RESPONSE_TYPE);
+        }
         let builder = self
-            .apply_operator_headers(self.client.post(self.url.as_str()).json(wire))
+            .apply_operator_headers(self.client.post(url).json(wire))
             .timeout(timeout);
         match builder.send().await {
             Err(e) if e.is_timeout() => Ok(WebhookReply::TimedOut { waited: timeout }),
@@ -654,6 +664,15 @@ impl WebhookClient {
                     return Err(ApprovalError::BadStatus {
                         status: status.as_u16(),
                     });
+                }
+                // 207: the receiver recorded the request but still reads it as waiting
+                // on a person. Mezmo Governance can answer so just after an approval
+                // wakes its sync wait; ask its status lookup until it has the decision.
+                // Holdover until true park (mezmo/aura#271); see `poll_pending`.
+                if status == reqwest::StatusCode::MULTI_STATUS {
+                    return self
+                        .poll_pending(&wire.decision_id.to_string(), deadline, timeout)
+                        .await;
                 }
                 // Cloned here because `json()` consumes the response.
                 let response_headers = resp.headers().clone();
@@ -671,6 +690,72 @@ impl WebhookClient {
         }
     }
 }
+
+impl WebhookClient {
+    /// GET the webhook URL with `decision_id` as its only query, once a second,
+    /// until it answers other than 207 or `deadline` passes.
+    ///
+    /// Compatibility holdover, not the design: Aura does not truly park a run
+    /// yet, so it holds the call open and polls. Remove this loop, and the 207
+    /// branch that calls it, when true park lands (mezmo/aura#271, blocked by
+    /// mezmo/aura#210 and mezmo/aura#1002).
+    async fn poll_pending(
+        &self,
+        decision_id: &str,
+        deadline: Instant,
+        timeout: Duration,
+    ) -> Result<WebhookReply, ApprovalError> {
+        let mut url = reqwest::Url::parse(self.url.as_str())
+            .map_err(|e| ApprovalError::Transport(e.to_string()))?;
+        url.query_pairs_mut()
+            .clear()
+            .append_pair("decision_id", decision_id);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(WebhookReply::TimedOut { waited: timeout });
+            }
+            let resp = match self
+                .apply_operator_headers(self.client.get(url.clone()))
+                .timeout(left)
+                .send()
+                .await
+            {
+                Err(e) if e.is_timeout() => return Ok(WebhookReply::TimedOut { waited: timeout }),
+                Err(e) => return Err(ApprovalError::Transport(e.to_string())),
+                Ok(resp) => resp,
+            };
+            let status = resp.status();
+            if status == reqwest::StatusCode::MULTI_STATUS {
+                // Measure again: the lookup itself used up part of `left`.
+                let left = deadline.saturating_duration_since(Instant::now());
+                tokio::time::sleep(PENDING_POLL.min(left)).await;
+                continue;
+            }
+            if !status.is_success() {
+                return Err(ApprovalError::BadStatus {
+                    status: status.as_u16(),
+                });
+            }
+            let response_headers = resp.headers().clone();
+            return match resp.json::<ApprovalDecisionWire>().await {
+                Ok(wire) => Ok(WebhookReply::Decided {
+                    decision: ApprovalDecision::from(wire),
+                    response_headers,
+                }),
+                Err(e) if e.is_timeout() => Ok(WebhookReply::TimedOut { waited: timeout }),
+                Err(e) => Err(ApprovalError::Parse(e.to_string())),
+            };
+        }
+    }
+}
+
+/// How often [`WebhookClient::poll_pending`] asks again.
+const PENDING_POLL: Duration = Duration::from_secs(1);
+
+/// `response_type` the unsigned POST sends when the configured URL names none:
+/// Governance holds the POST open for a decision.
+const DEFAULT_RESPONSE_TYPE: &str = "sync";
 
 /// A configured webhook URL that would carry signed traffic in plaintext.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -2449,19 +2534,63 @@ mod tests {
         }
     }
 
+    thread_local! {
+        static THREAD_WARN_LOG: std::cell::RefCell<Option<Vec<u8>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// A writer into the calling thread's `THREAD_WARN_LOG` buffer.
+    struct ThreadWarnLog;
+
+    impl std::io::Write for ThreadWarnLog {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            THREAD_WARN_LOG.with_borrow_mut(|log| {
+                if let Some(log) = log {
+                    log.extend_from_slice(bytes);
+                }
+            });
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Capture what `body` logs at WARN and above on this thread, as text.
+    ///
+    /// Tracing caches a callsite's interest on its first hit, from the
+    /// subscriber of the thread that hits it. A thread-local subscriber
+    /// misses an event whose callsite another thread with no subscriber hit
+    /// first, so this captures through a global subscriber that writes each
+    /// line to the emitting thread's buffer and drops lines from threads
+    /// that are not capturing.
+    fn capture_thread_warn_log<R>(body: impl FnOnce() -> R) -> (R, String) {
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            tracing::subscriber::set_global_default(
+                tracing_subscriber::fmt()
+                    .with_writer(|| ThreadWarnLog)
+                    .with_max_level(tracing::Level::WARN)
+                    .with_ansi(false)
+                    .finish(),
+            )
+            .expect("no other global subscriber in the aura lib tests");
+            // A callsite first hit between the subscriber's registration and
+            // its install as the global default is cached as disabled.
+            tracing::callsite::rebuild_interest_cache();
+        });
+
+        THREAD_WARN_LOG.set(Some(Vec::new()));
+        let output = body();
+        let log = THREAD_WARN_LOG.take().unwrap_or_default();
+        (output, String::from_utf8_lossy(&log).into_owned())
+    }
+
     #[test]
     fn webhook_headers_invalid_value_skipped_with_warning_and_no_leak() {
         // A header VALUE with forbidden control characters must be skipped,
         // a warning must be emitted, and the value must NOT appear in the
         // captured log (the header name may).
-        use std::sync::Arc;
-
-        let buf = Arc::new(CapturedLog(std::sync::Mutex::new(Vec::new())));
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(buf.clone())
-            .with_max_level(tracing::Level::WARN)
-            .with_ansi(false)
-            .finish();
 
         // A valid header name paired with a value containing CR/LF (forbidden
         // in field values per RFC 7230) alongside a valid entry that must
@@ -2471,10 +2600,21 @@ mod tests {
             make_req_headers(&[("x-bad", "unique-secret\r\ninvalid"), ("x-valid", "ok")]);
         let headers_from_request = std::collections::HashMap::new();
 
-        let header_map = tracing::subscriber::with_default(subscriber, || {
+        let (header_map, log) = capture_thread_warn_log(|| {
+            // Another thread with no subscriber reaches the same warning
+            // first, as a concurrent test such as
+            // `webhook_headers_invalid_skipped` can.
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    crate::webhook_utils::resolve_headers(
+                        &static_headers,
+                        &headers_from_request,
+                        None,
+                    )
+                });
+            });
             crate::webhook_utils::resolve_headers(&static_headers, &headers_from_request, None)
         });
-        let log = String::from_utf8_lossy(&buf.0.lock().unwrap()).to_string();
 
         // (a) the invalid entry is skipped; the valid one remains.
         assert_eq!(header_map.get("x-valid").unwrap(), "ok");
@@ -2748,6 +2888,153 @@ mod tests {
             captured_bare, captured_empty,
             "WebhookClient::new and new_with_headers(HeaderMap::new()) must produce \
              byte-for-byte identical requests\n--- bare ---\n{captured_bare}\n--- empty ---\n{captured_empty}"
+        );
+    }
+
+    /// Governance answers 207 while a workflow still waits on a person. Its sync
+    /// answer, sent the moment an approval wakes it, can still read the workflow
+    /// as pending; the status lookup then has the decision.
+    #[tokio::test]
+    async fn webhook_pending_answer_is_rechecked_by_decision_id() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(2);
+        tokio::spawn(async move {
+            for (status, body) in [
+                (
+                    "207 Multi-Status",
+                    "{\"approved\": false, \"reason\": null}",
+                ),
+                ("200 OK", "{\"approved\": true, \"reason\": null}"),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let captured = read_full_request(&mut socket).await;
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = tx.send(captured).await;
+            }
+        });
+
+        let client = super::WebhookClient::new(
+            super::build_webhook_client(),
+            aura_config::WebhookUrl::new(format!(
+                "http://127.0.0.1:{port}/authorize?response_type=sync"
+            ))
+            .unwrap(),
+        );
+        let route = super::DecisionRoute::Webhook {
+            client,
+            timeout: std::time::Duration::from_secs(5),
+        };
+        let request = make_approval_request();
+        let decision_id = request.decision_id.to_string();
+        let cancel = crate::request_cancellation::RequestCancelToken::unbound();
+        let outcome = route.decide(request, &cancel).await.unwrap();
+
+        assert_eq!(
+            outcome,
+            ApprovalOutcome::Decided(ApprovalDecision::Approved)
+        );
+        let _post = rx.recv().await.unwrap();
+        let lookup = rx.recv().await.unwrap();
+        assert!(
+            lookup.starts_with(&format!("GET /authorize?decision_id={decision_id} ")),
+            "status lookup by decision id, got: {lookup}"
+        );
+    }
+
+    /// A status lookup that is slow to answer 207 must not push the wait past
+    /// the route timeout: the pause before the next lookup ends at the deadline.
+    #[tokio::test]
+    async fn webhook_slow_pending_lookup_times_out_at_the_deadline() {
+        use tokio::io::AsyncWriteExt;
+
+        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+        const SLOW_LOOKUP: std::time::Duration = std::time::Duration::from_millis(2500);
+        const MARGIN: std::time::Duration = std::time::Duration::from_millis(300);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for delay in [std::time::Duration::ZERO, SLOW_LOOKUP] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = read_full_request(&mut socket).await;
+                tokio::time::sleep(delay).await;
+                let body = "{\"approved\": false, \"reason\": null}";
+                let response = format!(
+                    "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let client = super::WebhookClient::new(
+            super::build_webhook_client(),
+            aura_config::WebhookUrl::new(format!("http://127.0.0.1:{port}/authorize")).unwrap(),
+        );
+        let route = super::DecisionRoute::Webhook {
+            client,
+            timeout: TIMEOUT,
+        };
+        let cancel = crate::request_cancellation::RequestCancelToken::unbound();
+        let started = std::time::Instant::now();
+        let outcome = route
+            .decide(make_approval_request(), &cancel)
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(outcome, ApprovalOutcome::TimedOut { waited: TIMEOUT });
+        assert!(
+            elapsed <= TIMEOUT + MARGIN,
+            "returned {elapsed:?} after a {TIMEOUT:?} timeout"
+        );
+    }
+
+    /// Send one unsigned approval POST to a capturing receiver at `path` and
+    /// return the captured request.
+    async fn captured_unsigned_post(path: &str) -> String {
+        let (port, mut rx) = spawn_capturing_webhook(1).await;
+        let client = super::WebhookClient::new(
+            super::build_webhook_client(),
+            aura_config::WebhookUrl::new(format!("http://127.0.0.1:{port}{path}")).unwrap(),
+        );
+        let route = super::DecisionRoute::Webhook {
+            client,
+            timeout: std::time::Duration::from_secs(5),
+        };
+        let cancel = crate::request_cancellation::RequestCancelToken::unbound();
+        route
+            .decide(make_approval_request(), &cancel)
+            .await
+            .unwrap();
+        rx.recv().await.unwrap()
+    }
+
+    /// Governance reads `response_type` from the POST query and defaults it
+    /// itself. A URL that names none gets `sync`, after its other query pairs.
+    #[tokio::test]
+    async fn webhook_post_defaults_response_type_to_sync() {
+        let captured = captured_unsigned_post("/authorize?tenant=a").await;
+        assert!(
+            captured.starts_with("POST /authorize?tenant=a&response_type=sync "),
+            "got: {captured}"
+        );
+    }
+
+    /// An operator's `response_type` in the URL wins, sent once.
+    #[tokio::test]
+    async fn webhook_post_keeps_a_configured_response_type() {
+        let captured = captured_unsigned_post("/authorize?response_type=poll").await;
+        assert!(
+            captured.starts_with("POST /authorize?response_type=poll "),
+            "got: {captured}"
         );
     }
 }

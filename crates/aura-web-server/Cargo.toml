@@ -40,6 +40,13 @@ a2a = { package = "a2a-lf", git = "https://github.com/a2aproject/a2a-rs.git", ta
 a2a-server = { package = "a2a-server-lf", git = "https://github.com/a2aproject/a2a-rs.git", tag = "a2a-server-lf-v0.3.1" }
 
 redis = { version = "0.32", default-features = false, features = ["tokio-comp", "connection-manager", "script", "keep-alive"], optional = true }
+workspace-hack.workspace = true
+
+# SQLite event streams for the journal-store backend
+# (`AURA_SESSION_STORE=sqlite`); see `src/session_store/epoch_journal.rs`.
+# Default features stay off: Epoch's defaults pull esdb and redis backends
+# this server never uses.
+epoch-journal = { version = "0.2.0-beta.4", default-features = false, features = ["sqlite"], optional = true }
 
 [features]
 default = ["otel"]
@@ -48,6 +55,11 @@ otel = ["aura/otel", "dep:tracing-opentelemetry", "dep:opentelemetry"]
 # Redis/Valkey session-store backend (`AURA_SESSION_STORE=redis`).
 # The in-memory backend is always compiled; this only gates the Redis client.
 session-store-redis = ["dep:redis"]
+
+# SQLite journal session-store backend (`AURA_SESSION_STORE=sqlite`).
+# Durable session journals over Epoch's SQLite streams; approvals, tasks,
+# skills, runs and the bus stay in memory on this backend.
+session-store-sqlite = ["dep:epoch-journal"]
 
 # Integration test feature flags
 # Parent flag - enables all integration tests
@@ -106,14 +118,18 @@ aura = { path = "../aura", features = ["test-support"] }
 tower = "0.5"
 http-body-util = "0.1"
 tempfile = "3"
+# Direct SQLite access for the journal adapter's boundary and lock
+# fixtures: stored-row shapes the public append path cannot produce.
+# The same rusqlite version the epoch-journal sqlite feature builds on.
+rusqlite = { version = "0.37", features = ["bundled"] }
 aura-config = { path = "../aura-config", features = ["test_util"] }
 wiremock = "0.6"
 tracing-subscriber = { workspace = true }
 
 # Exhaustively explores interleavings of the task-cancel map, which a stress
 # test cannot reach: the window is one mutex release and reacquire wide.
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(aura_loom)'] }
+[lints]
+workspace = true
 
 # Not a dev-dependency: the lib itself swaps in loom's mutex under this cfg,
 # which is never set by a normal build.

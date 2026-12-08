@@ -144,6 +144,28 @@ impl StreamClaim {
     }
 }
 
+/// The end of a run's work.
+#[derive(Clone)]
+pub struct WorkEnd(CancellationToken);
+
+impl WorkEnd {
+    /// Waits for the work to end, up to `grace`, and no longer once `stop`
+    /// is cancelled.
+    pub async fn wait(&self, grace: std::time::Duration, stop: &CancellationToken) {
+        tokio::select! {
+            biased;
+            () = self.0.cancelled() => {}
+            () = stop.cancelled() => tracing::debug!(
+                "the server is draining; recording the run without waiting for its work to end"
+            ),
+            () = tokio::time::sleep(grace) => tracing::warn!(
+                ?grace,
+                "the run's work did not end within the grace; recording the run without what its streams still hold"
+            ),
+        }
+    }
+}
+
 /// A started run: the events it produces, the token that cancels it, and the
 /// usage it accumulates.
 pub struct AgentRun {
@@ -154,6 +176,8 @@ pub struct AgentRun {
     guard: DropGuard,
     /// The run's context.
     run: Option<std::sync::Arc<RunContext>>,
+    /// The end of the run's work.
+    work_end: Option<WorkEnd>,
 }
 
 impl AgentRun {
@@ -172,6 +196,7 @@ impl AgentRun {
             cancel,
             usage,
             run: None,
+            work_end: None,
         }
     }
 
@@ -186,6 +211,22 @@ impl AgentRun {
     /// The run's context, if the agent gave one through [`within`](Self::within).
     pub fn run_context(&self) -> Option<&std::sync::Arc<RunContext>> {
         self.run.as_ref()
+    }
+
+    /// Names the token the run's task cancels once its work has ended, for a
+    /// run whose task outlives the stream: an orchestration's task drops its
+    /// coordinator's and workers' streams after the stream its caller reads
+    /// has ended.
+    #[must_use]
+    pub fn ending_with(mut self, ended: CancellationToken) -> Self {
+        self.work_end = Some(WorkEnd(ended));
+        self
+    }
+
+    /// The end of the run's work, when its task outlives the stream. A
+    /// single agent's work is the stream itself, and ends with it.
+    pub fn work_end(&self) -> Option<WorkEnd> {
+        self.work_end.clone()
     }
 
     /// A run that does nothing, whose stream yields `refused` and ends.
@@ -547,6 +588,66 @@ pub trait StreamingAgent: Send + Sync {
 
 #[cfg(test)]
 mod tests {
+
+    /// A run's reader waits for its work to end before recording it, up to
+    /// a grace: at once once the task has ended, no longer than the grace
+    /// when the task is stuck, and no longer once the server drains. A run
+    /// whose work is its stream has no end to wait for.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_s_work_end_is_waited_on_within_its_grace() {
+        use futures::stream;
+        use std::time::Duration;
+        use tokio_util::sync::CancellationToken;
+
+        let plain = super::AgentRun::new(
+            Box::pin(stream::empty()),
+            CancellationToken::new(),
+            crate::UsageState::new(),
+        );
+        assert!(plain.work_end().is_none());
+
+        let ended = CancellationToken::new();
+        let run = super::AgentRun::new(
+            Box::pin(stream::empty()),
+            CancellationToken::new(),
+            crate::UsageState::new(),
+        )
+        .ending_with(ended.clone());
+        let work_end = run.work_end().expect("an orchestration names its end");
+
+        let stop = CancellationToken::new();
+        let started = tokio::time::Instant::now();
+        work_end.wait(Duration::from_secs(5), &stop).await;
+        assert_eq!(
+            started.elapsed(),
+            Duration::from_secs(5),
+            "stuck: the grace"
+        );
+
+        let started = tokio::time::Instant::now();
+        let waiting = work_end.wait(Duration::from_secs(5), &stop);
+        tokio::pin!(waiting);
+        tokio::select! {
+            () = &mut waiting => panic!("stuck work held no stop"),
+            () = tokio::time::sleep(Duration::from_secs(1)) => stop.cancel(),
+        }
+        waiting.await;
+        assert_eq!(
+            started.elapsed(),
+            Duration::from_secs(1),
+            "stopped mid-wait: at the stop"
+        );
+        let started = tokio::time::Instant::now();
+        work_end.wait(Duration::from_secs(5), &stop).await;
+        assert_eq!(started.elapsed(), Duration::ZERO, "stopped: at once");
+
+        ended.cancel();
+        let started = tokio::time::Instant::now();
+        work_end
+            .wait(Duration::from_secs(5), &CancellationToken::new())
+            .await;
+        assert_eq!(started.elapsed(), Duration::ZERO, "ended: at once");
+    }
     use super::*;
     use futures::StreamExt;
     use std::sync::Arc;
@@ -653,7 +754,7 @@ mod tests {
     /// The guard moves to the stream, so the run outlives the handle for as
     /// long as someone is reading it.
     #[tokio::test]
-    async fn the_run_survives_the_handle_while_its_stream_is_held() {
+    async fn the_run_survives_the_handle_while_its_stream_is_read() {
         let (run, cancel) = empty_run();
         let mut events = run.into_events();
 

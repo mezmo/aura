@@ -69,6 +69,10 @@ pub struct FallbackToolExecutor {
     mcp_filter: Option<Vec<aura_config::GlobPattern>>,
     /// The id of the stream this executor wraps.
     stream_id: Option<String>,
+    /// The agent whose calls these are, as the metrics name it.
+    agent: crate::metrics::AgentLabels,
+    /// The usage state the run's tool calls are counted in.
+    tool_calls: Option<crate::UsageState>,
 }
 
 impl FallbackToolExecutor {
@@ -80,6 +84,8 @@ impl FallbackToolExecutor {
     /// * `mcp_filter` - The agent's effective `mcp_filter`, exactly as passed
     ///   to registration; execution re-applies it so a fallback call can't
     ///   reach a server the filter excluded
+    /// * `agent` - The labels every call is recorded under, in the tool
+    ///   execution and MCP operation metrics, as a native call's are
     ///
     /// # Note
     /// If `available_tools` is empty, no tool calls will ever be detected.
@@ -88,6 +94,7 @@ impl FallbackToolExecutor {
         mcp_manager: Arc<McpManager>,
         available_tools: Vec<String>,
         mcp_filter: Option<Vec<aura_config::GlobPattern>>,
+        agent: crate::metrics::AgentLabels,
     ) -> Self {
         debug!(
             tool_count = available_tools.len(),
@@ -98,7 +105,16 @@ impl FallbackToolExecutor {
             available_tools,
             mcp_filter,
             stream_id: None,
+            agent,
+            tool_calls: None,
         }
+    }
+
+    /// Counts each call it runs in `usage`, the run's, as the hook counts a
+    /// native call there.
+    pub(crate) fn counting_calls_in(mut self, usage: crate::UsageState) -> Self {
+        self.tool_calls = Some(usage);
+        self
     }
 
     /// Wraps the stream with id `stream_id`, so each call it runs is
@@ -192,13 +208,24 @@ impl FallbackToolExecutor {
                                     announce(stream_id, &tool_call_id, &parsed_call).await;
                                 }
 
+                                if let Some(usage) = &executor_clone.tool_calls {
+                                    usage.count_tool_call();
+                                }
+                                let started = std::time::Instant::now();
                                 let tool_result = executor_clone.mcp_manager
                                     .execute_fallback_tool(
+                                        &executor_clone.agent,
                                         &parsed_call.name,
                                         &parsed_call.arguments,
                                         executor_clone.mcp_filter.as_deref(),
                                     )
                                     .await;
+                                crate::metrics::record_tool_execution(
+                                    &executor_clone.agent,
+                                    &parsed_call.name,
+                                    fallback_error_type(&tool_result),
+                                    started.elapsed(),
+                                );
 
                                 match tool_result {
                                     Ok(result) => {
@@ -326,16 +353,35 @@ fn output_kind(output: &str) -> ToolResultKind {
     }
 }
 
+/// `error.type` of one fallback call, as [`crate::metered_tool`] classifies
+/// a native one: a tool that answered with an error text, or a call that
+/// failed. A fallback result is the server's text, with no JSON layer to
+/// read through.
+fn fallback_error_type(result: &Result<String, String>) -> Option<&'static str> {
+    match result {
+        Ok(output) => {
+            crate::tool_error_detection::is_reported_error(output).then_some("tool_error")
+        }
+        Err(_) => Some("tool_call_error"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A failed call is a tool error on the stream and a failed execution
+    /// in the metrics, as a native call's would be.
     #[tokio::test]
     async fn a_failed_fallback_call_yields_a_tool_error() {
+        if crate::metrics::is_available() {
+            crate::metrics::init(false).expect("metrics init");
+        }
         let executor = FallbackToolExecutor::new(
             Arc::new(McpManager::new()),
             vec!["does_not_exist".to_string()],
             None,
+            crate::metrics::AgentLabels::main("fallback-agent"),
         );
         let model_output = futures::stream::iter([
             Ok(StreamItem::StreamAssistantItem(
@@ -360,6 +406,33 @@ mod tests {
 
         assert_eq!(results.len(), 1, "{results:?}");
         assert_eq!(results[0].kind, ToolResultKind::Error, "{:?}", results[0]);
+        if crate::metrics::is_available() {
+            let text = crate::metrics::render_prometheus().expect("render");
+            let needle = r#"gen_ai_execute_tool_duration_seconds_count{aura_agent="fallback-agent",error_type="tool_call_error",gen_ai_agent_name="fallback-agent",gen_ai_tool_name="does_not_exist"} 1"#;
+            assert!(text.contains(needle), "missing {needle} in:\n{text}");
+        }
+    }
+
+    /// A call the executor runs counts in the run's tool calls, as a native
+    /// call counts there through the hook.
+    #[tokio::test]
+    async fn a_fallback_call_counts_in_the_run_s_tool_calls() {
+        let usage = crate::UsageState::new();
+        let items: Vec<_> = executor()
+            .counting_calls_in(usage.clone())
+            .wrap_stream(calls_lookup())
+            .collect()
+            .await;
+        assert!(
+            items.iter().any(|item| matches!(
+                item,
+                Ok(StreamItem::StreamUserItem(StreamedUserContent::ToolResult(
+                    _
+                )))
+            )),
+            "{items:?}"
+        );
+        assert_eq!(usage.tool_calls(), 1);
     }
 
     /// A model's text naming the `lookup` tool, then the end of its turn.
@@ -380,6 +453,7 @@ mod tests {
             Arc::new(McpManager::new()),
             vec!["lookup".to_string()],
             None,
+            crate::metrics::AgentLabels::main("test"),
         )
     }
 

@@ -306,8 +306,8 @@ pub(crate) fn update_status_bar_unlocked() {
     let sr = status_rows() as usize;
 
     let mut stdout = io::stdout();
-    let n = FRAME_LINES.load(Ordering::Relaxed) as i32;
-    let r = CURSOR_ROW.load(Ordering::Relaxed) as i32;
+    let n = i32::from(FRAME_LINES.load(Ordering::Relaxed));
+    let r = i32::from(CURSOR_ROW.load(Ordering::Relaxed));
     let _ = execute!(stdout, cursor::SavePosition);
     let down1 = n - r + 1;
     if down1 > 0 {

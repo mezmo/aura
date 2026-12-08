@@ -1,4 +1,4 @@
-lint:: lint-rust fmt-rust
+lint:: lint-rust fmt-rust lint-hakari
 clean:: clean-rust clean-node clean-report
 build:: build-rust
 
@@ -111,6 +111,21 @@ check-cli-http-only: $(DOCKER_ENV) ## Verify the HTTP-only (no-default-features)
 # creds this step lacks and time out on the IMDS fallback.
 update-lockfile: $(DOCKER_ENV) ## Regenerate Cargo.lock after version changes
 	$(RUN) env -u RUSTC_WRAPPER -u RUSTC_WORKSPACE_WRAPPER cargo update --quiet --workspace
+
+# hakari reads the dependency graph and never compiles, so it strips the
+# sccache wrapper for the same reason as update-lockfile.
+.PHONY:hakari
+hakari: $(DOCKER_ENV) ## Regenerate crates/workspace-hack after a dependency or feature change
+	$(RUN) env -u RUSTC_WRAPPER -u RUSTC_WORKSPACE_WRAPPER cargo hakari generate
+	$(RUN) env -u RUSTC_WRAPPER -u RUSTC_WORKSPACE_WRAPPER cargo hakari manage-deps --yes
+
+.PHONY:lint-hakari
+lint-hakari: $(DOCKER_ENV) ## Fail when crates/workspace-hack is out of date
+	@# hakari's own metadata call would rewrite a stale Cargo.lock, so the
+	@# lock is checked first.
+	$(RUN) env -u RUSTC_WRAPPER -u RUSTC_WORKSPACE_WRAPPER cargo metadata --locked --format-version 1 > /dev/null
+	$(RUN) env -u RUSTC_WRAPPER -u RUSTC_WORKSPACE_WRAPPER cargo hakari generate --diff
+	$(RUN) env -u RUSTC_WRAPPER -u RUSTC_WORKSPACE_WRAPPER cargo hakari manage-deps --dry-run
 
 .PHONY:clean-rust
 clean-rust: ## Clean up rust build artifacts

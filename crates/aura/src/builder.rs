@@ -134,6 +134,9 @@ pub(crate) fn scratchpad_usage_event(
 pub struct PreparedAgent {
     pub(crate) inner: ProviderAgent,
     pub(crate) model: String,
+    /// How the agent's metrics name it: `[agent].name`, or the worker's name
+    /// under orchestration, beside the config's.
+    pub(crate) agent_labels: crate::metrics::AgentLabels,
     pub(crate) max_depth: usize,
     pub(crate) mcp_manager: Option<Arc<crate::mcp::McpManager>>,
     /// Whether Ollama text-to-tool parsing is on.
@@ -189,6 +192,300 @@ pub struct Agent {
     events: Mutex<Option<mpsc::Receiver<AgentEvent>>>,
     /// The run's one stream through [`StreamingAgent::stream`].
     stream_claim: crate::streaming::StreamClaim,
+    /// The usage state this agent's LLM calls are counted in.
+    run_calls: Option<crate::UsageState>,
+}
+
+/// `error.type` of a failed LLM turn, from the stream error's shape: the
+/// cases the orchestrator already tells apart, a cancellation, and the rest.
+fn inference_error_type(error: &(dyn std::error::Error + Send + Sync)) -> &'static str {
+    if crate::orchestration::is_context_overflow_error(error) {
+        "context_overflow"
+    } else if crate::orchestration::is_max_depth_error(error) {
+        "max_depth"
+    } else if error.to_string().to_ascii_lowercase().contains("cancel") {
+        "cancelled"
+    } else {
+        "stream_error"
+    }
+}
+
+/// What a stream has shown of the provider call in progress: whether one is
+/// in flight and whether it has sent any of the current turn.
+struct CallTracker {
+    call_due: bool,
+    polled: bool,
+    tool_running: bool,
+    turn_called_tools: bool,
+    output_seen: bool,
+    errored: bool,
+}
+
+impl CallTracker {
+    fn new() -> Self {
+        Self {
+            call_due: true,
+            polled: false,
+            tool_running: false,
+            turn_called_tools: false,
+            output_seen: false,
+            errored: false,
+        }
+    }
+
+    /// The stream is being polled. Rig makes a provider call only when its
+    /// stream is polled for the next item, so a call due after a turn is in
+    /// flight from the first poll after that turn's usage item, and a stream
+    /// put down without that poll has no call to abandon.
+    fn polled(&mut self) {
+        self.polled = true;
+    }
+
+    /// Reads one item of the stream. A call is due from the stream's creation
+    /// and after a turn that called tools, until the turn's usage item, and
+    /// the provider's output proves one in flight; while a tool runs inside
+    /// the turn none is in flight, since rig runs the tool between the
+    /// call's output and the turn's usage item. An error is not an item of
+    /// the call; see [`Self::ended`] and [`Self::no_call_made`]. Output after
+    /// an error that ended a call belongs to that call, since rig streams
+    /// the rest of a turn after a cancel, so it proves nothing until the
+    /// turn's usage item.
+    fn observe(&mut self, item: &StreamItem) {
+        use crate::provider_agent::{StreamedAssistantContent, StreamedUserContent};
+        match item {
+            StreamItem::TurnUsage(..) => {
+                self.call_due = self.turn_called_tools;
+                self.polled = false;
+                self.turn_called_tools = false;
+                self.output_seen = false;
+                self.tool_running = false;
+                self.errored = false;
+            }
+            StreamItem::StreamAssistantItem(StreamedAssistantContent::ToolCall(_)) => {
+                self.call_due = !self.errored;
+                self.output_seen = true;
+                self.turn_called_tools = true;
+                self.tool_running = true;
+            }
+            StreamItem::StreamAssistantItem(_) => {
+                self.call_due = !self.errored;
+                self.output_seen = true;
+            }
+            StreamItem::StreamUserItem(StreamedUserContent::ToolResult(_)) => {
+                self.tool_running = false;
+            }
+            _ => {}
+        }
+    }
+
+    /// The stream ended, by an error that ended a call or by its end: no
+    /// call is in flight, and none is until a turn's usage item.
+    fn ended(&mut self) {
+        *self = Self::new();
+        self.call_due = false;
+        self.errored = true;
+    }
+
+    /// An error ended no call. The call stays due, and rig makes it only
+    /// once the stream is polled again.
+    fn no_call_made(&mut self) {
+        self.polled = false;
+    }
+
+    /// Whether the provider has sent any of the current turn.
+    fn output_seen(&self) -> bool {
+        self.output_seen
+    }
+
+    /// Whether a call is due or in flight: none is after a turn that called
+    /// no tool, or after an error ended one.
+    fn call_due(&self) -> bool {
+        self.call_due
+    }
+
+    /// Whether dropping the stream now would abandon a provider call: one is
+    /// due, the stream has been polled for it, and no tool is running.
+    fn call_in_flight(&self) -> bool {
+        self.call_due && self.polled && !self.tool_running
+    }
+}
+
+/// Whether an error that ended a stream is a failed provider call. Rig also
+/// ends a stream with an error where no call was made: a `PromptCancelled`
+/// from the hook before the next call (a client-tool yield, a HITL park, a
+/// cancel between turns) and a `MaxDepthError` after the last one. Those
+/// arrive with none of the turn's output ahead of them, which is what
+/// `output_seen` says. A cancel also cuts a call that has answered but whose
+/// answer the stream has yet to show, since rig runs the hook on a text
+/// delta before it yields the text and yields nothing for a tool call's
+/// argument deltas. `answered`, the hook's view of the call, says whether
+/// the call has answered. Every other error is a call that failed.
+fn is_failed_call(
+    error: &(dyn std::error::Error + Send + Sync),
+    output_seen: bool,
+    answered: bool,
+) -> bool {
+    match inference_error_type(error) {
+        "cancelled" => output_seen || answered,
+        "max_depth" => output_seen,
+        _ => true,
+    }
+}
+
+/// Record every LLM turn of `stream` in the inference metrics under `labels`
+/// and, when `usage` is the run's, count it there. A turn is one `TurnUsage`
+/// item, which the provider stream yields for tool-call turns and text turns
+/// alike, after the turn's tool calls: rig runs each tool inside the provider
+/// stream, between the `ToolCall` item and its `ToolResult`, and yields the
+/// turn's usage once the provider's response is complete. A turn's duration
+/// therefore runs from the stream's creation, or from the previous turn's
+/// usage item, to its own usage item, less the time between each tool call
+/// and its result, so it spans the provider call and the streaming of its
+/// response and leaves the tool execution out.
+///
+/// An `Err` item is recorded as the failed turn, with an `error.type` and no
+/// tokens, when a call is due and [`is_failed_call`] says a provider call was
+/// behind it, so a run that yields to its client does not read as a failed
+/// inference. `progress` is the stream's hook's view of the call, for a
+/// stream that has one. Once an error has ended a call nothing more is
+/// recorded for it: rig keeps streaming a turn after a cancel and yields the
+/// error again before each later item, and the turn's usage item may follow.
+/// An error that ended no call leaves the next one due: rig makes it once the
+/// stream is polled again, even after a cancel before it.
+///
+/// A call still in flight when the stream is dropped, as a timeout drops it,
+/// is recorded as `abandoned`, so a provider that never answers is in the
+/// histogram too; [`CallTracker`] says when one is.
+fn meter_turns(
+    labels: crate::metrics::InferenceLabels,
+    stream: Pin<Box<dyn futures::stream::Stream<Item = Result<StreamItem, StreamError>> + Send>>,
+    usage: Option<crate::UsageState>,
+    progress: Option<crate::streaming_request_hook::CallProgress>,
+) -> Pin<Box<dyn futures::stream::Stream<Item = Result<StreamItem, StreamError>> + Send>> {
+    Box::pin(MeteredTurns {
+        inner: stream,
+        labels,
+        usage,
+        progress,
+        turn_started: tokio::time::Instant::now(),
+        tool_started: None,
+        tool_time: tokio::time::Duration::ZERO,
+        calls: CallTracker::new(),
+        ended: false,
+    })
+}
+
+/// The stream [`meter_turns`] returns. See there for what it records.
+struct MeteredTurns {
+    inner: Pin<Box<dyn futures::stream::Stream<Item = Result<StreamItem, StreamError>> + Send>>,
+    labels: crate::metrics::InferenceLabels,
+    usage: Option<crate::UsageState>,
+    progress: Option<crate::streaming_request_hook::CallProgress>,
+    turn_started: tokio::time::Instant,
+    tool_started: Option<tokio::time::Instant>,
+    tool_time: tokio::time::Duration,
+    calls: CallTracker,
+    ended: bool,
+}
+
+impl MeteredTurns {
+    /// The current turn's duration so far, less its tool runs.
+    fn turn_duration(&mut self) -> tokio::time::Duration {
+        if let Some(started) = self.tool_started.take() {
+            self.tool_time += started.elapsed();
+        }
+        self.turn_started.elapsed().saturating_sub(self.tool_time)
+    }
+
+    fn record(&mut self, error_type: Option<&str>) {
+        let duration = self.turn_duration();
+        crate::metrics::record_inference(&self.labels, error_type, duration);
+        if let Some(usage) = &self.usage {
+            usage.count_turn();
+        }
+    }
+
+    fn next_turn(&mut self) {
+        self.turn_started = tokio::time::Instant::now();
+        self.tool_started = None;
+        self.tool_time = tokio::time::Duration::ZERO;
+    }
+}
+
+impl futures::stream::Stream for MeteredTurns {
+    type Item = Result<StreamItem, StreamError>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use crate::provider_agent::{StreamedAssistantContent, StreamedUserContent};
+        use std::task::Poll;
+
+        self.calls.polled();
+        let item = match self.inner.as_mut().poll_next(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(None) => {
+                self.ended = true;
+                self.calls.ended();
+                return Poll::Ready(None);
+            }
+            Poll::Ready(Some(item)) => item,
+        };
+        match &item {
+            Ok(StreamItem::TurnUsage(turn, cache)) => {
+                if self.calls.call_due() {
+                    self.record(None);
+                }
+                crate::metrics::record_token_usage(
+                    &self.labels,
+                    crate::metrics::TokenMeasure {
+                        input: turn.input_tokens,
+                        output: turn.output_tokens,
+                        cache_read: cache.map(|c| c.cache_read_input_tokens).unwrap_or(0),
+                        cache_write: cache.map(|c| c.cache_creation_input_tokens).unwrap_or(0),
+                    },
+                );
+                self.next_turn();
+            }
+            Ok(StreamItem::StreamAssistantItem(StreamedAssistantContent::ToolCall(_))) => {
+                self.tool_started = Some(tokio::time::Instant::now());
+            }
+            Ok(StreamItem::StreamUserItem(StreamedUserContent::ToolResult(_))) => {
+                if let Some(started) = self.tool_started.take() {
+                    self.tool_time += started.elapsed();
+                }
+            }
+            Err(error) => {
+                let answered = self
+                    .progress
+                    .as_ref()
+                    .is_some_and(crate::streaming_request_hook::CallProgress::has_answered);
+                if !self.calls.call_due() {
+                    self.calls.ended();
+                } else if is_failed_call(error.as_ref(), self.calls.output_seen(), answered) {
+                    self.record(Some(inference_error_type(error.as_ref())));
+                    self.calls.ended();
+                } else {
+                    self.calls.no_call_made();
+                }
+                self.next_turn();
+            }
+            Ok(_) => {}
+        }
+        if let Ok(item) = &item {
+            self.calls.observe(item);
+        }
+        Poll::Ready(Some(item))
+    }
+}
+
+impl Drop for MeteredTurns {
+    fn drop(&mut self) {
+        if !self.ended && self.calls.call_in_flight() {
+            self.record(Some("abandoned"));
+        }
+    }
 }
 
 /// A run reads its prepared agent's fields and calls its methods directly, so
@@ -272,7 +569,8 @@ impl PreparedAgent {
             || -> Box<dyn std::error::Error + Send + Sync> {
                 "Scratchpad enabled but [agent.llm].context_window is not set".into()
             },
-        )? as usize;
+        )?;
+        let context_window = usize::try_from(context_window).unwrap_or(usize::MAX);
         let memory_dir = build_context
             .effective_memory_dir()
             .map(str::to_owned)
@@ -304,6 +602,7 @@ impl PreparedAgent {
         ) + mcp_tool_tokens;
 
         let build = scratchpad::build_scratchpad(scratchpad::ScratchpadBuildInputs {
+            agent: build_context.agent_labels(),
             sp_cfg: &sp_cfg,
             storage_dir: std::path::Path::new(&memory_dir),
             read_root: None,
@@ -357,9 +656,9 @@ impl PreparedAgent {
         // Initialize MCP manager first (shared across all providers)
         let mcp_manager = if let Some(mcp_config) = &build_context.mcp {
             tracing::info!("Initializing MCP tools using dynamic adaptors");
-            Some(Arc::new(
-                McpManager::initialize_from_config(mcp_config).await?,
-            ))
+            let manager = McpManager::initialize_from_config(mcp_config).await?;
+            manager.record_connection_metrics(&build_context.config_agent);
+            Some(Arc::new(manager))
         } else {
             None
         };
@@ -386,13 +685,16 @@ impl PreparedAgent {
             let scope = crate::hitl::AgentScope::Single {
                 session_id: build_context_owned.session_id.clone(),
             };
-            let wrapper = Arc::new(crate::hitl::HitlApprovalWrapper::new(
-                hitl.patterns.clone(),
-                hitl.route.clone(),
-                scope.clone(),
-                build_context_owned.agent.name.clone(),
-                build_context_owned.instance_id.clone(),
-            ));
+            let wrapper = Arc::new(
+                crate::hitl::HitlApprovalWrapper::new(
+                    hitl.patterns.clone(),
+                    hitl.route.clone(),
+                    scope.clone(),
+                    build_context_owned.agent.name.clone(),
+                    build_context_owned.instance_id.clone(),
+                )
+                .metered_as(build_context_owned.agent_labels()),
+            );
             hitl_gate = Some(Arc::clone(&wrapper));
             let gate_layer: Arc<dyn crate::tool_middleware::ToolMiddleware> =
                 Arc::new(WrapperLayer(wrapper));
@@ -404,6 +706,7 @@ impl PreparedAgent {
                 build_context_owned.agent.name.clone(),
                 build_context_owned.instance_id.clone(),
             )
+            .metered_as(build_context_owned.agent_labels())
             .with_gated_patterns(hitl.patterns.clone());
             hitl_approval_tool = Some(approval_tool.clone());
             build_context_owned.hitl_request_approval_tool = Some(approval_tool);
@@ -583,7 +886,7 @@ impl PreparedAgent {
                 }
 
                 // Add tools using the BuilderState helper
-                let builder_state = BuilderState::Initial(agent_builder);
+                let builder_state = BuilderState::new(&build_context.agent_labels(), agent_builder);
                 let builder_state = if let Some(ref tools) = client_tools {
                     Self::add_passthrough_tools(builder_state, tools)
                 } else {
@@ -649,7 +952,7 @@ impl PreparedAgent {
                     agent_builder = agent_builder.additional_params(params.clone());
                 }
 
-                let builder_state = BuilderState::Initial(agent_builder);
+                let builder_state = BuilderState::new(&build_context.agent_labels(), agent_builder);
                 let builder_state = if let Some(ref tools) = client_tools {
                     Self::add_passthrough_tools(builder_state, tools)
                 } else {
@@ -731,7 +1034,7 @@ impl PreparedAgent {
                     agent_builder = agent_builder.additional_params(params.clone());
                 }
 
-                let builder_state = BuilderState::Initial(agent_builder);
+                let builder_state = BuilderState::new(&build_context.agent_labels(), agent_builder);
                 let builder_state = if let Some(ref tools) = client_tools {
                     Self::add_passthrough_tools(builder_state, tools)
                 } else {
@@ -787,7 +1090,7 @@ impl PreparedAgent {
                     agent_builder = agent_builder.additional_params(params.clone());
                 }
 
-                let builder_state = BuilderState::Initial(agent_builder);
+                let builder_state = BuilderState::new(&build_context.agent_labels(), agent_builder);
                 let builder_state = if let Some(ref tools) = client_tools {
                     Self::add_passthrough_tools(builder_state, tools)
                 } else {
@@ -842,7 +1145,7 @@ impl PreparedAgent {
                     agent_builder = agent_builder.additional_params(params.clone());
                 }
 
-                let builder_state = BuilderState::Initial(agent_builder);
+                let builder_state = BuilderState::new(&build_context.agent_labels(), agent_builder);
                 let builder_state = if let Some(ref tools) = client_tools {
                     Self::add_passthrough_tools(builder_state, tools)
                 } else {
@@ -902,7 +1205,7 @@ impl PreparedAgent {
                     agent_builder = agent_builder.additional_params(params.clone());
                 }
 
-                let builder_state = BuilderState::Initial(agent_builder);
+                let builder_state = BuilderState::new(&build_context.agent_labels(), agent_builder);
                 let builder_state = if let Some(ref tools) = client_tools {
                     Self::add_passthrough_tools(builder_state, tools)
                 } else {
@@ -930,6 +1233,7 @@ impl PreparedAgent {
         Ok(PreparedAgent {
             inner: provider_agent,
             model: model_name,
+            agent_labels: build_context.agent_labels(),
             max_depth,
             mcp_manager,
             fallback_tool_parsing,
@@ -953,6 +1257,29 @@ impl PreparedAgent {
     /// The request headers forwarded when this agent was prepared.
     pub fn forwarded_headers(&self) -> &ForwardedHeaders {
         &self.forwarded_headers
+    }
+
+    /// How this agent's LLM turns are labelled in the inference metrics.
+    pub fn inference_labels(&self) -> crate::metrics::InferenceLabels {
+        crate::metrics::InferenceLabels::new(
+            &self.agent_labels,
+            self.inner.provider_name(),
+            &self.model,
+        )
+    }
+
+    /// Record every LLM turn of `stream` in the inference metrics under this
+    /// agent's labels and, when `usage` is the run's, count it there. See
+    /// [`meter_turns`] for what a turn is and what its duration covers.
+    pub(crate) fn meter_turn_usage(
+        &self,
+        stream: Pin<
+            Box<dyn futures::stream::Stream<Item = Result<StreamItem, StreamError>> + Send>,
+        >,
+        usage: Option<crate::UsageState>,
+        progress: Option<crate::streaming_request_hook::CallProgress>,
+    ) -> Pin<Box<dyn futures::stream::Stream<Item = Result<StreamItem, StreamError>> + Send>> {
+        meter_turns(self.inference_labels(), stream, usage, progress)
     }
 
     /// Begin the run `run_id` of this agent, for a request whose headers are
@@ -1046,6 +1373,7 @@ impl PreparedAgent {
             lease,
             events: Mutex::new(events),
             stream_claim: crate::streaming::StreamClaim::default(),
+            run_calls: None,
         })
     }
 
@@ -1070,7 +1398,7 @@ impl PreparedAgent {
                 tool.description.clone(),
                 tool.parameters.clone(),
             );
-            state = state.add_tool(passthrough);
+            state = state.add_unmetered_tool(passthrough);
         }
         state
     }
@@ -1195,6 +1523,7 @@ impl PreparedAgent {
                     tracing::info!("  Adding dynamic {} tool: {}", label, tool_name);
 
                     let tool_adaptor = crate::mcp::McpToolAdaptor::new(
+                        &build_context.agent_labels(),
                         mcp_tool.clone(),
                         Arc::clone(&client_arc),
                         transport_kind,
@@ -1466,12 +1795,15 @@ impl PreparedAgent {
     ///
     /// `stream_id` is the id of the stream being wrapped, when it has one. The
     /// executor announces its calls to the run only from the run's own stream.
+    /// `tool_calls` is the usage state the run's tool calls are counted in,
+    /// as the hook counts a native call there.
     fn maybe_wrap_with_fallback(
         &self,
         stream: Pin<
             Box<dyn futures::stream::Stream<Item = Result<StreamItem, StreamError>> + Send>,
         >,
         stream_id: Option<&str>,
+        tool_calls: Option<crate::UsageState>,
     ) -> Pin<Box<dyn futures::stream::Stream<Item = Result<StreamItem, StreamError>> + Send>> {
         // Early return if fallback not enabled or no tools available
         if !self.fallback_tool_parsing || self.fallback_tool_names.is_empty() {
@@ -1484,9 +1816,14 @@ impl PreparedAgent {
                 mcp_manager,
                 self.fallback_tool_names.clone(),
                 self.fallback_mcp_filter.clone(),
+                self.agent_labels.clone(),
             );
             let executor = match stream_id {
                 Some(stream_id) => executor.for_stream(stream_id),
+                None => executor,
+            };
+            let executor = match tool_calls {
+                Some(usage) => executor.counting_calls_in(usage),
                 None => executor,
             };
             return executor.wrap_stream(Box::pin(stream));
@@ -1746,10 +2083,26 @@ impl Agent {
             .inner
             .stream_prompt(query, self.prepared.max_depth)
             .await;
-        self.hold_run(
-            self.prepared
-                .maybe_wrap_with_fallback(self.count_turns(stream), None),
-        )
+        self.hold_run(self.prepared.maybe_wrap_with_fallback(
+            self.count_turns(self.meter_turn_usage(stream, self.run_calls.clone(), None)),
+            None,
+            None,
+        ))
+    }
+
+    /// Count this agent's LLM calls in `usage`, the state of the run that
+    /// owns an orchestration, rather than in the agent's own run's: a
+    /// coordinator's and a worker's calls are then the run's
+    /// `inference_calls`, each counted by the meter that records it in the
+    /// inference histogram, a failed or a cut call included.
+    pub(crate) fn count_calls_in(&mut self, usage: crate::UsageState) {
+        self.run_calls = Some(usage);
+    }
+
+    /// The usage state a stream's meter counts calls in: the one
+    /// [`Self::count_calls_in`] named, otherwise `own`, the agent's own run's.
+    fn calls_counted_in(&self, own: crate::UsageState) -> Option<crate::UsageState> {
+        Some(self.run_calls.clone().unwrap_or(own))
     }
 
     /// Stream a chat query with conversation history - returns true streaming response with multi-turn tool support
@@ -1763,10 +2116,11 @@ impl Agent {
             .inner
             .stream_chat(query, chat_history, self.prepared.max_depth)
             .await;
-        self.hold_run(
-            self.prepared
-                .maybe_wrap_with_fallback(self.count_turns(stream), None),
-        )
+        self.hold_run(self.prepared.maybe_wrap_with_fallback(
+            self.count_turns(self.meter_turn_usage(stream, self.run_calls.clone(), None)),
+            None,
+            None,
+        ))
     }
 
     /// Stream a chat with explicit max_depth override.
@@ -1787,10 +2141,11 @@ impl Agent {
             .inner
             .stream_chat(query, chat_history, max_depth)
             .await;
-        self.hold_run(
-            self.prepared
-                .maybe_wrap_with_fallback(self.count_turns(stream), None),
-        )
+        self.hold_run(self.prepared.maybe_wrap_with_fallback(
+            self.count_turns(self.meter_turn_usage(stream, self.run_calls.clone(), None)),
+            None,
+            None,
+        ))
     }
 
     /// Keep this run leased for as long as `stream` is alive, so a stream
@@ -1884,7 +2239,8 @@ impl Agent {
         request_id: &str,
     ) -> crate::streaming::AgentRun {
         self.seed_scratchpad_request_input(query, &[]);
-        self.prepared
+        let run = self
+            .prepared
             .inner
             .stream_prompt_with_timeout(
                 query,
@@ -1894,15 +2250,22 @@ impl Agent {
                 self.scratchpad_budget().cloned(),
                 self.prepared.client_tool_names.clone(),
             )
-            .await
-            .map_stream(|stream| {
-                self.hold_run(
-                    self.append_scratchpad_usage(
-                        self.prepared
-                            .maybe_wrap_with_fallback(self.count_turns(stream), Some(request_id)),
-                    ),
-                )
-            })
+            .await;
+        let usage = run.usage().clone();
+        let progress = usage.call_progress();
+        run.map_stream(|stream| {
+            self.hold_run(
+                self.append_scratchpad_usage(self.prepared.maybe_wrap_with_fallback(
+                    self.count_turns(self.meter_turn_usage(
+                        stream,
+                        self.calls_counted_in(usage.clone()),
+                        Some(progress),
+                    )),
+                    Some(request_id),
+                    Some(usage),
+                )),
+            )
+        })
     }
 
     /// Stream a chat query with timeout and cancellation support.
@@ -1924,7 +2287,8 @@ impl Agent {
         request_id: &str,
     ) -> crate::streaming::AgentRun {
         self.seed_scratchpad_request_input(query, &chat_history);
-        self.prepared
+        let run = self
+            .prepared
             .inner
             .stream_chat_with_timeout(
                 query,
@@ -1935,15 +2299,22 @@ impl Agent {
                 self.scratchpad_budget().cloned(),
                 self.prepared.client_tool_names.clone(),
             )
-            .await
-            .map_stream(|stream| {
-                self.hold_run(
-                    self.append_scratchpad_usage(
-                        self.prepared
-                            .maybe_wrap_with_fallback(self.count_turns(stream), Some(request_id)),
-                    ),
-                )
-            })
+            .await;
+        let usage = run.usage().clone();
+        let progress = usage.call_progress();
+        run.map_stream(|stream| {
+            self.hold_run(
+                self.append_scratchpad_usage(self.prepared.maybe_wrap_with_fallback(
+                    self.count_turns(self.meter_turn_usage(
+                        stream,
+                        self.calls_counted_in(usage.clone()),
+                        Some(progress),
+                    )),
+                    Some(request_id),
+                    Some(usage),
+                )),
+            )
+        })
     }
 
     /// Seed the scratchpad budget's running estimate with the user query +
@@ -2397,6 +2768,7 @@ pub(crate) mod test_support {
         PreparedAgent {
             inner,
             model: "scripted".to_owned(),
+            agent_labels: crate::metrics::AgentLabels::main("scripted"),
             max_depth: 1,
             mcp_manager: None,
             fallback_tool_parsing: false,
@@ -2429,7 +2801,13 @@ pub(crate) mod test_support {
     /// A scratchpad budget of 128k tokens with a fifth of it reserved.
     pub(crate) fn budget() -> scratchpad::ContextBudget {
         let counter = Arc::new(TiktokenCounter::default_counter());
-        scratchpad::ContextBudget::new(128_000, 0.20, 0, counter)
+        scratchpad::ContextBudget::new(
+            &crate::metrics::AgentLabels::main("test"),
+            128_000,
+            0.20,
+            0,
+            counter,
+        )
     }
 }
 
@@ -2524,6 +2902,7 @@ mod tests {
                 .expect("the loopback server completes the handshake")
             };
             McpManager {
+                per_request_servers: Default::default(),
                 server_info: HashMap::new(),
                 streamable_clients: HashMap::from([("http".to_owned(), connect("http").await)]),
                 streamable_tools: HashMap::from([(
@@ -2553,7 +2932,10 @@ mod tests {
                 ..Default::default()
             };
             let manager = Some(Arc::new(manager_serving_all_transports(server).await));
-            let state = BuilderState::Initial(rig::agent::AgentBuilder::new(UnpromptedModel));
+            let state = BuilderState::new(
+                &crate::metrics::AgentLabels::main("test"),
+                rig::agent::AgentBuilder::new(UnpromptedModel),
+            );
             PreparedAgent::add_all_tools(
                 state,
                 &build_context,
@@ -2650,6 +3032,7 @@ mod tests {
             .await
             .expect("the loopback server completes the handshake");
             McpManager {
+                per_request_servers: Default::default(),
                 server_info: HashMap::new(),
                 streamable_clients: HashMap::from([(namespace.to_owned(), client)]),
                 streamable_tools: HashMap::from([(
@@ -2701,7 +3084,10 @@ mod tests {
         ) -> rig::agent::Agent<UnpromptedModel> {
             let config = gated_build_context(pattern, run);
             let manager = Some(Arc::new(manager_serving(server, namespace, tool).await));
-            let state = BuilderState::Initial(rig::agent::AgentBuilder::new(UnpromptedModel));
+            let state = BuilderState::new(
+                &crate::metrics::AgentLabels::main("test"),
+                rig::agent::AgentBuilder::new(UnpromptedModel),
+            );
             PreparedAgent::add_all_tools(state, &config, &manager, &Arc::default(), Vec::new())
                 .await
                 .expect("composition succeeds")
@@ -2751,7 +3137,10 @@ mod tests {
             let manager = Some(Arc::new(
                 manager_serving(&server, "github", "list_repos").await,
             ));
-            let state = BuilderState::Initial(rig::agent::AgentBuilder::new(UnpromptedModel));
+            let state = BuilderState::new(
+                &crate::metrics::AgentLabels::main("test"),
+                rig::agent::AgentBuilder::new(UnpromptedModel),
+            );
             let agent = PreparedAgent::add_all_tools(
                 state,
                 &build_context,
@@ -2899,7 +3288,10 @@ mod tests {
             build_context.add_outer_tool_layer(Arc::clone(&gate_layer));
             build_context.hitl_gate_layer = Some(gate_layer);
 
-            let state = BuilderState::Initial(rig::agent::AgentBuilder::new(UnpromptedModel));
+            let state = BuilderState::new(
+                &build_context.agent_labels(),
+                rig::agent::AgentBuilder::new(UnpromptedModel),
+            );
             PreparedAgent::add_all_tools(
                 state,
                 &build_context,
@@ -3068,7 +3460,10 @@ timeout_secs = 60
                 mcp_filter: Some(vec!["github:*".into()]),
                 ..Default::default()
             };
-            let state = BuilderState::Initial(rig::agent::AgentBuilder::new(UnpromptedModel));
+            let state = BuilderState::new(
+                &crate::metrics::AgentLabels::main("test"),
+                rig::agent::AgentBuilder::new(UnpromptedModel),
+            );
             let agent = PreparedAgent::add_all_tools(
                 state,
                 &build_context,
@@ -3126,7 +3521,10 @@ timeout_secs = 60
         /// identifies the winner.
         async fn compose_over(manager: McpManager) -> rig::agent::Agent<UnpromptedModel> {
             let build_context = AgentBuildContext::default();
-            let state = BuilderState::Initial(rig::agent::AgentBuilder::new(UnpromptedModel));
+            let state = BuilderState::new(
+                &crate::metrics::AgentLabels::main("test"),
+                rig::agent::AgentBuilder::new(UnpromptedModel),
+            );
             PreparedAgent::add_all_tools(
                 state,
                 &build_context,
@@ -3361,7 +3759,13 @@ timeout_secs = 60
                 .unwrap(),
         );
         let counter = TiktokenCounter::default_counter();
-        let sp_budget = scratchpad::ContextBudget::new(128_000, 0.20, 0, Arc::new(counter));
+        let sp_budget = scratchpad::ContextBudget::new(
+            &crate::metrics::AgentLabels::main("test"),
+            128_000,
+            0.20,
+            0,
+            Arc::new(counter),
+        );
         let scratchpad = ScratchpadMiddleware::new(
             HashMap::from([("big_tool".to_string(), 10_usize)]),
             storage,
@@ -3532,6 +3936,663 @@ timeout_secs = 60
             );
         }
 
+        /// One streamed run lands in the metrics: its LLM turn's duration
+        /// and tokens under the agent's own labels.
+        #[cfg(feature = "otel")]
+        #[tokio::test]
+        async fn a_streamed_run_records_its_inference_metrics() {
+            crate::metrics::init(false).unwrap();
+            let (prepared, _requests) = prepared_scripted(vec![ScriptedTurn::text("done")]);
+            let agent = prepared.begin_run(RunId::mint(), None, None).unwrap();
+            let id = agent.run_id().to_string();
+            let run = StreamingAgent::stream(
+                &agent,
+                "q",
+                Vec::new(),
+                crate::streaming::RunOptions::default(),
+                &id,
+            )
+            .await;
+            let usage = run.usage().clone();
+            let items: Vec<_> = run.into_events().collect().await;
+            assert!(items.iter().all(Result::is_ok), "{items:?}");
+            assert_eq!((usage.llm_turns(), usage.tool_calls()), (1, 0));
+
+            let text = crate::metrics::render_prometheus().unwrap();
+            let labels = r#"aura_agent="scripted",gen_ai_agent_name="scripted",gen_ai_operation_name="chat",gen_ai_provider_name="scripted",gen_ai_request_model="scripted""#;
+            assert!(
+                text.contains(&format!(
+                    "gen_ai_client_inference_duration_seconds_count{{{labels}}}"
+                )),
+                "{text}"
+            );
+            assert!(
+                text.contains(&format!(
+                    "gen_ai_client_inference_usage_input_tokens_total{{{labels},gen_ai_token_modality=\"text\"}}"
+                )),
+                "{text}"
+            );
+        }
+
+        /// An agent told to count its calls in another run's usage state, as
+        /// the orchestrator tells its coordinator and workers, counts a call
+        /// its caller drops mid-stream there, beside the `abandoned` sample
+        /// the meter records for it.
+        #[cfg(feature = "otel")]
+        #[tokio::test]
+        async fn a_call_cut_on_an_agent_counting_elsewhere_is_counted_there() {
+            crate::metrics::init(false).unwrap();
+            let mut prepared = crate::builder::test_support::prepared_agent(
+                ProviderAgent::Scripted(
+                    rig::agent::AgentBuilder::new(ScriptedCompletionModel::new(vec![
+                        ScriptedTurn::text_then_stall("thinking"),
+                    ]))
+                    .build(),
+                ),
+                ForwardedHeaders::default(),
+                None,
+            );
+            prepared.agent_labels = crate::metrics::AgentLabels::main("cut-elsewhere");
+            let prepared = Arc::new(prepared);
+            let mut agent = prepared.begin_run(RunId::mint(), None, None).unwrap();
+            let run_calls = crate::UsageState::new();
+            agent.count_calls_in(run_calls.clone());
+
+            let mut stream = agent.stream_chat_with_depth("q", Vec::new(), 3).await;
+            let first = stream.next().await;
+            assert!(matches!(first, Some(Ok(_))), "{first:?}");
+            drop(stream);
+
+            assert_eq!(run_calls.llm_turns(), 1);
+            let text = crate::metrics::render_prometheus().unwrap();
+            let abandoned = format!(
+                "{} 1",
+                inference_series("cut-elsewhere", Some("abandoned"), "count")
+            );
+            assert!(text.contains(&abandoned), "{text}");
+        }
+
+        /// A tool-call turn is timed as the provider's part of it: rig runs
+        /// the tool inside the provider stream before yielding the turn's
+        /// usage, and that time is left out. A failed turn is timed the same
+        /// way.
+        #[cfg(feature = "otel")]
+        #[tokio::test(start_paused = true)]
+        async fn a_tool_turn_is_timed_without_its_inline_tool_run() {
+            use crate::provider_agent::{
+                StreamedAssistantContent, StreamedUserContent, ToolCall, ToolResult,
+            };
+            use tokio::time::{Duration, sleep};
+
+            crate::metrics::init(false).unwrap();
+            let tool_call =
+                StreamItem::StreamAssistantItem(StreamedAssistantContent::ToolCall(ToolCall {
+                    id: "c1".into(),
+                    name: "t".into(),
+                    arguments: "{}".into(),
+                }));
+            let tool_result =
+                StreamItem::StreamUserItem(StreamedUserContent::ToolResult(ToolResult {
+                    id: "c1".into(),
+                    call_id: None,
+                    result: "ok".into(),
+                    kind: crate::provider_agent::ToolResultKind::Text,
+                }));
+            // Each item arrives `delay` after the previous one.
+            let script: Vec<(Duration, Result<StreamItem, StreamError>)> = vec![
+                (Duration::from_millis(500), Ok(tool_call.clone())),
+                (Duration::from_secs(30), Ok(tool_result.clone())),
+                (
+                    Duration::from_millis(250),
+                    Ok(StreamItem::TurnUsage(Usage::new(), None)),
+                ),
+                (
+                    Duration::from_secs(2),
+                    Ok(StreamItem::TurnUsage(Usage::new(), None)),
+                ),
+                (Duration::from_millis(100), Ok(tool_call)),
+                (Duration::from_secs(10), Err("the provider hung up".into())),
+            ];
+            let stream = futures::stream::iter(script).then(|(delay, item)| async move {
+                sleep(delay).await;
+                item
+            });
+            let labels = crate::metrics::InferenceLabels::new(
+                &crate::metrics::AgentLabels::main("timed"),
+                "scripted",
+                "scripted",
+            );
+            let items: Vec<_> = meter_turns(labels, Box::pin(stream), None, None)
+                .collect()
+                .await;
+            assert_eq!(items.len(), 6);
+
+            let text = crate::metrics::render_prometheus().unwrap();
+            // Labels in exposition order: aura_agent sorts before error_type.
+            let config = r#"aura_agent="timed","#;
+            let labels = r#"gen_ai_agent_name="timed",gen_ai_operation_name="chat",gen_ai_provider_name="scripted",gen_ai_request_model="scripted""#;
+            // 0.5 + 30 + 0.25 less the 30 s tool run, then 2 s of text.
+            assert!(
+                text.contains(&format!(
+                    "gen_ai_client_inference_duration_seconds_sum{{{config}{labels}}} 2.75"
+                )),
+                "{text}"
+            );
+            assert!(
+                text.contains(&format!(
+                    "gen_ai_client_inference_duration_seconds_count{{{config}{labels}}} 2"
+                )),
+                "{text}"
+            );
+            // 0.1 s before the tool call; the 10 s the tool ran do not count.
+            assert!(
+                text.contains(&format!(
+                    "gen_ai_client_inference_duration_seconds_sum{{{config}error_type=\"stream_error\",{labels}}} 0.1"
+                )),
+                "{text}"
+            );
+        }
+
+        #[cfg(feature = "otel")]
+        fn scripted_labels(agent: &str) -> crate::metrics::InferenceLabels {
+            crate::metrics::InferenceLabels::new(
+                &crate::metrics::AgentLabels::main(agent),
+                "scripted",
+                "scripted",
+            )
+        }
+
+        #[cfg(feature = "otel")]
+        fn inference_series(agent: &str, error_type: Option<&str>, suffix: &str) -> String {
+            let error = error_type
+                .map(|e| format!("error_type=\"{e}\","))
+                .unwrap_or_default();
+            format!(
+                "gen_ai_client_inference_duration_seconds_{suffix}{{aura_agent=\"{agent}\",{error}gen_ai_agent_name=\"{agent}\",gen_ai_operation_name=\"chat\",gen_ai_provider_name=\"scripted\",gen_ai_request_model=\"scripted\"}}"
+            )
+        }
+
+        /// A call is in flight from the start and after a tool turn, not
+        /// after a text turn or while the turn's tool runs.
+        #[test]
+        fn a_call_is_in_flight_from_the_start_and_after_a_tool_turn() {
+            use crate::provider_agent::{
+                StreamedAssistantContent, StreamedUserContent, ToolCall, ToolResult,
+            };
+
+            let text = StreamItem::StreamAssistantItem(StreamedAssistantContent::Text("a".into()));
+            let tool_call =
+                StreamItem::StreamAssistantItem(StreamedAssistantContent::ToolCall(ToolCall {
+                    id: "c1".into(),
+                    name: "t".into(),
+                    arguments: "{}".into(),
+                }));
+            let tool_result =
+                StreamItem::StreamUserItem(StreamedUserContent::ToolResult(ToolResult {
+                    id: "c1".into(),
+                    call_id: None,
+                    result: "ok".into(),
+                    kind: crate::provider_agent::ToolResultKind::Text,
+                }));
+            let usage = StreamItem::TurnUsage(Usage::new(), None);
+
+            let mut calls = CallTracker::new();
+            assert!(
+                !calls.call_in_flight(),
+                "nothing is in flight before a poll"
+            );
+            calls.polled();
+            assert!(calls.call_in_flight() && !calls.output_seen());
+            calls.observe(&tool_call);
+            assert!(
+                !calls.call_in_flight() && calls.output_seen(),
+                "a tool is running"
+            );
+            calls.observe(&tool_result);
+            assert!(calls.call_in_flight());
+            calls.observe(&usage);
+            assert!(
+                !calls.call_in_flight() && !calls.output_seen(),
+                "the next call waits for a poll"
+            );
+            calls.polled();
+            assert!(calls.call_in_flight(), "the next call follows a tool turn");
+            calls.observe(&text);
+            assert!(calls.output_seen());
+            calls.observe(&usage);
+            calls.polled();
+            assert!(!calls.call_in_flight(), "a text turn ends the stream");
+            calls.ended();
+            assert!(!calls.call_in_flight());
+        }
+
+        #[test]
+        fn a_boundary_error_is_a_failed_call_only_with_output_ahead_of_it() {
+            let cancelled: StreamError = "PromptCancelled: client tool call".into();
+            let depth: StreamError = "MaxDepthError: reached limit 8".into();
+            let provider: StreamError = "429 Too Many Requests".into();
+            assert!(!is_failed_call(cancelled.as_ref(), false, false));
+            assert!(is_failed_call(cancelled.as_ref(), true, false));
+            assert!(is_failed_call(cancelled.as_ref(), false, true));
+            assert!(!is_failed_call(depth.as_ref(), false, false));
+            assert!(!is_failed_call(depth.as_ref(), false, true));
+            assert!(is_failed_call(provider.as_ref(), false, false));
+        }
+
+        /// Rig ends a stream with `PromptCancelled` when the hook stops it
+        /// before the next call, as it does for a client-tool yield. No
+        /// provider call failed, so nothing is recorded for it; the turn
+        /// before it is, and it is the run's one call.
+        #[cfg(feature = "otel")]
+        #[tokio::test]
+        async fn a_stop_before_the_next_call_is_not_a_failed_inference() {
+            use crate::provider_agent::{
+                StreamedAssistantContent, StreamedUserContent, ToolCall, ToolResult,
+            };
+
+            crate::metrics::init(false).unwrap();
+            let script: Vec<Result<StreamItem, StreamError>> = vec![
+                Ok(StreamItem::StreamAssistantItem(
+                    StreamedAssistantContent::ToolCall(ToolCall {
+                        id: "c1".into(),
+                        name: "client_tool".into(),
+                        arguments: "{}".into(),
+                    }),
+                )),
+                Ok(StreamItem::StreamUserItem(StreamedUserContent::ToolResult(
+                    ToolResult {
+                        id: "c1".into(),
+                        call_id: None,
+                        result: "yield".into(),
+                        kind: crate::provider_agent::ToolResultKind::Text,
+                    },
+                ))),
+                Ok(StreamItem::TurnUsage(Usage::new(), None)),
+                Err("PromptCancelled: client tool call".into()),
+            ];
+            let usage = crate::UsageState::new();
+            let items: Vec<_> = meter_turns(
+                scripted_labels("yielding"),
+                Box::pin(futures::stream::iter(script)),
+                Some(usage.clone()),
+                None,
+            )
+            .collect()
+            .await;
+            assert_eq!(items.len(), 4);
+            assert_eq!(usage.llm_turns(), 1);
+
+            let text = crate::metrics::render_prometheus().unwrap();
+            let ok = format!("{} 1", inference_series("yielding", None, "count"));
+            assert!(text.contains(&ok), "{text}");
+            assert!(
+                !text.contains(&inference_series("yielding", Some("cancelled"), "count")),
+                "{text}"
+            );
+        }
+
+        /// A provider error on the call after a tool turn is a failed call,
+        /// and the run counts it as a call, so `inference_calls` agrees with
+        /// the histogram.
+        #[cfg(feature = "otel")]
+        #[tokio::test]
+        async fn a_failed_call_counts_as_an_inference_call() {
+            use crate::provider_agent::{
+                StreamedAssistantContent, StreamedUserContent, ToolCall, ToolResult,
+            };
+            crate::metrics::init(false).unwrap();
+            let script: Vec<Result<StreamItem, StreamError>> = vec![
+                Ok(StreamItem::StreamAssistantItem(
+                    StreamedAssistantContent::ToolCall(ToolCall {
+                        id: "c1".into(),
+                        name: "t".into(),
+                        arguments: "{}".into(),
+                    }),
+                )),
+                Ok(StreamItem::StreamUserItem(StreamedUserContent::ToolResult(
+                    ToolResult {
+                        id: "c1".into(),
+                        call_id: None,
+                        result: "ok".into(),
+                        kind: crate::provider_agent::ToolResultKind::Text,
+                    },
+                ))),
+                Ok(StreamItem::TurnUsage(Usage::new(), None)),
+                Err("429 Too Many Requests".into()),
+            ];
+            let usage = crate::UsageState::new();
+            let _: Vec<_> = meter_turns(
+                scripted_labels("rate-limited"),
+                Box::pin(futures::stream::iter(script)),
+                Some(usage.clone()),
+                None,
+            )
+            .collect()
+            .await;
+            assert_eq!(usage.llm_turns(), 2);
+
+            let text = crate::metrics::render_prometheus().unwrap();
+            let failed = format!(
+                "{} 1",
+                inference_series("rate-limited", Some("stream_error"), "count")
+            );
+            assert!(text.contains(&failed), "{text}");
+        }
+
+        /// Rig keeps streaming a turn after its hook cancels the run and
+        /// yields the cancel error again before each later item, then the
+        /// turn's usage: one call, recorded once as cancelled and counted
+        /// once, whatever follows it.
+        #[cfg(feature = "otel")]
+        #[tokio::test]
+        async fn a_cancelled_call_is_recorded_once() {
+            crate::metrics::init(false).unwrap();
+            let text = || {
+                Ok(StreamItem::StreamAssistantItem(
+                    StreamedAssistantContent::Text("delta".into()),
+                ))
+            };
+            let cancelled = || Err::<StreamItem, StreamError>("PromptCancelled: stopped".into());
+            let script = vec![
+                text(),
+                cancelled(),
+                text(),
+                cancelled(),
+                text(),
+                cancelled(),
+                Ok(StreamItem::TurnUsage(Usage::new(), None)),
+            ];
+            let usage = crate::UsageState::new();
+            let items: Vec<_> = meter_turns(
+                scripted_labels("cut-off"),
+                Box::pin(futures::stream::iter(script)),
+                Some(usage.clone()),
+                None,
+            )
+            .collect()
+            .await;
+            assert_eq!(items.len(), 7);
+            assert_eq!(usage.llm_turns(), 1);
+
+            let text = crate::metrics::render_prometheus().unwrap();
+            let cancelled = format!(
+                "{} 1",
+                inference_series("cut-off", Some("cancelled"), "count")
+            );
+            assert!(text.contains(&cancelled), "{text}");
+            assert!(
+                !text.contains(&inference_series("cut-off", None, "count")),
+                "{text}"
+            );
+        }
+
+        /// A script step: an item the stream yields, or a hook callback that
+        /// runs as rig reaches it, ahead of the items after it.
+        #[cfg(feature = "otel")]
+        enum Step {
+            CallStarting,
+            Delta,
+            Item(Result<StreamItem, StreamError>),
+        }
+
+        /// The stream `steps` play, with the hook's view of the call kept in
+        /// `progress`.
+        #[cfg(feature = "otel")]
+        fn hooked_stream(
+            steps: Vec<Step>,
+            progress: &crate::streaming_request_hook::CallProgress,
+        ) -> Pin<Box<dyn futures::stream::Stream<Item = Result<StreamItem, StreamError>> + Send>>
+        {
+            let progress = progress.clone();
+            Box::pin(futures::stream::iter(steps).filter_map(move |step| {
+                futures::future::ready(match step {
+                    Step::CallStarting => {
+                        progress.call_starting();
+                        None
+                    }
+                    Step::Delta => {
+                        progress.answering();
+                        None
+                    }
+                    Step::Item(item) => Some(item),
+                })
+            }))
+        }
+
+        /// Rig runs the hook on a text delta before it yields the text, and
+        /// yields nothing for a tool call's argument deltas, so a cancel
+        /// raised on either arrives ahead of any of the call's output. The
+        /// hook has seen the call answer, so the call is recorded as
+        /// cancelled and counted, also when the consumer puts the stream
+        /// down at that error.
+        #[cfg(feature = "otel")]
+        #[tokio::test]
+        async fn a_call_cut_on_its_first_delta_is_recorded() {
+            crate::metrics::init(false).unwrap();
+            let cancelled = || Step::Item(Err("PromptCancelled: stopped".into()));
+            let progress = crate::streaming_request_hook::CallProgress::default();
+            let usage = crate::UsageState::new();
+            let mut stream = meter_turns(
+                scripted_labels("cut-on-args"),
+                hooked_stream(
+                    vec![Step::CallStarting, Step::Delta, cancelled(), Step::Delta],
+                    &progress,
+                ),
+                Some(usage.clone()),
+                Some(progress.clone()),
+            );
+            assert!(stream.next().await.unwrap().is_err());
+            drop(stream);
+            assert_eq!(usage.llm_turns(), 1);
+
+            let text = crate::metrics::render_prometheus().unwrap();
+            let cancelled = format!(
+                "{} 1",
+                inference_series("cut-on-args", Some("cancelled"), "count")
+            );
+            assert!(text.contains(&cancelled), "{text}");
+            assert!(
+                !text.contains(&inference_series("cut-on-args", Some("abandoned"), "count")),
+                "{text}"
+            );
+        }
+
+        /// A cancel the hook raises before a call is no call, but rig makes
+        /// the call anyway once the stream is polled again, under the same
+        /// cancel. That call is recorded and counted once, and its tokens
+        /// are not left without a sample.
+        #[cfg(feature = "otel")]
+        #[tokio::test]
+        async fn the_call_rig_makes_after_a_cancel_before_it_is_recorded() {
+            crate::metrics::init(false).unwrap();
+            let cancelled = || Step::Item(Err("PromptCancelled: stopped".into()));
+            let text = || {
+                Step::Item(Ok(StreamItem::StreamAssistantItem(
+                    StreamedAssistantContent::Text("delta".into()),
+                )))
+            };
+            let progress = crate::streaming_request_hook::CallProgress::default();
+            let usage = crate::UsageState::new();
+            let items: Vec<_> = meter_turns(
+                scripted_labels("after-park"),
+                hooked_stream(
+                    vec![
+                        Step::CallStarting,
+                        cancelled(),
+                        Step::Delta,
+                        cancelled(),
+                        text(),
+                        Step::Delta,
+                        cancelled(),
+                        text(),
+                        Step::Item(Ok(StreamItem::TurnUsage(Usage::new(), None))),
+                    ],
+                    &progress,
+                ),
+                Some(usage.clone()),
+                Some(progress.clone()),
+            )
+            .collect()
+            .await;
+            assert_eq!(items.len(), 6);
+            assert_eq!(usage.llm_turns(), 1);
+
+            let rendered = crate::metrics::render_prometheus().unwrap();
+            let recorded = format!(
+                "{} 1",
+                inference_series("after-park", Some("cancelled"), "count")
+            );
+            assert!(rendered.contains(&recorded), "{rendered}");
+
+            // Put down at the cancel, the stream never asked rig for the call.
+            let progress = crate::streaming_request_hook::CallProgress::default();
+            let usage = crate::UsageState::new();
+            let mut stream = meter_turns(
+                scripted_labels("parked"),
+                hooked_stream(vec![Step::CallStarting, cancelled(), text()], &progress),
+                Some(usage.clone()),
+                Some(progress.clone()),
+            );
+            assert!(stream.next().await.unwrap().is_err());
+            drop(stream);
+            assert_eq!(usage.llm_turns(), 0);
+            let rendered = crate::metrics::render_prometheus().unwrap();
+            assert!(
+                !rendered.contains(&inference_series("parked", Some("abandoned"), "count")),
+                "{rendered}"
+            );
+        }
+
+        /// Through rig and the run's own hook: a run cancelled before its
+        /// first call still gets that call, which streams under the cancel,
+        /// and the meter records and counts it once.
+        #[cfg(feature = "otel")]
+        #[tokio::test]
+        async fn a_run_cancelled_before_its_first_call_records_the_call() {
+            crate::metrics::init(false).unwrap();
+            let (prepared, _requests) = prepared_scripted(vec![ScriptedTurn::text("done")]);
+            let agent = prepared.begin_run(RunId::mint(), None, None).unwrap();
+            let id = agent.run_id().to_string();
+            let stop = tokio_util::sync::CancellationToken::new();
+            stop.cancel();
+            let run = agent
+                .stream_chat_with_timeout(
+                    "q",
+                    Vec::new(),
+                    crate::streaming::RunOptions::default().cancelled_by(&stop),
+                    &id,
+                )
+                .await;
+            let usage = run.usage().clone();
+            let items: Vec<_> = run.into_events().collect().await;
+            assert!(items.iter().any(Result::is_err), "{items:?}");
+            assert!(
+                items
+                    .iter()
+                    .any(|item| matches!(item, Ok(StreamItem::TurnUsage(..)))),
+                "{items:?}"
+            );
+            assert_eq!(usage.llm_turns(), 1);
+        }
+
+        /// A consumer that drops the stream while the provider has yet to
+        /// answer, as a first-chunk timeout does, leaves the call in the
+        /// histogram as `abandoned`, with the time it waited.
+        #[cfg(feature = "otel")]
+        #[tokio::test(start_paused = true)]
+        async fn a_call_dropped_in_flight_is_recorded_as_abandoned() {
+            crate::metrics::init(false).unwrap();
+            let mut stream = meter_turns(
+                scripted_labels("hung"),
+                Box::pin(futures::stream::pending()),
+                None,
+                None,
+            );
+            // Asked for the first item, which is what starts the call.
+            assert!(futures::poll!(stream.next()).is_pending());
+            tokio::time::sleep(tokio::time::Duration::from_secs(3)).await;
+            drop(stream);
+
+            let text = crate::metrics::render_prometheus().unwrap();
+            let waited = format!("{} 3", inference_series("hung", Some("abandoned"), "sum"));
+            assert!(text.contains(&waited), "{text}");
+        }
+
+        /// A consumer that stops reading right after a tool turn's usage
+        /// item, as the coordinator does once its route is decided, has not
+        /// asked rig for the next call, so nothing is abandoned.
+        #[cfg(feature = "otel")]
+        #[tokio::test]
+        async fn a_stream_put_down_after_a_tool_turn_unpolled_holds_no_call() {
+            use crate::provider_agent::{
+                StreamedAssistantContent, StreamedUserContent, ToolCall, ToolResult,
+            };
+
+            crate::metrics::init(false).unwrap();
+            let script: Vec<Result<StreamItem, StreamError>> = vec![
+                Ok(StreamItem::StreamAssistantItem(
+                    StreamedAssistantContent::ToolCall(ToolCall {
+                        id: "c1".into(),
+                        name: "create_plan".into(),
+                        arguments: "{}".into(),
+                    }),
+                )),
+                Ok(StreamItem::StreamUserItem(StreamedUserContent::ToolResult(
+                    ToolResult {
+                        id: "c1".into(),
+                        call_id: None,
+                        result: "routed".into(),
+                        kind: crate::provider_agent::ToolResultKind::Text,
+                    },
+                ))),
+                Ok(StreamItem::TurnUsage(Usage::new(), None)),
+            ];
+            let mut stream = meter_turns(
+                scripted_labels("routed"),
+                Box::pin(futures::stream::iter(script).chain(futures::stream::pending())),
+                None,
+                None,
+            );
+            for _ in 0..3 {
+                assert!(stream.next().await.is_some());
+            }
+            drop(stream);
+
+            let text = crate::metrics::render_prometheus().unwrap();
+            assert!(
+                text.contains(&format!("{} 1", inference_series("routed", None, "count"))),
+                "{text}"
+            );
+            assert!(
+                !text.contains(&inference_series("routed", Some("abandoned"), "count")),
+                "{text}"
+            );
+        }
+
+        /// After a text turn no call is in flight, so a stream dropped there
+        /// leaves nothing behind.
+        #[cfg(feature = "otel")]
+        #[tokio::test]
+        async fn a_stream_dropped_after_its_last_turn_holds_no_call() {
+            crate::metrics::init(false).unwrap();
+            let script: Vec<Result<StreamItem, StreamError>> =
+                vec![Ok(StreamItem::TurnUsage(Usage::new(), None))];
+            let mut stream = meter_turns(
+                scripted_labels("finished"),
+                Box::pin(futures::stream::iter(script).chain(futures::stream::pending())),
+                None,
+                None,
+            );
+            assert!(stream.next().await.is_some());
+            drop(stream);
+
+            let text = crate::metrics::render_prometheus().unwrap();
+            assert!(
+                !text.contains(&inference_series("finished", Some("abandoned"), "count")),
+                "{text}"
+            );
+        }
+
         /// The orchestrator re-streams one coordinator `Agent` through
         /// `stream_chat_with_depth` on a transient retry. The claim guards only
         /// the trait method, so that path still streams twice.
@@ -3630,9 +4691,10 @@ timeout_secs = 60
             let manager = Some(Arc::new(
                 super::namespace_gating::manager_serving(&server, "github", "list_repos").await,
             ));
-            let state = BuilderState::Initial(rig::agent::AgentBuilder::new(
-                ScriptedCompletionModel::new(Vec::new()),
-            ));
+            let state = BuilderState::new(
+                &crate::metrics::AgentLabels::main("test"),
+                rig::agent::AgentBuilder::new(ScriptedCompletionModel::new(Vec::new())),
+            );
             let inner = PreparedAgent::add_all_tools(
                 state,
                 &build_context,
@@ -3852,5 +4914,26 @@ timeout_secs = 60
                 .begin_run(crate::run_context::named_run_id("req_b"), None, None)
                 .expect("the slot frees with the stream");
         }
+    }
+}
+
+#[cfg(test)]
+mod inference_error_type_tests {
+    use super::inference_error_type;
+
+    fn err(msg: &str) -> Box<dyn std::error::Error + Send + Sync> {
+        msg.to_string().into()
+    }
+
+    #[test]
+    fn names_the_known_failure_shapes_and_falls_back() {
+        assert_eq!(
+            inference_error_type(err("Request cancelled by client").as_ref()),
+            "cancelled"
+        );
+        assert_eq!(
+            inference_error_type(err("connection reset").as_ref()),
+            "stream_error"
+        );
     }
 }

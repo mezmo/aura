@@ -932,7 +932,10 @@ mod tests {
         let log = skill_log("sess-cap", "agent");
         for i in 0..(MAX_SKILL_RECORDS_PER_LOG + 5) {
             store
-                .record(&log, skill_record(&format!("s{i}"), i as u32, 0))
+                .record(
+                    &log,
+                    skill_record(&format!("s{i}"), u32::try_from(i).unwrap(), 0),
+                )
                 .await
                 .unwrap();
         }
@@ -1340,7 +1343,7 @@ mod tests {
                 agent: "agent".to_owned(),
                 status,
                 liveness: aura_events::run::Liveness::default(),
-                started_at: aura_events::Timestamp::from_unix_millis(n as u64),
+                started_at: aura_events::Timestamp::from_unix_millis(u64::try_from(n).unwrap()),
                 ended_at: None,
                 usage: aura_events::TokenUsage::default(),
                 first_event: None,
@@ -1443,7 +1446,7 @@ mod tests {
         use crate::conversation::{Conversation, Lane, LaneNumber};
         use RunStatus::*;
 
-        let math = Conversation::new(SessionId::new("chat-1").unwrap(), "math");
+        let math = Conversation::new(SessionId::new("chat-1").unwrap(), "math").unwrap();
         let on = |n, conversation: &Conversation, lane| RunFacts {
             session: RunSession::Lane(Lane::new(
                 conversation.clone(),
@@ -1458,12 +1461,12 @@ mod tests {
             facts(2, "chat-1", Finished),
             on(
                 3,
-                &Conversation::new(SessionId::new("chat-1").unwrap(), "weather"),
+                &Conversation::new(SessionId::new("chat-1").unwrap(), "weather").unwrap(),
                 0,
             ),
             on(
                 5,
-                &Conversation::new(SessionId::new("chat-2").unwrap(), "math"),
+                &Conversation::new(SessionId::new("chat-2").unwrap(), "math").unwrap(),
                 0,
             ),
         ] {

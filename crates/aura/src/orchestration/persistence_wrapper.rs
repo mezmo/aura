@@ -419,7 +419,8 @@ pub fn add_reasoning_to_schema(schema: &mut Value) {
 fn extract_call_idx(extracted: Option<&Value>) -> usize {
     extracted_field(extracted, "call_idx")
         .and_then(Value::as_u64)
-        .unwrap_or(0) as usize
+        .and_then(|idx| usize::try_from(idx).ok())
+        .unwrap_or(0)
 }
 
 /// Extract reasoning from tool arguments, returning (reasoning, cleaned_args).
@@ -952,7 +953,13 @@ mod tests {
                 .unwrap(),
         );
         let counter = TiktokenCounter::default_counter();
-        let budget = ContextBudget::new(128_000, 0.20, 0, Arc::new(counter));
+        let budget = ContextBudget::new(
+            &crate::metrics::AgentLabels::main("test"),
+            128_000,
+            0.20,
+            0,
+            Arc::new(counter),
+        );
         let scratchpad = ScratchpadMiddleware::new(
             HashMap::from([("big_tool".to_string(), 10_usize)]),
             storage,

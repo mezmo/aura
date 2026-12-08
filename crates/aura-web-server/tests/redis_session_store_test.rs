@@ -844,15 +844,15 @@ async fn read_frame<R: tokio::io::AsyncBufRead + Unpin>(
         match line[0] {
             b'+' | b'-' | b':' => {}
             b'$' => {
-                let n = count()?;
-                if n >= 0 {
+                // A negative length is a null bulk string.
+                if let Ok(n) = usize::try_from(count()?) {
                     let at = raw.len();
-                    raw.resize(at + n as usize + 2, 0);
+                    raw.resize(at + n + 2, 0);
                     reader.read_exact(&mut raw[at..]).await?;
-                    bulks.push(raw[at..at + n as usize].to_vec());
+                    bulks.push(raw[at..at + n].to_vec());
                 }
             }
-            b'*' => pending += count()?.max(0) as usize,
+            b'*' => pending += usize::try_from(count()?).unwrap_or(0),
             _ => return Err(invalid()),
         }
     }
@@ -1677,12 +1677,15 @@ async fn corrupt_skill_record_is_skipped_from_list() {
         .await
         .unwrap();
     // The planted entry shares the store's hash, so the skip below is real.
-    let held: usize = redis::cmd("HLEN")
+    let count_of_entries: usize = redis::cmd("HLEN")
         .arg(&key)
         .query_async(&mut raw)
         .await
         .unwrap();
-    assert_eq!(held, 2, "the store's record and the planted entry");
+    assert_eq!(
+        count_of_entries, 2,
+        "the store's record and the planted entry"
+    );
 
     let listed = skills.list(&log).await.unwrap();
     assert_eq!(listed.len(), 1);
@@ -1695,7 +1698,10 @@ async fn skill_store_caps_records_per_log() {
     let log = skill_log("sess-cap");
     for i in 0..(MAX_SKILL_RECORDS_PER_LOG + 5) {
         skills
-            .record(&log, skill_record(&format!("s{i}"), i as u32, 0))
+            .record(
+                &log,
+                skill_record(&format!("s{i}"), u32::try_from(i).unwrap(), 0),
+            )
             .await
             .unwrap();
     }

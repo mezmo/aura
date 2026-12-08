@@ -250,14 +250,14 @@ fn rewrite_worker_reasoning_body_inplace(state: &LiveReasoning, body_text: &str)
     let total_sb = crate::ui::prompt::current_orch_scrollback();
     let body_up = (total_sb + 3).saturating_sub(state.body_line_num);
     let (_, th) = crate::ui::prompt::term_size();
-    if body_up == 0 || body_up >= th as u32 {
+    if body_up == 0 || body_up >= u32::from(th) {
         return;
     }
     let mut stdout = std::io::stdout();
     let _ = execute!(stdout, crossterm::cursor::SavePosition);
     let _ = execute!(
         stdout,
-        crossterm::cursor::MoveUp(body_up as u16),
+        crossterm::cursor::MoveUp(u16::try_from(body_up).unwrap_or(u16::MAX)),
         crossterm::cursor::MoveToColumn(0)
     );
     let _ = execute!(
@@ -435,14 +435,14 @@ fn rewrite_top_level_reasoning_body_inplace(state: &LiveReasoning, lines: &[Stri
     let total_sb = crate::ui::prompt::current_orch_scrollback();
     let body_up = (total_sb + 3).saturating_sub(state.body_line_num);
     let (_, th) = crate::ui::prompt::term_size();
-    if body_up == 0 || body_up >= th as u32 {
+    if body_up == 0 || body_up >= u32::from(th) {
         return;
     }
     let mut stdout = std::io::stdout();
     let _ = execute!(stdout, crossterm::cursor::SavePosition);
     let _ = execute!(
         stdout,
-        crossterm::cursor::MoveUp(body_up as u16),
+        crossterm::cursor::MoveUp(u16::try_from(body_up).unwrap_or(u16::MAX)),
         crossterm::cursor::MoveToColumn(0)
     );
 
@@ -928,13 +928,19 @@ pub fn run_repl(
                     // With a deferred shrink the frame may be further down than
                     // the text, so we can't just MoveUp(1).
                     let _ = execute!(io::stdout(), cursor::Hide);
-                    let fl = frame_lines() as i32;
-                    let tl = text_lines() as i32;
+                    let fl = i32::from(frame_lines());
+                    let tl = i32::from(text_lines());
                     let move_to_frame_end = (fl - 1) - tl; // normally -1
                     if move_to_frame_end >= 0 {
-                        let _ = execute!(io::stdout(), cursor::MoveDown(move_to_frame_end as u16));
+                        let _ = execute!(
+                            io::stdout(),
+                            cursor::MoveDown(u16::try_from(move_to_frame_end).unwrap_or(u16::MAX))
+                        );
                     } else {
-                        let _ = execute!(io::stdout(), cursor::MoveUp((-move_to_frame_end) as u16));
+                        let _ = execute!(
+                            io::stdout(),
+                            cursor::MoveUp(u16::try_from(-move_to_frame_end).unwrap_or(u16::MAX))
+                        );
                     }
                     erase_input_frame();
                     reset_input_geometry();
@@ -1196,7 +1202,7 @@ pub fn run_repl(
                             .map(|s| s.uuid.as_str())
                             .unwrap_or(&fallback_session_uuid),
                         crate::api::session::SessionKind::Chat,
-                    );
+                    )?;
                     let result = rt.block_on(async {
                         let mut handler = ReplStreamHandler {
                             pending_args: pending_args.clone(),
@@ -1971,8 +1977,9 @@ pub fn run_repl(
                                     .unwrap_or(&fallback_session_uuid),
                                 crate::api::session::SessionKind::Summary,
                             );
-                            let summarize_result =
-                                rt.block_on(backend.summarize(&final_text, &summary_session_id));
+                            let summarize_result = summary_session_id
+                                .map_err(anyhow::Error::from)
+                                .and_then(|id| rt.block_on(backend.summarize(&final_text, &id)));
 
                             summarize_anim.finish();
                             erase_input_frame();
@@ -1980,7 +1987,10 @@ pub fn run_repl(
                             let (s, u) = if cancel_flag.load(Ordering::Relaxed) {
                                 ("Response".to_string(), None)
                             } else {
-                                summarize_result.unwrap_or(("Response".to_string(), None))
+                                summarize_result.unwrap_or_else(|error| {
+                                    eprintln!("warning: could not summarize response: {error}");
+                                    ("Response".to_string(), None)
+                                })
                             };
                             (s, u, final_text.clone())
                         } else {
@@ -2131,13 +2141,19 @@ pub fn run_repl(
                 // text end (same as Enter). Navigate to the frame's last input
                 // row so erase_input_frame's contract is satisfied.
                 let _ = execute!(io::stdout(), cursor::Hide);
-                let fl = frame_lines() as i32;
-                let tl = text_lines() as i32;
+                let fl = i32::from(frame_lines());
+                let tl = i32::from(text_lines());
                 let move_to_frame_end = (fl - 1) - tl;
                 if move_to_frame_end >= 0 {
-                    let _ = execute!(io::stdout(), cursor::MoveDown(move_to_frame_end as u16));
+                    let _ = execute!(
+                        io::stdout(),
+                        cursor::MoveDown(u16::try_from(move_to_frame_end).unwrap_or(u16::MAX))
+                    );
                 } else {
-                    let _ = execute!(io::stdout(), cursor::MoveUp((-move_to_frame_end) as u16));
+                    let _ = execute!(
+                        io::stdout(),
+                        cursor::MoveUp(u16::try_from(-move_to_frame_end).unwrap_or(u16::MAX))
+                    );
                 }
                 erase_input_frame();
                 redraw_input_frame();
@@ -2732,7 +2748,7 @@ impl StreamHandler for ReplStreamHandler {
                         let mut candidate = state.body_line_text.clone();
                         candidate.push_str(content);
                         let lines = top_level_reasoning_body_for_terminal(&candidate);
-                        let required = lines.len() as u32;
+                        let required = u32::try_from(lines.len()).unwrap_or(u32::MAX);
                         required.saturating_sub(state.body_visual_rows)
                     }
                 } else {

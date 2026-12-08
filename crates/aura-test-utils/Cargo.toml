@@ -1,6 +1,6 @@
 [package]
 name = "aura-test-utils"
-version = "0.2.20"
+version = "0.3.0"
 edition = "2021"
 publish = false
 
@@ -13,3 +13,7 @@ serde_json = { workspace = true }
 async-trait = "0.1"
 futures = "0.3"
 tokio-util = "0.7"
+workspace-hack.workspace = true
+
+[lints]
+workspace = true
