@@ -11,12 +11,7 @@ use rig::tool::Tool;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Marker string returned by passthrough tools.
-///
-/// The streaming layer checks tool results for this value to detect that a
-/// client-side tool was called. Chosen to be unlikely to collide with real
-/// tool output.
-pub const PASSTHROUGH_MARKER: &str = "__AURA_CLIENT_TOOL_PENDING__";
+pub use aura_events::agent::PASSTHROUGH_MARKER;
 
 /// A tool that defers execution to the client.
 ///
