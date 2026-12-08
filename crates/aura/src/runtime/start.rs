@@ -24,9 +24,13 @@ pub struct StartRun {
     /// Tools the agent executes that exist for this run only.
     pub run_tools: RunToolFactory,
     pub target: RunTarget,
+    /// The caller's id for the run.
+    pub run_id: Option<RunId>,
     /// The run this one continues.
     pub continues: Option<RunId>,
     pub prompt: String,
+    /// Context for this run only.
+    pub run_prompt: Option<String>,
     pub history: Vec<Message>,
     /// The longest the run may take.
     pub timeout: Option<Duration>,
@@ -84,8 +88,10 @@ impl StartRun {
             client_tools: None,
             run_tools: no_run_tools(),
             target: RunTarget::Fresh,
+            run_id: None,
             continues: None,
             prompt: prompt.into(),
+            run_prompt: None,
             history: Vec::new(),
             timeout: None,
             liveness: Liveness::default(),
@@ -100,6 +106,7 @@ impl std::fmt::Debug for StartRun {
         f.debug_struct("StartRun")
             .field("agent", &self.agent)
             .field("target", &self.target)
+            .field("run_id", &self.run_id)
             .field("continues", &self.continues)
             .field("history", &self.history.len())
             .field("timeout", &self.timeout)
@@ -134,6 +141,8 @@ pub enum StartError {
         /// Why each lane is busy, by lane number.
         lanes: Box<[BusyLane; LANES_PER_CONVERSATION]>,
     },
+    #[error("the runtime already holds a run `{0}`")]
+    RunIdInUse(RunId),
     #[error("agent `{agent}` cannot honour the {policy:?} liveness policy")]
     PolicyUnsupported {
         policy: LivenessPolicy,

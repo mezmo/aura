@@ -27,7 +27,7 @@ use crate::config::SkillConfig;
 use crate::error::BuilderError;
 use crate::forwarded_headers::ForwardedHeaders;
 use crate::hitl::DecisionId;
-use crate::orchestration::{ScriptedCompletionModel, ScriptedTurn};
+use crate::orchestration::{ScriptedCompletionModel, ScriptedToolCall, ScriptedTurn};
 use crate::passthrough_tool::PASSTHROUGH_MARKER;
 use crate::provider_agent::{
     ProviderAgent, StreamError, StreamItem, StreamedUserContent, ToolResult, ToolResultKind,
@@ -219,6 +219,8 @@ impl StreamingAgent for FakeAgent {
 enum Prepared {
     /// A prepared agent over a model playing these turns.
     Scripted(Vec<ScriptedTurn>),
+    /// A prepared agent over this model, which records every request.
+    Model(ScriptedCompletionModel),
     /// A fake agent following these steps, attributed to the coordinator.
     Fake(Vec<Step>),
     /// A fake agent built from a `Fake`.
@@ -377,21 +379,22 @@ impl AgentPreparer for TestPreparer {
             .unwrap()
             .pop_front()
             .expect("the test queued an agent for this run");
-        match queued {
-            Prepared::Scripted(turns) => {
-                let model = ScriptedCompletionModel::new(turns);
-                let mut prepared = prepared_agent(
-                    ProviderAgent::Scripted(rig::agent::AgentBuilder::new(model).build()),
-                    ForwardedHeaders::default(),
-                    None,
-                );
-                prepared.turn_nudge = None;
-                Ok(PreparedForRun::Prepared(Arc::new(prepared)))
+        let model = match queued {
+            Prepared::Scripted(turns) => ScriptedCompletionModel::new(turns),
+            Prepared::Model(model) => model,
+            Prepared::Fake(steps) => {
+                return Ok(self.fake(request.run_id, Fake::coordinator(steps)));
             }
-            Prepared::Fake(steps) => Ok(self.fake(request.run_id, Fake::coordinator(steps))),
-            Prepared::Described(fake) => Ok(self.fake(request.run_id, fake)),
-            Prepared::Fail(error) => Err(BuilderError::AgentError(error)),
-        }
+            Prepared::Described(fake) => return Ok(self.fake(request.run_id, fake)),
+            Prepared::Fail(error) => return Err(BuilderError::AgentError(error)),
+        };
+        let mut prepared = prepared_agent(
+            ProviderAgent::Scripted(rig::agent::AgentBuilder::new(model).build()),
+            ForwardedHeaders::default(),
+            None,
+        );
+        prepared.turn_nudge = None;
+        Ok(PreparedForRun::Prepared(Arc::new(prepared)))
     }
 }
 
@@ -546,6 +549,51 @@ impl JournalStore for PanickingJournalStore {
         _: SessionEventPayload,
     ) -> Result<Arc<SessionEvent>, SessionStoreError> {
         panic!("the journal store panicked while appending")
+    }
+
+    async fn read(
+        &self,
+        session: &SessionId,
+        from: SequenceNumber,
+        to: SequenceNumber,
+        limit: usize,
+    ) -> Result<Vec<JournalEntry>, SessionStoreError> {
+        self.inner.read(session, from, to, limit).await
+    }
+
+    async fn latest(
+        &self,
+        session: &SessionId,
+    ) -> Result<Option<SequenceNumber>, SessionStoreError> {
+        self.inner.latest(session).await
+    }
+}
+
+/// A journal store that refuses every terminal event and appends the rest.
+struct RefusingEndingsJournalStore {
+    inner: Arc<InMemoryJournalStore>,
+}
+
+#[async_trait]
+impl JournalStore for RefusingEndingsJournalStore {
+    async fn append(
+        &self,
+        session: &SessionId,
+        expected: Option<SequenceNumber>,
+        run_id: Option<RunId>,
+        at: aura_events::Timestamp,
+        payload: SessionEventPayload,
+    ) -> Result<Arc<SessionEvent>, SessionStoreError> {
+        if let SessionEventPayload::Lifecycle(lifecycle) = &payload
+            && lifecycle.ends_run()
+        {
+            return Err(SessionStoreError::Request {
+                reason: "refused the ending".to_owned(),
+            });
+        }
+        self.inner
+            .append(session, expected, run_id, at, payload)
+            .await
     }
 
     async fn read(
@@ -875,6 +923,47 @@ async fn a_run_journals_its_lifecycle_around_the_agents_events() {
     assert_eq!(
         h.runtime.session_state(&SessionId::new("s1").unwrap()),
         Some(AgentState::Done)
+    );
+}
+
+/// A single agent's hook marks each model turn ahead of the turn's own
+/// events, so a reader can tell where one turn's text ends.
+#[tokio::test]
+async fn a_single_agent_journals_the_start_of_each_turn() {
+    let h = harness(TestPreparer::new(
+        &["a"],
+        vec![Prepared::Scripted(vec![
+            ScriptedTurn::tool_calls(vec![ScriptedToolCall::new(
+                "call_1",
+                "lookup",
+                serde_json::json!({}),
+            )])
+            .with_text("Checking."),
+            ScriptedTurn::text("Found it."),
+        ])],
+    ));
+
+    let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    h.ended(run).await;
+    let events = h.journal(&SessionId::new("s1").unwrap()).await;
+
+    let turns_and_text: Vec<String> = events
+        .iter()
+        .filter_map(|event| match &event.payload {
+            SessionEventPayload::Agent(AgentEvent {
+                payload: AgentEventPayload::TurnStarted { turn },
+                ..
+            }) => Some(format!("turn {turn}")),
+            SessionEventPayload::Agent(AgentEvent {
+                payload: AgentEventPayload::TextDelta { content },
+                ..
+            }) => Some(content.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        turns_and_text,
+        ["turn 1", "Checking.", "turn 2", "Found it."]
     );
 }
 
@@ -2006,6 +2095,170 @@ async fn a_panicking_run_fails_and_frees_its_session() {
     );
     let next = h.runtime.start(on_session("s1", "again")).await.unwrap();
     assert_eq!(h.ended(next).await.run.status, RunStatus::Finished);
+}
+
+/// A start that names its run id runs under that id, and a start naming an
+/// id the runtime still holds is refused and leaves the session it opened.
+#[tokio::test]
+async fn a_caller_minted_run_id_names_the_run() {
+    let h = harness(TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]));
+    let minted = RunId::mint();
+
+    let run = h
+        .runtime
+        .start(StartRun {
+            run_id: Some(minted),
+            ..on_session("s1", "q")
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(run, minted);
+    assert_eq!(h.ended(run).await.run.run_id, minted);
+    let events = h.journal(&SessionId::new("s1").unwrap()).await;
+    assert!(events.iter().all(|event| event.run_id == Some(minted)));
+    let refused = h
+        .runtime
+        .start(StartRun {
+            run_id: Some(minted),
+            ..on_session("s2", "q")
+        })
+        .await;
+    assert!(
+        matches!(refused, Err(StartError::RunIdInUse(id)) if id == minted),
+        "{refused:?}"
+    );
+    assert!(
+        !h.runtime
+            .shared
+            .lock_sessions()
+            .contains_key(&SessionId::new("s2").unwrap())
+    );
+}
+
+/// `settled` resolves with the ending each run wrote: finished, failed,
+/// cancelled, or abandoned by a drain.
+#[tokio::test]
+async fn settled_returns_the_ending_each_run_wrote() {
+    let h = harness(TestPreparer::new(
+        &["a"],
+        vec![
+            Prepared::Fake(Vec::new()),
+            Prepared::Scripted(Vec::new()),
+            Prepared::Fake(vec![Step::Wait(Arc::new(Notify::new()))]),
+            Prepared::Fake(vec![Step::Stall]),
+        ],
+    ));
+
+    let finished = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    let settled = h.runtime.settled(&finished).await.unwrap();
+    assert!(matches!(
+        settled.ending,
+        Some(LifecycleEvent::Finished { .. })
+    ));
+
+    let failed = h.runtime.start(on_session("s2", "q")).await.unwrap();
+    let settled = h.runtime.settled(&failed).await.unwrap();
+    assert!(matches!(
+        settled.ending,
+        Some(LifecycleEvent::Failed { .. })
+    ));
+
+    let cancelled = h.runtime.start(on_session("s3", "q")).await.unwrap();
+    eventually("the run is running", || {
+        h.runtime.facts(&cancelled).unwrap().run.status == RunStatus::Running
+    })
+    .await;
+    assert!(h.runtime.cancel(&cancelled, CancelCause::External, None));
+    let settled = h.runtime.settled(&cancelled).await.unwrap();
+    assert!(matches!(
+        settled.ending,
+        Some(LifecycleEvent::Cancelled {
+            cause: CancelCause::External,
+            ..
+        })
+    ));
+
+    let stalled = h.runtime.start(on_session("s4", "q")).await.unwrap();
+    eventually("the run is running", || {
+        h.runtime.facts(&stalled).unwrap().run.status == RunStatus::Running
+    })
+    .await;
+    let settling = {
+        let runtime = Arc::clone(&h.runtime);
+        tokio::spawn(async move { runtime.settled(&stalled).await })
+    };
+    h.runtime.drain(Duration::from_millis(100)).await;
+    let settled = settling.await.unwrap().expect("a drain writes the ending");
+    assert!(matches!(
+        settled.ending,
+        Some(LifecycleEvent::Cancelled {
+            cause: CancelCause::Shutdown,
+            ..
+        })
+    ));
+
+    assert!(h.runtime.settled(&RunId::mint()).await.is_none());
+}
+
+/// A run whose ending the journal refuses still settles, with the ending it
+/// tried to write.
+#[tokio::test]
+async fn settled_returns_an_ending_the_journal_refused() {
+    let inner = Arc::new(InMemoryJournalStore::new());
+    let runs = Arc::new(InMemoryRunStore::new());
+    let h = harness_with(
+        TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]),
+        DEFAULT_RETENTION,
+        Arc::clone(&runs) as Arc<dyn RunStore>,
+        runs,
+        Arc::new(RefusingEndingsJournalStore {
+            inner: Arc::clone(&inner),
+        }),
+        inner,
+    );
+
+    let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    let settled = h.runtime.settled(&run).await.unwrap();
+
+    assert!(matches!(
+        settled.ending,
+        Some(LifecycleEvent::Finished { .. })
+    ));
+    let events = h.journal(&SessionId::new("s1").unwrap()).await;
+    assert!(!events.iter().any(|event| event.ends_run()));
+}
+
+/// A run's own prompt goes before the prompt a single agent's model
+/// receives, and the journal's `Started` event keeps the bare prompt.
+#[tokio::test]
+async fn a_run_prompt_reaches_the_model_and_stays_out_of_the_journal() {
+    let model = ScriptedCompletionModel::new(vec![ScriptedTurn::text("hi")]);
+    let requests = model.requests();
+    let h = harness(TestPreparer::new(&["a"], vec![Prepared::Model(model)]));
+
+    let run = h
+        .runtime
+        .start(StartRun {
+            run_prompt: Some("This message is a DM.".to_owned()),
+            ..on_session("s1", "what now")
+        })
+        .await
+        .unwrap();
+    h.ended(run).await;
+
+    let sent = serde_json::to_string(&requests.lock().unwrap()[0].chat_history).unwrap();
+    assert!(
+        sent.contains("This message is a DM.\\n\\nwhat now"),
+        "{sent}"
+    );
+    let events = h.journal(&SessionId::new("s1").unwrap()).await;
+    match &events[0].payload {
+        SessionEventPayload::Lifecycle(LifecycleEvent::Started { prompt, .. }) => {
+            assert_eq!(prompt, "what now");
+        }
+        other => panic!("not Started: {other:?}"),
+    }
 }
 
 fn preparing(run_id: RunId) -> RunFacts {

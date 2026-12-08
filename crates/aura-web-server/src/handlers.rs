@@ -311,8 +311,10 @@ pub(crate) async fn start_run(
                 client_tools,
                 run_tools: state.run_tools(&config),
                 target: RunTarget::Conversation { chat: chat.clone() },
+                run_id: None,
                 continues: None,
                 prompt,
+                run_prompt: None,
                 history,
                 timeout: optional_secs(state.streaming_timeout_secs),
                 liveness,
@@ -781,7 +783,7 @@ struct ResponseContext {
 async fn build_agent_for_request(
     builder: RigBuilder,
     req_headers: &HashMap<String, String>,
-    additional_tools: Vec<Box<dyn aura::ToolDyn>>,
+    additional_tools: Vec<aura::RunTool>,
     client_tools: Option<&[ClientToolDefinition]>,
     run_id: aura::RunId,
     session_id: aura::SessionId,
@@ -887,7 +889,10 @@ pub async fn prepare_request(
 
     // Tools the server executes for the agent: the deployment's (CLI tools in
     // standalone mode) and the run's (Slack tools for an opted-in agent).
-    let additional_tools = (data.additional_tools)();
+    let additional_tools: Vec<aura::RunTool> = (data.additional_tools)()
+        .into_iter()
+        .map(aura::RunTool::from)
+        .collect();
     let run_tools = data.run_tools(&config);
 
     // Convert request-supplied client tool definitions once; both paths use them.
@@ -1885,8 +1890,8 @@ impl ToolDetail {
 /// Name and description of each tool `factory` builds, for `/aura/info`.
 async fn native_tool_overviews(factory: aura::RunToolFactory) -> Vec<NativeToolOverview> {
     let mut tools = Vec::new();
-    for tool in factory() {
-        let definition = tool.definition(String::new()).await;
+    for run in factory() {
+        let definition = run.tool.definition(String::new()).await;
         tools.push(NativeToolOverview {
             name: definition.name,
             description: Some(definition.description),
@@ -2418,6 +2423,7 @@ mod tests {
             orchestration: None,
             hitl: None,
             governance: None,
+            plugins: Vec::new(),
             agent: aura_config::AgentConfig {
                 name: "test-agent".to_string(),
                 ..aura_config::AgentConfig::default()

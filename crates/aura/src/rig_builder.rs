@@ -9,7 +9,7 @@
 //! web server can inject per-request credentials into MCP calls.
 
 use crate::builder::{
-    Agent, ClientTool, PreparedAgent, RunToolFactory, build_streaming_agent_with_tools,
+    Agent, ClientTool, PreparedAgent, RunTool, RunToolFactory, build_streaming_agent_with_tools,
     no_run_tools,
 };
 use crate::config::{AgentBuildContext, RunId, SessionId, WorkerSkills};
@@ -165,7 +165,7 @@ impl RigBuilder {
     pub async fn prepare_agent(
         &self,
         req_headers: Option<&HashMap<String, String>>,
-        additional_tools: Vec<Box<dyn rig::tool::ToolDyn>>,
+        additional_tools: Vec<RunTool>,
         client_tools: Option<Vec<ClientTool>>,
         session_id: Option<SessionId>,
     ) -> Result<Arc<PreparedAgent>, BuilderError> {
@@ -188,7 +188,7 @@ impl RigBuilder {
     pub async fn build_agent(
         &self,
         req_headers: Option<&HashMap<String, String>>,
-        additional_tools: Vec<Box<dyn rig::tool::ToolDyn>>,
+        additional_tools: Vec<RunTool>,
         client_tools: Option<Vec<ClientTool>>,
         run_id: Option<RunId>,
         session_id: Option<SessionId>,

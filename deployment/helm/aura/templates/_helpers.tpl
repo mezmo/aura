@@ -197,7 +197,8 @@ Used when config.content is empty and structured sections are provided.
 aura.toml.section — Render a named TOML section via toToml.
 Note: Helm's YAML parser turns ints into Go float64, so toToml may render
 "8000.0" instead of "8000". Aura's config deserializer accepts both forms
-(see lenient_int module), so no template-side fixup is needed.
+(see lenient_int module), and plugin settings read a whole float as an
+integer (PluginSettings), so no template-side fixup is needed.
 */}}
 {{- define "aura.toml.section" -}}
 {{- toToml (dict .name .val) -}}
@@ -210,7 +211,7 @@ are included. The layout here mirrors the TOML file structure.
 */}}
 {{- define "aura.toml.renderConfig" -}}
 {{- $cfg := .Values.config -}}
-{{- range $section := list "llm" "agent" "vector_stores" "mcp" "tools" "orchestration" "orchestrator" "workers" -}}
+{{- range $section := list "llm" "agent" "vector_stores" "mcp" "tools" "orchestration" "orchestrator" "workers" "plugins" -}}
 {{- $val := index $cfg $section | default dict -}}
 {{- if not (empty $val) -}}
 {{- include "aura.toml.section" (dict "name" $section "val" $val) }}
