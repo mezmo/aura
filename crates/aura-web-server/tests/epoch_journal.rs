@@ -185,6 +185,7 @@ async fn seed(
             .append(
                 session,
                 expected,
+                event.id,
                 event.run_id,
                 event.at,
                 event.payload.clone(),
@@ -218,6 +219,7 @@ async fn next_event(subscription: &mut Subscription) -> Arc<SessionEvent> {
             panic!("the replay skipped positions before {resumed_at}");
         }
         JournalItem::Unknown { seq, .. } => panic!("an entry the store cannot decode sat at {seq}"),
+        JournalItem::StoreUnreadable { from } => panic!("the store could not be read from {from}"),
     }
 }
 
@@ -322,6 +324,7 @@ async fn configured_factory_runtime_replays_after_reopen() {
         .append(
             &session,
             Some(head),
+            SessionEventId::mint(),
             continuation.run_id,
             continuation.at,
             continuation.payload.clone(),

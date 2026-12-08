@@ -10,7 +10,7 @@ use aura_events::agent::{AgentEvent, AgentEventPayload};
 use aura_events::run::{LifecycleEvent, SessionEvent, SessionEventPayload, SessionEventRef};
 use aura_events::{
     AgentScopeWire, ApprovalCompleted, ApprovalOriginWire, ApprovalOutcomeWire, ApprovalRequested,
-    SequenceNumber, TokenCount, TokenUsage,
+    SequenceNumber, SessionEventId, TokenCount, TokenUsage,
 };
 use rig::completion::Message;
 use tokio::sync::Notify;
@@ -19,9 +19,7 @@ use aura_events::run::CancelCause;
 
 use super::prepare::{PrepareRequest, PreparedForRun};
 use super::record::RunRecord;
-use super::task::{
-    ENDING_RETRY_FIRST_WAIT, ENDING_RETRY_LONGEST_WAIT, MCP_CLOSE_TIMEOUT, STOP_GRACE,
-};
+use super::task::{MCP_CLOSE_TIMEOUT, STOP_GRACE};
 use super::*;
 use crate::builder::test_support::prepared_agent;
 use crate::builder::{ClientTool, no_run_tools};
@@ -29,6 +27,7 @@ use crate::config::SkillConfig;
 use crate::error::BuilderError;
 use crate::forwarded_headers::ForwardedHeaders;
 use crate::hitl::DecisionId;
+use crate::journal::{RETRY_FIRST_WAIT, RETRY_LONGEST_WAIT};
 use crate::orchestration::{ScriptedCompletionModel, ScriptedTurn};
 use crate::passthrough_tool::PASSTHROUGH_MARKER;
 use crate::provider_agent::{
@@ -37,14 +36,17 @@ use crate::provider_agent::{
 use crate::run_context::{Attendance, RunContext};
 use crate::session_store::{
     FaultInjectingStore, InMemoryEventBus, JournalEntry, SessionFilter, SessionRuns, SkillLogKey,
+    StoreFault,
 };
 use crate::streaming::{AgentRun, RunOptions, StreamingAgent};
 use crate::streaming_request_hook::UsageState;
 use aura_events::McpServerStatus;
 
+mod follow;
 mod introspect;
 mod lanes;
 mod observe;
+mod refusals;
 
 // ---------------------------------------------------------------------------
 // Test agents
@@ -626,6 +628,7 @@ impl JournalStore for PanickingJournalStore {
         &self,
         session: &SessionId,
         expected: Option<SequenceNumber>,
+        id: SessionEventId,
         run_id: Option<RunId>,
         at: aura_events::Timestamp,
         payload: SessionEventPayload,
@@ -636,7 +639,7 @@ impl JournalStore for PanickingJournalStore {
             panic!("the journal store panicked while appending a run's ending");
         }
         self.inner
-            .append(session, expected, run_id, at, payload)
+            .append(session, expected, id, run_id, at, payload)
             .await
     }
 
@@ -673,12 +676,13 @@ impl JournalStore for StallingJournalStore {
         &self,
         session: &SessionId,
         expected: Option<SequenceNumber>,
+        id: SessionEventId,
         run_id: Option<RunId>,
         at: aura_events::Timestamp,
         payload: SessionEventPayload,
     ) -> Result<Arc<SessionEvent>, SessionStoreError> {
         self.inner
-            .append(session, expected, run_id, at, payload)
+            .append(session, expected, id, run_id, at, payload)
             .await
     }
 
@@ -797,7 +801,12 @@ async fn eventually(what: &str, mut check: impl FnMut() -> bool) {
 
 /// A short name for what an event is, for asserting on a journal's shape.
 fn kind(event: &SessionEvent) -> &'static str {
-    match &event.payload {
+    payload_kind(&event.payload)
+}
+
+/// A short name for what the given payload is.
+fn payload_kind(payload: &SessionEventPayload) -> &'static str {
+    match payload {
         SessionEventPayload::Lifecycle(lifecycle) => match lifecycle {
             LifecycleEvent::Accepted { .. } => "accepted",
             LifecycleEvent::Started { .. } => "started",
@@ -1323,8 +1332,10 @@ fn park_on(decision: DecisionId) -> Step {
 /// How a [`RefusingOnceArmed`] store refuses an append.
 #[derive(Clone, Copy)]
 enum Refusal {
-    /// A failed request.
+    /// A failed request, not known to pass.
     FailedRequest,
+    /// A failed request a later try can get through.
+    Recoverable,
     /// A conflict with a second writer.
     Conflict,
 }
@@ -1388,6 +1399,7 @@ impl JournalStore for RefusingOnceArmed {
         &self,
         session: &SessionId,
         expected: Option<SequenceNumber>,
+        id: SessionEventId,
         run_id: Option<RunId>,
         at: aura_events::Timestamp,
         payload: SessionEventPayload,
@@ -1407,19 +1419,31 @@ impl JournalStore for RefusingOnceArmed {
                         reason: "refused".to_owned(),
                     });
                 }
+                Refusal::Recoverable => {
+                    return Err(SessionStoreError::Recoverable(StoreFault::new(
+                        std::io::Error::other("refused"),
+                    )));
+                }
                 // The second writer's event goes in first. The session's
                 // newest number is then past the one the append below
                 // expects, so the store refuses it as a conflict.
                 Refusal::Conflict => {
                     let newest = self.inner.latest(session).await?;
                     self.inner
-                        .append(session, newest, None, at, second_writers_event())
+                        .append(
+                            session,
+                            newest,
+                            SessionEventId::mint(),
+                            None,
+                            at,
+                            second_writers_event(),
+                        )
                         .await?;
                 }
             }
         }
         self.inner
-            .append(session, expected, run_id, at, payload)
+            .append(session, expected, id, run_id, at, payload)
             .await
     }
 
@@ -2139,6 +2163,7 @@ impl JournalStore for RefusingTheFirstAcceptedAtAGate {
         &self,
         session: &SessionId,
         expected: Option<SequenceNumber>,
+        id: SessionEventId,
         run_id: Option<RunId>,
         at: aura_events::Timestamp,
         payload: SessionEventPayload,
@@ -2150,7 +2175,7 @@ impl JournalStore for RefusingTheFirstAcceptedAtAGate {
             });
         }
         self.inner
-            .append(session, expected, run_id, at, payload)
+            .append(session, expected, id, run_id, at, payload)
             .await
     }
 
@@ -2801,6 +2826,7 @@ async fn retiring_a_run_keeps_a_reopened_session_record() {
         .append(
             &session,
             h.journals.latest(&session).await.unwrap(),
+            SessionEventId::mint(),
             None,
             aura_events::Timestamp::now(),
             SessionEventPayload::Agent(AgentEvent::single_agent(AgentEventPayload::TextDelta {
@@ -2905,6 +2931,7 @@ fn record_on_s1() -> Arc<RunRecord> {
         Liveness::default(),
         Arc::default(),
         std::sync::Weak::new(),
+        crate::journal::SessionRefusals::of_no_journal(),
     ))
 }
 
@@ -3039,6 +3066,7 @@ async fn a_fenced_journal_is_reopened_for_the_next_run() {
         .append(
             &session,
             h.journals.latest(&session).await.unwrap(),
+            SessionEventId::mint(),
             None,
             aura_events::Timestamp::now(),
             SessionEventPayload::Agent(AgentEvent::single_agent(AgentEventPayload::TextDelta {
@@ -3487,16 +3515,17 @@ impl CapturedLog {
     }
 }
 
-/// The warning logged at the first refusal of one of a run's ending events.
-const ENDING_REFUSED_WARNING: &str = "the session journal refused an event of the run's ending";
+/// The warning logged at the first refusal of an event written until the
+/// journal store takes it.
+const RETRIED_EVENT_WARNING: &str = "appending it again until the store takes it";
 
-/// The info line logged when a refused ending event lands.
-const ENDING_LANDED_INFO: &str = "the session journal took the event of the run's ending";
+/// The info line logged when an event lands after a refusal.
+const RECORDED_AFTER_REFUSAL_INFO: &str = "the session journal recorded an event after refusing it";
 
-/// The warning logged when the journal is fenced (two writers detected) and
-/// a run's ending cannot be written.
-const ENDING_FENCED_WARNING: &str =
-    "another writer has the session, so the run's ending cannot be written";
+/// The error logged when an event written until the journal store takes it
+/// meets a refusal no later try can land, as when the journal is fenced
+/// (two writers detected).
+const GIVEN_UP_EVENT_ERROR: &str = "no later try can land it; giving it up";
 
 /// The warning a drain logs for the runs whose endings never landed.
 const ENDINGS_LET_GO_WARNING: &str =
@@ -3520,7 +3549,7 @@ async fn a_refused_ending_is_appended_again_until_the_journal_takes_it() {
             vec![Prepared::Fake(Vec::new()), Prepared::Fake(Vec::new())],
         ),
         run_ending,
-        Refusal::FailedRequest,
+        Refusal::Recoverable,
     );
     let session = SessionId::new("s1").unwrap();
     let mut watching = h
@@ -3593,8 +3622,8 @@ async fn a_refused_ending_is_appended_again_until_the_journal_takes_it() {
     tokio::time::timeout(PATIENCE, h.runtime.idle())
         .await
         .expect("idle resolves once the ending lands");
-    assert_eq!(log.lines_with(ENDING_REFUSED_WARNING).len(), 1);
-    let landed = log.lines_with(ENDING_LANDED_INFO);
+    assert_eq!(log.lines_with(RETRIED_EVENT_WARNING).len(), 1);
+    let landed = log.lines_with(RECORDED_AFTER_REFUSAL_INFO);
     assert_eq!(landed.len(), 1, "{landed:?}");
     assert!(landed[0].contains(&run.to_string()), "{landed:?}");
 
@@ -3621,7 +3650,7 @@ async fn a_run_stopped_by_a_refused_event_fails_once_the_store_takes_appends_aga
             ])],
         ),
         |_| true,
-        Refusal::FailedRequest,
+        Refusal::Recoverable,
     );
     let session = SessionId::new("s1").unwrap();
     let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
@@ -3688,18 +3717,18 @@ async fn a_fence_while_the_ending_is_written_frees_the_session_without_trying_ag
         "the run's ending was never written"
     );
     assert!(
-        started_at.elapsed() < ENDING_RETRY_FIRST_WAIT,
+        started_at.elapsed() < RETRY_FIRST_WAIT,
         "the ending was not tried again: {:?}",
         started_at.elapsed()
     );
     assert_eq!(refusing.refusals_made(), 1);
-    let fence_warnings = log.lines_with(ENDING_FENCED_WARNING);
-    assert_eq!(fence_warnings.len(), 1, "{fence_warnings:?}");
+    let given_up_errors = log.lines_with(GIVEN_UP_EVENT_ERROR);
+    assert_eq!(given_up_errors.len(), 1, "{given_up_errors:?}");
     assert!(
-        fence_warnings[0].contains(&fenced.to_string()),
-        "{fence_warnings:?}"
+        given_up_errors[0].contains(&fenced.to_string()) && given_up_errors[0].contains("ERROR"),
+        "{given_up_errors:?}"
     );
-    assert!(log.lines_with(ENDING_REFUSED_WARNING).is_empty());
+    assert!(log.lines_with(RETRIED_EVENT_WARNING).is_empty());
     assert_eq!(h.runtime.session_state(&session), Some(AgentState::Done));
 
     let events = h.journal(&session).await;
@@ -3733,7 +3762,7 @@ async fn a_drain_lets_go_of_runs_whose_endings_the_journal_keeps_refusing() {
             ],
         ),
         run_ending,
-        Refusal::FailedRequest,
+        Refusal::Recoverable,
     );
     refusing.arm_for_good();
     let writing = h.runtime.start(on_session("s1", "q")).await.unwrap();
@@ -3762,7 +3791,7 @@ async fn a_drain_lets_go_of_runs_whose_endings_the_journal_keeps_refusing() {
         "the runs were given the grace and the endings being written one more"
     );
     let refusals_at_the_drains_end = refusing.refusals_made();
-    tokio::time::sleep(ENDING_RETRY_LONGEST_WAIT * 2).await;
+    tokio::time::sleep(RETRY_LONGEST_WAIT * 2).await;
     assert_eq!(
         refusing.refusals_made(),
         refusals_at_the_drains_end,
@@ -3800,7 +3829,7 @@ async fn a_drains_warning_names_only_the_runs_whose_endings_never_landed() {
     let refusing = Arc::new(RefusingOnceArmed::over(
         &journals,
         run_ending,
-        Refusal::FailedRequest,
+        Refusal::Recoverable,
     ));
     let h = harness_with_approvals(
         TestPreparer::new(

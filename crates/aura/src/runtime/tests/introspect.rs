@@ -498,7 +498,7 @@ async fn a_read_of_a_run_s_events_leaves_out_events_with_no_run_id() {
     let (h, refusing) = harness_refusing(
         TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]),
         run_ending,
-        Refusal::FailedRequest,
+        Refusal::Recoverable,
     );
     let s1 = session("s1");
     refusing.arm_for_good();
@@ -536,6 +536,83 @@ async fn a_read_of_a_run_s_events_leaves_out_events_with_no_run_id() {
     assert_eq!(
         read_event_numbers(h.runtime.run_events(&snapshot, range)).await,
         expected
+    );
+}
+
+/// A read of a live run's events ends once the run settles with its ending
+/// given up and the reader has been given the run's events, even while
+/// another run's events keep coming: one is recorded before each read of
+/// the reader, so its next item is always ready when it looks.
+#[tokio::test(start_paused = true)]
+async fn a_live_run_read_ends_at_an_ending_given_up_while_other_events_keep_coming() {
+    let go = Arc::new(Notify::new());
+    let (h, refusing) = harness_refusing(
+        TestPreparer::new(
+            &["a"],
+            vec![Prepared::Fake(vec![Step::Wait(Arc::clone(&go))])],
+        ),
+        run_ending,
+        Refusal::FailedRequest,
+    );
+    let s1 = session("s1");
+    let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    until_running(&h, run).await;
+    let snapshot = h
+        .runtime
+        .run(&run)
+        .await
+        .unwrap()
+        .expect("the runtime holds the run");
+    let range = snapshot
+        .events_after(None)
+        .expect("the run has events to read");
+    assert_eq!(range.to, None, "the run has not ended");
+    let mut read = h.runtime.run_events(&snapshot, range);
+    let journal = Arc::clone(
+        &h.runtime
+            .shared
+            .lock_sessions()
+            .get(&s1)
+            .expect("the runtime holds the session")
+            .journal,
+    );
+
+    refusing.arm(1);
+    go.notify_one();
+    let facts = h
+        .settled(run)
+        .await
+        .expect("the run was accepted, so it has facts");
+    assert!(
+        !facts.run().status.is_terminal(),
+        "the run's ending was given up"
+    );
+
+    let next_run = RunId::mint();
+    let mut ended = false;
+    for n in 0..40 {
+        journal
+            .append(
+                Some(next_run),
+                SessionEventPayload::Agent(AgentEvent::single_agent(
+                    AgentEventPayload::TextDelta {
+                        content: format!("next run {n}"),
+                    },
+                )),
+            )
+            .await
+            .expect("the store takes the next run's event");
+        let item = tokio::time::timeout(PATIENCE, read.next())
+            .await
+            .expect("the read gives an item in time");
+        if item.is_none() {
+            ended = true;
+            break;
+        }
+    }
+    assert!(
+        ended,
+        "the read ends while the next run's events keep coming"
     );
 }
 
@@ -1754,7 +1831,7 @@ async fn stopping_a_run_that_is_not_held_and_not_ended_is_not_here() {
     let (h, refusing) = harness_refusing(
         TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]),
         run_ending,
-        Refusal::FailedRequest,
+        Refusal::Recoverable,
     );
 
     assert_eq!(
@@ -1899,42 +1976,43 @@ fn stop_requested_or_ending(payload: &SessionEventPayload) -> bool {
 }
 
 /// When the journal store refuses a stop's `StopRequested`, the run has
-/// still taken the stop and is stopped. The stop waits for the run's
-/// ending, which the store also refuses until the test lets it through. It
-/// then returns `Stopping`, with the run's ending in its snapshot.
+/// still taken the stop and is stopped. The stop answers at the first
+/// refusal that the stop is not recorded yet, with the store's refusal,
+/// rather than waiting out the outage. Once the store takes writes again,
+/// the `StopRequested` and then the run's `Cancelled` land, in that order.
 #[tokio::test(start_paused = true)]
-async fn a_stop_whose_stop_requested_is_refused_answers_once_the_ending_lands() {
+async fn a_stop_whose_stop_requested_is_refused_answers_not_recorded_and_lands_later() {
     let (h, refusing) = harness_refusing(
         TestPreparer::new(&["a"], vec![Prepared::Fake(vec![Step::Stall])]),
         stop_requested_or_ending,
-        Refusal::FailedRequest,
+        Refusal::Recoverable,
     );
     let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
     until_running(&h, run).await;
     refusing.arm_for_good();
 
-    let stop = tokio::spawn({
-        let runtime = Arc::clone(&h.runtime);
-        async move { runtime.stop(&run, CancelCause::External, None).await }
-    });
-    eventually(
-        "the store has refused the `StopRequested` and the ending",
-        || refusing.refusals_made() >= 2,
-    )
-    .await;
-    assert!(
-        !stop.is_finished(),
-        "the stop waits for the run's ending to land"
-    );
-
-    refusing.arm(0);
-    match stop.await.unwrap().unwrap() {
-        StopOutcome::Stopping(snapshot) => {
-            assert_eq!(snapshot.facts().run().status, RunStatus::Cancelled);
-        }
-        other => panic!("not Stopping: {other:?}"),
+    let outcome = h
+        .runtime
+        .stop(&run, CancelCause::External, None)
+        .await
+        .unwrap();
+    match outcome {
+        StopOutcome::StopNotRecorded {
+            refusal: Some(refusal),
+        } => assert!(refusal.can_land_later(), "{refusal}"),
+        other => panic!("not StopNotRecorded: {other:?}"),
     }
     assert!(stop_requests(&h.journal(&session("s1")).await).is_empty());
+
+    refusing.arm(0);
+    assert_eq!(h.ended(run).await.run().status, RunStatus::Cancelled);
+    let kinds = kinds(&h.journal(&session("s1")).await);
+    let stop_requested = kinds.iter().position(|kind| *kind == "stop_requested");
+    let cancelled = kinds.iter().position(|kind| *kind == "cancelled");
+    assert!(
+        stop_requested.is_some() && stop_requested < cancelled,
+        "the stop lands before the ending: {kinds:?}"
+    );
 }
 
 /// A stop that a run takes returns `Stopping`, even when the ending the

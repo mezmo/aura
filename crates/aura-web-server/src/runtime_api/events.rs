@@ -5,13 +5,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aura::journal::JournalItem;
-use aura_events::run::{LifecycleEvent, SessionEvent, SessionEventPayload};
+use aura_events::run::{LifecycleEvent, SessionEvent, SessionEventPayload, SessionEventRef};
 use aura_events::{RunId, SequenceNumber};
 use bytes::Bytes;
 use futures_util::stream::BoxStream;
-use futures_util::{Stream, StreamExt};
+use futures_util::{FutureExt, Stream, StreamExt};
 
-use super::wire::UnknownEvent;
+use super::wire::{StreamClosing, StreamClosingReason, UnknownEvent};
 use crate::streaming::{HEARTBEAT_FRAME, client_error_message, tick};
 use crate::types::AppState;
 
@@ -33,6 +33,8 @@ pub(super) enum EventsRoute {
         run: RunId,
         /// The number of the last event to send.
         last_number: Option<SequenceNumber>,
+        /// Whether the run's facts hold its ending.
+        ending_on_record: bool,
     },
 }
 
@@ -61,10 +63,34 @@ enum Wake {
 ///   that event's number is at or before the last number, the journal's
 ///   numbers up to there belong to another run: the store forgot the
 ///   session and a later run numbered it again. None of the run's events
-///   are left to send, so one gap past the last number is sent first.
-/// - The end of the items.
+///   are left to send, so one gap past the last number is sent first. On a
+///   live read, which has no last number, the body sends `stream_closing`
+///   with `store_unavailable` first, unless a gap that lost the ending came
+///   last: a run whose ending was given up can be followed by the session's
+///   next run before its items end.
+/// - On the run route, the end of the items before the run's ending, unless
+///   a gap that lost the ending came last. A live run's items end that way
+///   once the run settles with its ending given up. The body sends
+///   `stream_closing` with `store_unavailable` first, or with
+///   `server_shutting_down` when the items end because the server is
+///   shutting down.
+/// - On the run route, the last number reached on a run whose facts hold
+///   no ending, as when its ending was given up, unless a gap reached it.
+///   The body sends the item, then `stream_closing` with
+///   `store_unavailable`.
+/// - A store that could not be read. The body sends `stream_closing` with
+///   `store_unavailable` first.
+/// - On the session route, the end of the items, which comes only when the
+///   runtime lets go of the session at shutdown. The body sends
+///   `stream_closing` with `server_shutting_down` first.
 /// - The given shutdown future resolving. Every item that is ready at the
-///   same time is sent first.
+///   same time is sent first, then `stream_closing` with
+///   `server_shutting_down`.
+///
+/// A `stream_closing` message names, as the event to resume after, the
+/// last recorded event the body sent, or else the given event the stream
+/// opened after. A gap or an entry this binary cannot decode is not an
+/// event to resume after, so it leaves that event as it was.
 ///
 /// On the session route the body is a session's stream, which has no end
 /// of its own. The items are dropped when the body ends, which detaches the
@@ -73,6 +99,7 @@ pub(super) fn sse_body(
     items: impl Stream<Item = JournalItem> + Send + 'static,
     frame: Frame,
     route: EventsRoute,
+    opened_after: Option<SessionEventRef>,
     shutdown: impl Future<Output = ()> + Send + 'static,
     heartbeat: Option<Duration>,
 ) -> BoxStream<'static, Result<Bytes, std::io::Error>> {
@@ -80,6 +107,8 @@ pub(super) fn sse_body(
     Box::pin(async_stream::stream! {
         let mut items = Box::pin(items);
         let mut shutdown = std::pin::pin!(shutdown);
+        let mut last_sent_event = opened_after;
+        let mut gap_came_last = false;
         loop {
             // Items are checked first, so an item that is ready goes out
             // before a shutdown or a heartbeat that is ready at the same time.
@@ -90,15 +119,55 @@ pub(super) fn sse_body(
                 () = tick(&mut interval) => Wake::Heartbeat,
             };
             match wake {
-                Wake::Item(None) | Wake::Shutdown => break,
+                Wake::Shutdown => {
+                    yield Ok(stream_closing_message(
+                        StreamClosingReason::ServerShuttingDown,
+                        last_sent_event,
+                    ));
+                    break;
+                }
+                Wake::Item(None) => {
+                    // A drain lets go of the session's journal while the
+                    // server shuts down, which also ends a run's items.
+                    let shutting_down = shutdown.as_mut().now_or_never().is_some();
+                    let reason = match route {
+                        EventsRoute::Session => Some(StreamClosingReason::ServerShuttingDown),
+                        EventsRoute::Run { .. } if gap_came_last => None,
+                        EventsRoute::Run { .. } if shutting_down => {
+                            Some(StreamClosingReason::ServerShuttingDown)
+                        }
+                        EventsRoute::Run { .. } => Some(StreamClosingReason::StoreUnavailable),
+                    };
+                    if let Some(reason) = reason {
+                        yield Ok(stream_closing_message(reason, last_sent_event));
+                    }
+                    break;
+                }
+                Wake::Item(Some(JournalItem::StoreUnreadable { .. })) => {
+                    yield Ok(stream_closing_message(
+                        StreamClosingReason::StoreUnavailable,
+                        last_sent_event,
+                    ));
+                    break;
+                }
                 Wake::Item(Some(item)) if is_event_of_another_run(&item, route) => {
-                    if let EventsRoute::Run { last_number: Some(last_number), .. } = route
-                        && item.seq() <= last_number
-                        && let Some(gap) = frame(&JournalItem::Gap {
-                            resumed_at: last_number.next(),
-                        })
-                    {
-                        yield Ok(gap);
+                    match route {
+                        EventsRoute::Run { last_number: Some(last_number), .. } => {
+                            if item.seq().is_some_and(|seq| seq <= last_number)
+                                && let Some(gap) = frame(&JournalItem::Gap {
+                                    resumed_at: last_number.next(),
+                                })
+                            {
+                                yield Ok(gap);
+                            }
+                        }
+                        EventsRoute::Run { last_number: None, .. } if !gap_came_last => {
+                            yield Ok(stream_closing_message(
+                                StreamClosingReason::StoreUnavailable,
+                                last_sent_event,
+                            ));
+                        }
+                        EventsRoute::Run { last_number: None, .. } | EventsRoute::Session => {}
                     }
                     break;
                 }
@@ -107,7 +176,20 @@ pub(super) fn sse_body(
                     if let Some(bytes) = frame(&item) {
                         yield Ok::<Bytes, std::io::Error>(bytes);
                     }
+                    if let JournalItem::Recorded(event) = &item {
+                        last_sent_event = Some(SessionEventRef::from(&**event));
+                    }
+                    gap_came_last = matches!(item, JournalItem::Gap { .. });
                     if last {
+                        if let EventsRoute::Run { ending_on_record: false, .. } = route
+                            && !gap_came_last
+                            && !ends_route_run(&item, route)
+                        {
+                            yield Ok(stream_closing_message(
+                                StreamClosingReason::StoreUnavailable,
+                                last_sent_event,
+                            ));
+                        }
                         break;
                     }
                 }
@@ -118,9 +200,25 @@ pub(super) fn sse_body(
     })
 }
 
-/// The given items with one gap put in front of them, resuming at the first
-/// item's number. When the first item is already a gap, no second gap is
-/// added.
+/// An SSE message named `stream_closing` whose data is a [`StreamClosing`]
+/// with the given reason and the given event to resume after.
+pub(super) fn stream_closing_message(
+    reason: StreamClosingReason,
+    resume_after: Option<SessionEventRef>,
+) -> Bytes {
+    let closing = StreamClosing {
+        reason,
+        resume_after,
+    };
+    let data =
+        serde_json::to_string(&closing).expect("a reason and an event reference always serialize");
+    message(Some("stream_closing"), data.as_bytes())
+}
+
+/// The given items with one gap put in front of them, resuming at the
+/// number of the first item. When that item is already a gap, no second gap
+/// is added. A store that could not be read, as the first item, is passed
+/// on alone, and ends the items.
 pub(super) fn opened_with_gap(
     items: impl Stream<Item = JournalItem> + Send + 'static,
 ) -> impl Stream<Item = JournalItem> + Send + 'static {
@@ -129,9 +227,15 @@ pub(super) fn opened_with_gap(
         let Some(first_item) = items.next().await else {
             return;
         };
+        let Some(first_number) = first_item.seq() else {
+            // A store that could not be read has no number. The body closes
+            // at it, so nothing after it needs a gap.
+            yield first_item;
+            return;
+        };
         if !matches!(first_item, JournalItem::Gap { .. }) {
             yield JournalItem::Gap {
-                resumed_at: first_item.seq(),
+                resumed_at: first_number,
             };
         }
         yield first_item;
@@ -204,18 +308,31 @@ async fn model_of_run(state: &AppState, run: RunId) -> Option<String> {
 /// resumes at the last number does not reach it, because the item at that
 /// number comes next.
 fn ends_body(item: &JournalItem, route: EventsRoute) -> bool {
-    let EventsRoute::Run { run, last_number } = route else {
+    let EventsRoute::Run { last_number, .. } = route else {
         return false;
     };
-    let ends_run = match item {
-        JournalItem::Recorded(event) => event.run_id == Some(run) && event.ends_run(),
-        JournalItem::Gap { .. } | JournalItem::Unknown { .. } => false,
-    };
+    let ends_run = ends_route_run(item, route);
     let reaches_last_number = last_number.is_some_and(|last_number| match item {
-        JournalItem::Recorded(_) | JournalItem::Unknown { .. } => item.seq() >= last_number,
+        JournalItem::Recorded(event) => event.seq >= last_number,
+        JournalItem::Unknown { seq, .. } => *seq >= last_number,
         JournalItem::Gap { resumed_at } => *resumed_at > last_number,
+        JournalItem::StoreUnreadable { .. } => false,
     });
     ends_run || reaches_last_number
+}
+
+/// Whether the given item is the terminal event of the run the given route
+/// reads. On the session route no item is.
+fn ends_route_run(item: &JournalItem, route: EventsRoute) -> bool {
+    let EventsRoute::Run { run, .. } = route else {
+        return false;
+    };
+    match item {
+        JournalItem::Recorded(event) => event.run_id == Some(run) && event.ends_run(),
+        JournalItem::Gap { .. }
+        | JournalItem::Unknown { .. }
+        | JournalItem::StoreUnreadable { .. } => false,
+    }
 }
 
 /// Whether the given item is an event of a run other than the one the given
@@ -226,7 +343,9 @@ fn is_event_of_another_run(item: &JournalItem, route: EventsRoute) -> bool {
     };
     match item {
         JournalItem::Recorded(event) => event.run_id.is_some_and(|id| id != run),
-        JournalItem::Gap { .. } | JournalItem::Unknown { .. } => false,
+        JournalItem::Gap { .. }
+        | JournalItem::Unknown { .. }
+        | JournalItem::StoreUnreadable { .. } => false,
     }
 }
 
@@ -243,6 +362,8 @@ fn is_event_of_another_run(item: &JournalItem, route: EventsRoute) -> bool {
 ///   `unknown` whose data is an [`UnknownEvent`] as JSON on one line: the
 ///   event's ids, `seq` and `at`, without its payload. An event that holds
 ///   a variant read as unknown fails that way.
+/// - A store that could not be read has no frame: the body answers it with
+///   [`stream_closing_message`].
 pub(super) fn envelope_frame(item: &JournalItem) -> Option<Bytes> {
     match item {
         JournalItem::Recorded(event) => match serde_json::to_string(&**event) {
@@ -260,6 +381,7 @@ pub(super) fn envelope_frame(item: &JournalItem) -> Option<Bytes> {
         },
         JournalItem::Gap { resumed_at } => Some(gap_message(*resumed_at)),
         JournalItem::Unknown { raw, .. } => Some(message(None, raw)),
+        JournalItem::StoreUnreadable { .. } => None,
     }
 }
 

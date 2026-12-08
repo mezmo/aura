@@ -28,7 +28,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use aura_events::run::{SessionEvent, SessionEventPayload};
-use aura_events::{RunId, SequenceNumber};
+use aura_events::{RunId, SequenceNumber, SessionEventId};
 use bytes::Bytes;
 use futures::Stream;
 
@@ -260,12 +260,12 @@ impl JournalEntry {
 /// Append-only storage of each session's [`SessionEvent`]s, keyed by session.
 #[async_trait]
 pub trait JournalStore: Send + Sync {
-    /// Stores an event under the given session with a new id and at the
-    /// session's next sequence number, both of which the store mints, and
-    /// returns the event as stored. Returns once the event is kept to this
-    /// store's standard: at once in memory, on commit elsewhere. A failed
-    /// append mints nothing. A refusal a later try can get through is
-    /// [`SessionStoreError::Recoverable`].
+    /// Stores an event under the given session, with the id the journal
+    /// minted for it, at the session's next sequence number, which the store
+    /// gives it, and returns the event as stored. Returns once the event is
+    /// kept to this store's standard: at once in memory, on commit
+    /// elsewhere. A failed append gives out no number. A refusal a later try
+    /// can get through is [`SessionStoreError::Recoverable`].
     ///
     /// `expected` is the newest number the writer has seen for the session,
     /// `None` for a session it has seen nothing of. The store appends only
@@ -273,7 +273,7 @@ pub trait JournalStore: Send + Sync {
     /// [`SessionStoreError::Conflict`]: someone else appended since, so there
     /// are two writers, and the second is stopped rather than interleaved. A
     /// store that remembers nothing of the session may take `expected` as
-    /// where the session stands. The number minted is one past it, so a
+    /// where the session stands. The number given is one past it, so a
     /// session's numbers are dense and none is handed out twice.
     ///
     /// A store bounds what it keeps on its own, by count or by TTL, and lets a
@@ -283,6 +283,7 @@ pub trait JournalStore: Send + Sync {
         &self,
         session: &SessionId,
         expected: Option<SequenceNumber>,
+        id: SessionEventId,
         run_id: Option<RunId>,
         at: aura_events::Timestamp,
         payload: SessionEventPayload,
@@ -303,10 +304,10 @@ pub trait JournalStore: Send + Sync {
         limit: usize,
     ) -> Result<Vec<JournalEntry>, SessionStoreError>;
 
-    /// The highest sequence number minted for the session, or `None` for a
+    /// The highest sequence number given to the session, or `None` for a
     /// session the store remembers nothing of. A store remembers it at least as
     /// long as any of the session's entries and may remember it longer, and
-    /// mints from it, so a session whose entries are gone goes on numbering
+    /// numbers from it, so a session whose entries are gone goes on numbering
     /// past the numbers it already handed out.
     async fn latest(
         &self,

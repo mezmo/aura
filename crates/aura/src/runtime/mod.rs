@@ -17,6 +17,7 @@
 //! a session's events. The agent, the run's event channel, and its task are
 //! never handed out.
 
+mod follow;
 mod lanes;
 mod observe;
 mod otel;
@@ -49,7 +50,8 @@ use tokio_util::sync::CancellationToken;
 use crate::conversation::Conversation;
 use crate::hitl::PendingApprovals;
 use crate::journal::{
-    self, Cursor, JournalItem, JournalSubscription, PendingAppend, SessionJournal,
+    self, Cursor, JournalEventKind, JournalItem, JournalSubscription, PendingAppend, RefusedWrite,
+    SessionJournal, SessionRefusals,
 };
 use crate::session_store::{
     InMemoryJournalStore, InMemoryRunStore, InMemorySkillInvocationStore, JournalEntry,
@@ -60,6 +62,7 @@ use crate::session_store::{
 use projection::RunProjection;
 
 pub use crate::conversation::RunSession;
+pub use follow::{FollowedRun, FollowedRunItem};
 pub use observe::{Attach, AttachError, ObserverCounts, Subscription};
 pub use otel::record_ending;
 #[cfg(feature = "test-support")]
@@ -226,9 +229,10 @@ impl AgentRuntime {
     /// session's stream it comes after the run's `Accepted` and before its
     /// `Started`.
     ///
-    /// If the run is never accepted, the attach event cannot be written, or
-    /// the caller stops waiting for it, the start fails and `Registered`'s
-    /// `Drop` stops its run.
+    /// If the run is never accepted, the session's journal store refuses a
+    /// write before the attach event's turn, the attach event cannot be
+    /// written, or the caller stops waiting for it, the start fails and
+    /// `Registered`'s `Drop` stops its run.
     pub async fn start_attached(
         &self,
         start: StartRun,
@@ -243,14 +247,17 @@ impl AgentRuntime {
             record,
             session,
             run_session,
-            joined: write,
+            joined: (write, refusals),
         } = self
             .launch(start, |state, session| {
                 state
                     .observers
                     .attach(observer.clone())
                     .map_err(|by| StartError::AlreadyClaimed { by })?;
-                Ok(session.begin_session_write())
+                // Followed from the registration, as for any attach, so the
+                // attach hears of a refused write that holds up the session's
+                // line while it waits its turn.
+                Ok((session.begin_session_write(), session.journal.refusals()))
             })
             .await?;
         let run = record.id;
@@ -258,6 +265,7 @@ impl AgentRuntime {
             shared: Arc::clone(&self.shared),
             record: session,
             write,
+            refusals,
             observer: observer.id.clone(),
             run: Some(AttachedRun::StartedWith(record)),
             attach_event: AttachEvent::NotAppended,
@@ -331,6 +339,7 @@ impl AgentRuntime {
                 start.liveness,
                 Arc::clone(session.session_writes()),
                 Arc::downgrade(&self.shared),
+                session.journal.refusals(),
             ));
             state.live = Some(Arc::clone(&record));
             self.shared.live_runs.send_modify(|live| *live += 1);
@@ -376,6 +385,20 @@ impl AgentRuntime {
     /// not hold.
     pub fn activity(&self, run: &RunId) -> Option<RunActivity> {
         self.shared.run(run).map(|record| record.activity())
+    }
+
+    /// Follows the given run on the given subscription to the run's
+    /// session: the session's recorded events, in order, then how the run
+    /// ended. The stream holds the subscription until it ends or is dropped,
+    /// and either detaches the subscription's observer.
+    ///
+    /// For a run this process holds, the stream also reads the run's record
+    /// and the refused tries of the journal the run was admitted on, from
+    /// this call (see `follow::follow_run_record`), even after the session
+    /// is reopened on another journal. For any other run, the stream reads
+    /// only the subscription (see `follow::follow_run_without_record`).
+    pub fn follow_run(&self, run: &RunId, subscription: Subscription) -> FollowedRun {
+        FollowedRun::new(*run, subscription, self.shared.run(run))
     }
 
     /// Shuts the runtime down, in four steps:
@@ -746,7 +769,8 @@ impl AgentRuntime {
     ///
     /// A range with no last event belongs to a live run this process
     /// holds. The read follows the session's journal from the range's
-    /// start, through `until_run_ends`. The read does not keep the session
+    /// start, through `until_run_ends`, which also ends it when the run
+    /// settles with no ending in its facts. The read does not keep the session
     /// held. The run keeps it held while the run is live, and the retention
     /// window keeps it held after the run ends. A reader that falls behind
     /// still reaches the run's ending after the runtime has let the session
@@ -769,12 +793,12 @@ impl AgentRuntime {
         let run_id = run.facts().run().run_id;
         // The runtime has let the record go only if the run's retention
         // window ended since the snapshot. The read then has no facts to
-        // check a gap against.
-        let run_facts = self.shared.run(&run_id).map(|record| record.watch());
+        // check a gap against, and no settling to watch.
+        let record = self.shared.run(&run_id);
         skip_events_with_no_run_id(until_run_ends(
             open_session.journal.subscribe(range.from),
             run_id,
-            run_facts,
+            record,
         ))
     }
 
@@ -890,23 +914,34 @@ impl AgentRuntime {
     /// - [`StopOutcome::AlreadyEnded`] when the run refused the stop because
     ///   its stream had ended, or when the runtime does not hold the run and
     ///   the run store has it as ended. The run keeps the ending it has.
+    /// - [`StopOutcome::StopNotRecorded`] or
+    ///   [`StopOutcome::EndingNotRecorded`] when the run took the stop, or
+    ///   had ended before it, and the journal store refused a write of the
+    ///   run's session that a later try can land. Also when a drain lets the
+    ///   run go first.
+    /// - [`StopOutcome::StopGivenUp`] or [`StopOutcome::EndingGivenUp`] when
+    ///   the refusal cannot land later, as when the journal is fenced (two
+    ///   writers detected), or when the run settles with facts that show
+    ///   neither the stop nor an ending.
     /// - [`StopOutcome::NotHere`] when the runtime does not hold the run and
-    ///   the run store has no ended run with the given id. It is also
-    ///   returned when the run's facts never show the outcome: its
-    ///   `Accepted` is never journaled, or neither the stop nor the ending
-    ///   the call waits for is journaled, as when the journal is fenced (two
-    ///   writers detected) or a drain lets the run go first.
+    ///   the run store has no ended run with the given id, or when a run that
+    ///   took the stop was never accepted.
     ///
-    /// The outcome is read from the run's facts, which only the journal
-    /// writes. When the run took the stop, the call returns once the facts
+    /// The outcome is read from the run's facts, which only recorded events
+    /// change. When the run took the stop, the call returns once the facts
     /// show `Stopping` or an ending. They show `Stopping` once the first
-    /// stop's `StopRequested` is journaled. So the snapshot, and any read
+    /// stop's `StopRequested` is recorded. So the snapshot, and any read
     /// after it, show the run stopping or the ending the stop caused. When
     /// the run refused the stop, the call returns once the facts show an
-    /// ending, however long the journal store refuses it, and the snapshot
-    /// shows that ending. Either way, the call stops waiting when the run
-    /// settles or a drain lets it go. A refused stop whose facts show no
-    /// ending by then is answered from the run store.
+    /// ending, and the snapshot shows that ending.
+    ///
+    /// The call follows the session's refusals before it stops the run, so
+    /// it misses none between the stop and its wait. It answers from a
+    /// refused write that holds up the session's line, since the run's
+    /// `StopRequested` and its ending wait there, or from a refused write of
+    /// the run's own closing readings or ending (see
+    /// `refusal_a_stop_waits_on`). A refused write that is tried only once,
+    /// such as an `Accepted`, holds up nothing.
     pub async fn stop(
         &self,
         run: &RunId,
@@ -914,24 +949,72 @@ impl AgentRuntime {
         reason: Option<String>,
     ) -> Result<StopOutcome, SessionStoreError> {
         if let Some(record) = self.shared.run(run) {
+            let mut refusals = self
+                .shared
+                .lock_sessions()
+                .get(&record.session().id())
+                .map(|session| session.journal.refusals());
             let stop_taken = record.stop(cause, reason);
             let shows_the_answer = |facts: &RunFacts| {
                 let status = facts.run().status;
                 status.is_terminal() || (stop_taken && status == RunStatus::Stopping)
             };
-            tokio::select! {
+            let wait_end = tokio::select! {
                 biased;
-                () = record.wait_for_facts_or_settling(shows_the_answer) => {}
-                () = self.shared.shut_down.cancelled() => {}
-            }
-            let answer = self
+                () = record.wait_for_facts_or_settling(shows_the_answer) => StopWaitEnd::FactsOrSettled,
+                Some(refused) = refusal_a_stop_waits_on(&mut refusals, *run) => {
+                    StopWaitEnd::Refused(refused.error)
+                }
+                () = self.shared.shut_down.cancelled() => StopWaitEnd::ShutDown,
+            };
+            if let Some(snapshot) = self
                 .snapshot_from_record(&record)
-                .filter(|snapshot| shows_the_answer(snapshot.facts()));
-            match (stop_taken, answer) {
-                (true, Some(snapshot)) => return Ok(StopOutcome::Stopping(snapshot)),
-                (true, None) => return Ok(StopOutcome::NotHere),
-                (false, Some(ended)) => return Ok(StopOutcome::AlreadyEnded(ended)),
-                (false, None) => {}
+                .filter(|snapshot| shows_the_answer(snapshot.facts()))
+            {
+                return Ok(if stop_taken {
+                    StopOutcome::Stopping(snapshot)
+                } else {
+                    StopOutcome::AlreadyEnded(snapshot)
+                });
+            }
+            let accepted = record.facts().is_some();
+            let outcome = match (wait_end, accepted) {
+                (StopWaitEnd::Refused(error), _) => {
+                    Some(match (stop_taken, error.can_land_later()) {
+                        (true, true) => StopOutcome::StopNotRecorded {
+                            refusal: Some(error),
+                        },
+                        (true, false) => StopOutcome::StopGivenUp {
+                            refusal: Some(error),
+                        },
+                        (false, true) => StopOutcome::EndingNotRecorded {
+                            refusal: Some(error),
+                        },
+                        (false, false) => StopOutcome::EndingGivenUp {
+                            refusal: Some(error),
+                        },
+                    })
+                }
+                (StopWaitEnd::ShutDown, true) if stop_taken => {
+                    Some(StopOutcome::StopNotRecorded { refusal: None })
+                }
+                (StopWaitEnd::ShutDown, true) => {
+                    Some(StopOutcome::EndingNotRecorded { refusal: None })
+                }
+                (StopWaitEnd::FactsOrSettled, true) if stop_taken => {
+                    Some(StopOutcome::StopGivenUp { refusal: None })
+                }
+                (StopWaitEnd::FactsOrSettled, true) => {
+                    Some(StopOutcome::EndingGivenUp { refusal: None })
+                }
+                // A run never accepted has nothing on the record to stop.
+                (StopWaitEnd::ShutDown | StopWaitEnd::FactsOrSettled, false) if stop_taken => {
+                    Some(StopOutcome::NotHere)
+                }
+                (StopWaitEnd::ShutDown | StopWaitEnd::FactsOrSettled, false) => None,
+            };
+            if let Some(outcome) = outcome {
+                return Ok(outcome);
             }
         }
         Ok(match self.shared.run_store.get(run).await? {
@@ -940,6 +1023,39 @@ impl AgentRuntime {
             }
             Some(_) | None => StopOutcome::NotHere,
         })
+    }
+}
+
+/// What ended a stop's wait for its answer.
+enum StopWaitEnd {
+    /// The run's facts showed the answer, or the run settled.
+    FactsOrSettled,
+    /// The journal store refused a write of the run's session.
+    Refused(SessionStoreError),
+    /// A drain let every run go.
+    ShutDown,
+}
+
+/// The next refusal among the given ones that the given run's stop waits
+/// on: a refused write that waits in the session's line, since the run's
+/// `StopRequested` and its ending wait behind every such write, or a refused
+/// write of the run's own closing readings or ending. Returns `None` at once
+/// when there are no refusals to follow, or once the journal is gone.
+async fn refusal_a_stop_waits_on(
+    refusals: &mut Option<SessionRefusals>,
+    run: RunId,
+) -> Option<RefusedWrite> {
+    let refusals = refusals.as_mut()?;
+    loop {
+        let refused = refusals.next().await?;
+        let ending_of_the_run = refused.run_id == Some(run)
+            && matches!(
+                refused.kind,
+                JournalEventKind::ClosingReading | JournalEventKind::Ending
+            );
+        if refused.kind.waits_in_session_line() || ending_of_the_run {
+            return Some(refused);
+        }
     }
 }
 
@@ -959,25 +1075,70 @@ fn skip_events_with_no_run_id(items: JournalSubscription) -> JournalSubscription
 /// event, as the run's facts give it, ends the stream too, after the gap:
 /// the reader lost the run's ending in it, and nothing after it is the
 /// run's.
+///
+/// The stream also ends, with nothing more, when the given run's record
+/// settles while its facts hold no ending: the ending was given up, and
+/// nothing more will be written for the run. The record is also read
+/// before each wait, and the stream ends there once the reader has been
+/// given the run's newest recorded event (see
+/// `ending_given_up_and_run_read`), so items that keep coming do not hold
+/// it open. When the facts hold the ending, the stream goes on until it
+/// reads it.
 fn until_run_ends(
     mut items: JournalSubscription,
     run: RunId,
-    run_facts: Option<tokio::sync::watch::Receiver<Option<RunFacts>>>,
+    record: Option<Arc<RunRecord>>,
 ) -> JournalSubscription {
     Box::pin(async_stream::stream! {
-        while let Some(item) = items.next().await {
+        let mut watching_settling = record.is_some();
+        // The first number the reader has not been given, once it has been
+        // given an entry or a gap.
+        let mut first_unread: Option<SequenceNumber> = None;
+        loop {
+            if watching_settling
+                && record
+                    .as_deref()
+                    .is_some_and(|record| ending_given_up_and_run_read(record, first_unread))
+            {
+                break;
+            }
+            let wake = tokio::select! {
+                biased;
+                item = items.next() => RunReadWake::Item(item),
+                () = settled(record.as_deref()), if watching_settling => RunReadWake::Settled,
+            };
+            let item = match wake {
+                RunReadWake::Settled => {
+                    watching_settling = false;
+                    let ending_on_record = record.as_ref().and_then(|record| record.facts())
+                        .is_some_and(|facts| facts.run().status.is_terminal());
+                    if ending_on_record {
+                        continue;
+                    }
+                    break;
+                }
+                RunReadWake::Item(None) => break,
+                RunReadWake::Item(Some(item)) => item,
+            };
             let ends_run = match &item {
                 JournalItem::Recorded(event) => event.run_id == Some(run) && event.ends_run(),
                 // The projection applies each of the run's events to its
                 // facts before a later event reaches any reader, so an
                 // ending this gap passed is already in them.
-                JournalItem::Gap { resumed_at } => run_facts.as_ref().is_some_and(|facts| {
-                    facts.borrow().as_ref().is_some_and(|facts| {
+                JournalItem::Gap { resumed_at } => record
+                    .as_ref()
+                    .and_then(|record| record.facts())
+                    .is_some_and(|facts| {
                         facts.run().status.is_terminal()
                             && facts.run().latest_event.seq < *resumed_at
-                    })
-                }),
-                JournalItem::Unknown { .. } => false,
+                    }),
+                JournalItem::Unknown { .. } | JournalItem::StoreUnreadable { .. } => false,
+            };
+            first_unread = match &item {
+                JournalItem::Recorded(event) => Some(event.seq.next()),
+                JournalItem::Unknown { seq, .. } => Some(seq.next()),
+                JournalItem::Gap { resumed_at } => Some(*resumed_at),
+                JournalItem::StoreUnreadable { .. } => first_unread,
             };
             yield item;
             if ends_run {
@@ -985,6 +1146,38 @@ fn until_run_ends(
             }
         }
     })
+}
+
+/// Whether the given run's record has settled with no ending in its facts,
+/// and a reader whose first unread number is the given one has been given
+/// the run's newest recorded event. Nothing more is written for a settled
+/// run, so such a reader has every recorded event of the run. A reader
+/// given nothing yet has not been given it. A record with no facts has no
+/// recorded event to give.
+fn ending_given_up_and_run_read(record: &RunRecord, first_unread: Option<SequenceNumber>) -> bool {
+    record.is_settled()
+        && record.facts().is_none_or(|facts| {
+            !facts.run().status.is_terminal()
+                && first_unread
+                    .is_some_and(|first_unread| first_unread > facts.run().latest_event.seq)
+        })
+}
+
+/// What woke a read of a run's events.
+enum RunReadWake {
+    /// The session's next item, or its end.
+    Item(Option<JournalItem>),
+    /// The run's record settled.
+    Settled,
+}
+
+/// Resolves once the given run's record settles. Never resolves without a
+/// record.
+async fn settled(record: Option<&RunRecord>) {
+    match record {
+        Some(record) => record.settled().await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Cuts the given rows down to the given limit. When there were more rows
@@ -1145,6 +1338,12 @@ impl Shared {
 enum Refused {
     ShuttingDown,
     Store(SessionStoreError),
+    /// The journal store refused a write while the attach waited for its
+    /// turn.
+    BehindRefusedWrite(SessionStoreError),
+    /// The run started together with the attach ended before its
+    /// `Accepted` was journaled, with no refusal from the journal store.
+    RunEndedBeforeAccepted(RunId),
 }
 
 impl From<SessionStoreError> for Refused {
@@ -1158,6 +1357,8 @@ impl From<Refused> for StartError {
         match refused {
             Refused::ShuttingDown => Self::ShuttingDown,
             Refused::Store(error) => Self::Store(error),
+            Refused::BehindRefusedWrite(refusal) => Self::BehindRefusedWrite { refusal },
+            Refused::RunEndedBeforeAccepted(run) => Self::RunEndedBeforeAccepted { run },
         }
     }
 }
@@ -1167,6 +1368,8 @@ impl From<Refused> for AttachError {
         match refused {
             Refused::ShuttingDown => Self::ShuttingDown,
             Refused::Store(error) => Self::Store(error),
+            Refused::BehindRefusedWrite(refusal) => Self::BehindRefusedWrite { refusal },
+            Refused::RunEndedBeforeAccepted(run) => Self::RunEndedBeforeAccepted { run },
         }
     }
 }
@@ -1185,6 +1388,8 @@ struct Registered {
     shared: Arc<Shared>,
     record: Arc<SessionRecord>,
     write: SessionWrite,
+    /// The writes the session's journal store refuses.
+    refusals: SessionRefusals,
     observer: ObserverId,
     /// The run that goes with the observer's attach.
     run: Option<AttachedRun>,
@@ -1219,9 +1424,15 @@ impl Registered {
     /// The attach event has the run's id only when the run was accepted.
     /// When the run is never accepted, an attach started together with the
     /// run is refused, and any other attach event is written with no run
-    /// id. The refusal is the journal's refusal of the run's `Accepted` when
-    /// there is one, and otherwise the one
-    /// `Shared::refusal_for_a_run_never_accepted` gives.
+    /// id. The refusal is the journal store's refusal that stopped the run,
+    /// which the run's record holds before the run settles, when there is
+    /// one, and otherwise the one `Shared::refusal_for_a_run_never_accepted`
+    /// gives.
+    ///
+    /// The observer waits in the session's line from its registration on,
+    /// so a write ahead of it in that line that the journal store refuses
+    /// (see [`JournalEventKind::waits_in_session_line`]) refuses the attach
+    /// at once. A live run's closing readings and ending are not in the line.
     async fn write_attach(
         mut self,
         observer: Observer,
@@ -1236,16 +1447,18 @@ impl Registered {
             let run_id = match &self.run {
                 Some(AttachedRun::StartedWith(run)) => match run.wait_for_acceptance().await {
                     Acceptance::Accepted => Some(run.id),
-                    Acceptance::Never {
-                        refusal: Some(refusal),
-                    } => return Err(Refused::Store(refusal)),
-                    Acceptance::Never { refusal: None } => {
-                        return Err(self.shared.refusal_for_a_run_never_accepted());
+                    Acceptance::Never => {
+                        return Err(run.refusal_that_stopped_run().map_or_else(
+                            || self.shared.refusal_for_a_run_never_accepted(run.id),
+                            |refusal_that_stopped_run| {
+                                Refused::Store(refusal_that_stopped_run.refusal.clone())
+                            },
+                        ));
                     }
                 },
                 Some(AttachedRun::Live(run)) => match run.wait_for_acceptance().await {
                     Acceptance::Accepted => Some(run.id),
-                    Acceptance::Never { .. } => None,
+                    Acceptance::Never => None,
                 },
                 None => None,
             };
@@ -1262,7 +1475,13 @@ impl Registered {
             // Wait for every session write counted before this one, so a
             // claim given up just before this attach shows on the stream
             // first.
-            self.write.turn().await;
+            tokio::select! {
+                biased;
+                Some(refused) = self.refusals.next_holding_up_the_line() => {
+                    return Err(Refused::BehindRefusedWrite(refused.error));
+                }
+                () = self.write.turn() => {}
+            }
             // Once the journal's lock is held, the append finishes even if
             // the caller goes away. So the pending append is kept here, for
             // `Drop` to hand to the recorder.
@@ -1301,6 +1520,8 @@ impl Shared {
     /// `admission` only while it does this, so an attach and a start cannot
     /// both open the session, and a stalled append afterwards holds up only
     /// this session. Until the guard is dropped, the session is not let go.
+    /// The guard follows the session's refusals from the registration on,
+    /// while the observer waits in the session's line.
     async fn register(
         self: &Arc<Self>,
         id: &SessionId,
@@ -1323,10 +1544,12 @@ impl Shared {
                 Arc::clone(live)
             });
         drop(state);
+        let refusals = record.journal.refusals();
         Ok(Registered {
             shared: Arc::clone(self),
             record,
             write,
+            refusals,
             observer: observer.id.clone(),
             run: live.map(AttachedRun::Live),
             attach_event: AttachEvent::NotAppended,
@@ -1386,19 +1609,16 @@ impl Drop for Registered {
 }
 
 impl Shared {
-    /// Why an attach started together with a run is refused, when the run
-    /// was never accepted and the journal refused nothing. If a drain has
-    /// begun, it aborted the run's task, and the refusal is that the runtime
-    /// is shutting down. Otherwise it is a journal store failure, since the
-    /// journal store is the only thing the task uses before its `Accepted`
-    /// is appended.
-    fn refusal_for_a_run_never_accepted(&self) -> Refused {
+    /// Why an attach started together with the given run is refused, when
+    /// the run was never accepted and the journal store refused nothing. If
+    /// a drain has begun, it aborted the run's task, and the refusal is that
+    /// the runtime is shutting down. Otherwise the run's task ended before
+    /// its `Accepted` for a reason of its own, such as a panic.
+    fn refusal_for_a_run_never_accepted(&self, run: RunId) -> Refused {
         if self.draining.load(Ordering::Acquire) {
             return Refused::ShuttingDown;
         }
-        Refused::Store(SessionStoreError::Request {
-            reason: "the run ended before its `Accepted` event was journaled".to_owned(),
-        })
+        Refused::RunEndedBeforeAccepted(run)
     }
 }
 

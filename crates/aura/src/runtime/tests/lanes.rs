@@ -2,6 +2,7 @@
 //! busy, starting with an observer attached, and what a run on a lane shows
 //! its agent.
 
+use aura_events::SessionEventId;
 use aura_events::run::{Liveness, LivenessPolicy};
 use futures::StreamExt;
 
@@ -586,6 +587,7 @@ async fn a_fenced_idle_lane_is_reopened() {
         .append(
             &home,
             h.journals.latest(&home).await.unwrap(),
+            SessionEventId::mint(),
             None,
             aura_events::Timestamp::now(),
             SessionEventPayload::Agent(AgentEvent::single_agent(AgentEventPayload::TextDelta {
@@ -642,7 +644,8 @@ async fn drain_stops_lane_runs_and_idle_resolves() {
 // Starting with an observer attached
 // ---------------------------------------------------------------------------
 
-/// The next event on a subscription. Fails the test if none arrives in time.
+/// The next item on a subscription, which must be a recorded event. Fails
+/// the test if none arrives in time.
 async fn next_event(sub: &mut Subscription) -> Arc<SessionEvent> {
     match tokio::time::timeout(PATIENCE, sub.next())
         .await
@@ -799,6 +802,7 @@ impl JournalStore for RefusingAttaches {
         &self,
         session: &SessionId,
         expected: Option<SequenceNumber>,
+        id: SessionEventId,
         run_id: Option<RunId>,
         at: aura_events::Timestamp,
         payload: SessionEventPayload,
@@ -809,7 +813,7 @@ impl JournalStore for RefusingAttaches {
             });
         }
         self.inner
-            .append(session, expected, run_id, at, payload)
+            .append(session, expected, id, run_id, at, payload)
             .await
     }
 
@@ -895,6 +899,7 @@ impl JournalStore for RefusingTheFirstAccepted {
         &self,
         session: &SessionId,
         expected: Option<SequenceNumber>,
+        id: SessionEventId,
         run_id: Option<RunId>,
         at: aura_events::Timestamp,
         payload: SessionEventPayload,
@@ -909,7 +914,7 @@ impl JournalStore for RefusingTheFirstAccepted {
             });
         }
         self.inner
-            .append(session, expected, run_id, at, payload)
+            .append(session, expected, id, run_id, at, payload)
             .await
     }
 
@@ -1026,6 +1031,7 @@ async fn a_run_on_another_agents_lane_journals_nothing_and_is_freed() {
         Liveness::default(),
         Arc::clone(session.session_writes()),
         Arc::downgrade(&h.runtime.shared),
+        session.journal.refusals(),
     ));
     session.lock().live = Some(Arc::clone(&record));
     h.runtime.shared.live_runs.send_modify(|live| *live += 1);

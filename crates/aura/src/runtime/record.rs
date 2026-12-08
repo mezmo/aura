@@ -8,13 +8,13 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use aura_events::run::{CancelCause, LifecycleEvent, Liveness, SessionEventPayload};
-use aura_events::{RunId, SessionId, TokenCount, TokenUsage};
+use aura_events::{RunId, SequenceNumber, SessionId, TokenCount, TokenUsage};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::conversation::RunSession;
-use crate::journal::SessionJournal;
+use crate::journal::{EmittedEvent, SessionJournal, SessionRefusals};
 use crate::run_context::{Attendance, RunContext};
 use crate::session_store::{RunFacts, RunStatus, SessionStoreError};
 use crate::streaming_request_hook::UsageState;
@@ -238,14 +238,33 @@ pub(crate) struct RunRecord {
     /// The run's usage so far, summed over every model turn.
     usage_so_far: OnceLock<UsageState>,
     facts: watch::Sender<Option<RunFacts>>,
-    /// The journal's refusal of the run's `Accepted` event.
-    refusal_of_accepted_event: OnceLock<SessionStoreError>,
     task: Mutex<Option<JoinHandle<()>>>,
     ending: watch::Sender<Ending>,
+    /// The run's ending as the run decided it.
+    emitted_ending: watch::Sender<Option<Arc<EmittedEnding>>>,
+    /// The journal store's refusal that stopped the run.
+    refusal_that_stopped_run: watch::Sender<Option<Arc<RefusalThatStoppedRun>>>,
+    /// The refused tries of the journal the run was admitted on.
+    journal_refusals: SessionRefusals,
     /// The run's context.
     context: Mutex<Option<Arc<RunContext>>>,
     /// How many of the run's stream items have shown activity.
     activity: watch::Sender<u64>,
+}
+
+/// A run's ending as the run decided it.
+pub(crate) struct EmittedEnding {
+    /// The closing readings, then the terminal event.
+    pub(crate) events: Vec<Arc<EmittedEvent>>,
+    /// The newest number the session's journal had given.
+    pub(crate) newest_recorded_number: Option<SequenceNumber>,
+}
+
+/// The journal store's refusal that stopped a run.
+pub(crate) struct RefusalThatStoppedRun {
+    pub(crate) refusal: SessionStoreError,
+    /// The newest number the session's journal had given.
+    pub(crate) newest_recorded_number: Option<SequenceNumber>,
 }
 
 /// Follows one run's activity.
@@ -269,10 +288,7 @@ pub(super) enum Acceptance {
     /// The run was accepted.
     Accepted,
     /// The run was never accepted.
-    Never {
-        /// The journal's refusal of the run's `Accepted` event.
-        refusal: Option<SessionStoreError>,
-    },
+    Never,
 }
 
 /// The `StopRequested` of a run's first stop, counted among its session's
@@ -285,38 +301,41 @@ pub(super) struct StopRequestedWrite {
 }
 
 impl StopRequestedWrite {
-    /// Appends the run's `StopRequested` to its session's stream once the
-    /// run is accepted and every write counted before this one is finished.
-    /// A run never accepted gets no `StopRequested`, and a refused append is
-    /// logged.
+    /// Emits the run's `StopRequested` once the run is accepted, and writes
+    /// it to the session's journal, once every write counted before this
+    /// one is finished, until the journal store takes it (see
+    /// [`SessionJournal::append_until_recorded`]). A run never accepted gets
+    /// no `StopRequested`.
     pub(super) async fn journal(self, shared: &Shared) {
         let Acceptance::Accepted = self.record.wait_for_acceptance().await else {
             return;
         };
-        self.write.turn().await;
         // The run's ending waits for this write, so its session is still
-        // held, and not reopened, while the run is live.
+        // held while the run is live. A session whose journal is fenced (two
+        // writers detected) can be reopened meanwhile, so the write goes to the
+        // journal the session has once its turn comes.
         let session_id = self.record.session().id();
-        let journal = shared
-            .lock_sessions()
-            .get(&session_id)
-            .map(|session| Arc::clone(&session.journal));
-        let Some(journal) = journal else {
+        let current_journal = || {
+            shared
+                .lock_sessions()
+                .get(&session_id)
+                .map(|session| Arc::clone(&session.journal))
+        };
+        let Some(journal) = current_journal() else {
             return;
         };
         let stop_requested = LifecycleEvent::StopRequested {
             cause: self.cause,
             reason: self.reason.clone(),
         };
-        if let Err(error) = journal
-            .append(
-                Some(self.record.id),
-                SessionEventPayload::Lifecycle(stop_requested),
-            )
-            .await
-        {
-            tracing::warn!(run_id = %self.record.id, %error, "the session journal refused the run's StopRequested event");
-        }
+        let emitted = journal.emit(
+            Some(self.record.id),
+            SessionEventPayload::Lifecycle(stop_requested),
+        );
+        self.write.turn().await;
+        let journal = current_journal().unwrap_or(journal);
+        // A write given up is logged by the journal.
+        let _ = journal.append_until_recorded(emitted).await;
     }
 }
 
@@ -356,13 +375,16 @@ impl RunRecord {
     /// given liveness policy. Its stop is counted among the given writes
     /// under way on the session, and written by the given runtime's
     /// recorder. It holds no facts until the journal's projection applies
-    /// the run's `Accepted`.
+    /// the run's `Accepted`. It keeps the given refusals of the session's
+    /// journal, which it hands out from now on request (see
+    /// [`journal_refusals_from_now`](Self::journal_refusals_from_now)).
     pub(super) fn new(
         id: RunId,
         session: RunSession,
         liveness: Liveness,
         session_writes: Arc<SessionWrites>,
         runtime: Weak<Shared>,
+        journal_refusals: SessionRefusals,
     ) -> Self {
         Self {
             id,
@@ -375,12 +397,21 @@ impl RunRecord {
             counters: OnceLock::new(),
             usage_so_far: OnceLock::new(),
             facts: watch::Sender::new(None),
-            refusal_of_accepted_event: OnceLock::new(),
             task: Mutex::new(None),
             ending: watch::Sender::new(Ending::Unclaimed),
+            emitted_ending: watch::Sender::new(None),
+            refusal_that_stopped_run: watch::Sender::new(None),
+            journal_refusals,
             context: Mutex::new(None),
             activity: watch::Sender::new(0),
         }
+    }
+
+    /// A follower of the refused tries of the journal the run was admitted
+    /// on, from now. It follows that journal even after the session is
+    /// reopened on another, and ends with it.
+    pub(super) fn journal_refusals_from_now(&self) -> SessionRefusals {
+        self.journal_refusals.follower_from_now()
     }
 
     /// Records that the run showed activity.
@@ -458,13 +489,9 @@ impl RunRecord {
     }
 
     /// A receiver that sees every change to the run's facts.
+    #[cfg(test)]
     pub(super) fn watch(&self) -> watch::Receiver<Option<RunFacts>> {
         self.facts.subscribe()
-    }
-
-    /// Keeps the journal's refusal of the run's `Accepted` event.
-    pub(super) fn set_refusal_of_accepted_event(&self, refusal: SessionStoreError) {
-        let _ = self.refusal_of_accepted_event.set(refusal);
     }
 
     /// Waits until the run is accepted or never will be, and returns which.
@@ -472,17 +499,13 @@ impl RunRecord {
     /// A run is accepted once it has facts. Only the journal's projection
     /// gives a run facts, from its journaled `Accepted`. A run that settles
     /// without facts was never accepted, and a run that has facts by the
-    /// time it settles counts as accepted. For a run never accepted, the
-    /// result includes the journal's refusal of its `Accepted`, if the
-    /// journal refused it.
+    /// time it settles counts as accepted.
     pub(super) async fn wait_for_acceptance(&self) -> Acceptance {
         self.wait_for_facts_or_settling(|_| true).await;
         if self.facts.borrow().is_some() {
             return Acceptance::Accepted;
         }
-        Acceptance::Never {
-            refusal: self.refusal_of_accepted_event.get().cloned(),
-        }
+        Acceptance::Never
     }
 
     /// Keeps the run's two sets of usage counters: the ones its agent writes
@@ -639,6 +662,46 @@ impl RunRecord {
     pub(super) async fn settled(&self) {
         let mut ending = self.ending.subscribe();
         let _ = ending.wait_for(|ending| *ending == Ending::Settled).await;
+    }
+
+    /// Sets the run's emitted ending to the given one and wakes whoever
+    /// watches it.
+    pub(super) fn set_emitted_ending(&self, ending: EmittedEnding) {
+        self.emitted_ending.send_replace(Some(Arc::new(ending)));
+    }
+
+    /// The run's ending as the run decided it, or `None` before it decides.
+    pub(super) fn emitted_ending(&self) -> Option<Arc<EmittedEnding>> {
+        self.emitted_ending.borrow().as_ref().map(Arc::clone)
+    }
+
+    /// A receiver that sees every change to the run's emitted ending.
+    pub(super) fn watch_emitted_ending(&self) -> watch::Receiver<Option<Arc<EmittedEnding>>> {
+        self.emitted_ending.subscribe()
+    }
+
+    /// Sets the refusal that stopped the run to the given one and wakes
+    /// whoever watches it.
+    pub(super) fn set_refusal_that_stopped_run(&self, refusal: RefusalThatStoppedRun) {
+        self.refusal_that_stopped_run
+            .send_replace(Some(Arc::new(refusal)));
+    }
+
+    /// The journal store's refusal that stopped the run, or `None` while
+    /// none has.
+    pub(super) fn refusal_that_stopped_run(&self) -> Option<Arc<RefusalThatStoppedRun>> {
+        self.refusal_that_stopped_run
+            .borrow()
+            .as_ref()
+            .map(Arc::clone)
+    }
+
+    /// A receiver that sees every change to the refusal that stopped the
+    /// run.
+    pub(super) fn watch_refusal_that_stopped_run(
+        &self,
+    ) -> watch::Receiver<Option<Arc<RefusalThatStoppedRun>>> {
+        self.refusal_that_stopped_run.subscribe()
     }
 
     /// Aborts the run's task, whatever it is doing.

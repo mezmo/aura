@@ -1,7 +1,7 @@
 //! Turns one run's events, read from its session's stream, into the SSE
 //! frames of a chat completion: OpenAI chunks and `aura.*` events.
 
-use aura::journal::JournalItem;
+use aura::journal::{EmittedEvent, JournalItem};
 use aura::stream_events::{AuraStreamEvent, CorrelationContext, EmittingAgent};
 use aura::{RunId, ToolCall, ToolResult, ToolResultKind};
 use aura_events::TokenCount;
@@ -24,6 +24,11 @@ const DONE_FRAME: &[u8] = b"data: [DONE]\n\n";
 /// stream has lost events.
 const GAP_MESSAGE: &str = "This response fell behind the agent and lost part of its output, \
     so it ends here. Please try again.";
+
+/// The text the client gets in place of the rest of the answer when the
+/// session store does not take the run's writes.
+const STORE_REFUSED_MESSAGE: &str =
+    "The run stopped because the session store is not taking writes.";
 
 /// Turns one run's events into SSE frames, and keeps the turn's state
 /// (content, usage, tool calls) between events.
@@ -68,6 +73,8 @@ pub enum Ending {
     Run(RunEnding),
     /// The subscription missed events the session's store no longer holds.
     Gap,
+    /// The session store did not take the run's writes.
+    StoreRefused,
 }
 
 impl SseProjector {
@@ -95,28 +102,13 @@ impl SseProjector {
 
     /// Projects one item of the session's stream. Items from other runs, the
     /// session's own events, and entries this binary cannot decode give
-    /// [`Projected::Nothing`]. A gap ends the stream.
+    /// [`Projected::Nothing`]. A gap ends the stream, and so does a store
+    /// that could not be read, which ends it the same way: the response has
+    /// lost part of the run's output.
     pub fn project(&mut self, item: &JournalItem) -> Projected {
         match item {
             JournalItem::Recorded(event) if event.run_id == Some(self.run) => {
-                match &event.payload {
-                    SessionEventPayload::Agent(agent_event) => {
-                        self.project_agent_event(agent_event)
-                    }
-                    // `Started` was read before the projector was built. Observer
-                    // and liveness events concern the session, not this response.
-                    SessionEventPayload::Lifecycle(lifecycle) => match lifecycle.ending() {
-                        Some(ending) => self.end(Ending::Run(ending)),
-                        None => Projected::Nothing,
-                    },
-                    other => {
-                        tracing::debug!(
-                            payload = ?std::mem::discriminant(other),
-                            "a session event this projection does not know reached no frame"
-                        );
-                        Projected::Nothing
-                    }
-                }
+                self.project_payload(&event.payload)
             }
             JournalItem::Recorded(_) => Projected::Nothing,
             JournalItem::Gap { resumed_at } => {
@@ -127,11 +119,57 @@ impl SseProjector {
                 );
                 self.end(Ending::Gap)
             }
+            JournalItem::StoreUnreadable { from } => {
+                tracing::warn!(
+                    run_id = %self.run,
+                    %from,
+                    "the session's store could not be read for the response; ending it"
+                );
+                self.end(Ending::Gap)
+            }
             JournalItem::Unknown { seq, .. } => {
                 tracing::debug!(
                     run_id = %self.run,
                     %seq,
                     "an entry this binary cannot decode reached no frame"
+                );
+                Projected::Nothing
+            }
+        }
+    }
+
+    /// Projects an event of the run that the session store has not recorded,
+    /// as [`project`](Self::project) projects a recorded one. An event of
+    /// another run gives [`Projected::Nothing`].
+    pub fn project_emitted(&mut self, event: &EmittedEvent) -> Projected {
+        if event.run_id == Some(self.run) {
+            self.project_payload(&event.payload)
+        } else {
+            Projected::Nothing
+        }
+    }
+
+    /// The last frames of a response whose run's writes the session store
+    /// did not take: a chunk that says so in place of the rest of the
+    /// answer, then the closing frames.
+    pub fn end_for_store_refusal(&mut self) -> Projected {
+        self.end(Ending::StoreRefused)
+    }
+
+    /// Projects the payload of one of the run's events.
+    fn project_payload(&mut self, payload: &SessionEventPayload) -> Projected {
+        match payload {
+            SessionEventPayload::Agent(agent_event) => self.project_agent_event(agent_event),
+            // `Started` was read before the projector was built. Observer
+            // and liveness events concern the session, not this response.
+            SessionEventPayload::Lifecycle(lifecycle) => match lifecycle.ending() {
+                Some(ending) => self.end(Ending::Run(ending)),
+                None => Projected::Nothing,
+            },
+            other => {
+                tracing::debug!(
+                    payload = ?std::mem::discriminant(other),
+                    "a session event this projection does not know reached no frame"
                 );
                 Projected::Nothing
             }
@@ -388,14 +426,19 @@ impl SseProjector {
                 let frames = handle_stream_error(&self.config, &self.ctx, &mut self.state, error);
                 self.closing(frames)
             }
-            Ending::Gap => {
-                self.state.accumulated_content.push_str(GAP_MESSAGE);
-                let chunk = build_text_chunk(&self.ctx, GAP_MESSAGE, self.state.is_first_chunk);
-                let frames = format_sse_chunk(&chunk).into_iter().collect();
-                self.closing(frames)
-            }
+            Ending::Gap => self.closing_with_message(GAP_MESSAGE),
+            Ending::StoreRefused => self.closing_with_message(STORE_REFUSED_MESSAGE),
         };
         Projected::End { frames, ending }
+    }
+
+    /// A text chunk with the given message in place of the rest of the
+    /// answer, then the closing frames.
+    fn closing_with_message(&mut self, message: &str) -> Vec<Bytes> {
+        self.state.accumulated_content.push_str(message);
+        let chunk = build_text_chunk(&self.ctx, message, self.state.is_first_chunk);
+        let frames = format_sse_chunk(&chunk).into_iter().collect();
+        self.closing(frames)
     }
 
     /// Returns `frames` followed by the run's closing usage readings, the

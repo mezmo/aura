@@ -1,6 +1,7 @@
 //! Observer tests: attaching and detaching, claims and attendance, and how
 //! observers fare through reopens, drains and stalled journal writes.
 
+use aura_events::SessionEventId;
 use aura_events::run::{DetachCause, ObserverKind};
 use futures::StreamExt;
 
@@ -454,6 +455,7 @@ async fn a_reopened_fenced_session_keeps_its_observers() {
         .append(
             &s,
             h.journals.latest(&s).await.unwrap(),
+            SessionEventId::mint(),
             None,
             aura_events::Timestamp::now(),
             SessionEventPayload::Agent(AgentEvent::single_agent(AgentEventPayload::TextDelta {
@@ -574,14 +576,14 @@ async fn a_detach_dropped_part_way_is_still_recorded() {
 }
 
 /// A journal store with a gate on `append`.
-struct GatedJournalStore {
-    inner: Arc<InMemoryJournalStore>,
-    gate: Arc<Notify>,
+pub(super) struct GatedJournalStore {
+    pub(super) inner: Arc<dyn JournalStore>,
+    pub(super) gate: Arc<Notify>,
     /// Which appends wait for the gate.
-    gates: fn(&SessionEventPayload) -> bool,
+    pub(super) gates: fn(&SessionEventPayload) -> bool,
     /// Whether an append that waited for the gate is refused, rather than
     /// stored.
-    refuses: bool,
+    pub(super) refuses: bool,
 }
 
 pub(super) fn observer_attached(payload: &SessionEventPayload) -> bool {
@@ -608,6 +610,7 @@ impl JournalStore for GatedJournalStore {
         &self,
         session: &SessionId,
         expected: Option<SequenceNumber>,
+        id: SessionEventId,
         run_id: Option<RunId>,
         at: aura_events::Timestamp,
         payload: SessionEventPayload,
@@ -621,7 +624,7 @@ impl JournalStore for GatedJournalStore {
             }
         }
         self.inner
-            .append(session, expected, run_id, at, payload)
+            .append(session, expected, id, run_id, at, payload)
             .await
     }
 
@@ -1077,7 +1080,7 @@ fn harness_over_gated_store(
         Arc::clone(&runs) as Arc<dyn RunStore>,
         runs,
         Arc::new(GatedJournalStore {
-            inner: Arc::clone(&journals),
+            inner: Arc::clone(&journals) as Arc<dyn JournalStore>,
             gate: Arc::clone(gate),
             gates,
             refuses,
@@ -1524,6 +1527,7 @@ async fn a_detach_pending_across_a_reopen_keeps_its_place() {
         .append(
             &s,
             h.journals.latest(&s).await.unwrap(),
+            SessionEventId::mint(),
             None,
             aura_events::Timestamp::now(),
             SessionEventPayload::Agent(AgentEvent::single_agent(AgentEventPayload::TextDelta {
@@ -1667,6 +1671,7 @@ async fn a_pending_detach_lets_a_reopened_session_go_when_it_finishes() {
         .append(
             &s,
             h.journals.latest(&s).await.unwrap(),
+            SessionEventId::mint(),
             None,
             aura_events::Timestamp::now(),
             SessionEventPayload::Agent(AgentEvent::single_agent(AgentEventPayload::TextDelta {
