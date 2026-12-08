@@ -131,7 +131,7 @@ async fn a_subscription_reads_the_sessions_stream_from_its_cursor() {
     let mut seen = Vec::new();
     loop {
         match next_item(&mut live).await {
-            JournalItem::Event(event) => {
+            JournalItem::Recorded(event) => {
                 seen.push(kind(&event));
                 if event.ends_run() {
                     break;
@@ -153,7 +153,7 @@ async fn a_subscription_reads_the_sessions_stream_from_its_cursor() {
         .await
         .unwrap();
     match next_item(&mut replay).await {
-        JournalItem::Event(event) => {
+        JournalItem::Recorded(event) => {
             assert_eq!(event.seq, SequenceNumber::FIRST);
             assert_eq!(kind(&event), "observer_attached");
         }
@@ -164,7 +164,7 @@ async fn a_subscription_reads_the_sessions_stream_from_its_cursor() {
     // at the start of the session.
     let mut later = h.runtime.attach(&s, Attach::collecting()).await.unwrap();
     match next_item(&mut later).await {
-        JournalItem::Event(event) => match &event.payload {
+        JournalItem::Recorded(event) => match &event.payload {
             SessionEventPayload::Lifecycle(LifecycleEvent::ObserverAttached { observer }) => {
                 assert_eq!(observer.id, later.observer().id);
             }
@@ -418,7 +418,7 @@ async fn drain_ends_subscriptions_and_refuses_new_ones() {
 
     let mut sub = h.runtime.attach(&s, Attach::collecting()).await.unwrap();
     match next_item(&mut sub).await {
-        JournalItem::Event(event) => assert_eq!(kind(&event), "observer_attached"),
+        JournalItem::Recorded(event) => assert_eq!(kind(&event), "observer_attached"),
         other => panic!("not an event: {other:?}"),
     }
     h.runtime.drain(Duration::from_millis(10)).await;
@@ -480,7 +480,7 @@ async fn a_reopened_fenced_session_keeps_its_observers() {
     let mut seen = Vec::new();
     while seen.last() != Some(&"started") {
         match next_item(&mut claim).await {
-            JournalItem::Event(event) => seen.push(kind(&event)),
+            JournalItem::Recorded(event) => seen.push(kind(&event)),
             other => panic!("not an event: {other:?}"),
         }
     }

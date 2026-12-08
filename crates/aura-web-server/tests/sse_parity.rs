@@ -1420,7 +1420,7 @@ async fn runtime_span(runtime: Arc<AgentRuntime>, script: Script) -> String {
             .await
             .expect("the run ended")
             .expect("the session's stream ended before the run did");
-        if let aura::journal::JournalItem::Event(event) = item
+        if let aura::journal::JournalItem::Recorded(event) = item
             && event.run_id == Some(run)
             && event.ends_run()
         {
@@ -1463,7 +1463,7 @@ async fn start_claimed(runtime: &AgentRuntime) -> (Subscription, RunId) {
             .next()
             .await
             .expect("the session's stream ended before the run started");
-        let aura::journal::JournalItem::Event(event) = item else {
+        let aura::journal::JournalItem::Recorded(event) = item else {
             panic!("the session's stream skipped ahead before the run started");
         };
         if event.run_id != Some(run) {

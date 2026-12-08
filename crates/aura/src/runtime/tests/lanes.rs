@@ -649,7 +649,7 @@ async fn next_event(sub: &mut Subscription) -> Arc<SessionEvent> {
         .expect("an item arrives in time")
         .expect("the subscription is open")
     {
-        JournalItem::Event(event) => event,
+        JournalItem::Recorded(event) => event,
         other => panic!("not an event: {other:?}"),
     }
 }

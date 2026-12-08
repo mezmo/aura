@@ -148,7 +148,7 @@ pub(super) fn opened_with_gap(
 /// not known, the message gives [`UNKNOWN_MODEL`] as the model. Every other
 /// item is returned unchanged. The journal keeps the run's own error.
 pub(super) async fn item_for_clients(state: &AppState, item: JournalItem) -> JournalItem {
-    let JournalItem::Event(event) = &item else {
+    let JournalItem::Recorded(event) = &item else {
         return item;
     };
     let SessionEventPayload::Lifecycle(LifecycleEvent::Failed { error, usage }) = &event.payload
@@ -164,7 +164,7 @@ pub(super) async fn item_for_clients(state: &AppState, item: JournalItem) -> Jou
         error,
         state.debug_provider_errors,
     );
-    JournalItem::Event(Arc::new(SessionEvent {
+    JournalItem::Recorded(Arc::new(SessionEvent {
         session_id: event.session_id.clone(),
         run_id: event.run_id,
         id: event.id,
@@ -208,11 +208,11 @@ fn ends_body(item: &JournalItem, route: EventsRoute) -> bool {
         return false;
     };
     let ends_run = match item {
-        JournalItem::Event(event) => event.run_id == Some(run) && event.ends_run(),
+        JournalItem::Recorded(event) => event.run_id == Some(run) && event.ends_run(),
         JournalItem::Gap { .. } | JournalItem::Unknown { .. } => false,
     };
     let reaches_last_number = last_number.is_some_and(|last_number| match item {
-        JournalItem::Event(_) | JournalItem::Unknown { .. } => item.seq() >= last_number,
+        JournalItem::Recorded(_) | JournalItem::Unknown { .. } => item.seq() >= last_number,
         JournalItem::Gap { resumed_at } => *resumed_at > last_number,
     });
     ends_run || reaches_last_number
@@ -225,7 +225,7 @@ fn is_event_of_another_run(item: &JournalItem, route: EventsRoute) -> bool {
         return false;
     };
     match item {
-        JournalItem::Event(event) => event.run_id.is_some_and(|id| id != run),
+        JournalItem::Recorded(event) => event.run_id.is_some_and(|id| id != run),
         JournalItem::Gap { .. } | JournalItem::Unknown { .. } => false,
     }
 }
@@ -245,7 +245,7 @@ fn is_event_of_another_run(item: &JournalItem, route: EventsRoute) -> bool {
 ///   a variant read as unknown fails that way.
 pub(super) fn envelope_frame(item: &JournalItem) -> Option<Bytes> {
     match item {
-        JournalItem::Event(event) => match serde_json::to_string(&**event) {
+        JournalItem::Recorded(event) => match serde_json::to_string(&**event) {
             Ok(json) => Some(message(None, json.as_bytes())),
             Err(error) => {
                 tracing::debug!(
@@ -339,7 +339,7 @@ mod tests {
 
     /// An event of the session `c-42:sre:0`, numbered `number`.
     fn event(run_id: Option<RunId>, number: u64, payload: SessionEventPayload) -> JournalItem {
-        JournalItem::Event(Arc::new(SessionEvent {
+        JournalItem::Recorded(Arc::new(SessionEvent {
             session_id: SessionId::new("c-42:sre:0").expect("a session id"),
             run_id,
             id: EVENT_ID

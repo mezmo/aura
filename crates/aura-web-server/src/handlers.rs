@@ -399,7 +399,7 @@ async fn read_to_started(
 ) -> Result<(), StartChatError> {
     while let Some(item) = subscription.next().await {
         let event = match item {
-            JournalItem::Event(event) => event,
+            JournalItem::Recorded(event) => event,
             JournalItem::Gap { resumed_at } => {
                 tracing::warn!(run_id = %run, %resumed_at, "the session's stream skipped events before the run started");
                 return Err(StartChatError::EndedBeforeStart);

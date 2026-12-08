@@ -241,7 +241,7 @@ impl Stream for Subscription {
         let item = std::task::ready!(this.events.as_mut().poll_next(cx));
         if let Some(item) = &item {
             this.next = match item {
-                JournalItem::Event(event) => Cursor::After(event.seq),
+                JournalItem::Recorded(event) => Cursor::After(event.seq),
                 JournalItem::Gap { resumed_at } => Cursor::From(*resumed_at),
                 JournalItem::Unknown { seq, .. } => Cursor::After(*seq),
             };

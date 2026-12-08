@@ -98,23 +98,27 @@ impl SseProjector {
     /// [`Projected::Nothing`]. A gap ends the stream.
     pub fn project(&mut self, item: &JournalItem) -> Projected {
         match item {
-            JournalItem::Event(event) if event.run_id == Some(self.run) => match &event.payload {
-                SessionEventPayload::Agent(agent_event) => self.project_agent_event(agent_event),
-                // `Started` was read before the projector was built. Observer
-                // and liveness events concern the session, not this response.
-                SessionEventPayload::Lifecycle(lifecycle) => match lifecycle.ending() {
-                    Some(ending) => self.end(Ending::Run(ending)),
-                    None => Projected::Nothing,
-                },
-                other => {
-                    tracing::debug!(
-                        payload = ?std::mem::discriminant(other),
-                        "a session event this projection does not know reached no frame"
-                    );
-                    Projected::Nothing
+            JournalItem::Recorded(event) if event.run_id == Some(self.run) => {
+                match &event.payload {
+                    SessionEventPayload::Agent(agent_event) => {
+                        self.project_agent_event(agent_event)
+                    }
+                    // `Started` was read before the projector was built. Observer
+                    // and liveness events concern the session, not this response.
+                    SessionEventPayload::Lifecycle(lifecycle) => match lifecycle.ending() {
+                        Some(ending) => self.end(Ending::Run(ending)),
+                        None => Projected::Nothing,
+                    },
+                    other => {
+                        tracing::debug!(
+                            payload = ?std::mem::discriminant(other),
+                            "a session event this projection does not know reached no frame"
+                        );
+                        Projected::Nothing
+                    }
                 }
-            },
-            JournalItem::Event(_) => Projected::Nothing,
+            }
+            JournalItem::Recorded(_) => Projected::Nothing,
             JournalItem::Gap { resumed_at } => {
                 tracing::warn!(
                     run_id = %self.run,
@@ -495,7 +499,7 @@ mod tests {
     /// `payload` wrapped as a journal item, as the session's stream
     /// delivers it.
     fn item(run: Option<RunId>, payload: SessionEventPayload) -> JournalItem {
-        JournalItem::Event(Arc::new(SessionEvent {
+        JournalItem::Recorded(Arc::new(SessionEvent {
             session_id: SessionId::new(SESSION_ID).expect("a session id"),
             run_id: run,
             id: SessionEventId::mint(),

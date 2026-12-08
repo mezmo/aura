@@ -226,7 +226,7 @@ pub async fn collect_body(
 /// The usage on the given item when it is a run's terminal event, or `None`
 /// for any other item, a gap included.
 fn usage_of_ending(item: &JournalItem) -> Option<TokenUsage> {
-    let JournalItem::Event(event) = item else {
+    let JournalItem::Recorded(event) = item else {
         return None;
     };
     match &event.payload {
@@ -515,7 +515,7 @@ mod tests {
 
     async fn past_started(subscription: &mut Subscription, run: RunId) {
         while let Some(item) = subscription.next().await {
-            if let JournalItem::Event(event) = &item
+            if let JournalItem::Recorded(event) = &item
                 && event.run_id == Some(run)
                 && matches!(
                     event.payload,
@@ -530,7 +530,7 @@ mod tests {
 
     async fn ending_of(mut witness: Subscription, run: RunId) -> LifecycleEvent {
         while let Some(item) = witness.next().await {
-            if let JournalItem::Event(event) = item
+            if let JournalItem::Recorded(event) = item
                 && event.run_id == Some(run)
                 && let SessionEventPayload::Lifecycle(lifecycle) = &event.payload
                 && lifecycle.ends_run()

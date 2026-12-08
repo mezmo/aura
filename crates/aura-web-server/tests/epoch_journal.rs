@@ -213,7 +213,7 @@ async fn next_event(subscription: &mut Subscription) -> Arc<SessionEvent> {
         .expect("the session's stream stalled before every expected event arrived")
         .expect("the session's stream ended before every expected event arrived");
     match item {
-        JournalItem::Event(event) => event,
+        JournalItem::Recorded(event) => event,
         JournalItem::Gap { resumed_at } => {
             panic!("the replay skipped positions before {resumed_at}");
         }

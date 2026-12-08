@@ -305,7 +305,7 @@ async fn read_event_numbers(read: JournalSubscription) -> Vec<u64> {
     items
         .iter()
         .map(|item| match item {
-            JournalItem::Event(event) => event.seq.get(),
+            JournalItem::Recorded(event) => event.seq.get(),
             other => panic!("not an event: {other:?}"),
         })
         .collect()
@@ -484,7 +484,7 @@ async fn a_live_run_read_that_loses_the_run_s_ending_in_a_gap_ends_after_the_gap
     assert!(
         !items
             .iter()
-            .any(|item| matches!(item, JournalItem::Event(event) if event.run_id == Some(next))),
+            .any(|item| matches!(item, JournalItem::Recorded(event) if event.run_id == Some(next))),
         "{items:?}"
     );
 }
