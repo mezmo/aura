@@ -75,6 +75,10 @@ pub enum SessionStoreError {
     /// A request to an established backend failed.
     #[error("session store request failed: {reason}")]
     Request { reason: String },
+    /// A request to an established backend failed, and a later try of the
+    /// same request can get through.
+    #[error("session store request failed, and a later try can get through: {0}")]
+    Recoverable(StoreFault),
     /// A stored record failed to decode.
     #[error("session store record failed to decode: {reason}")]
     Decode { reason: String },
@@ -90,6 +94,58 @@ pub enum SessionStoreError {
         actual: Option<SequenceNumber>,
     },
 }
+
+impl SessionStoreError {
+    /// Whether a later try of the same write can land. Only a refusal the
+    /// store marks as recoverable can. A conflict cannot: it means the
+    /// journal is fenced (two writers detected), and every later append
+    /// returns it. Every other refusal is not known to pass.
+    pub fn can_land_later(&self) -> bool {
+        match self {
+            Self::Recoverable(_) => true,
+            Self::Conflict { .. }
+            | Self::BackendUnavailable { .. }
+            | Self::InvalidUrl { .. }
+            | Self::Connect { .. }
+            | Self::ConnectTimeout { .. }
+            | Self::Request { .. }
+            | Self::Decode { .. } => false,
+        }
+    }
+}
+
+/// A session store backend's own error.
+#[derive(Clone)]
+pub struct StoreFault(Arc<dyn std::error::Error + Send + Sync>);
+
+impl StoreFault {
+    /// The given backend error.
+    pub fn new(error: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self(Arc::new(error))
+    }
+}
+
+impl std::fmt::Display for StoreFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::fmt::Debug for StoreFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("StoreFault").field(&self.0).finish()
+    }
+}
+
+/// Two faults are equal when their messages are, since the backend's error
+/// types need not be comparable.
+impl PartialEq for StoreFault {
+    fn eq(&self, other: &Self) -> bool {
+        self.to_string() == other.to_string()
+    }
+}
+
+impl Eq for StoreFault {}
 
 fn sequence_label(seq: &Option<SequenceNumber>) -> String {
     seq.map_or_else(|| "nothing".to_owned(), |seq| format!("seq {seq}"))
@@ -208,7 +264,8 @@ pub trait JournalStore: Send + Sync {
     /// session's next sequence number, both of which the store mints, and
     /// returns the event as stored. Returns once the event is kept to this
     /// store's standard: at once in memory, on commit elsewhere. A failed
-    /// append mints nothing.
+    /// append mints nothing. A refusal a later try can get through is
+    /// [`SessionStoreError::Recoverable`].
     ///
     /// `expected` is the newest number the writer has seen for the session,
     /// `None` for a session it has seen nothing of. The store appends only
@@ -314,4 +371,46 @@ pub trait EventBus: Send + Sync {
     /// call returns. The stream ends when the subscription is dropped or the
     /// backend closes the topic.
     async fn subscribe(&self, topic: &str) -> Result<Subscription, SessionStoreError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fault's message is the backend error's, and the refusal's message
+    /// carries it once. Two faults are equal when their messages are.
+    #[test]
+    fn a_store_fault_reads_and_compares_as_the_backends_message() {
+        let fault = StoreFault::new(std::io::Error::other("disk full"));
+        assert_eq!(fault.to_string(), "disk full");
+        assert_eq!(fault, StoreFault::new(std::io::Error::other("disk full")));
+        assert_ne!(fault, StoreFault::new(std::io::Error::other("read-only")));
+
+        let refusal = SessionStoreError::Recoverable(fault);
+        assert_eq!(refusal.to_string().matches("disk full").count(), 1);
+        assert!(std::error::Error::source(&refusal).is_none());
+        assert_eq!(refusal.clone(), refusal);
+    }
+
+    /// Only a recoverable refusal can land later.
+    #[test]
+    fn only_a_recoverable_refusal_can_land_later() {
+        let recoverable =
+            SessionStoreError::Recoverable(StoreFault::new(std::io::Error::other("busy")));
+        assert!(recoverable.can_land_later());
+        for lasting in [
+            SessionStoreError::Request {
+                reason: "refused".to_owned(),
+            },
+            SessionStoreError::Conflict {
+                expected: None,
+                actual: None,
+            },
+            SessionStoreError::Decode {
+                reason: "bad".to_owned(),
+            },
+        ] {
+            assert!(!lasting.can_land_later(), "{lasting}");
+        }
+    }
 }
