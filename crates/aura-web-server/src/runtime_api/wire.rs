@@ -8,7 +8,7 @@ use aura::runtime::{
     SessionPage, SessionQuery, SessionSnapshot,
 };
 use aura::session_store::{RunDetails, RunStatus};
-use aura_events::run::{CheckpointRef, Liveness, SessionEvent, SessionEventRef};
+use aura_events::run::{CheckpointRef, Liveness, SessionEventRef};
 use aura_events::{RunId, SequenceNumber, SessionEventId, SessionId, Timestamp, TokenUsage};
 use serde::{Deserialize, Serialize};
 
@@ -304,30 +304,6 @@ impl SessionEventsQuery {
             observer
         };
         observer.from(from)
-    }
-}
-
-/// The data of an `unknown` message on an events stream: an event's
-/// envelope without its payload.
-#[derive(Debug, Serialize)]
-pub struct UnknownEvent<'a> {
-    session_id: &'a SessionId,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    run_id: Option<RunId>,
-    id: SessionEventId,
-    seq: SequenceNumber,
-    at: Timestamp,
-}
-
-impl<'a> From<&'a SessionEvent> for UnknownEvent<'a> {
-    fn from(event: &'a SessionEvent) -> Self {
-        Self {
-            session_id: &event.session_id,
-            run_id: event.run_id,
-            id: event.id,
-            seq: event.seq,
-            at: event.at,
-        }
     }
 }
 
@@ -634,24 +610,4 @@ mod tests {
         );
         assert!(read(r#"{"message":"x"}"#).is_err());
     }
-}
-
-/// Why an events stream closes before its end.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StreamClosingReason {
-    /// The server is shutting down.
-    ServerShuttingDown,
-    /// The session store cannot be read, or has given up a write the stream
-    /// waits for.
-    StoreUnavailable,
-}
-
-/// The data of a `stream_closing` message on an events stream.
-#[derive(Debug, Serialize)]
-pub struct StreamClosing {
-    pub reason: StreamClosingReason,
-    /// The event a reader resumes after.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub resume_after: Option<SessionEventRef>,
 }

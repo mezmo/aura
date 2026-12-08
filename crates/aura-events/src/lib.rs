@@ -18,7 +18,9 @@
 
 pub mod agent;
 pub mod duration_ms;
+pub mod error_response;
 pub mod event_names;
+pub mod events_stream;
 pub mod orchestration;
 pub mod run;
 

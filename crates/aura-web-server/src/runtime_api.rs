@@ -24,6 +24,7 @@ use std::sync::Arc;
 use aura::journal::{Cursor, JournalItem, JournalSubscription};
 use aura::runtime::{AttachError, RunQuery, RunSnapshot, SessionQuery, StopOutcome};
 use aura::session_store::SessionStoreError;
+use aura_events::events_stream::StreamClosingReason;
 use aura_events::run::{CancelCause, SessionEvent, SessionEventRef};
 use aura_events::{RunId, SequenceNumber, SessionId};
 use axum::body::{Body, HttpBody as _};
@@ -43,8 +44,7 @@ use events::EventsRoute;
 
 pub use wire::{
     CancelRunRequest, ListRunsQuery, ListRunsResponse, ListSessionsQuery, ListSessionsResponse,
-    RunEventsQuery, RunSummary, SessionEventsQuery, SessionSummary, StreamClosing,
-    StreamClosingReason,
+    RunEventsQuery, RunSummary, SessionEventsQuery, SessionSummary,
 };
 
 /// The last event a reader saw on a session's stream, and whether the
