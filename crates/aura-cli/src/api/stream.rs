@@ -77,7 +77,7 @@ pub enum StreamResult {
 }
 
 /// Poll an `AtomicBool` until it becomes `true`.
-async fn wait_for_cancel(flag: &AtomicBool) {
+pub(crate) async fn wait_for_cancel(flag: &AtomicBool) {
     while !flag.load(Ordering::Relaxed) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -174,6 +174,16 @@ pub trait StreamHandler {
 
     /// Called when an approval reaches a terminal outcome (both routes).
     fn on_approval_completed(&mut self, _completed: &ApprovalCompleted) {}
+
+    /// Called for each lifecycle event read from the runtime API's session
+    /// stream: a run's own (started, stop requested, its ending) and the
+    /// session's (observers attaching and detaching). The chat completions
+    /// stream carries none.
+    fn on_lifecycle_event(&mut self, _event: &aura_events::run::SessionEvent) {}
+
+    /// Called when the runtime API's session stream skipped events the
+    /// server no longer holds; it carries on at the given sequence number.
+    fn on_session_gap(&mut self, _resumed_at: u64) {}
 }
 
 /// A [`StreamHandler`] that ignores every event. Used by one-shot mode and
@@ -181,6 +191,168 @@ pub trait StreamHandler {
 pub struct NoopHandler;
 
 impl StreamHandler for NoopHandler {}
+
+/// Hands each named `aura.*` event to its [`StreamHandler`] callback,
+/// whichever stream it came from.
+#[derive(Default)]
+pub(crate) struct AuraEventDispatch {
+    tool_timers: HashMap<String, Instant>,
+    /// Server-side tool results keyed by tool_call_id, from
+    /// `aura.tool_complete` events.
+    pub(crate) server_results: HashMap<String, String>,
+}
+
+impl AuraEventDispatch {
+    /// Parses the payload by the event's name and calls the handler's
+    /// callback for it. Selecting the payload by name means extra fields
+    /// cannot make an untagged enum choose a different event's shape. A
+    /// payload that does not parse reaches no callback.
+    pub(crate) fn dispatch(
+        &mut self,
+        event_name: &str,
+        data: &str,
+        handler: &mut impl StreamHandler,
+    ) {
+        match event_name {
+            event_names::TOOL_REQUESTED => {
+                if let Ok(ToolRequestedPayload {
+                    tool_id,
+                    tool_name,
+                    arguments,
+                }) = serde_json::from_str::<ToolRequestedPayload>(data)
+                {
+                    let args = match &arguments {
+                        serde_json::Value::Object(map) => {
+                            map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+                        }
+                        _ => BTreeMap::new(),
+                    };
+                    handler.on_tool_requested(&tool_id, &tool_name, &args);
+                }
+            }
+            event_names::TOOL_START => {
+                if let Ok(ToolStartPayload { tool_id, tool_name }) =
+                    serde_json::from_str::<ToolStartPayload>(data)
+                {
+                    self.tool_timers.insert(tool_id.clone(), Instant::now());
+                    handler.on_tool_start(&tool_id, &tool_name);
+                }
+            }
+            event_names::TOOL_COMPLETE => {
+                if let Ok(ToolCompletePayload {
+                    tool_id,
+                    tool_name,
+                    duration_ms,
+                    result,
+                    error,
+                }) = serde_json::from_str::<ToolCompletePayload>(data)
+                {
+                    let elapsed = Duration::from_millis(duration_ms);
+                    self.tool_timers.remove(&tool_id);
+
+                    // A failure is shown, and cached for hybrid mode, as
+                    // "Error: ..." so neither the user nor the model takes
+                    // it for output or falls back to "executed successfully".
+                    let text = result.or_else(|| error.map(|err| format!("Error: {err}")));
+                    handler.on_tool_complete(&tool_id, &tool_name, elapsed, text.as_deref());
+                    if let Some(text) = text {
+                        self.server_results.insert(tool_id, text);
+                    }
+                }
+            }
+            event_names::USAGE => {
+                if let Ok(UsagePayload {
+                    prompt_tokens,
+                    completion_tokens,
+                    cache_read_input_tokens,
+                    cache_creation_input_tokens,
+                }) = serde_json::from_str::<UsagePayload>(data)
+                {
+                    let cache_usage = match (cache_read_input_tokens, cache_creation_input_tokens) {
+                        (None, None) => None,
+                        (read, creation) => Some((read.unwrap_or(0), creation.unwrap_or(0))),
+                    };
+                    handler.on_usage(prompt_tokens, completion_tokens, cache_usage);
+                }
+            }
+            event_names::CONTEXT_USAGE => {
+                if let Ok(ContextUsagePayload {
+                    context_tokens,
+                    response_tokens,
+                    context_window,
+                    agent_id,
+                }) = serde_json::from_str::<ContextUsagePayload>(data)
+                {
+                    handler.on_context_usage(
+                        context_tokens,
+                        response_tokens,
+                        context_window,
+                        &agent_id,
+                    );
+                }
+            }
+            event_names::TOOL_USAGE => {
+                if let Ok(ToolUsagePayload {
+                    prompt_tokens,
+                    completion_tokens,
+                }) = serde_json::from_str::<ToolUsagePayload>(data)
+                {
+                    handler.on_tool_usage(prompt_tokens, completion_tokens);
+                }
+            }
+            event_names::REASONING => {
+                // Parse the raw payload into a BTreeMap so the consumer
+                // can render every wire-level field (agent_id, content,
+                // parent_agent_id, session_id, trace_id, ...) in /expand
+                // without us having to enumerate them here. Separately
+                // extract `content` and `agent_id` as named args because
+                // every consumer wants those for the live block header
+                // and body.
+                if let Ok(serde_json::Value::Object(map)) =
+                    serde_json::from_str::<serde_json::Value>(data)
+                {
+                    let content = map
+                        .get("content")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let agent_id = map
+                        .get("agent_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let fields: BTreeMap<String, serde_json::Value> = map.into_iter().collect();
+                    handler.on_reasoning(&content, &agent_id, &fields);
+                }
+            }
+            event_names::APPROVAL_REQUESTED => {
+                if let Ok(requested) = serde_json::from_str::<ApprovalRequested>(data) {
+                    handler.on_approval_requested(&requested);
+                }
+            }
+            event_names::APPROVAL_PENDING => {
+                if let Ok(pending) = serde_json::from_str::<ApprovalPending>(data) {
+                    handler.on_approval_pending(&pending);
+                }
+            }
+            event_names::APPROVAL_COMPLETED => {
+                if let Ok(completed) = serde_json::from_str::<ApprovalCompleted>(data) {
+                    handler.on_approval_completed(&completed);
+                }
+            }
+            _ => {
+                // aura.orchestrator.*, aura.session_info, aura.progress,
+                // aura.worker_phase, aura.mcp_status, and any future events.
+                // Consumers (REPL status notices, one-shot stderr) handle
+                // these via the orchestrator-event callback; on_raw_event
+                // above also captures them into the stream panel.
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(data) {
+                    handler.on_orchestrator_event(event_name, &val);
+                }
+            }
+        }
+    }
+}
 
 /// Process an SSE streaming response from an HTTP reqwest::Response.
 ///
@@ -215,12 +387,7 @@ where
 {
     let mut full_response = String::new();
 
-    let mut tool_timers: std::collections::HashMap<String, Instant> =
-        std::collections::HashMap::new();
-
-    // Accumulate server-side tool results keyed by tool_call_id (from aura.tool_complete events).
-    // In hybrid mode, the server executes server tools and streams results as custom events.
-    let mut server_results: HashMap<String, String> = HashMap::new();
+    let mut aura_events = AuraEventDispatch::default();
 
     // Accumulate tool calls from deltas (index-based)
     let mut tool_call_accumulators: std::collections::HashMap<usize, (String, String, String)> =
@@ -257,150 +424,8 @@ where
             handler.on_raw_event(event_name, &event.data);
         }
 
-        // Select the payload by event name so extra fields cannot make an
-        // untagged enum choose a different event's shape.
         if event_name.starts_with("aura.") {
-            match event_name.as_str() {
-                event_names::TOOL_REQUESTED => {
-                    if let Ok(ToolRequestedPayload {
-                        tool_id,
-                        tool_name,
-                        arguments,
-                    }) = serde_json::from_str::<ToolRequestedPayload>(&event.data)
-                    {
-                        let args = match &arguments {
-                            serde_json::Value::Object(map) => {
-                                map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-                            }
-                            _ => BTreeMap::new(),
-                        };
-                        handler.on_tool_requested(&tool_id, &tool_name, &args);
-                    }
-                }
-                event_names::TOOL_START => {
-                    if let Ok(ToolStartPayload { tool_id, tool_name }) =
-                        serde_json::from_str::<ToolStartPayload>(&event.data)
-                    {
-                        tool_timers.insert(tool_id.clone(), Instant::now());
-                        handler.on_tool_start(&tool_id, &tool_name);
-                    }
-                }
-                event_names::TOOL_COMPLETE => {
-                    if let Ok(ToolCompletePayload {
-                        tool_id,
-                        tool_name,
-                        duration_ms,
-                        result,
-                        error,
-                    }) = serde_json::from_str::<ToolCompletePayload>(&event.data)
-                    {
-                        let elapsed = Duration::from_millis(duration_ms);
-                        tool_timers.remove(&tool_id);
-
-                        // A failure is shown, and cached for hybrid mode, as
-                        // "Error: ..." so neither the user nor the model takes
-                        // it for output or falls back to "executed successfully".
-                        let text = result.or_else(|| error.map(|err| format!("Error: {err}")));
-                        handler.on_tool_complete(&tool_id, &tool_name, elapsed, text.as_deref());
-                        if let Some(text) = text {
-                            server_results.insert(tool_id, text);
-                        }
-                    }
-                }
-                event_names::USAGE => {
-                    if let Ok(UsagePayload {
-                        prompt_tokens,
-                        completion_tokens,
-                        cache_read_input_tokens,
-                        cache_creation_input_tokens,
-                    }) = serde_json::from_str::<UsagePayload>(&event.data)
-                    {
-                        let cache_usage =
-                            match (cache_read_input_tokens, cache_creation_input_tokens) {
-                                (None, None) => None,
-                                (read, creation) => {
-                                    Some((read.unwrap_or(0), creation.unwrap_or(0)))
-                                }
-                            };
-                        handler.on_usage(prompt_tokens, completion_tokens, cache_usage);
-                    }
-                }
-                event_names::CONTEXT_USAGE => {
-                    if let Ok(ContextUsagePayload {
-                        context_tokens,
-                        response_tokens,
-                        context_window,
-                        agent_id,
-                    }) = serde_json::from_str::<ContextUsagePayload>(&event.data)
-                    {
-                        handler.on_context_usage(
-                            context_tokens,
-                            response_tokens,
-                            context_window,
-                            &agent_id,
-                        );
-                    }
-                }
-                event_names::TOOL_USAGE => {
-                    if let Ok(ToolUsagePayload {
-                        prompt_tokens,
-                        completion_tokens,
-                    }) = serde_json::from_str::<ToolUsagePayload>(&event.data)
-                    {
-                        handler.on_tool_usage(prompt_tokens, completion_tokens);
-                    }
-                }
-                event_names::REASONING => {
-                    // Parse the raw payload into a BTreeMap so the consumer
-                    // can render every wire-level field (agent_id, content,
-                    // parent_agent_id, session_id, trace_id, ...) in /expand
-                    // without us having to enumerate them here. Separately
-                    // extract `content` and `agent_id` as named args because
-                    // every consumer wants those for the live block header
-                    // and body.
-                    if let Ok(serde_json::Value::Object(map)) =
-                        serde_json::from_str::<serde_json::Value>(&event.data)
-                    {
-                        let content = map
-                            .get("content")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let agent_id = map
-                            .get("agent_id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let fields: BTreeMap<String, serde_json::Value> = map.into_iter().collect();
-                        handler.on_reasoning(&content, &agent_id, &fields);
-                    }
-                }
-                event_names::APPROVAL_REQUESTED => {
-                    if let Ok(requested) = serde_json::from_str::<ApprovalRequested>(&event.data) {
-                        handler.on_approval_requested(&requested);
-                    }
-                }
-                event_names::APPROVAL_PENDING => {
-                    if let Ok(pending) = serde_json::from_str::<ApprovalPending>(&event.data) {
-                        handler.on_approval_pending(&pending);
-                    }
-                }
-                event_names::APPROVAL_COMPLETED => {
-                    if let Ok(completed) = serde_json::from_str::<ApprovalCompleted>(&event.data) {
-                        handler.on_approval_completed(&completed);
-                    }
-                }
-                _ => {
-                    // aura.orchestrator.*, aura.session_info, aura.progress,
-                    // aura.worker_phase, aura.mcp_status, and any future events.
-                    // Consumers (REPL status notices, one-shot stderr) handle
-                    // these via the orchestrator-event callback; on_raw_event
-                    // above also captures them into the stream panel.
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&event.data) {
-                        handler.on_orchestrator_event(event_name, &val);
-                    }
-                }
-            }
+            aura_events.dispatch(event_name, &event.data, handler);
             continue;
         }
 
@@ -466,7 +491,7 @@ where
         Ok(StreamResult::ToolCalls {
             text: full_response,
             tool_calls,
-            server_results,
+            server_results: aura_events.server_results,
         })
     } else {
         Ok(StreamResult::TextResponse(full_response))
