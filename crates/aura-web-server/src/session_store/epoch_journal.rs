@@ -1,18 +1,21 @@
 //! SQLite-backed [`JournalStore`] over Epoch's event streams.
 //!
 //! Every session's journal is one stream in the file's single
-//! `aura-journal` category. A stored payload is a serialized
-//! [`SessionEvent`] value.
+//! `aura-journal` category. A stored payload is a [`SessionEvent`] in the
+//! stored form [`stored_json_from_event`] writes and
+//! [`journal_entry_from_stored_json`] reads.
 
 use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use aura::SessionId;
-use aura::session_store::{JournalEntry, JournalStore, SessionStoreError};
+use aura::session_store::{
+    JournalEntry, JournalStore, SessionStoreError, journal_entry_from_stored_json,
+    stored_json_from_event,
+};
 use aura_events::run::{SessionEvent, SessionEventPayload};
 use aura_events::{RunId, SequenceNumber, SessionEventId, Timestamp};
-use bytes::Bytes;
 use epoch::decider::Event;
 use epoch::streams::sqlite::{SqliteEventStreams, SqliteStreamsError};
 use epoch::streams::{
@@ -132,9 +135,10 @@ impl JournalStore for EpochSqliteJournalStore {
             at,
             payload,
         };
-        let encoded = serde_json::to_value(&event).map_err(|error| SessionStoreError::Request {
-            reason: error.to_string(),
-        })?;
+        let encoded =
+            stored_json_from_event(&event).map_err(|error| SessionStoreError::Request {
+                reason: error.to_string(),
+            })?;
         let record = JournalRecord::new(encoded);
         let batch = EventBatch::new(vec![record]).expect("one record is nonempty");
         let version = match expected {
@@ -177,7 +181,7 @@ impl JournalStore for EpochSqliteJournalStore {
             .map(|entry| {
                 let seq = SequenceNumber::try_from(entry.position().get())
                     .expect("a stored position is nonzero");
-                decode_entry(entry.record().event(), seq)
+                journal_entry_from_stored_json(entry.record().event().payload(), seq)
             })
             .collect())
     }
@@ -237,19 +241,6 @@ fn map_load_error(error: SqliteStreamsError) -> SessionStoreError {
         },
         other => SessionStoreError::Request {
             reason: other.to_string(),
-        },
-    }
-}
-
-/// Decode one stored record into its journal entry at `seq`.
-fn decode_entry(record: &JournalRecord, seq: SequenceNumber) -> JournalEntry {
-    match SessionEvent::deserialize(record.payload()) {
-        Ok(event) => JournalEntry::Event(Arc::new(event)),
-        Err(_) => JournalEntry::Undecodable {
-            seq,
-            raw: Bytes::from(
-                serde_json::to_vec(record.payload()).expect("a stored JSON payload re-serializes"),
-            ),
         },
     }
 }

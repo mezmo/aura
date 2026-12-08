@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use aura::session_store::STORED_EVENT_VERSION;
 use aura_events::agent::{AgentEvent, AgentEventPayload};
 use aura_events::run::{LifecycleEvent, Liveness, Observer, ObserverId, ObserverKind};
 use epoch::streams::{
@@ -625,7 +626,9 @@ fn store_row(path: &Path, session: &SessionId, position: u64, event: &SessionEve
                 session.to_string(),
                 JOURNAL_EVENT_TYPE,
                 i64::try_from(position).expect("a representable stored position"),
-                serde_json::to_string(event).expect("the fixture envelope serializes"),
+                stored_json_from_event(event)
+                    .expect("the fixture envelope serializes")
+                    .to_string(),
                 "{}",
             ],
         )
@@ -808,6 +811,94 @@ async fn an_undecodable_row_returns_in_place_with_its_json_and_the_read_continue
             panic!("the limited read skipped the undecodable row: {event:?}")
         }
     }
+}
+
+#[tokio::test]
+async fn an_appended_event_is_stored_at_the_current_version() {
+    let (_file, path) = journal_file();
+    let store = EpochSqliteJournalStore::connect(&path)
+        .await
+        .expect("the journal store connects");
+    let session = fixture_session("sess_version");
+
+    store
+        .append(
+            &session,
+            None,
+            Some(fixture_run()),
+            fixture_at(1),
+            started("a prompt"),
+        )
+        .await
+        .expect("the append lands");
+
+    let event_data: String = rusqlite::Connection::open(&path)
+        .expect("a fixture connection opens")
+        .query_row(
+            "SELECT event_data FROM stream_events WHERE stream_key = ?1",
+            [session.to_string()],
+            |row| row.get(0),
+        )
+        .expect("the appended row is there");
+    let stored: Value = serde_json::from_str(&event_data).expect("the stored row is JSON");
+    assert_eq!(stored["version"], STORED_EVENT_VERSION);
+}
+
+/// A row as this store wrote it before events had ids: the event's JSON
+/// with no `version` and no `id`.
+#[tokio::test]
+async fn a_row_stored_before_events_had_ids_reads_with_the_same_id_every_time() {
+    let (_file, path) = journal_file();
+    let store = EpochSqliteJournalStore::connect(&path)
+        .await
+        .expect("the journal store connects");
+    let loose = SqliteEventStreams::<String, LooseRecord>::open(&path, JOURNAL_CATEGORY)
+        .await
+        .expect("the loose writer opens the same file");
+    let session = fixture_session("sess_before_ids");
+    let event = expected_event(
+        &session,
+        1,
+        Some(fixture_run()),
+        1,
+        started("a prompt stored before ids"),
+    );
+    let mut row = serde_json::to_value(&event).expect("a session event serializes");
+    row.as_object_mut()
+        .expect("a session event is a JSON object")
+        .remove("id");
+    loose
+        .append(
+            ExpectedVersion::NoStream,
+            &session.to_string(),
+            &EventBatch::new(vec![LooseRecord(row)]).expect("a single record is nonempty"),
+        )
+        .await
+        .expect("the row lands");
+
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let entries = store
+            .read(&session, journal_seq(1), journal_seq(1), usize::MAX)
+            .await
+            .expect("the page read succeeds");
+        let read = stored_event(&entries[0]);
+        assert_envelope(read, &event);
+        ids.push(read.id);
+    }
+    assert_eq!(ids[0], ids[1], "each read gives the row the same id");
+
+    let next = store
+        .append(
+            &session,
+            Some(journal_seq(1)),
+            Some(fixture_run()),
+            fixture_at(2),
+            text_delta("after the old row"),
+        )
+        .await
+        .expect("an append after the old row lands");
+    assert_eq!(next.seq, journal_seq(2));
 }
 
 #[tokio::test]

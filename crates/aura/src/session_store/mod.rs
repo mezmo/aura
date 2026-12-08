@@ -20,6 +20,7 @@ mod memory;
 mod record;
 mod run_record;
 mod skill_record;
+mod stored_event;
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -46,6 +47,9 @@ pub use record::{DecisionRecord, InvalidRecord, OriginRecord, ParkedApprovalReco
 pub use run_record::{DEFAULT_RUN_LIST_LIMIT, RunDetails, RunFacts, RunFilter, RunStatus};
 pub use skill_record::{
     SKILL_INVOCATION_RECORD_VERSION, SkillInvocation, SkillInvocationRecord, SkillRecordDecodeError,
+};
+pub use stored_event::{
+    STORED_EVENT_VERSION, journal_entry_from_stored_json, stored_json_from_event,
 };
 
 /// A fault in the backing session-store/bus backend.
