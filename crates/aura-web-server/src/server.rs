@@ -97,7 +97,7 @@ pub struct ServerArgs {
     /// Accepts the canonical boolean vocabulary (1/0, true/false, yes/no, on/off, t/f, y/n).
     #[arg(
         long,
-        env = "AURA_RUNTIME_CHAT_COMPLETIONS",
+        env = aura_events::env_flags::RUNTIME_CHAT_COMPLETIONS_VAR,
         default_value = "false",
         action = clap::ArgAction::Set,
         value_parser = clap::builder::BoolishValueParser::new(),

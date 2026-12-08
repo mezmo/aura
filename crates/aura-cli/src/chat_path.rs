@@ -1,8 +1,7 @@
 //! Which path the CLI's chat completions take, as
 //! `AURA_RUNTIME_CHAT_COMPLETIONS` selects it.
 
-/// The variable that selects the runtime path for chat completions.
-pub const RUNTIME_CHAT_COMPLETIONS_VAR: &str = "AURA_RUNTIME_CHAT_COMPLETIONS";
+use aura_events::env_flags::RUNTIME_CHAT_COMPLETIONS_VAR;
 
 /// The path a chat completion takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

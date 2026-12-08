@@ -8,6 +8,10 @@
 //! - **Truthy** (case-insensitive, trimmed): `1`, `true`, `t`, `yes`, `y`, `on`
 //! - **Falsy** (case-insensitive, trimmed): `0`, `false`, `f`, `no`, `n`, `off`
 
+/// The variable that selects the runtime path for chat completions, read by
+/// the server and by the CLI.
+pub const RUNTIME_CHAT_COMPLETIONS_VAR: &str = "AURA_RUNTIME_CHAT_COMPLETIONS";
+
 /// Parse a string as a boolean using the truthy and falsy words above.
 ///
 /// Returns `None` for any other value, the empty string included, so the
