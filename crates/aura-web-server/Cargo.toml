@@ -60,6 +60,7 @@ otel = ["aura/otel", "dep:tracing-opentelemetry", "dep:opentelemetry"]
 # The in-memory backend is always compiled; this only gates the Redis client.
 session-store-redis = ["dep:redis"]
 
+# This adapter is experimental. See src/session_store/epoch_journal/DESIGN.md.
 # SQLite journal session-store backend (`AURA_SESSION_STORE=sqlite`).
 # Durable session journals over Epoch's SQLite streams; approvals, tasks,
 # skills, runs and the bus stay in memory on this backend.
