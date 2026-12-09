@@ -121,6 +121,8 @@ pub(crate) struct SessionState {
     pub(super) live: Option<Arc<RunRecord>>,
     /// The id and final status of the session's most recent ended run.
     pub(super) last_run: Option<(RunId, RunStatus)>,
+    /// The agent (`Config::agent_id`) of the session's last accepted run.
+    pub(super) agent_of_newest_accepted_run: Option<String>,
     /// Ended runs of the session still within the retention window.
     pub(super) retained: usize,
     /// The observers attached to the session.
@@ -135,6 +137,7 @@ impl SessionRecord {
             state: Mutex::new(SessionState {
                 live: None,
                 last_run: None,
+                agent_of_newest_accepted_run: None,
                 retained: 0,
                 observers: ObserverSet::default(),
             }),
@@ -145,10 +148,10 @@ impl SessionRecord {
 
     /// A record for the same session as the given record, over a new
     /// journal. The given record's journal is fenced (two writers detected).
-    /// The new record takes over the old record's last run and observers. It
-    /// shares the old record's count of writes under way, since those writes
-    /// go to the new journal and the session must not be let go before they
-    /// finish.
+    /// The new record keeps the old one's last run, last accepted agent and
+    /// observers. It also shares the old record's count of writes in
+    /// progress: those writes go to the new journal, and the session must
+    /// not be released until they finish.
     pub(super) fn reopening(fenced: &Self, journal: SessionJournal) -> Self {
         let mut from = fenced.lock();
         Self {
@@ -157,6 +160,7 @@ impl SessionRecord {
             state: Mutex::new(SessionState {
                 live: None,
                 last_run: from.last_run,
+                agent_of_newest_accepted_run: from.agent_of_newest_accepted_run.take(),
                 retained: 0,
                 observers: std::mem::take(&mut from.observers),
             }),

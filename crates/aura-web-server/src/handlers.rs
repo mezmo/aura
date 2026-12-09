@@ -386,6 +386,7 @@ pub(crate) async fn start_run(
         .start_attached(
             StartRun {
                 agent: Some(config.agent_id().to_owned()),
+                fail_on_agent_mismatch: false,
                 req_headers: Some(headers),
                 client_tools,
                 run_tools: state.run_tools(&config),

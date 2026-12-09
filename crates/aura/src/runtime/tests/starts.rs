@@ -1,0 +1,979 @@
+//! Tests for two kinds of start: one with `fail_on_agent_mismatch` set,
+//! and one that waits until its run is accepted (`start_accepted`).
+
+use super::*;
+
+fn session(name: &str) -> SessionId {
+    SessionId::new(name).unwrap()
+}
+
+/// A start of the given agent on the given session, with
+/// `fail_on_agent_mismatch` set.
+fn matching_agent_on(session: &str, agent: Option<&str>) -> StartRun {
+    StartRun {
+        agent: agent.map(str::to_owned),
+        fail_on_agent_mismatch: true,
+        ..on_session(session, "q")
+    }
+}
+
+/// The session's live run, as the runtime holds it.
+fn live_run(h: &Harness, session: &SessionId) -> Option<RunId> {
+    h.runtime
+        .shared
+        .lock_sessions()
+        .get(session)?
+        .lock()
+        .live
+        .as_ref()
+        .map(|live| live.id)
+}
+
+/// The agent of the session's last accepted run, as the runtime holds it.
+fn session_agent(h: &Harness, session: &SessionId) -> Option<String> {
+    h.runtime
+        .shared
+        .lock_sessions()
+        .get(session)
+        .expect("the runtime holds the session")
+        .lock()
+        .agent_of_newest_accepted_run
+        .clone()
+}
+
+/// How many runs the runtime holds.
+fn held_run_count(h: &Harness) -> usize {
+    h.runtime
+        .shared
+        .runs
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .len()
+}
+
+fn assert_agent_mismatch(
+    refused: &Result<RunId, StartError>,
+    expected_session: &SessionId,
+    expected_session_agent: &str,
+    expected_requested_agent: &str,
+) {
+    assert!(
+        matches!(
+            refused,
+            Err(StartError::SessionAgentMismatch { session, session_agent, requested_agent })
+                if session == expected_session
+                    && session_agent == expected_session_agent
+                    && requested_agent == expected_requested_agent
+        ),
+        "{refused:?}"
+    );
+}
+
+/// A run store whose `newest_per_session` returns no rows.
+struct RunStoreListingNoSessions {
+    inner: Arc<InMemoryRunStore>,
+}
+
+#[async_trait]
+impl RunStore for RunStoreListingNoSessions {
+    async fn put(&self, facts: &RunFacts) -> Result<(), SessionStoreError> {
+        self.inner.put(facts).await
+    }
+
+    async fn get(&self, run: &RunId) -> Result<Option<RunFacts>, SessionStoreError> {
+        self.inner.get(run).await
+    }
+
+    async fn list(&self, filter: &RunFilter) -> Result<Vec<RunFacts>, SessionStoreError> {
+        self.inner.list(filter).await
+    }
+
+    async fn newest_per_session(
+        &self,
+        _filter: &SessionFilter,
+    ) -> Result<Vec<SessionRuns>, SessionStoreError> {
+        Ok(Vec::new())
+    }
+}
+
+/// A run store whose `newest_per_session` always fails.
+struct RunStoreFailingToListSessions {
+    inner: Arc<InMemoryRunStore>,
+}
+
+#[async_trait]
+impl RunStore for RunStoreFailingToListSessions {
+    async fn put(&self, facts: &RunFacts) -> Result<(), SessionStoreError> {
+        self.inner.put(facts).await
+    }
+
+    async fn get(&self, run: &RunId) -> Result<Option<RunFacts>, SessionStoreError> {
+        self.inner.get(run).await
+    }
+
+    async fn list(&self, filter: &RunFilter) -> Result<Vec<RunFacts>, SessionStoreError> {
+        self.inner.list(filter).await
+    }
+
+    async fn newest_per_session(
+        &self,
+        _filter: &SessionFilter,
+    ) -> Result<Vec<SessionRuns>, SessionStoreError> {
+        Err(SessionStoreError::Request {
+            reason: "refused".to_owned(),
+        })
+    }
+}
+
+/// A run store whose `newest_per_session` answers with the rows it had
+/// when `freeze` was called, as a read that lands just before a newer
+/// run's row would.
+struct RunStoreListingStaleSessions {
+    inner: Arc<InMemoryRunStore>,
+    frozen_sessions: std::sync::Mutex<Option<Vec<SessionRuns>>>,
+}
+
+impl RunStoreListingStaleSessions {
+    async fn freeze(&self) {
+        let sessions = self
+            .inner
+            .newest_per_session(&SessionFilter::default())
+            .await
+            .expect("the in-memory store lists sessions");
+        *self
+            .frozen_sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(sessions);
+    }
+}
+
+#[async_trait]
+impl RunStore for RunStoreListingStaleSessions {
+    async fn put(&self, facts: &RunFacts) -> Result<(), SessionStoreError> {
+        self.inner.put(facts).await
+    }
+
+    async fn get(&self, run: &RunId) -> Result<Option<RunFacts>, SessionStoreError> {
+        self.inner.get(run).await
+    }
+
+    async fn list(&self, filter: &RunFilter) -> Result<Vec<RunFacts>, SessionStoreError> {
+        self.inner.list(filter).await
+    }
+
+    async fn newest_per_session(
+        &self,
+        filter: &SessionFilter,
+    ) -> Result<Vec<SessionRuns>, SessionStoreError> {
+        let frozen_sessions = self
+            .frozen_sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        match frozen_sessions {
+            Some(sessions) => Ok(sessions),
+            None => self.inner.newest_per_session(filter).await,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// fail_on_agent_mismatch
+// ---------------------------------------------------------------------------
+
+/// A start with the wrong agent is refused, both while the session's run
+/// is live and after it ends. The refused start creates no run and writes
+/// nothing to the journal, and after the session is released it doesn't
+/// reopen it either. A start with the session's own agent then works.
+#[tokio::test]
+async fn a_start_that_checks_the_agent_is_refused_on_another_agents_session() {
+    let gate = Arc::new(Notify::new());
+    let h = harness_retaining(
+        TestPreparer::new(
+            &["a", "b"],
+            vec![
+                Prepared::Fake(vec![Step::Wait(Arc::clone(&gate))]),
+                Prepared::Fake(Vec::new()),
+            ],
+        ),
+        Duration::ZERO,
+    );
+    let s = session("s1");
+    let first = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    wait_for_row(&h, first, "is accepted", |_| true).await;
+
+    let while_live = h.runtime.start(matching_agent_on("s1", Some("b"))).await;
+    assert_agent_mismatch(&while_live, &s, "a", "b");
+    assert_eq!(live_run(&h, &s), Some(first), "the live run goes on");
+    assert_eq!(held_run_count(&h), 1, "the refused start minted no run");
+
+    gate.notify_one();
+    h.ended(first).await;
+    eventually("the ended run's session is let go", || {
+        h.runtime.session_state(&s).is_none()
+    })
+    .await;
+    let journaled = kinds(&h.journal(&s).await);
+
+    let after_end = h.runtime.start(matching_agent_on("s1", Some("b"))).await;
+    assert_agent_mismatch(&after_end, &s, "a", "b");
+    assert_eq!(
+        h.runtime.session_state(&s),
+        None,
+        "the refused start opened no session"
+    );
+    assert_eq!(held_run_count(&h), 0, "the refused start minted no run");
+    assert_eq!(
+        kinds(&h.journal(&s).await),
+        journaled,
+        "the refused start journaled nothing"
+    );
+    assert_eq!(h.runs.list(&RunFilter::default()).await.unwrap().len(), 1);
+
+    let second = h
+        .runtime
+        .start(matching_agent_on("s1", Some("a")))
+        .await
+        .unwrap();
+    let facts = h.ended(second).await;
+    assert_eq!(facts.run().agent, "a");
+    assert_eq!(facts.run().status, RunStatus::Finished);
+}
+
+/// With the run store returning nothing, the agent check falls back to
+/// the session in memory: the live run's facts while it runs, and the
+/// last accepted agent after it ends. A wrong agent on a busy session gets
+/// the mismatch error, not the busy error.
+#[tokio::test]
+async fn a_start_that_checks_the_agent_reads_the_session_the_runtime_holds() {
+    let gate = Arc::new(Notify::new());
+    let runs = Arc::new(InMemoryRunStore::new());
+    let h = harness_over(
+        TestPreparer::new(
+            &["a", "b"],
+            vec![
+                Prepared::Fake(vec![Step::Wait(Arc::clone(&gate))]),
+                Prepared::Fake(Vec::new()),
+            ],
+        ),
+        DEFAULT_RETENTION,
+        Arc::new(RunStoreListingNoSessions {
+            inner: Arc::clone(&runs),
+        }),
+        runs,
+    );
+    let s = session("s1");
+    let first = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    wait_for_row(&h, first, "is accepted", |_| true).await;
+    eventually("the live run has its facts", || {
+        h.runtime.facts(&first).is_some()
+    })
+    .await;
+
+    let while_live = h.runtime.start(matching_agent_on("s1", Some("b"))).await;
+    assert_agent_mismatch(&while_live, &s, "a", "b");
+    assert_eq!(live_run(&h, &s), Some(first), "the live run goes on");
+
+    gate.notify_one();
+    h.ended(first).await;
+    assert_eq!(session_agent(&h, &s).as_deref(), Some("a"));
+    let after_end = h.runtime.start(matching_agent_on("s1", Some("b"))).await;
+    assert_agent_mismatch(&after_end, &s, "a", "b");
+    assert_eq!(held_run_count(&h), 1, "the refused starts minted no run");
+
+    let second = h
+        .runtime
+        .start(matching_agent_on("s1", Some("a")))
+        .await
+        .unwrap();
+    assert_eq!(h.ended(second).await.run().agent, "a");
+}
+
+/// A session with no runs in the run store has no agent yet, so any agent
+/// can start on it.
+#[tokio::test]
+async fn a_start_that_checks_the_agent_runs_any_agent_on_a_session_with_no_run() {
+    let h = harness(TestPreparer::new(
+        &["a", "b"],
+        vec![Prepared::Fake(Vec::new())],
+    ));
+
+    let run = h
+        .runtime
+        .start(matching_agent_on("s1", Some("b")))
+        .await
+        .unwrap();
+    let facts = h.ended(run).await;
+    assert_eq!(facts.run().agent, "b");
+    assert_eq!(facts.run().status, RunStatus::Finished);
+}
+
+/// A start that names no agent is checked as the default agent (`a` here).
+/// It is refused on a session whose last run was `b`, and starts on one
+/// whose last run was `a`.
+#[tokio::test]
+async fn a_start_that_checks_the_agent_and_names_none_is_compared_as_the_default_agent() {
+    let h = harness(TestPreparer::new(
+        &["a", "b"],
+        vec![
+            Prepared::Fake(Vec::new()),
+            Prepared::Fake(Vec::new()),
+            Prepared::Fake(Vec::new()),
+        ],
+    ));
+    let b_run = h
+        .runtime
+        .start(StartRun {
+            agent: Some("b".to_owned()),
+            ..on_session("s1", "q")
+        })
+        .await
+        .unwrap();
+    h.ended(b_run).await;
+    let a_run = h.runtime.start(on_session("s2", "q")).await.unwrap();
+    h.ended(a_run).await;
+
+    let refused = h.runtime.start(matching_agent_on("s1", None)).await;
+    assert_agent_mismatch(&refused, &session("s1"), "b", "a");
+
+    let started = h
+        .runtime
+        .start(matching_agent_on("s2", None))
+        .await
+        .unwrap();
+    assert_eq!(h.ended(started).await.run().agent, "a");
+}
+
+/// Fresh starts and conversation starts have no session agent to check, so
+/// `fail_on_agent_mismatch` has no effect on them.
+#[tokio::test]
+async fn a_fresh_start_and_a_start_on_a_conversation_are_not_checked() {
+    let h = harness(TestPreparer::new(
+        &["a", "b"],
+        vec![
+            Prepared::Fake(Vec::new()),
+            Prepared::Fake(Vec::new()),
+            Prepared::Fake(Vec::new()),
+        ],
+    ));
+    let fresh = h
+        .runtime
+        .start(StartRun {
+            agent: Some("b".to_owned()),
+            fail_on_agent_mismatch: true,
+            ..StartRun::new("q")
+        })
+        .await
+        .unwrap();
+    assert_eq!(h.ended(fresh).await.run().agent, "b");
+
+    let on_chat = |agent: &str| StartRun {
+        agent: Some(agent.to_owned()),
+        fail_on_agent_mismatch: true,
+        target: RunTarget::Conversation {
+            chat: session("c1"),
+        },
+        ..StartRun::new("q")
+    };
+    let a_on_chat = h.runtime.start(on_chat("a")).await.unwrap();
+    h.ended(a_on_chat).await;
+    let b_on_chat = h.runtime.start(on_chat("b")).await.unwrap();
+    assert_eq!(h.ended(b_on_chat).await.run().agent, "b");
+}
+
+/// While the live run isn't accepted yet, there's no agent to compare, so
+/// the start is refused as busy.
+#[tokio::test]
+async fn a_start_that_checks_the_agent_before_the_live_run_is_accepted_gets_the_live_run() {
+    let gate = Arc::new(Notify::new());
+    let h = observe::harness_gating(
+        TestPreparer::new(&["a", "b"], vec![Prepared::Fake(Vec::new())]),
+        DEFAULT_RETENTION,
+        &gate,
+        run_accepted,
+    );
+    let first = h.runtime.start(on_session("s1", "q")).await.unwrap();
+
+    let refused = h.runtime.start(matching_agent_on("s1", Some("b"))).await;
+    assert!(
+        matches!(refused, Err(StartError::RunInProgress(live)) if live == first),
+        "{refused:?}"
+    );
+
+    gate.notify_one();
+    assert_eq!(h.ended(first).await.run().status, RunStatus::Finished);
+}
+
+/// The run store only has accepted runs. So while the live run isn't
+/// accepted yet, the store's latest run for the session is an older one. A
+/// start that matches the live run's agent but not the older run's is
+/// refused as busy, not as a mismatch.
+#[tokio::test]
+async fn a_start_that_checks_the_agent_gets_the_unaccepted_live_run_over_an_earlier_agents_run() {
+    let gate = Arc::new(Notify::new());
+    let h = observe::harness_gating(
+        TestPreparer::new(
+            &["a", "b"],
+            vec![Prepared::Fake(Vec::new()), Prepared::Fake(Vec::new())],
+        ),
+        DEFAULT_RETENTION,
+        &gate,
+        run_accepted,
+    );
+    let s = session("s1");
+    gate.notify_one();
+    let b_run = h
+        .runtime
+        .start(StartRun {
+            agent: Some("b".to_owned()),
+            ..on_session("s1", "q")
+        })
+        .await
+        .unwrap();
+    assert_eq!(h.ended(b_run).await.run().agent, "b");
+    let a_run = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    assert_eq!(live_run(&h, &s), Some(a_run));
+    assert!(
+        h.runtime.facts(&a_run).is_none(),
+        "the live run is not yet accepted"
+    );
+
+    let refused = h.runtime.start(matching_agent_on("s1", Some("a"))).await;
+    assert!(
+        matches!(refused, Err(StartError::RunInProgress(live)) if live == a_run),
+        "{refused:?}"
+    );
+    assert_eq!(held_run_count(&h), 2, "the refused start minted no run");
+
+    gate.notify_one();
+    assert_eq!(h.ended(a_run).await.run().status, RunStatus::Finished);
+}
+
+/// The store read can miss a live run accepted just after it. A start that
+/// matches that live run's agent but not the store's older run is refused
+/// as busy, as the check under the session's lock would refuse it, not as
+/// a mismatch naming the older run's agent.
+#[tokio::test]
+async fn a_start_that_checks_the_agent_gets_the_live_run_accepted_after_the_store_was_read() {
+    let gate = Arc::new(Notify::new());
+    let runs = Arc::new(InMemoryRunStore::new());
+    let stale_store = Arc::new(RunStoreListingStaleSessions {
+        inner: Arc::clone(&runs),
+        frozen_sessions: std::sync::Mutex::new(None),
+    });
+    let h = harness_over(
+        TestPreparer::new(
+            &["a", "b"],
+            vec![
+                Prepared::Fake(Vec::new()),
+                Prepared::Fake(vec![Step::Wait(Arc::clone(&gate))]),
+            ],
+        ),
+        DEFAULT_RETENTION,
+        Arc::clone(&stale_store) as Arc<dyn RunStore>,
+        runs,
+    );
+    let s = session("s1");
+    let b_run = h
+        .runtime
+        .start(StartRun {
+            agent: Some("b".to_owned()),
+            ..on_session("s1", "q")
+        })
+        .await
+        .unwrap();
+    assert_eq!(h.ended(b_run).await.run().agent, "b");
+    stale_store.freeze().await;
+
+    let a_run = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    eventually("the live run has its facts", || {
+        h.runtime.facts(&a_run).is_some()
+    })
+    .await;
+
+    let refused = h.runtime.start(matching_agent_on("s1", Some("a"))).await;
+    assert!(
+        matches!(refused, Err(StartError::RunInProgress(live)) if live == a_run),
+        "{refused:?}"
+    );
+    let wrong_agent = h.runtime.start(matching_agent_on("s1", Some("b"))).await;
+    assert_agent_mismatch(&wrong_agent, &s, "a", "b");
+    assert_eq!(held_run_count(&h), 2, "the refused starts minted no run");
+
+    gate.notify_one();
+    assert_eq!(h.ended(a_run).await.run().status, RunStatus::Finished);
+}
+
+/// The store read can miss a newer run that has already ended, while the
+/// runtime still holds its session. The session in memory knows that run's
+/// agent, so a start with it goes through and a start with the store's
+/// older agent is refused, naming the newer one.
+#[tokio::test]
+async fn a_start_that_checks_the_agent_uses_the_held_sessions_agent_over_a_stale_store() {
+    let runs = Arc::new(InMemoryRunStore::new());
+    let stale_store = Arc::new(RunStoreListingStaleSessions {
+        inner: Arc::clone(&runs),
+        frozen_sessions: std::sync::Mutex::new(None),
+    });
+    let h = harness_over(
+        TestPreparer::new(
+            &["a", "b"],
+            vec![
+                Prepared::Fake(Vec::new()),
+                Prepared::Fake(Vec::new()),
+                Prepared::Fake(Vec::new()),
+            ],
+        ),
+        DEFAULT_RETENTION,
+        Arc::clone(&stale_store) as Arc<dyn RunStore>,
+        runs,
+    );
+    let s = session("s1");
+    let a_run = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    assert_eq!(h.ended(a_run).await.run().agent, "a");
+    stale_store.freeze().await;
+    let b_run = h
+        .runtime
+        .start(StartRun {
+            agent: Some("b".to_owned()),
+            ..on_session("s1", "q")
+        })
+        .await
+        .unwrap();
+    assert_eq!(h.ended(b_run).await.run().agent, "b");
+    assert_eq!(session_agent(&h, &s).as_deref(), Some("b"));
+
+    let wrong_agent = h.runtime.start(matching_agent_on("s1", Some("a"))).await;
+    assert_agent_mismatch(&wrong_agent, &s, "b", "a");
+    let matching = h
+        .runtime
+        .start(matching_agent_on("s1", Some("b")))
+        .await
+        .unwrap();
+    assert_eq!(h.ended(matching).await.run().agent, "b");
+}
+
+/// If the run store can't be read for the agent check, the start fails
+/// with the store's error, before it opens the session or mints a run.
+#[tokio::test]
+async fn a_start_that_checks_the_agent_fails_with_the_store_when_the_store_cannot_be_read() {
+    let runs = Arc::new(InMemoryRunStore::new());
+    let h = harness_over(
+        TestPreparer::new(&["a"], Vec::new()),
+        DEFAULT_RETENTION,
+        Arc::new(RunStoreFailingToListSessions {
+            inner: Arc::clone(&runs),
+        }),
+        runs,
+    );
+    let s = session("s1");
+
+    let refused = h.runtime.start(matching_agent_on("s1", Some("a"))).await;
+    assert!(
+        matches!(
+            &refused,
+            Err(StartError::Store(SessionStoreError::Request { reason })) if reason == "refused"
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(
+        h.runtime.session_state(&s),
+        None,
+        "the refused start opened no session"
+    );
+    assert_eq!(held_run_count(&h), 0, "the refused start minted no run");
+    assert!(h.journal(&s).await.is_empty());
+}
+
+/// A run whose `Accepted` the journal refuses was never accepted, so it
+/// leaves the session's agent as the last accepted run's.
+#[tokio::test]
+async fn a_run_never_accepted_leaves_the_sessions_agent() {
+    let (h, refusing) = harness_refusing(
+        TestPreparer::new(&["a", "b"], vec![Prepared::Fake(Vec::new())]),
+        run_accepted,
+        Refusal::FailedRequest,
+    );
+    let s = session("s1");
+    let a_run = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    assert_eq!(h.ended(a_run).await.run().agent, "a");
+    assert_eq!(session_agent(&h, &s).as_deref(), Some("a"));
+
+    refusing.arm(1);
+    let refused = h
+        .runtime
+        .start_accepted(StartRun {
+            agent: Some("b".to_owned()),
+            ..on_session("s1", "q")
+        })
+        .await;
+    assert!(matches!(&refused, Err(StartError::Store(_))), "{refused:?}");
+    eventually("the refused run has let the session go", || {
+        live_run(&h, &s).is_none()
+    })
+    .await;
+
+    assert_eq!(session_agent(&h, &s).as_deref(), Some("a"));
+    let wrong_agent = h.runtime.start(matching_agent_on("s1", Some("b"))).await;
+    assert_agent_mismatch(&wrong_agent, &s, "a", "b");
+}
+
+/// A run that was accepted but whose ending was fenced (two writers
+/// detected) doesn't become the session's last run, but its agent still
+/// becomes the session's agent. Reopening the session on a new journal
+/// keeps that agent.
+#[tokio::test]
+async fn a_run_whose_ending_is_fenced_leaves_its_agent_as_the_sessions() {
+    let (h, refusing) = harness_refusing(
+        TestPreparer::new(
+            &["a", "b"],
+            vec![Prepared::Fake(Vec::new()), Prepared::Fake(Vec::new())],
+        ),
+        run_ending,
+        Refusal::Conflict,
+    );
+    let s = session("s1");
+    let finished = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    assert_eq!(h.ended(finished).await.run().status, RunStatus::Finished);
+    assert_eq!(session_agent(&h, &s).as_deref(), Some("a"));
+
+    refusing.arm(1);
+    let fenced = h
+        .runtime
+        .start(StartRun {
+            agent: Some("b".to_owned()),
+            ..on_session("s1", "q")
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        h.ended(fenced).await.run().status,
+        RunStatus::Running,
+        "the run's facts carry no ending"
+    );
+    assert_eq!(last_run(&h, &s), Some((finished, RunStatus::Finished)));
+    assert_eq!(session_agent(&h, &s).as_deref(), Some("b"));
+
+    let reopened = h.runtime.attach(&s, Attach::collecting()).await.unwrap();
+    let reopened_record = h
+        .runtime
+        .shared
+        .lock_sessions()
+        .get(&s)
+        .cloned()
+        .expect("the runtime holds the session");
+    assert!(
+        !reopened_record.journal.is_fenced(),
+        "the attach reopened the session over a new journal"
+    );
+    assert_eq!(session_agent(&h, &s).as_deref(), Some("b"));
+    drop(reopened);
+}
+
+// ---------------------------------------------------------------------------
+// start_accepted
+// ---------------------------------------------------------------------------
+
+/// A journal store that panics instead of appending a run's `Accepted`.
+struct PanickingOnAccepted {
+    inner: Arc<InMemoryJournalStore>,
+}
+
+#[async_trait]
+impl JournalStore for PanickingOnAccepted {
+    async fn append(
+        &self,
+        session: &SessionId,
+        expected: Option<SequenceNumber>,
+        id: SessionEventId,
+        run_id: Option<RunId>,
+        at: aura_events::Timestamp,
+        payload: SessionEventPayload,
+    ) -> Result<Arc<SessionEvent>, SessionStoreError> {
+        assert!(
+            !run_accepted(&payload),
+            "the journal store panicked while appending a run's Accepted"
+        );
+        self.inner
+            .append(session, expected, id, run_id, at, payload)
+            .await
+    }
+
+    async fn read(
+        &self,
+        session: &SessionId,
+        from: SequenceNumber,
+        to: SequenceNumber,
+        limit: usize,
+    ) -> Result<Vec<JournalEntry>, SessionStoreError> {
+        self.inner.read(session, from, to, limit).await
+    }
+
+    async fn latest(
+        &self,
+        session: &SessionId,
+    ) -> Result<Option<SequenceNumber>, SessionStoreError> {
+        self.inner.latest(session).await
+    }
+}
+
+/// The start returns as soon as `Accepted` is journaled, while the agent
+/// is still being prepared. The snapshot shows `preparing`, and its first
+/// event is the `Accepted`, the first event on the new session.
+#[tokio::test]
+async fn start_accepted_returns_the_run_once_its_accepted_is_journaled() {
+    let gate = Arc::new(Notify::new());
+    let h = harness(
+        TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]).gated(Arc::clone(&gate)),
+    );
+    let s = session("s1");
+
+    let snapshot = h
+        .runtime
+        .start_accepted(on_session("s1", "q"))
+        .await
+        .unwrap();
+
+    let events = h.journal(&s).await;
+    assert_eq!(kinds(&events), ["accepted"]);
+    let run = snapshot.facts().run();
+    assert_eq!(run.status, RunStatus::Preparing);
+    assert_eq!(run.first_event, SessionEventRef::from(events[0].as_ref()));
+    assert_eq!(snapshot.facts().session_id(), s);
+    assert_eq!(
+        h.runtime.facts(&run.run_id).as_ref(),
+        Some(snapshot.facts())
+    );
+
+    gate.notify_one();
+    assert_eq!(h.ended(run.run_id).await.run().status, RunStatus::Finished);
+}
+
+/// If the journal refuses the `Accepted`, the start fails with the store's
+/// error.
+#[tokio::test]
+async fn start_accepted_answers_the_stores_refusal_of_the_accepted() {
+    let (h, refusing) = harness_refusing(
+        TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]),
+        run_accepted,
+        Refusal::FailedRequest,
+    );
+    refusing.arm(1);
+
+    let refused = h.runtime.start_accepted(on_session("s1", "q")).await;
+    assert!(
+        matches!(
+            &refused,
+            Err(StartError::Store(SessionStoreError::Request { reason })) if reason == "refused"
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(refusing.refusals_made(), 1);
+    assert!(h.journal(&session("s1")).await.is_empty());
+}
+
+/// After a drain, starts are refused as shutting down.
+#[tokio::test]
+async fn start_accepted_after_a_drain_is_refused_as_shutting_down() {
+    let h = harness(TestPreparer::new(&["a"], Vec::new()));
+    h.runtime.drain(PATIENCE).await;
+
+    let refused = h.runtime.start_accepted(on_session("s1", "q")).await;
+    assert!(
+        matches!(refused, Err(StartError::ShuttingDown)),
+        "{refused:?}"
+    );
+}
+
+/// If a drain happens while the store is holding back the `Accepted`, the
+/// run is released before it is accepted, and the waiting start returns
+/// shutting down.
+#[tokio::test(start_paused = true)]
+async fn a_drain_while_the_accepted_is_held_back_ends_the_wait_as_shutting_down() {
+    let gate = Arc::new(Notify::new());
+    let h = observe::harness_gating(
+        TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]),
+        DEFAULT_RETENTION,
+        &gate,
+        run_accepted,
+    );
+    let s = session("s1");
+    let waiting = tokio::spawn({
+        let runtime = Arc::clone(&h.runtime);
+        async move { runtime.start_accepted(on_session("s1", "q")).await }
+    });
+    eventually("the run is admitted", || live_run(&h, &s).is_some()).await;
+
+    h.runtime.drain(Duration::from_secs(1)).await;
+
+    let refused = tokio::time::timeout(PATIENCE, waiting)
+        .await
+        .expect("the start answers once the drain lets the run go")
+        .unwrap();
+    assert!(
+        matches!(refused, Err(StartError::ShuttingDown)),
+        "{refused:?}"
+    );
+}
+
+/// If the run ends before its `Accepted` without the store refusing it
+/// (here the store panics on the append), the start fails with the run's
+/// id.
+#[tokio::test]
+async fn start_accepted_answers_a_run_that_ended_before_its_accepted() {
+    let runs = Arc::new(InMemoryRunStore::new());
+    let journals = Arc::new(InMemoryJournalStore::new());
+    let h = harness_with(
+        TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]),
+        DEFAULT_RETENTION,
+        Arc::clone(&runs) as Arc<dyn RunStore>,
+        runs,
+        Arc::new(PanickingOnAccepted {
+            inner: Arc::clone(&journals),
+        }),
+        journals,
+    );
+
+    let refused = h.runtime.start_accepted(on_session("s1", "q")).await;
+    let held: Vec<RunId> = h
+        .runtime
+        .shared
+        .runs
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .keys()
+        .copied()
+        .collect();
+    assert!(
+        matches!(&refused, Err(StartError::RunEndedBeforeAccepted { run }) if held == [*run]),
+        "{refused:?}, held runs {held:?}"
+    );
+}
+
+/// If the caller stops waiting before the run is accepted, the run keeps
+/// going. It is accepted once the store takes the `Accepted`, and it
+/// finishes.
+#[tokio::test]
+async fn dropping_start_accepted_before_the_run_is_accepted_leaves_the_run_going() {
+    let gate = Arc::new(Notify::new());
+    let h = observe::harness_gating(
+        TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]),
+        DEFAULT_RETENTION,
+        &gate,
+        run_accepted,
+    );
+    let s = session("s1");
+
+    let mut waiting = Box::pin(h.runtime.start_accepted(on_session("s1", "q")));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut waiting)
+            .await
+            .is_err(),
+        "the start waits while the run's `Accepted` is held back"
+    );
+    let run = live_run(&h, &s).expect("the start admitted its run");
+    drop(waiting);
+
+    gate.notify_one();
+    assert_eq!(h.ended(run).await.run().status, RunStatus::Finished);
+}
+
+/// A session with a claimant refuses the start, naming the claimant. The
+/// refused start leaves no live run and writes nothing to the journal. A
+/// plain `start` on the same session still works.
+#[tokio::test]
+async fn start_accepted_on_a_claimed_session_is_refused_with_the_claimant() {
+    let h = harness(TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]));
+    let s = session("s1");
+    let claimant = h.runtime.attach(&s, Attach::claiming()).await.unwrap();
+    let journaled = kinds(&h.journal(&s).await);
+    assert_eq!(journaled, ["observer_attached"]);
+
+    let refused = h.runtime.start_accepted(on_session("s1", "q")).await;
+    assert!(
+        matches!(&refused, Err(StartError::AlreadyClaimed { by }) if by == &claimant.observer().id),
+        "{refused:?}"
+    );
+    assert_eq!(live_run(&h, &s), None);
+    assert_eq!(held_run_count(&h), 0);
+    assert_eq!(kinds(&h.journal(&s).await), journaled);
+
+    let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    assert_eq!(h.ended(run).await.run().status, RunStatus::Finished);
+    drop(claimant);
+}
+
+/// An observer that only collects holds no claim, so the start runs.
+#[tokio::test]
+async fn start_accepted_runs_on_a_session_whose_only_observer_collects() {
+    let h = harness(TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]));
+    let s = session("s1");
+    let collector = h.runtime.attach(&s, Attach::collecting()).await.unwrap();
+
+    let snapshot = h
+        .runtime
+        .start_accepted(on_session("s1", "q"))
+        .await
+        .unwrap();
+    assert_eq!(
+        h.ended(snapshot.facts().run().run_id).await.run().status,
+        RunStatus::Finished
+    );
+    drop(collector);
+}
+
+/// On a session that has both a claimant and a live run, the start is
+/// refused as busy. With `fail_on_agent_mismatch` and the wrong agent, the
+/// mismatch error wins over both.
+#[tokio::test]
+async fn start_accepted_on_a_claimed_busy_session_gets_the_live_run_or_the_agent_mismatch() {
+    let gate = Arc::new(Notify::new());
+    let h = harness(TestPreparer::new(
+        &["a", "b"],
+        vec![Prepared::Fake(vec![Step::Wait(Arc::clone(&gate))])],
+    ));
+    let s = session("s1");
+    let claimant = h.runtime.attach(&s, Attach::claiming()).await.unwrap();
+    let live = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    wait_for_row(&h, live, "is accepted", |_| true).await;
+
+    let busy = h.runtime.start_accepted(on_session("s1", "q")).await;
+    assert!(
+        matches!(busy, Err(StartError::RunInProgress(run)) if run == live),
+        "{busy:?}"
+    );
+    let other_agent = h
+        .runtime
+        .start_accepted(matching_agent_on("s1", Some("b")))
+        .await
+        .map(|snapshot| snapshot.facts().run().run_id);
+    assert_agent_mismatch(&other_agent, &s, "a", "b");
+
+    gate.notify_one();
+    assert_eq!(h.ended(live).await.run().status, RunStatus::Finished);
+    drop(claimant);
+}
+
+/// Once the claimant detaches, the same start that was refused now runs.
+#[tokio::test]
+async fn start_accepted_runs_once_the_claimant_has_detached() {
+    let h = harness(TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]));
+    let s = session("s1");
+    let claimant = h.runtime.attach(&s, Attach::claiming()).await.unwrap();
+    let refused = h.runtime.start_accepted(on_session("s1", "q")).await;
+    assert!(
+        matches!(refused, Err(StartError::AlreadyClaimed { .. })),
+        "{refused:?}"
+    );
+
+    claimant.detach().await;
+    let snapshot = h
+        .runtime
+        .start_accepted(on_session("s1", "q"))
+        .await
+        .unwrap();
+    assert_eq!(
+        h.ended(snapshot.facts().run().run_id).await.run().status,
+        RunStatus::Finished
+    );
+}
