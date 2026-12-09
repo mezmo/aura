@@ -1,6 +1,7 @@
 //! The runtime's routes, served over a runtime whose runs use test agents,
 //! and the events body read over that runtime's subscriptions.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -16,13 +17,15 @@ use aura::session_store::{
     SessionStoreError, StoreFault,
 };
 use aura_events::agent::AgentEventPayload;
-use aura_events::run::{CancelCause, LifecycleEvent, SessionEventPayload, SessionEventRef};
+use aura_events::run::{
+    CancelCause, LifecycleEvent, Liveness, LivenessPolicy, SessionEventPayload, SessionEventRef,
+};
 use aura_events::{
     EmittingAgent, RunId, SequenceNumber, SessionEventId, SessionId, Timestamp, TokenUsage,
 };
 use aura_test_utils::mock_agent::{MockAgent, Step, items};
 use axum::body::Body;
-use axum::http::{Request, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
 use axum::response::Response;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -877,6 +880,152 @@ impl SseReader {
         .await
         .expect("a heartbeat comes in time")
     }
+}
+
+/// A start's messages: one user message, `q`.
+fn prompt() -> Value {
+    json!([{ "role": "user", "content": "q" }])
+}
+
+/// `POST /aura/runs` with the given body, sent as JSON.
+async fn post_start(state: &Arc<AppState>, body: &Value) -> Response {
+    post_start_with(state, Some("application/json"), &body.to_string()).await
+}
+
+/// `POST /aura/runs` with the given text as the body and the given
+/// content type (`None` sends no content type).
+async fn post_start_with(
+    state: &Arc<AppState>,
+    content_type: Option<&str>,
+    body: &str,
+) -> Response {
+    let mut request = Request::post("/aura/runs");
+    if let Some(content_type) = content_type {
+        request = request.header("content-type", content_type);
+    }
+    send(
+        state,
+        request
+            .body(Body::from(body.to_owned()))
+            .expect("a request"),
+    )
+    .await
+}
+
+/// `POST /aura/runs` with the given JSON body and extra headers.
+async fn post_start_with_headers(
+    state: &Arc<AppState>,
+    body: &Value,
+    headers: HeaderMap,
+) -> Response {
+    let mut request = Request::post("/aura/runs")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("a request");
+    request.headers_mut().extend(headers);
+    send(state, request).await
+}
+
+/// One `x-aura-metadata` header per given value, in order.
+fn metadata_headers(values: &[&str]) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    for value in values {
+        headers.append(
+            "x-aura-metadata",
+            HeaderValue::from_str(value).expect("a header value"),
+        );
+    }
+    headers
+}
+
+/// The given pairs as a map from key to value.
+fn pairs(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+    pairs
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+        .collect()
+}
+
+/// `POST /aura/runs` with the given body, retried while it gets 409
+/// `session_busy`. A session stays busy for a moment after the run store
+/// records its last run's ending.
+async fn post_start_once_the_session_is_free(state: &Arc<AppState>, body: &Value) -> Response {
+    tokio::time::timeout(PATIENCE, async {
+        loop {
+            let response = post_start(state, body).await;
+            if response.status() != StatusCode::CONFLICT {
+                return response;
+            }
+            let (_, message, kind) = refusal(response).await;
+            assert_eq!(kind, "session_busy", "{message}");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the session's last run frees it in time")
+}
+
+/// The run summary from a start's response. Panics unless it was a 202.
+async fn accepted_summary(response: Response) -> Value {
+    let status = response.status();
+    let body = json_body(response).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    body
+}
+
+/// The run id in a summary.
+fn run_in(summary: &Value) -> RunId {
+    summary["run_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a summary names its run: {summary}"))
+        .parse()
+        .expect("a run id")
+}
+
+/// The session id in a summary.
+fn session_in(summary: &Value) -> String {
+    summary["session_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a summary names its session: {summary}"))
+        .to_owned()
+}
+
+/// Whether the given id is `cs_` and 32 lowercase hex digits.
+fn is_in_the_minted_form(id: &str) -> bool {
+    id.strip_prefix("cs_").is_some_and(|digits| {
+        digits.len() == 32
+            && digits
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
+}
+
+/// The run store's runs for the given session.
+async fn stored_runs_on(state: &Arc<AppState>, session: &str) -> Vec<RunFacts> {
+    state
+        .runtime
+        .list(&RunFilter::default())
+        .await
+        .expect("the run store lists runs")
+        .into_iter()
+        .filter(|facts| facts.session_id().as_str() == session)
+        .collect()
+}
+
+/// Like `answered_run_by`, for a run of `agent` with `Continue` and no
+/// grace, the default when a start has no `liveness_policy`.
+fn answered_continuing_run_by(
+    agent: &str,
+    session: &str,
+    run: RunId,
+    first: u64,
+    answer: &str,
+) -> Vec<SseMessage> {
+    let mut messages = answered_run_by(agent, session, run, first, answer);
+    for message in &mut messages[..2] {
+        message.data["payload"]["event"]["liveness"]["policy"] = json!("continue");
+    }
+    messages
 }
 
 fn assert_event_stream(response: &Response) {
@@ -2870,6 +3019,1432 @@ mod cancels {
     }
 }
 
+/// `POST /aura/runs`: starting a run with no client attached.
+mod starts {
+    use super::*;
+
+    /// App state with agents `a` and `b` and the given default agent. A run
+    /// of `a` waits on the given gate before it answers. A run of `b`
+    /// answers right away.
+    fn two_agent_state(
+        stores: &Stores,
+        default_agent: Option<&str>,
+        gate: &Arc<Semaphore>,
+    ) -> Arc<AppState> {
+        let gate = Arc::clone(gate);
+        let mut state = AppState::for_tests(vec![config("a"), config("b")]);
+        state.default_agent = default_agent.map(str::to_owned);
+        state.runtime = Arc::new(AgentRuntime::over_agents(
+            Arc::clone(&state.configs),
+            state.default_agent.clone(),
+            stores.for_runtime(),
+            move |config, run| match config.agent_id() {
+                "a" => gated(&gate, run, "answer from a"),
+                _ => answering(run, "answer from b"),
+            },
+        ));
+        Arc::new(state)
+    }
+
+    /// Nobody attaches, and the run still finishes.
+    #[tokio::test]
+    async fn a_start_with_no_observer_runs_to_finished() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+
+        let summary =
+            accepted_summary(post_start(&state, &json!({ "messages": prompt() })).await).await;
+        let run = run_in(&summary);
+
+        assert_eq!(ended(&state, run).await.run().status, RunStatus::Finished);
+        let read = json_body(get(&state, &format!("/aura/runs/{run}")).await).await;
+        assert_eq!(read["status"], "finished");
+        assert_eq!(
+            read["observers"],
+            json!({ "collecting": 0, "claiming": 0, "present": 0 })
+        );
+    }
+
+    /// The 202 body is the full run summary, taken after `Accepted` is
+    /// journaled, so its first event is that `Accepted`.
+    #[tokio::test]
+    async fn a_start_with_no_session_id_runs_on_a_fresh_session_and_answers_its_summary() {
+        let stores = Stores::new();
+        let gate = Arc::new(Semaphore::new(0));
+        let state = gated_state(&stores, &gate);
+
+        let summary =
+            accepted_summary(post_start(&state, &json!({ "messages": prompt() })).await).await;
+        let run = run_in(&summary);
+        let session = session_in(&summary);
+
+        assert!(is_in_the_minted_form(&session), "{session}");
+        assert_eq!(summary["client_session_id"], Value::Null);
+        assert_eq!(summary["agent"], AGENT);
+        assert_eq!(
+            summary["liveness"],
+            json!({ "policy": "continue", "grace_ms": 0 })
+        );
+        let accepted = stores
+            .journals
+            .read(&session_id(&session), seq(1), seq(1), 1)
+            .await
+            .expect("the journal store answers");
+        let [JournalEntry::Event(accepted)] = accepted.as_slice() else {
+            panic!("the session's first entry is an event: {accepted:?}");
+        };
+        assert!(
+            matches!(
+                accepted.payload,
+                SessionEventPayload::Lifecycle(LifecycleEvent::Accepted { .. })
+            ),
+            "{accepted:?}"
+        );
+        assert_eq!(accepted.run_id, Some(run));
+        assert_eq!(
+            summary["first_event"],
+            written_event(SessionEventRef::from(&**accepted))
+        );
+        gate.add_permits(1);
+        ended(&state, run).await;
+    }
+
+    #[tokio::test]
+    async fn each_start_with_no_session_id_gets_another_session_and_its_id_names_it_again() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+
+        let first =
+            accepted_summary(post_start(&state, &json!({ "messages": prompt() })).await).await;
+        let second =
+            accepted_summary(post_start(&state, &json!({ "messages": prompt() })).await).await;
+        assert_ne!(session_in(&first), session_in(&second));
+        assert!(is_in_the_minted_form(&session_in(&second)));
+        ended(&state, run_in(&first)).await;
+
+        let again = accepted_summary(
+            post_start_once_the_session_is_free(
+                &state,
+                &json!({ "messages": prompt(), "session_id": session_in(&first) }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(session_in(&again), session_in(&first));
+        assert_eq!(stored_runs_on(&state, &session_in(&first)).await.len(), 2);
+    }
+
+    /// A plain name maps to the same session id on every start, and the id
+    /// in the 202 points to that session.
+    #[tokio::test]
+    async fn a_session_id_of_plain_text_names_one_session_by_its_id() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let by_name = json!({ "messages": prompt(), "session_id": "nightly-report" });
+
+        let first = accepted_summary(post_start(&state, &by_name).await).await;
+        let session = session_in(&first);
+        assert!(is_in_the_minted_form(&session), "{session}");
+        assert_eq!(
+            session,
+            SessionId::from_name(session_id("nightly-report")).as_str()
+        );
+        ended(&state, run_in(&first)).await;
+
+        let second =
+            accepted_summary(post_start_once_the_session_is_free(&state, &by_name).await).await;
+        assert_eq!(session_in(&second), session);
+        ended(&state, run_in(&second)).await;
+
+        let by_id = json!({ "messages": prompt(), "session_id": session });
+        let third =
+            accepted_summary(post_start_once_the_session_is_free(&state, &by_id).await).await;
+        assert_eq!(session_in(&third), session);
+        assert_eq!(stored_runs_on(&state, &session).await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_start_on_a_busy_session_is_409_naming_the_live_run_which_goes_on() {
+        let stores = Stores::new();
+        let gate = Arc::new(Semaphore::new(0));
+        let state = gated_state(&stores, &gate);
+        let body = json!({ "messages": prompt(), "session_id": "s1" });
+        let live = accepted_summary(post_start(&state, &body).await).await;
+        let live_run = run_in(&live);
+
+        let (status, message, kind) = refusal(post_start(&state, &body).await).await;
+
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(kind, "session_busy");
+        assert!(message.contains(&live_run.to_string()), "{message}");
+        assert_eq!(stored_runs_on(&state, &session_in(&live)).await.len(), 1);
+        gate.add_permits(1);
+        assert_eq!(
+            ended(&state, live_run).await.run().status,
+            RunStatus::Finished
+        );
+    }
+
+    /// A reader that attaches after the run has ended sees all of it, from
+    /// `Accepted` to the ending, followed by its own attach.
+    #[tokio::test]
+    async fn a_late_session_events_read_replays_the_run_from_accepted_to_its_ending() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let summary = accepted_summary(
+            post_start(&state, &json!({ "messages": prompt(), "session_id": "s1" })).await,
+        )
+        .await;
+        let run = run_in(&summary);
+        let session = session_in(&summary);
+        ended(&state, run).await;
+
+        let response = get(&state, &format!("/aura/sessions/{session}/events")).await;
+        assert_event_stream(&response);
+        let messages = SseReader::new(response).take(7).await;
+
+        let mut expected = answered_continuing_run_by(AGENT, &session, run, 1, "answer 1");
+        expected.push(observer_attached(&session, None, 7));
+        assert_eq!(
+            messages.into_iter().map(normalised).collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    /// The agent never answers, so the run ends only when its timeout
+    /// hits.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_past_its_timeout_ends_cancelled_for_its_deadline() {
+        let stores = Stores::new();
+        let state = state_over(vec![config(AGENT)], &stores, |_, run| pending(run));
+        let summary = accepted_summary(
+            post_start(
+                &state,
+                &json!({ "messages": prompt(), "session_id": "s1", "timeout_secs": 5 }),
+            )
+            .await,
+        )
+        .await;
+        let run = run_in(&summary);
+
+        assert_eq!(ended(&state, run).await.run().status, RunStatus::Cancelled);
+        let ending = ending_of(&state, &session_in(&summary), run).await;
+        assert!(
+            matches!(
+                ending,
+                LifecycleEvent::Cancelled {
+                    cause: CancelCause::Deadline { after },
+                    ..
+                } if after == Duration::from_secs(5)
+            ),
+            "{ending:?}"
+        );
+    }
+
+    /// Under `Continue`, the claimant leaving is recorded but doesn't stop
+    /// the run.
+    #[tokio::test]
+    async fn a_claimant_that_attaches_and_leaves_does_not_stop_the_run() {
+        let stores = Stores::new();
+        let gate = Arc::new(Semaphore::new(0));
+        let state = gated_state(&stores, &gate);
+        let summary = accepted_summary(
+            post_start(&state, &json!({ "messages": prompt(), "session_id": "s1" })).await,
+        )
+        .await;
+        let run = run_in(&summary);
+        let session = session_in(&summary);
+        running(&state, run).await;
+
+        let claimant = get(
+            &state,
+            &format!("/aura/sessions/{session}/events?claim=true"),
+        )
+        .await;
+        assert_event_stream(&claimant);
+        let mut claimant = SseReader::new(claimant);
+        claimant.take(1).await;
+        drop(claimant);
+        eventually("the claimant has detached", || {
+            state.runtime.claimant(&session_id(&session)).is_none()
+        })
+        .await;
+        gate.add_permits(1);
+
+        assert_eq!(ended(&state, run).await.run().status, RunStatus::Finished);
+        let journal = session_id(&session);
+        let newest = stores
+            .journals
+            .latest(&journal)
+            .await
+            .expect("the journal store answers")
+            .expect("the session has events");
+        let lifecycle: Vec<LifecycleEvent> = stores
+            .journals
+            .read(&journal, seq(1), newest, 64)
+            .await
+            .expect("the journal store answers")
+            .into_iter()
+            .filter_map(|entry| match entry {
+                JournalEntry::Event(event) => match &event.payload {
+                    SessionEventPayload::Lifecycle(lifecycle) => Some(lifecycle.clone()),
+                    _ => None,
+                },
+                JournalEntry::Undecodable { .. } => None,
+            })
+            .collect();
+        assert!(
+            lifecycle
+                .iter()
+                .any(|event| matches!(event, LifecycleEvent::ClaimsExhausted)),
+            "{lifecycle:?}"
+        );
+        assert!(
+            !lifecycle
+                .iter()
+                .any(|event| matches!(event, LifecycleEvent::StopRequested { .. })),
+            "{lifecycle:?}"
+        );
+        assert!(
+            matches!(lifecycle.last(), Some(LifecycleEvent::Finished { .. })),
+            "{lifecycle:?}"
+        );
+    }
+
+    /// Under `Cancel`, with a gate that never opens, the run ends only
+    /// because the claimant leaves.
+    #[tokio::test(start_paused = true)]
+    async fn a_claimant_that_attaches_and_leaves_stops_a_run_started_with_cancel() {
+        let stores = Stores::new();
+        let gate = Arc::new(Semaphore::new(0));
+        let state = gated_state(&stores, &gate);
+        let summary = accepted_summary(
+            post_start(
+                &state,
+                &json!({
+                    "messages": prompt(),
+                    "session_id": "s1",
+                    "liveness_policy": "cancel",
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            summary["liveness"],
+            json!({ "policy": "cancel", "grace_ms": 0 })
+        );
+        let run = run_in(&summary);
+        let session = session_in(&summary);
+        running(&state, run).await;
+
+        let claimant = get(
+            &state,
+            &format!("/aura/sessions/{session}/events?claim=true"),
+        )
+        .await;
+        assert_event_stream(&claimant);
+        let mut claimant = SseReader::new(claimant);
+        claimant.take(1).await;
+        drop(claimant);
+
+        assert_eq!(ended(&state, run).await.run().status, RunStatus::Cancelled);
+        let ending = ending_of(&state, &session, run).await;
+        assert!(
+            matches!(
+                ending,
+                LifecycleEvent::Cancelled {
+                    cause: CancelCause::Unclaimed,
+                    ..
+                }
+            ),
+            "{ending:?}"
+        );
+    }
+
+    /// The session is named by a real session id, which is used as is, so
+    /// the route and the runtime use the same session.
+    #[tokio::test]
+    async fn a_start_on_a_claimed_session_is_409_until_the_claimant_leaves() {
+        const SESSION: &str = "cs_0123456789abcdef0123456789abcdef";
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let first = start(&state, on_session(SESSION)).await;
+        ended(&state, first).await;
+        let body = json!({ "messages": prompt(), "session_id": SESSION });
+
+        let claimant = get(
+            &state,
+            &format!("/aura/sessions/{SESSION}/events?claim=true"),
+        )
+        .await;
+        assert_event_stream(&claimant);
+        let claimant_id = state
+            .runtime
+            .claimant(&session_id(SESSION))
+            .expect("the reader holds the claim")
+            .to_string();
+        let (status, message, kind) = refusal(post_start(&state, &body).await).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(kind, "session_claimed");
+        assert!(message.contains(&claimant_id), "{message}");
+        assert_eq!(stored_runs_on(&state, SESSION).await.len(), 1);
+        assert_eq!(
+            state.runtime.session_state(&session_id(SESSION)),
+            Some(AgentState::Done)
+        );
+
+        drop(claimant);
+        eventually("the claimant has detached", || {
+            state.runtime.claimant(&session_id(SESSION)).is_none()
+        })
+        .await;
+        let after_the_claimant = accepted_summary(post_start(&state, &body).await).await;
+        assert_eq!(session_in(&after_the_claimant), SESSION);
+        ended(&state, run_in(&after_the_claimant)).await;
+    }
+
+    #[tokio::test]
+    async fn a_start_on_a_session_whose_only_observer_collects_runs() {
+        const SESSION: &str = "cs_0123456789abcdef0123456789abcdef";
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let first = start(&state, on_session(SESSION)).await;
+        ended(&state, first).await;
+        let collector = get(&state, &format!("/aura/sessions/{SESSION}/events")).await;
+        assert_event_stream(&collector);
+
+        let summary = accepted_summary(
+            post_start_once_the_session_is_free(
+                &state,
+                &json!({ "messages": prompt(), "session_id": SESSION }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(session_in(&summary), SESSION);
+        ended(&state, run_in(&summary)).await;
+        drop(collector);
+    }
+
+    /// The session's first run is `a`. A start of `b` with
+    /// `fail_on_agent_mismatch` is refused. Without it, `b` runs.
+    #[tokio::test]
+    async fn a_start_that_checks_the_agent_on_another_agents_session_is_400_naming_both() {
+        let stores = Stores::new();
+        let gate = Arc::new(Semaphore::new(1));
+        let state = two_agent_state(&stores, None, &gate);
+        let first = accepted_summary(
+            post_start(
+                &state,
+                &json!({ "messages": prompt(), "session_id": "shared", "agent": "a" }),
+            )
+            .await,
+        )
+        .await;
+        let first_run = run_in(&first);
+        let session = session_in(&first);
+        ended(&state, first_run).await;
+        let first_read =
+            normalised_run(json_body(get(&state, &format!("/aura/runs/{first_run}")).await).await);
+
+        let by_b_matching = json!({
+            "messages": prompt(),
+            "session_id": "shared",
+            "agent": "b",
+            "fail_on_agent_mismatch": true,
+        });
+        let (status, message, kind) =
+            refusal(post_start_once_the_session_is_free(&state, &by_b_matching).await).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(kind, "invalid_request_error");
+        assert!(
+            message.contains("`a`") && message.contains("`b`"),
+            "{message}"
+        );
+        assert_eq!(stored_runs_on(&state, &session).await.len(), 1);
+        assert_eq!(
+            normalised_run(json_body(get(&state, &format!("/aura/runs/{first_run}")).await).await),
+            first_read
+        );
+
+        // Each `b` start gets its own session with an `a` run first, so one
+        // case can't pass just because another already switched it to `b`.
+        for by_b in [
+            json!({ "messages": prompt(), "session_id": "unchecked-false", "agent": "b", "fail_on_agent_mismatch": false }),
+            json!({ "messages": prompt(), "session_id": "unchecked-left-out", "agent": "b" }),
+        ] {
+            let by_a = json!({
+                "messages": prompt(),
+                "session_id": by_b["session_id"],
+                "agent": "a",
+            });
+            gate.add_permits(1);
+            let first_by_a = accepted_summary(post_start(&state, &by_a).await).await;
+            ended(&state, run_in(&first_by_a)).await;
+            let summary =
+                accepted_summary(post_start_once_the_session_is_free(&state, &by_b).await).await;
+            assert_eq!(summary["agent"], "b", "{by_b}");
+            assert_eq!(session_in(&summary), session_in(&first_by_a), "{by_b}");
+            ended(&state, run_in(&summary)).await;
+        }
+    }
+
+    /// The live run is `a`, held on its gate. The mismatch error comes
+    /// before the busy error.
+    #[tokio::test]
+    async fn a_start_that_checks_the_agent_is_400_and_not_409_on_a_busy_session() {
+        let stores = Stores::new();
+        let gate = Arc::new(Semaphore::new(0));
+        let state = two_agent_state(&stores, None, &gate);
+        let live = accepted_summary(
+            post_start(
+                &state,
+                &json!({ "messages": prompt(), "session_id": "shared", "agent": "a" }),
+            )
+            .await,
+        )
+        .await;
+        let live_run = run_in(&live);
+
+        let (status, message, kind) = refusal(
+            post_start(
+                &state,
+                &json!({
+                    "messages": prompt(),
+                    "session_id": "shared",
+                    "agent": "b",
+                    "fail_on_agent_mismatch": true,
+                }),
+            )
+            .await,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(kind, "invalid_request_error");
+        assert!(
+            message.contains("`a`") && message.contains("`b`"),
+            "{message}"
+        );
+        gate.add_permits(1);
+        assert_eq!(
+            ended(&state, live_run).await.run().status,
+            RunStatus::Finished
+        );
+    }
+
+    /// Each row is a bad body and its expected status. None of them starts
+    /// a run.
+    #[tokio::test]
+    async fn a_body_that_is_not_a_start_request_is_refused_and_starts_nothing() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let user = json!({ "role": "user", "content": "q" });
+        let assistant = json!({ "role": "assistant", "content": "a" });
+        let json_bodies = [
+            json!({ "messages": prompt(), "stream": true }),
+            json!({}),
+            json!({ "messages": [] }),
+            json!({ "messages": [user, assistant] }),
+            json!({ "messages": prompt(), "timeout_secs": 0 }),
+            json!({ "messages": prompt(), "timeout_secs": 86_401 }),
+            json!({ "messages": prompt(), "timeout_secs": -1 }),
+            json!({ "messages": prompt(), "timeout_secs": "5" }),
+            json!({ "messages": prompt(), "session_id": "" }),
+            json!({ "messages": prompt(), "session_id": "   " }),
+            json!({ "messages": prompt(), "session_id": "x".repeat(256) }),
+            json!({ "messages": prompt(), "fail_on_agent_mismatch": null }),
+            json!({ "messages": prompt(), "fail_on_agent_mismatch": "true" }),
+        ];
+        let mut refused = Vec::new();
+        for body in json_bodies {
+            refused.push((
+                body.to_string(),
+                StatusCode::BAD_REQUEST,
+                post_start(&state, &body).await,
+            ));
+        }
+        let user_body = json!({ "messages": prompt() }).to_string();
+        for content_type in [Some("text/plain"), None] {
+            refused.push((
+                format!("{user_body} as {content_type:?}"),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                post_start_with(&state, content_type, &user_body).await,
+            ));
+        }
+        refused.push((
+            r#"{"messages":"#.to_owned(),
+            StatusCode::BAD_REQUEST,
+            post_start_with(&state, Some("application/json"), r#"{"messages":"#).await,
+        ));
+
+        for (body, wanted, response) in refused {
+            let (status, message, kind) = refusal(response).await;
+            assert_eq!(status, wanted, "{body}: {message}");
+            assert_eq!(kind, "invalid_request_error", "{body}");
+            assert!(!message.is_empty(), "{body}");
+        }
+        assert!(
+            state
+                .runtime
+                .list(&RunFilter::default())
+                .await
+                .expect("the run store lists runs")
+                .is_empty()
+        );
+    }
+
+    /// For a bad `timeout_secs` or `session_id`, the error passes on the
+    /// parser's message, so the caller sees the allowed range.
+    #[tokio::test]
+    async fn a_refused_timeout_or_session_id_says_what_is_allowed() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        for (field, value, words) in [
+            (
+                "timeout_secs",
+                json!(0),
+                "`timeout_secs` takes a whole number of seconds from 1 to 86400, not 0",
+            ),
+            (
+                "timeout_secs",
+                json!(86_401),
+                "`timeout_secs` takes a whole number of seconds from 1 to 86400, not 86401",
+            ),
+            ("session_id", json!(""), "SessionId cannot be blank"),
+            (
+                "session_id",
+                json!("x".repeat(256)),
+                "SessionId exceeds 255 characters",
+            ),
+        ] {
+            let mut body = json!({ "messages": prompt() });
+            body[field] = value;
+            let (status, message, _) = refusal(post_start(&state, &body).await).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(message.contains(words), "{body}: {message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_liveness_policy_other_than_cancel_or_continue_is_400_and_starts_nothing() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        for value in [json!("park"), json!("kill"), json!(""), json!(1)] {
+            let body = json!({ "messages": prompt(), "liveness_policy": value });
+            let (status, message, kind) = refusal(post_start(&state, &body).await).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(kind, "invalid_request_error", "{body}");
+            assert!(
+                message.contains("`liveness_policy` takes `cancel` or `continue`"),
+                "{body}: {message}"
+            );
+        }
+        assert!(
+            state
+                .runtime
+                .list(&RunFilter::default())
+                .await
+                .expect("the run store lists runs")
+                .is_empty()
+        );
+    }
+
+    /// A named agent must match exactly, by alias, or by name if it has no
+    /// alias. With no name, the default agent runs.
+    #[tokio::test]
+    async fn on_a_server_with_several_agents_the_named_or_default_agent_runs() {
+        let stores = Stores::new();
+        let gate = Arc::new(Semaphore::new(1));
+        let without_default = two_agent_state(&stores, None, &gate);
+
+        let (status, message, kind) = refusal(
+            post_start(
+                &without_default,
+                &json!({ "messages": prompt(), "agent": "nope" }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(kind, "invalid_request_error");
+        assert!(message.contains("nope"), "{message}");
+
+        let (status, _, kind) =
+            refusal(post_start(&without_default, &json!({ "messages": prompt() })).await).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(kind, "invalid_request_error");
+
+        let named = accepted_summary(
+            post_start(
+                &without_default,
+                &json!({ "messages": prompt(), "agent": "b" }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(named["agent"], "b");
+
+        let with_default = two_agent_state(&Stores::new(), Some("b"), &gate);
+        let by_default =
+            accepted_summary(post_start(&with_default, &json!({ "messages": prompt() })).await)
+                .await;
+        assert_eq!(by_default["agent"], "b");
+    }
+
+    #[tokio::test]
+    async fn an_agent_is_named_by_its_alias_when_it_has_one() {
+        let stores = Stores::new();
+        let mut aliased = config("long-name");
+        aliased.agent.alias = Some("short".to_owned());
+        let state = state_over(vec![aliased, config("b")], &stores, |_, run| {
+            answering(run, "an answer")
+        });
+
+        let summary = accepted_summary(
+            post_start(&state, &json!({ "messages": prompt(), "agent": "short" })).await,
+        )
+        .await;
+        assert_eq!(summary["agent"], "short");
+
+        let (status, message, _) = refusal(
+            post_start(
+                &state,
+                &json!({ "messages": prompt(), "agent": "long-name" }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(message.contains("long-name"), "{message}");
+    }
+
+    /// Chat completions accepts any `model` when only one agent is loaded.
+    /// This route still refuses a name that doesn't match.
+    #[tokio::test]
+    async fn on_a_server_with_one_agent_another_name_is_400_and_no_name_runs_it() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+
+        let (status, message, kind) =
+            refusal(post_start(&state, &json!({ "messages": prompt(), "agent": "other" })).await)
+                .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(kind, "invalid_request_error");
+        assert!(message.contains("other"), "{message}");
+
+        let summary =
+            accepted_summary(post_start(&state, &json!({ "messages": prompt() })).await).await;
+        assert_eq!(summary["agent"], AGENT);
+    }
+
+    /// The start the handler builds, before it goes to the runtime.
+    #[tokio::test]
+    async fn the_start_carries_the_headers_the_run_tools_and_the_servers_timeout() {
+        let mut poster = config("poster");
+        poster.agent.enable_slack_tools = true;
+        let mut state = AppState::for_tests(vec![poster]);
+        state.streaming_timeout_secs = 900;
+        state.slack_api = Some(crate::slack::SlackApi::new(
+            crate::slack::BotToken::new("xoxb-bot".to_owned()).expect("a bot token"),
+            crate::slack::AppToken::new("xapp-app".to_owned()).expect("an app token"),
+        ));
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("x-tenant", "acme".parse().expect("a header value"));
+        let request = |body: Value| -> super::super::StartRunRequest {
+            serde_json::from_value(body).expect("a start request")
+        };
+
+        let start = super::super::start_for_request(
+            &state,
+            &headers,
+            request(json!({ "messages": prompt() })),
+        )
+        .expect("the request is a start");
+
+        assert_eq!(start.agent.as_deref(), Some("poster"));
+        assert!(!start.fail_on_agent_mismatch);
+        assert_eq!(
+            start
+                .req_headers
+                .as_ref()
+                .and_then(|headers| headers.get("x-tenant"))
+                .map(String::as_str),
+            Some("acme")
+        );
+        let tool_names: Vec<String> = (start.run_tools)().iter().map(|tool| tool.name()).collect();
+        assert_eq!(tool_names, [crate::slack::POST_TOOL_NAME]);
+        assert_eq!(start.target, RunTarget::Fresh);
+        assert_eq!(start.prompt, "q");
+        assert!(start.history.is_empty());
+        assert_eq!(start.timeout, Some(Duration::from_secs(900)));
+        assert_eq!(
+            start.liveness,
+            aura_events::run::Liveness {
+                policy: aura_events::run::LivenessPolicy::Continue,
+                grace: Duration::ZERO,
+            }
+        );
+        assert!(start.client_tools.is_none());
+        assert!(start.caller.is_none());
+
+        let start = super::super::start_for_request(
+            &state,
+            &headers,
+            request(json!({
+                "messages": prompt(),
+                "session_id": "Nightly-Report",
+                "timeout_secs": 30,
+                "fail_on_agent_mismatch": true,
+            })),
+        )
+        .expect("the request is a start");
+        assert_eq!(
+            start.target,
+            RunTarget::Session(SessionId::from_name(session_id("nightly-report")))
+        );
+        assert_eq!(start.timeout, Some(Duration::from_secs(30)));
+        assert!(start.fail_on_agent_mismatch);
+
+        state.streaming_timeout_secs = 0;
+        let start = super::super::start_for_request(
+            &state,
+            &headers,
+            request(json!({ "messages": prompt() })),
+        )
+        .expect("the request is a start");
+        assert_eq!(start.timeout, None);
+    }
+
+    /// The start's liveness, before it goes to the runtime: `Continue` when
+    /// the field is missing, otherwise the policy it names. Grace is always
+    /// zero.
+    #[tokio::test]
+    async fn the_starts_liveness_policy_is_the_requests_or_continue_with_no_grace() {
+        let state = AppState::for_tests(vec![config(AGENT)]);
+        let headers = axum::http::HeaderMap::new();
+        for (body, policy) in [
+            (json!({ "messages": prompt() }), LivenessPolicy::Continue),
+            (
+                json!({ "messages": prompt(), "liveness_policy": "cancel" }),
+                LivenessPolicy::Cancel,
+            ),
+            (
+                json!({ "messages": prompt(), "liveness_policy": "CANCEL" }),
+                LivenessPolicy::Cancel,
+            ),
+            (
+                json!({ "messages": prompt(), "liveness_policy": "Continue" }),
+                LivenessPolicy::Continue,
+            ),
+        ] {
+            let request: super::super::StartRunRequest =
+                serde_json::from_value(body.clone()).expect("a start request");
+            let start = super::super::start_for_request(&state, &headers, request)
+                .expect("the request is a start");
+            assert_eq!(
+                start.liveness,
+                Liveness {
+                    policy,
+                    grace: Duration::ZERO,
+                },
+                "{body}"
+            );
+        }
+    }
+
+    /// The run's `agent.stream` span starts its own trace and has the run
+    /// id. The request's span has the run id as `http.request_id`. When the
+    /// runtime refuses a start, its `agent.stream` span records an error.
+    #[cfg(feature = "otel")]
+    #[tokio::test]
+    async fn the_runs_span_is_a_root_that_names_the_run_and_a_refusal_is_recorded_on_its_span() {
+        use aura::test_span_capture::CapturedSpans;
+        use opentelemetry::trace::{SpanId, Status};
+
+        let captured = CapturedSpans::default();
+        let _subscriber = captured.install();
+        // See `a_run_that_never_starts_ends_its_span_with_an_error`.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let stores = Stores::new();
+        let gate = Arc::new(Semaphore::new(0));
+        let state = gated_state(&stores, &gate);
+        let body = json!({ "messages": prompt(), "session_id": "s1" });
+        let summary = accepted_summary(post_start(&state, &body).await).await;
+        let run = run_in(&summary);
+        let (status, ..) = refusal(post_start(&state, &body).await).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        gate.add_permits(1);
+        ended(&state, run).await;
+        eventually(
+            "both runs' spans and both requests' spans have closed",
+            || {
+                let spans = captured.spans();
+                spans
+                    .iter()
+                    .filter(|span| span.name == "agent.stream")
+                    .count()
+                    == 2
+                    && spans.iter().filter(|span| span.name == "start_run").count() == 2
+            },
+        )
+        .await;
+
+        /// The parts of a closed span the test checks.
+        #[derive(Debug)]
+        struct ClosedSpan {
+            name: String,
+            parent: SpanId,
+            status: Status,
+            run_id: Option<String>,
+            request_id: Option<String>,
+        }
+        let closed_spans: Vec<ClosedSpan> = captured
+            .spans()
+            .iter()
+            .map(|span| {
+                let attribute = |key: &str| {
+                    span.attributes
+                        .iter()
+                        .find(|attribute| attribute.key.as_str() == key)
+                        .map(|attribute| attribute.value.to_string())
+                };
+                ClosedSpan {
+                    name: span.name.to_string(),
+                    parent: span.parent_span_id,
+                    status: span.status.clone(),
+                    run_id: attribute("run.id"),
+                    request_id: attribute("http.request_id"),
+                }
+            })
+            .collect();
+        let run_text = run.to_string();
+        let streams: Vec<&ClosedSpan> = closed_spans
+            .iter()
+            .filter(|span| span.name == "agent.stream")
+            .collect();
+        for stream in &streams {
+            assert_eq!(stream.parent, SpanId::INVALID, "{stream:?}");
+        }
+        let accepted = streams
+            .iter()
+            .find(|span| span.run_id.as_ref() == Some(&run_text))
+            .unwrap_or_else(|| panic!("the run's span names it: {streams:?}"));
+        assert!(
+            !matches!(accepted.status, Status::Error { .. }),
+            "{accepted:?}"
+        );
+        let refused = streams
+            .iter()
+            .find(|span| span.run_id.is_none())
+            .unwrap_or_else(|| panic!("the refused start's span names no run: {streams:?}"));
+        assert!(
+            matches!(&refused.status, Status::Error { description } if description.contains(&run_text)),
+            "{refused:?}"
+        );
+        assert!(
+            closed_spans
+                .iter()
+                .any(|span| span.name == "start_run" && span.request_id.as_ref() == Some(&run_text)),
+            "{closed_spans:?}"
+        );
+    }
+
+    /// The request's `start_run` span ends with the 202, while the run's
+    /// agent is still being prepared. The run's `agent.stream` span is still
+    /// open then.
+    ///
+    /// The agent factory is called while the agent is prepared and can't
+    /// await, so it blocks its thread until the test lets it go. That needs
+    /// a runtime with more than one thread.
+    #[cfg(feature = "otel")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_requests_span_ends_with_the_202_while_the_agent_is_prepared() {
+        use aura::test_span_capture::CapturedSpans;
+
+        let captured = CapturedSpans::default();
+        let _subscriber = captured.install();
+        // See `a_run_that_never_starts_ends_its_span_with_an_error`.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let (release_preparation, preparation_released) = std::sync::mpsc::channel::<()>();
+        let preparation_released = std::sync::Mutex::new(preparation_released);
+        let stores = Stores::new();
+        let state = state_over(vec![config(AGENT)], &stores, move |_, run| {
+            preparation_released
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .recv()
+                .expect("the test lets the preparation go");
+            answering(run, "answer")
+        });
+
+        let summary = accepted_summary(
+            post_start(&state, &json!({ "messages": prompt(), "session_id": "s1" })).await,
+        )
+        .await;
+        let closed_span_names: Vec<String> = captured
+            .spans()
+            .iter()
+            .map(|span| span.name.to_string())
+            .collect();
+        release_preparation
+            .send(())
+            .expect("the agent factory is waiting");
+        assert!(
+            closed_span_names.iter().any(|name| name == "start_run"),
+            "{closed_span_names:?}"
+        );
+        assert!(
+            !closed_span_names.iter().any(|name| name == "agent.stream"),
+            "{closed_span_names:?}"
+        );
+        ended(&state, run_in(&summary)).await;
+    }
+
+    /// The caller metadata on the start built from the given headers, or
+    /// `None` if the start has no caller.
+    fn metadata_of_start(headers: &HeaderMap) -> Option<HashMap<String, String>> {
+        let state = AppState::for_tests(vec![config(AGENT)]);
+        let request =
+            serde_json::from_value(json!({ "messages": prompt() })).expect("a start request");
+        let start = super::super::start_for_request(&state, headers, request)
+            .expect("the request is a start");
+        start.caller.map(|caller| {
+            assert_eq!(caller.user, None, "a start has no user");
+            caller
+                .metadata
+                .expect("the caller of a start carries metadata")
+        })
+    }
+
+    #[tokio::test]
+    async fn repeated_metadata_headers_give_the_runs_caller_each_pair() {
+        assert_eq!(
+            metadata_of_start(&metadata_headers(&["team:sre", "ticket:INC-1"])),
+            Some(pairs(&[("team", "sre"), ("ticket", "INC-1")]))
+        );
+    }
+
+    /// A proxy may join repeated headers into one comma-separated line, so
+    /// one header can carry several pairs.
+    #[tokio::test]
+    async fn one_metadata_header_of_pairs_joined_by_commas_gives_each_pair() {
+        assert_eq!(
+            metadata_of_start(&metadata_headers(&["team:sre,ticket:INC-1"])),
+            Some(pairs(&[("team", "sre"), ("ticket", "INC-1")]))
+        );
+        assert_eq!(
+            metadata_of_start(&metadata_headers(&[
+                "team:sre",
+                "ticket:INC-1, source:cron"
+            ])),
+            Some(pairs(&[
+                ("team", "sre"),
+                ("ticket", "INC-1"),
+                ("source", "cron")
+            ]))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_metadata_pair_splits_at_its_first_colon() {
+        assert_eq!(
+            metadata_of_start(&metadata_headers(&["url:https://example.com:8443/a"])),
+            Some(pairs(&[("url", "https://example.com:8443/a")]))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_metadata_key_and_value_are_trimmed_and_a_value_may_be_empty() {
+        assert_eq!(
+            metadata_of_start(&metadata_headers(&["  team :  sre on call  ", "note:"])),
+            Some(pairs(&[("team", "sre on call"), ("note", "")]))
+        );
+    }
+
+    /// Empty list entries are skipped (RFC 9110), so headers with only
+    /// empty entries give no metadata.
+    #[tokio::test]
+    async fn an_empty_metadata_element_is_ignored() {
+        assert_eq!(
+            metadata_of_start(&metadata_headers(&[",team:sre,, ,ticket:INC-1,", " "])),
+            Some(pairs(&[("team", "sre"), ("ticket", "INC-1")]))
+        );
+        assert_eq!(metadata_of_start(&metadata_headers(&[",", " , "])), None);
+        assert_eq!(metadata_of_start(&HeaderMap::new()), None);
+    }
+
+    #[tokio::test]
+    async fn sixteen_metadata_pairs_are_the_most_a_start_takes() {
+        let sixteen: Vec<String> = (1..=16).map(|n| format!("key{n}:{n}")).collect();
+        let metadata = metadata_of_start(&metadata_headers(&[&sixteen.join(",")]))
+            .expect("sixteen pairs are metadata");
+        assert_eq!(metadata.len(), 16);
+        assert_eq!(metadata.get("key16").map(String::as_str), Some("16"));
+    }
+
+    /// Each row is a set of bad headers and a word the error must contain.
+    /// No error message includes a header value, and nothing starts.
+    #[tokio::test]
+    async fn each_metadata_header_that_is_not_pairs_is_400_and_starts_nothing() {
+        const VALUE: &str = "s3cret";
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let not_text = {
+            let mut headers = HeaderMap::new();
+            headers.append(
+                "x-aura-metadata",
+                HeaderValue::from_bytes(format!("team:{VALUE}\u{e9}").as_bytes())
+                    .expect("a header value of bytes"),
+            );
+            headers
+        };
+        let seventeen: Vec<String> = (1..=17).map(|n| format!("key{n}:{VALUE}")).collect();
+        let rows = [
+            (not_text, "visible ASCII"),
+            (metadata_headers(&[VALUE]), "no `:`"),
+            (metadata_headers(&["team:sre", VALUE]), "no `:`"),
+            (metadata_headers(&[&format!(":{VALUE}")]), "empty key"),
+            (metadata_headers(&[&format!("  :{VALUE}")]), "empty key"),
+            (
+                metadata_headers(&["team:sre", &format!("team:{VALUE}")]),
+                "`team` more than once",
+            ),
+            (
+                metadata_headers(&[&format!("team:sre, team:{VALUE}")]),
+                "`team` more than once",
+            ),
+            (metadata_headers(&[&seventeen.join(",")]), "more than 16"),
+            (
+                metadata_headers(&[&seventeen[..9].join(","), &seventeen[9..].join(",")]),
+                "more than 16",
+            ),
+        ];
+
+        for (headers, words) in rows {
+            let shown = format!("{headers:?}");
+            let (status, message, kind) = refusal(
+                post_start_with_headers(&state, &json!({ "messages": prompt() }), headers).await,
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{shown}: {message}");
+            assert_eq!(kind, "invalid_request_error", "{shown}");
+            assert!(message.contains("`x-aura-metadata`"), "{shown}: {message}");
+            assert!(message.contains(words), "{shown}: {message}");
+            assert!(!message.contains(VALUE), "{shown}: {message}");
+        }
+        assert!(
+            state
+                .runtime
+                .list(&RunFilter::default())
+                .await
+                .expect("the run store lists runs")
+                .is_empty()
+        );
+    }
+
+    /// A start with metadata puts it on its `agent.stream` span as one JSON
+    /// object. A start without metadata has no `metadata` attribute.
+    ///
+    /// Tracing caches whether a span is enabled per call site, based on the
+    /// first thread that reaches it. If another test's thread (with no
+    /// subscriber) reaches `agent_stream_span` first, the span would be
+    /// disabled here. So the test swaps in a span created here, which no
+    /// other thread touches.
+    #[cfg(feature = "otel")]
+    #[tokio::test]
+    async fn a_starts_metadata_is_one_json_attribute_on_its_runs_span() {
+        use aura::test_span_capture::CapturedSpans;
+
+        let captured = CapturedSpans::default();
+        let _subscriber = captured.install();
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let start_with = |headers: &HeaderMap| {
+            let request =
+                serde_json::from_value(json!({ "messages": prompt() })).expect("a start request");
+            let mut start = super::super::start_for_request(&state, headers, request)
+                .expect("the request is a start");
+            start.span =
+                tracing::info_span!(parent: None, "agent.stream", run.id = tracing::field::Empty);
+            start
+        };
+        let mut runs = Vec::new();
+        for headers in [
+            metadata_headers(&["team:sre", "ticket:INC-1, url:https://example.com/a"]),
+            HeaderMap::new(),
+        ] {
+            let snapshot = state
+                .runtime
+                .start_accepted(start_with(&headers))
+                .await
+                .expect("the run is accepted");
+            runs.push(snapshot.facts().run().run_id);
+        }
+        let [with_metadata, without_metadata] = runs[..] else {
+            panic!("two runs started: {runs:?}");
+        };
+        ended(&state, with_metadata).await;
+        ended(&state, without_metadata).await;
+        // Run id and `metadata` from each closed `agent.stream` span. The
+        // spans the starts were built with were swapped out, so they have no
+        // run id.
+        let metadata_by_run = || -> HashMap<String, Option<String>> {
+            captured
+                .spans()
+                .iter()
+                .filter(|span| span.name == "agent.stream")
+                .filter_map(|span| {
+                    let attribute = |key: &str| {
+                        span.attributes
+                            .iter()
+                            .find(|attribute| attribute.key.as_str() == key)
+                            .map(|attribute| attribute.value.to_string())
+                    };
+                    Some((attribute("run.id")?, attribute("metadata")))
+                })
+                .collect()
+        };
+        eventually("both runs' spans have closed", || {
+            let closed = metadata_by_run();
+            closed.contains_key(&with_metadata.to_string())
+                && closed.contains_key(&without_metadata.to_string())
+        })
+        .await;
+
+        let closed = metadata_by_run();
+        let metadata = closed[&with_metadata.to_string()]
+            .as_deref()
+            .expect("the span of the run with metadata has a `metadata` attribute");
+        assert_eq!(
+            serde_json::from_str::<Value>(metadata).expect("the attribute is JSON"),
+            json!({ "team": "sre", "ticket": "INC-1", "url": "https://example.com/a" })
+        );
+        assert_eq!(closed[&without_metadata.to_string()], None);
+    }
+
+    /// The runtime prepares the agent from its config, so the MCP server
+    /// gets the forwarded headers. The mock server answers 404 to
+    /// everything, so the MCP connection and the model call (also sent to
+    /// the mock) both fail. The test only checks the request the MCP server
+    /// received.
+    #[tokio::test]
+    async fn a_header_an_mcp_servers_mapping_names_reaches_that_server_from_a_start() {
+        let stand_in = wiremock::MockServer::start().await;
+        let forwarding = aura_config::load_config_from_str(&format!(
+            r#"
+[agent]
+name = "{AGENT}"
+system_prompt = "You answer."
+
+[agent.llm]
+provider = "openai"
+api_key = "test-key"
+model = "gpt-4o-mini"
+base_url = "{uri}/v1"
+
+[mcp.servers.stand_in]
+transport = "http_streamable"
+url = "{uri}/mcp"
+
+[mcp.servers.stand_in.headers_from_request]
+"X-Tenant-Token" = "x-tenant"
+"#,
+            uri = stand_in.uri()
+        ))
+        .expect("the config loads");
+        let state = Arc::new(AppState::for_tests(vec![forwarding]));
+        let mut headers = HeaderMap::new();
+        headers.insert("x-tenant", HeaderValue::from_static("acme"));
+
+        let summary = accepted_summary(
+            post_start_with_headers(&state, &json!({ "messages": prompt() }), headers).await,
+        )
+        .await;
+
+        let mcp_request = tokio::time::timeout(PATIENCE, async {
+            loop {
+                let received = stand_in
+                    .received_requests()
+                    .await
+                    .expect("the stand-in records requests");
+                if let Some(request) = received
+                    .into_iter()
+                    .find(|request| request.url.path() == "/mcp")
+                {
+                    return request;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the MCP server gets a request in time");
+        assert_eq!(
+            mcp_request
+                .headers
+                .get("x-tenant-token")
+                .map(|value| value.to_str().expect("a text header")),
+            Some("acme")
+        );
+        ended(&state, run_in(&summary)).await;
+    }
+
+    #[tokio::test]
+    async fn a_start_after_a_drain_is_503_as_the_server_answers_while_it_shuts_down() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        state.runtime.drain(Duration::ZERO).await;
+
+        let (status, message, kind) =
+            refusal(post_start(&state, &json!({ "messages": prompt() })).await).await;
+
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(kind, "service_unavailable");
+        assert_eq!(message, "Server is shutting down");
+    }
+
+    /// `refused_start` for every runtime refusal, including ones this route
+    /// can't hit. No response leaks a store error or the text of an
+    /// unexpected error.
+    #[tokio::test]
+    async fn each_refusal_of_a_start_has_its_status_and_type() {
+        use aura::Conversation;
+        use aura::runtime::BusyLane;
+        use aura_events::run::{LivenessPolicy, ObserverId};
+
+        const STORE_TEXT: &str = "disk on fire";
+        const START_FAILED: &str = "The run could not be started";
+        let recoverable =
+            || SessionStoreError::Recoverable(StoreFault::new(std::io::Error::other(STORE_TEXT)));
+        let lasting = || SessionStoreError::Request {
+            reason: STORE_TEXT.to_owned(),
+        };
+        let live_run = RunId::mint();
+        let claimant = ObserverId::new("ob_holder").expect("an observer id");
+        let busy_run = RunId::mint();
+        let conversation = Conversation::new(session_id("chat"), AGENT).expect("a conversation");
+        let lanes = Box::new(std::array::from_fn(|_| BusyLane::Running { run: busy_run }));
+
+        // Each row: the refusal, the status, the error type, and text the
+        // message must contain (`None` for the generic 500).
+        let rows: Vec<(StartError, StatusCode, &str, Option<String>)> = vec![
+            (
+                StartError::RunInProgress(live_run),
+                StatusCode::CONFLICT,
+                "session_busy",
+                Some(live_run.to_string()),
+            ),
+            (
+                StartError::AlreadyClaimed { by: claimant },
+                StatusCode::CONFLICT,
+                "session_claimed",
+                Some("ob_holder".to_owned()),
+            ),
+            (
+                StartError::SessionAgentMismatch {
+                    session: session_id("s1"),
+                    session_agent: "a".to_owned(),
+                    requested_agent: "b".to_owned(),
+                },
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                Some("`a`, not `b`".to_owned()),
+            ),
+            (
+                StartError::ShuttingDown,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
+                Some("Server is shutting down".to_owned()),
+            ),
+            (
+                StartError::Store(recoverable()),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
+                Some(
+                    "The session store is not taking writes right now; try again later".to_owned(),
+                ),
+            ),
+            (
+                StartError::Store(lasting()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                Some("The session store failed".to_owned()),
+            ),
+            (
+                StartError::BehindRefusedWrite {
+                    refusal: recoverable(),
+                },
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
+                Some(
+                    "The session store is not taking writes right now; try again later".to_owned(),
+                ),
+            ),
+            (
+                StartError::BehindRefusedWrite { refusal: lasting() },
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                Some("The session store failed".to_owned()),
+            ),
+            (
+                StartError::RunEndedBeforeAccepted { run: live_run },
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                None,
+            ),
+            (
+                StartError::InvalidSessionId(aura_events::InvalidSessionId::TooLong),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                None,
+            ),
+            (
+                StartError::AgentRequired,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                None,
+            ),
+            (
+                StartError::NoSuchAgent("nope".to_owned()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                None,
+            ),
+            (
+                StartError::ConversationBusy {
+                    conversation,
+                    lanes,
+                },
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                None,
+            ),
+            (
+                StartError::PolicyUnsupported {
+                    policy: LivenessPolicy::Continue,
+                    agent: AGENT.to_owned(),
+                },
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                None,
+            ),
+        ];
+
+        for (error, status, kind, words) in rows {
+            let (answered_status, message, answered_kind) =
+                refusal(super::super::refused_start(&error)).await;
+            assert_eq!(answered_status, status, "{error:?}");
+            assert_eq!(answered_kind, kind, "{error:?}");
+            assert!(!message.contains(STORE_TEXT), "{error:?}: {message}");
+            match words {
+                Some(words) => assert!(message.contains(&words), "{error:?}: {message}"),
+                None => assert_eq!(message, START_FAILED, "{error:?}"),
+            }
+        }
+    }
+}
+
 mod refusals {
     use super::*;
 
@@ -4094,6 +5669,112 @@ mod store_refusals {
                 .map(|ending| ending.data["payload"]["event"]["type"].clone()),
             Some(json!("finished"))
         );
+    }
+
+    fn accepted(payload: &SessionEventPayload) -> bool {
+        matches!(
+            payload,
+            SessionEventPayload::Lifecycle(LifecycleEvent::Accepted { .. })
+        )
+    }
+
+    /// If the store refuses the `Accepted`, the start never gets a 202. It
+    /// gets a 503 if a retry could work and a 500 if not, and neither shows
+    /// the store's error.
+    #[tokio::test]
+    async fn a_start_whose_accepted_the_store_refuses_is_503_or_500_without_the_store_text() {
+        for (refusal_by_store, wanted_status, wanted_kind, wanted_message) in [
+            (
+                store_recoverable(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
+                "The session store is not taking writes right now; try again later",
+            ),
+            (
+                store_request_failed(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "The session store failed",
+            ),
+        ] {
+            let (state, _store) =
+                refusing_state(accepted, refusal_by_store, &Arc::new(Semaphore::new(1)));
+
+            let (status, message, kind) = refusal(
+                post_start(&state, &json!({ "messages": prompt(), "session_id": "s1" })).await,
+            )
+            .await;
+
+            assert_eq!(status, wanted_status);
+            assert_eq!(kind, wanted_kind);
+            assert_eq!(message, wanted_message);
+            assert!(!message.contains(STORE_TEXT), "{message}");
+        }
+    }
+
+    /// A journal store that panics on a run's `Accepted`.
+    struct PanickingOnAccepted {
+        inner: InMemoryJournalStore,
+    }
+
+    #[async_trait::async_trait]
+    impl JournalStore for PanickingOnAccepted {
+        async fn append(
+            &self,
+            session: &SessionId,
+            expected: Option<SequenceNumber>,
+            id: SessionEventId,
+            run_id: Option<RunId>,
+            at: Timestamp,
+            payload: SessionEventPayload,
+        ) -> Result<Arc<SessionEvent>, SessionStoreError> {
+            assert!(!accepted(&payload), "the store panics on an `Accepted`");
+            self.inner
+                .append(session, expected, id, run_id, at, payload)
+                .await
+        }
+
+        async fn read(
+            &self,
+            session: &SessionId,
+            from: SequenceNumber,
+            to: SequenceNumber,
+            limit: usize,
+        ) -> Result<Vec<JournalEntry>, SessionStoreError> {
+            self.inner.read(session, from, to, limit).await
+        }
+
+        async fn latest(
+            &self,
+            session: &SessionId,
+        ) -> Result<Option<SequenceNumber>, SessionStoreError> {
+            self.inner.latest(session).await
+        }
+    }
+
+    /// The journal store panics on `Accepted`, so the run ends before it is
+    /// accepted, without a refusal from the store.
+    #[tokio::test]
+    async fn a_run_that_ends_before_its_accepted_is_500_with_a_fixed_message() {
+        let state = state_over_runtime_stores(
+            vec![config(AGENT)],
+            RuntimeStores {
+                runs: Arc::new(InMemoryRunStore::new()),
+                journals: Arc::new(PanickingOnAccepted {
+                    inner: InMemoryJournalStore::new(),
+                }),
+                skills: Arc::new(InMemorySkillInvocationStore::new()),
+            },
+            |_, run| answering(run, "an answer"),
+        );
+
+        let (status, message, kind) =
+            refusal(post_start(&state, &json!({ "messages": prompt(), "session_id": "s1" })).await)
+                .await;
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(kind, "internal_error");
+        assert_eq!(message, "The run could not be started");
     }
 
     /// An attach whose event the store refuses is a 503 without the store's

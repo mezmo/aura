@@ -1,5 +1,8 @@
 //! The queries and bodies of the runtime's routes.
 
+use std::collections::HashMap;
+use std::time::Duration;
+
 use aura::RunSession;
 use aura::hitl::DecisionId;
 use aura::journal::Cursor;
@@ -8,9 +11,19 @@ use aura::runtime::{
     SessionPage, SessionQuery, SessionSnapshot,
 };
 use aura::session_store::{RunDetails, RunStatus};
-use aura_events::run::{CheckpointRef, Liveness, SessionEventRef};
+use aura_events::run::{CheckpointRef, Liveness, LivenessPolicy, SessionEventRef};
 use aura_events::{RunId, SequenceNumber, SessionEventId, SessionId, Timestamp, TokenUsage};
+use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
+
+use crate::types::ChatMessage;
+
+/// The request header that carries a run's metadata as `key:value` pairs.
+pub const METADATA_HEADER: &str = "x-aura-metadata";
+
+/// The maximum number of metadata pairs on one start. Matches the limit on
+/// OpenAI's `metadata` field.
+pub const MAX_METADATA_PAIRS: usize = 16;
 
 /// The id the client knows a run's session by: the chat id of the
 /// conversation the run is on, or `None` for a run on a session that is not
@@ -312,6 +325,189 @@ pub struct CancelRunRequest {
     pub reason: Option<String>,
 }
 
+/// The body of `POST /aura/runs`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartRunRequest {
+    /// The agent to run, by its `Config::agent_id`.
+    pub agent: Option<String>,
+    /// Whether the start requires the session's current agent.
+    #[serde(default)]
+    pub fail_on_agent_mismatch: bool,
+    /// The run's liveness policy.
+    pub liveness_policy: Option<StartLivenessPolicy>,
+    /// The conversation so far, ending with the prompt.
+    pub messages: Vec<ChatMessage>,
+    /// The session to run on, by id or by any name.
+    pub session_id: Option<SessionId>,
+    /// How long the run may take.
+    pub timeout_secs: Option<RunTimeout>,
+}
+
+/// The liveness policies a start over HTTP can ask for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "serde_json::Value")]
+pub enum StartLivenessPolicy {
+    Cancel,
+    Continue,
+}
+
+/// A `liveness_policy` value that isn't `cancel` or `continue`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("`liveness_policy` takes `cancel` or `continue`")]
+pub struct UnknownLivenessPolicy;
+
+impl TryFrom<serde_json::Value> for StartLivenessPolicy {
+    type Error = UnknownLivenessPolicy;
+
+    /// Accepts `cancel` or `continue` in any case. Anything else, including
+    /// a value that isn't a string, gets the same error listing the two
+    /// valid words.
+    fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
+        let word = value
+            .as_str()
+            .map(str::to_ascii_lowercase)
+            .ok_or(UnknownLivenessPolicy)?;
+        match word.as_str() {
+            "cancel" => Ok(Self::Cancel),
+            "continue" => Ok(Self::Continue),
+            _ => Err(UnknownLivenessPolicy),
+        }
+    }
+}
+
+impl From<StartLivenessPolicy> for LivenessPolicy {
+    fn from(policy: StartLivenessPolicy) -> Self {
+        match policy {
+            StartLivenessPolicy::Cancel => Self::Cancel,
+            StartLivenessPolicy::Continue => Self::Continue,
+        }
+    }
+}
+
+/// How long a run started over HTTP may take, in whole seconds from 1 to
+/// [`RunTimeout::MAX_SECS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "u64")]
+pub struct RunTimeout(Duration);
+
+impl RunTimeout {
+    /// A day.
+    pub const MAX_SECS: u64 = 86_400;
+}
+
+/// A `timeout_secs` value outside the allowed range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "`timeout_secs` takes a whole number of seconds from 1 to {max}, not {0}",
+    max = RunTimeout::MAX_SECS
+)]
+pub struct RunTimeoutOutOfRange(u64);
+
+impl TryFrom<u64> for RunTimeout {
+    type Error = RunTimeoutOutOfRange;
+
+    /// Rejects anything below 1 or above [`RunTimeout::MAX_SECS`]. The upper
+    /// limit keeps the deadline (start time plus timeout) from overflowing.
+    fn try_from(secs: u64) -> Result<Self, Self::Error> {
+        if (1..=Self::MAX_SECS).contains(&secs) {
+            Ok(Self(Duration::from_secs(secs)))
+        } else {
+            Err(RunTimeoutOutOfRange(secs))
+        }
+    }
+}
+
+impl From<RunTimeout> for Duration {
+    fn from(timeout: RunTimeout) -> Self {
+        timeout.0
+    }
+}
+
+/// A run's metadata, as key-value pairs, taken from `x-aura-metadata`
+/// headers.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RunMetadata(HashMap<String, String>);
+
+impl std::fmt::Debug for RunMetadata {
+    /// Prints only the keys. The values come straight from the caller and
+    /// could hold anything, so they stay out of logs.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_set().entries(self.0.keys()).finish()
+    }
+}
+
+/// Why an `x-aura-metadata` header is invalid. Messages may name a key but
+/// never a value.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RunMetadataError {
+    #[error("`{header}` must be visible ASCII text", header = METADATA_HEADER)]
+    NotText,
+    #[error("`{header}` takes `key:value` pairs, and one has no `:`", header = METADATA_HEADER)]
+    PairWithoutColon,
+    #[error("`{header}` has a pair with an empty key", header = METADATA_HEADER)]
+    EmptyKey,
+    #[error("`{header}` gives the key `{0}` more than once", header = METADATA_HEADER)]
+    RepeatedKey(String),
+    #[error(
+        "`{header}` gives more than {max} pairs",
+        header = METADATA_HEADER,
+        max = MAX_METADATA_PAIRS
+    )]
+    TooManyPairs,
+}
+
+impl RunMetadata {
+    /// Reads every `x-aura-metadata` header into one set of pairs. Returns
+    /// `None` if there are no pairs.
+    ///
+    /// Parsing rules:
+    ///
+    /// - Pairs are separated by commas, because a proxy may join repeated
+    ///   headers into one comma-separated line. So a value can't contain a
+    ///   comma.
+    /// - Each pair splits at its first colon, so a value can contain colons.
+    ///   Keys and values are trimmed, and an empty value is allowed.
+    /// - Empty entries (like `a:1,,b:2`) are skipped, per RFC 9110 section
+    ///   5.6.1.
+    ///
+    /// Errors: a header that isn't visible ASCII, a pair with no colon, an
+    /// empty key, the same key twice (across all headers), or more than
+    /// [`MAX_METADATA_PAIRS`] pairs.
+    pub fn from_headers(headers: &HeaderMap) -> Result<Option<Self>, RunMetadataError> {
+        let mut metadata = HashMap::new();
+        for header in headers.get_all(METADATA_HEADER) {
+            let list = header.to_str().map_err(|_| RunMetadataError::NotText)?;
+            for element in list.split(',').map(str::trim) {
+                if element.is_empty() {
+                    continue;
+                }
+                let (key, value) = element
+                    .split_once(':')
+                    .ok_or(RunMetadataError::PairWithoutColon)?;
+                let key = key.trim();
+                if key.is_empty() {
+                    return Err(RunMetadataError::EmptyKey);
+                }
+                if metadata.contains_key(key) {
+                    return Err(RunMetadataError::RepeatedKey(key.to_owned()));
+                }
+                if metadata.len() == MAX_METADATA_PAIRS {
+                    return Err(RunMetadataError::TooManyPairs);
+                }
+                metadata.insert(key.to_owned(), value.trim().to_owned());
+            }
+        }
+        Ok((!metadata.is_empty()).then_some(Self(metadata)))
+    }
+}
+
+impl From<RunMetadata> for HashMap<String, String> {
+    fn from(metadata: RunMetadata) -> Self {
+        metadata.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use aura::journal::Cursor;
@@ -324,8 +520,14 @@ mod tests {
     use axum::http::Uri;
     use serde::de::DeserializeOwned;
 
+    use std::time::Duration;
+
+    use aura_events::run::LivenessPolicy;
+    use serde_json::json;
+
     use super::{
-        CancelRunRequest, ListRunsQuery, ListSessionsQuery, RunEventsQuery, SessionEventsQuery,
+        CancelRunRequest, ListRunsQuery, ListSessionsQuery, RunEventsQuery, RunTimeout,
+        RunTimeoutOutOfRange, SessionEventsQuery, StartLivenessPolicy, StartRunRequest,
     };
 
     fn session_id(id: &str) -> SessionId {
@@ -606,5 +808,102 @@ mod tests {
             Some("the user asked")
         );
         assert!(read(r#"{"message":"x"}"#).is_err());
+    }
+
+    #[test]
+    fn a_run_timeout_is_a_whole_number_of_seconds_from_one_to_a_day() {
+        for secs in [1, 5, 900, RunTimeout::MAX_SECS] {
+            assert_eq!(
+                RunTimeout::try_from(secs).map(Duration::from),
+                Ok(Duration::from_secs(secs)),
+                "{secs}"
+            );
+        }
+        for secs in [0, RunTimeout::MAX_SECS + 1, u64::MAX] {
+            assert_eq!(
+                RunTimeout::try_from(secs),
+                Err(RunTimeoutOutOfRange(secs)),
+                "{secs}"
+            );
+        }
+    }
+
+    /// The error for a bad body includes the allowed range.
+    #[test]
+    fn a_start_body_with_a_timeout_out_of_range_is_refused_with_the_bounds() {
+        let read = |timeout: &str| {
+            serde_json::from_str::<StartRunRequest>(&format!(
+                r#"{{"messages":[{{"role":"user","content":"q"}}],"timeout_secs":{timeout}}}"#
+            ))
+        };
+        assert_eq!(
+            read("30").expect("a timeout in range parses").timeout_secs,
+            Some(RunTimeout::try_from(30).expect("30 seconds is a timeout"))
+        );
+        for timeout in ["0", "86401"] {
+            let refusal = read(timeout).expect_err("a timeout out of range is refused");
+            assert!(
+                refusal.to_string().contains(&format!(
+                    "`timeout_secs` takes a whole number of seconds from 1 to 86400, not {timeout}"
+                )),
+                "{timeout}: {refusal}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_liveness_policy_is_cancel_or_continue_in_any_mix_of_case() {
+        for (spelling, policy) in [
+            ("cancel", LivenessPolicy::Cancel),
+            ("CANCEL", LivenessPolicy::Cancel),
+            ("Cancel", LivenessPolicy::Cancel),
+            ("continue", LivenessPolicy::Continue),
+            ("Continue", LivenessPolicy::Continue),
+            ("cOnTiNuE", LivenessPolicy::Continue),
+        ] {
+            assert_eq!(
+                serde_json::from_value::<StartLivenessPolicy>(json!(spelling))
+                    .map(LivenessPolicy::from)
+                    .map_err(|refusal| refusal.to_string()),
+                Ok(policy),
+                "{spelling}"
+            );
+        }
+    }
+
+    /// Whatever the bad value is, the error names the field and its two
+    /// valid values.
+    #[test]
+    fn a_liveness_policy_other_than_cancel_or_continue_is_refused_with_the_words_it_takes() {
+        for value in [
+            json!("park"),
+            json!("kill"),
+            json!(""),
+            json!(" cancel"),
+            json!(1),
+            json!(true),
+        ] {
+            let refusal = serde_json::from_value::<StartLivenessPolicy>(value.clone())
+                .expect_err("the value is refused");
+            assert_eq!(
+                refusal.to_string(),
+                "`liveness_policy` takes `cancel` or `continue`",
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_start_body_without_a_liveness_policy_has_none() {
+        let request = serde_json::from_str::<StartRunRequest>(
+            r#"{"messages":[{"role":"user","content":"q"}]}"#,
+        )
+        .expect("a start body parses");
+        assert_eq!(request.liveness_policy, None);
+        let request = serde_json::from_str::<StartRunRequest>(
+            r#"{"messages":[{"role":"user","content":"q"}],"liveness_policy":"Cancel"}"#,
+        )
+        .expect("a start body with a liveness policy parses");
+        assert_eq!(request.liveness_policy, Some(StartLivenessPolicy::Cancel));
     }
 }
