@@ -228,9 +228,6 @@ pub enum LifecycleEvent {
         /// [`AgentInfo::id`](crate::AgentInfo::id).
         agent: String,
         liveness: Liveness,
-        /// The run this one continues, if any.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        continues: Option<RunId>,
         /// Which lane of a conversation the run's session is.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lane: Option<ChatLane>,
@@ -250,9 +247,6 @@ pub enum LifecycleEvent {
         timeout: Option<Duration>,
         #[serde(default, deserialize_with = "null_as_default")]
         liveness: Liveness,
-        /// The run this one continues, if any.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        continues: Option<RunId>,
     },
 
     ObserverAttached {
@@ -537,7 +531,6 @@ mod tests {
                     policy: LivenessPolicy::Continue,
                     grace: Duration::from_secs(30),
                 },
-                continues: None,
             },
         ))
         .expect("should serialize");
@@ -585,7 +578,6 @@ mod tests {
             LifecycleEvent::Accepted {
                 agent: "sre".to_string(),
                 liveness: Liveness::default(),
-                continues: None,
                 lane: None,
             },
             LifecycleEvent::Accepted {
@@ -594,7 +586,6 @@ mod tests {
                     policy: LivenessPolicy::Continue,
                     grace: Duration::from_secs(30),
                 },
-                continues: Some(run_id()),
                 lane: Some(ChatLane {
                     chat: SessionId::new("chat-1").unwrap(),
                     number: 2,
@@ -605,7 +596,6 @@ mod tests {
                 prompt: "hi".to_string(),
                 timeout: None,
                 liveness: Liveness::default(),
-                continues: None,
             },
             LifecycleEvent::ObserverAttached {
                 observer: observer(ObserverKind::Claiming, true),
@@ -853,36 +843,47 @@ mod tests {
         assert_eq!(liveness.grace, Duration::ZERO);
     }
 
-    /// A run that continues another names it; one that does not carries no
-    /// `continues` on the wire, so an older payload reads as a fresh run.
+    /// A stored `accepted` or `started` that names a run it continues still
+    /// reads, and the name is ignored.
     #[test]
-    fn a_continuing_start_names_the_run_it_follows() {
-        let parked = run_id();
-        let start = LifecycleEvent::Started {
-            agent: "sre".to_string(),
-            prompt: "hi".to_string(),
-            timeout: None,
-            liveness: Liveness::default(),
-            continues: Some(parked),
+    fn a_stored_start_naming_a_run_it_continues_still_reads() {
+        let stored = |event: serde_json::Value| -> SessionEvent {
+            serde_json::from_value(json!({
+                "session_id": "sess_1",
+                "run_id": RUN,
+                "id": EVENT,
+                "seq": 1,
+                "at": 0,
+                "payload": { "kind": "lifecycle", "event": event }
+            }))
+            .unwrap_or_else(|err| panic!("the stored event should read: {err}"))
         };
-        let json = serde_json::to_value(&start).unwrap();
-        assert_eq!(json["continues"], RUN);
 
-        let LifecycleEvent::Started { continues, .. } = serde_json::from_value(json).unwrap()
+        let accepted = stored(json!({
+            "type": "accepted",
+            "agent": "sre",
+            "liveness": { "policy": "cancel", "grace_ms": 0 },
+            "continues": RUN
+        }));
+        let SessionEventPayload::Lifecycle(LifecycleEvent::Accepted { agent, .. }) =
+            accepted.payload
+        else {
+            panic!("expected an accept");
+        };
+        assert_eq!(agent, "sre");
+
+        let started = stored(json!({
+            "type": "started",
+            "agent": "sre",
+            "prompt": "hi",
+            "continues": RUN
+        }));
+        let SessionEventPayload::Lifecycle(LifecycleEvent::Started { agent, prompt, .. }) =
+            started.payload
         else {
             panic!("expected a start");
         };
-        assert_eq!(continues, Some(parked));
-
-        let fresh = serde_json::to_value(LifecycleEvent::Started {
-            agent: "sre".to_string(),
-            prompt: "hi".to_string(),
-            timeout: None,
-            liveness: Liveness::default(),
-            continues: None,
-        })
-        .unwrap();
-        assert!(fresh.get("continues").is_none());
+        assert_eq!((agent.as_str(), prompt.as_str()), ("sre", "hi"));
     }
 
     /// Every terminal event carries the run's cumulative usage at the top
@@ -1187,7 +1188,6 @@ mod tests {
             LifecycleEvent::Accepted {
                 agent: "sre".to_string(),
                 liveness: Liveness::default(),
-                continues: None,
                 lane: None,
             },
             LifecycleEvent::StopRequested {
@@ -1199,7 +1199,6 @@ mod tests {
                 prompt: "hi".to_string(),
                 timeout: None,
                 liveness: Liveness::default(),
-                continues: None,
             },
             LifecycleEvent::ObserverAttached {
                 observer: observer(ObserverKind::Collecting, false),
@@ -1248,7 +1247,6 @@ mod tests {
             LifecycleEvent::Accepted {
                 agent: "sre".to_string(),
                 liveness: Liveness::default(),
-                continues: None,
                 lane: None,
             },
             LifecycleEvent::StopRequested {
@@ -1260,7 +1258,6 @@ mod tests {
                 prompt: "hi".to_string(),
                 timeout: None,
                 liveness: Liveness::default(),
-                continues: None,
             },
             LifecycleEvent::ObserverAttached {
                 observer: observer(ObserverKind::Collecting, false),

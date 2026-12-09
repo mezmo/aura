@@ -236,7 +236,6 @@ async fn execute(
         req_headers,
         client_tools,
         run_tools,
-        continues,
         prompt,
         mut history,
         timeout,
@@ -256,7 +255,7 @@ async fn execute(
     );
 
     let ready: Result<_, Outcome> = async {
-        let accepted = match run_session.accepted_event(&agent_id, liveness, continues) {
+        let accepted = match run_session.accepted_event(&agent_id, liveness) {
             Ok(accepted) => accepted,
             Err(mismatch) => {
                 return Err(Outcome::failed(format!(
@@ -477,7 +476,6 @@ async fn execute(
             prompt,
             timeout,
             liveness,
-            continues,
         };
         if let Err(refused) = journal
             .append_returning_refused_write(Some(record.id), SessionEventPayload::Lifecycle(started))

@@ -7,7 +7,7 @@
 use std::fmt;
 
 use aura_events::run::{ChatLane, LifecycleEvent, Liveness};
-use aura_events::{InvalidSessionId, RunId, SessionId};
+use aura_events::{InvalidSessionId, SessionId};
 use serde::{Deserialize, Serialize};
 
 /// The most lanes one conversation has.
@@ -149,8 +149,8 @@ impl RunSession {
     }
 
     /// The `Accepted` event that opens a run on this session, for a run of
-    /// the given agent with the given liveness, continuing the given run if
-    /// any. On a lane, the event records the lane's chat id and number.
+    /// the given agent with the given liveness. On a lane, the event records
+    /// the lane's chat id and number.
     ///
     /// Returns an error for a run on a lane whose conversation runs another
     /// agent. The fold would refuse that event on replay, so it is never
@@ -159,7 +159,6 @@ impl RunSession {
         &self,
         agent: &str,
         liveness: Liveness,
-        continues: Option<RunId>,
     ) -> Result<LifecycleEvent, LaneAgentMismatch> {
         if let Some(lane) = self.lane()
             && lane.conversation().agent() != agent
@@ -173,7 +172,6 @@ impl RunSession {
         Ok(LifecycleEvent::Accepted {
             agent: agent.to_owned(),
             liveness,
-            continues,
             lane: self.lane().map(|lane| ChatLane {
                 chat: lane.conversation().chat().clone(),
                 number: lane.number().get(),
@@ -370,22 +368,17 @@ mod tests {
             policy: aura_events::run::LivenessPolicy::Continue,
             grace: std::time::Duration::from_secs(30),
         };
-        let continued_run = RunId::mint();
         let lane_session = RunSession::Lane(lane("chat-1", "a:b", 2));
         let LifecycleEvent::Accepted {
             agent,
             liveness: event_liveness,
-            continues,
             lane: Some(chat_lane),
-        } = lane_session
-            .accepted_event("a:b", liveness, Some(continued_run))
-            .unwrap()
+        } = lane_session.accepted_event("a:b", liveness).unwrap()
         else {
             panic!("expected an `Accepted` that names a lane");
         };
         assert_eq!(agent, "a:b");
         assert_eq!(event_liveness, liveness);
-        assert_eq!(continues, Some(continued_run));
         let lane_from_event = Lane::new(
             Conversation::new(chat_lane.chat, agent).unwrap(),
             LaneNumber::new(chat_lane.number).unwrap(),
@@ -393,24 +386,18 @@ mod tests {
         assert_eq!(lane_from_event.session_id(), lane_session.id());
 
         let plain_session = RunSession::Plain(SessionId::new("sess-1").unwrap());
-        let LifecycleEvent::Accepted {
-            agent,
-            continues,
-            lane,
-            ..
-        } = plain_session
-            .accepted_event("math", Liveness::default(), None)
+        let LifecycleEvent::Accepted { agent, lane, .. } = plain_session
+            .accepted_event("math", Liveness::default())
             .unwrap()
         else {
             panic!("expected an `Accepted`");
         };
         assert_eq!(agent, "math");
-        assert_eq!(continues, None);
         assert_eq!(lane, None);
 
         assert_eq!(
             lane_session
-                .accepted_event("sre", Liveness::default(), None)
+                .accepted_event("sre", Liveness::default())
                 .unwrap_err(),
             LaneAgentMismatch {
                 lane: lane_session.id(),

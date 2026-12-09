@@ -1018,7 +1018,6 @@ mod tests {
             prompt: "hi".to_string(),
             timeout: None,
             liveness: Liveness::default(),
-            continues: None,
         })
     }
 

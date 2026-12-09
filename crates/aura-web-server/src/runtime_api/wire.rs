@@ -156,7 +156,6 @@ pub struct RunSummary<'a> {
     latest_event: SessionEventRef,
     pending_approvals: &'a [DecisionId],
     checkpoint: Option<&'a CheckpointRef>,
-    continues: Option<RunId>,
     /// The runtime's id for the session the run is on.
     session_id: SessionId,
     /// The id the client knows the run's session by, as on a
@@ -183,7 +182,6 @@ impl<'a> From<&'a RunSnapshot> for RunSummary<'a> {
             latest_event,
             pending_approvals,
             checkpoint,
-            continues,
         } = run.facts().run();
         let session = run.facts().session();
         Self {
@@ -198,7 +196,6 @@ impl<'a> From<&'a RunSnapshot> for RunSummary<'a> {
             latest_event: *latest_event,
             pending_approvals,
             checkpoint: checkpoint.as_ref(),
-            continues: *continues,
             session_id: session.id(),
             client_session_id: client_session_id(session),
             observers: run.observers(),

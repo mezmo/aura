@@ -135,7 +135,6 @@ fn seeded_events(session: &SessionId, run: RunId) -> Vec<SessionEvent> {
                 prompt: "why is checkout slow".to_owned(),
                 timeout: None,
                 liveness: Liveness::default(),
-                continues: None,
             }),
         },
         SessionEvent {
@@ -317,7 +316,6 @@ async fn configured_factory_runtime_replays_after_reopen() {
             prompt: "the session continues after the restart".to_owned(),
             timeout: None,
             liveness: Liveness::default(),
-            continues: None,
         }),
     };
     let stored = handle
