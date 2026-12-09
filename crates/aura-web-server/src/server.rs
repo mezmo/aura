@@ -104,9 +104,9 @@ pub struct ServerArgs {
     )]
     pub runtime_chat_completions: bool,
 
-    /// Serve the runtime's own routes, which list and read sessions and
-    /// runs, stream their events, and cancel a run (`/aura/sessions`,
-    /// `/aura/runs`). When off, those routes do not exist.
+    /// Serve the runtime routes under `/aura/sessions` and `/aura/runs`:
+    /// list and read sessions and runs, stream their events, start a run,
+    /// and cancel a run. When off, those routes are not mounted.
     /// Accepts the canonical boolean vocabulary (1/0, true/false, yes/no, on/off, t/f, y/n).
     #[arg(
         long,
@@ -944,14 +944,16 @@ mod router_tests {
         (state, run)
     }
 
-    /// One request to each of the seven runtime routes, for `s1` or the
-    /// given run.
-    fn runtime_requests(run: RunId) -> [(Method, String); 7] {
+    /// One request to each of the eight runtime routes, using session `s1`
+    /// or the given run. The start is sent with no body, so it is rejected
+    /// and starts nothing.
+    fn runtime_requests(run: RunId) -> [(Method, String); 8] {
         [
             (Method::GET, "/aura/sessions".to_owned()),
             (Method::GET, "/aura/sessions/s1".to_owned()),
             (Method::GET, "/aura/sessions/s1/events".to_owned()),
             (Method::GET, "/aura/runs".to_owned()),
+            (Method::POST, "/aura/runs".to_owned()),
             (Method::GET, format!("/aura/runs/{run}")),
             (Method::GET, format!("/aura/runs/{run}/events")),
             (Method::POST, format!("/aura/runs/{run}/cancel")),

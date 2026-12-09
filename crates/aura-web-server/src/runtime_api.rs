@@ -1,5 +1,6 @@
 //! The runtime's own HTTP routes: list and read sessions and runs, read a
-//! session's or a run's events, and cancel a run.
+//! session's or a run's events, start a run with no client attached, and
+//! cancel a run.
 //!
 //! Each handler parses its request, calls the [`AgentRuntime`], and maps the
 //! answer to a status and a body. What needs deciding is decided in the
@@ -20,31 +21,39 @@ mod tests;
 use std::future::Future;
 use std::ops::ControlFlow;
 use std::sync::Arc;
+use std::time::Duration;
 
 use aura::journal::{Cursor, JournalItem, JournalSubscription};
-use aura::runtime::{AttachError, RunQuery, RunSnapshot, SessionQuery, StopOutcome};
+use aura::runtime::{
+    AttachError, Caller, RunQuery, RunSnapshot, RunTarget, SessionQuery, StartError, StartRun,
+    StopOutcome,
+};
 use aura::session_store::SessionStoreError;
 use aura_events::events_stream::StreamClosingReason;
-use aura_events::run::{CancelCause, SessionEvent, SessionEventRef};
+use aura_events::run::{CancelCause, Liveness, LivenessPolicy, SessionEvent, SessionEventRef};
 use aura_events::{RunId, SequenceNumber, SessionId};
 use axum::body::{Body, HttpBody as _};
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{FromRequest, Path, Query, Request, State};
-use axum::http::{HeaderName, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream::BoxStream;
 use futures_util::{Stream, StreamExt};
 
-use crate::handlers::{error_response, shutting_down_response, store_refused_write_response};
+use crate::handlers::{
+    PrepareError, agent_stream_span, convert_chat_messages, error_response, optional_secs,
+    record_refused_start, shutting_down_response, store_refused_write_response, text_headers,
+};
 use crate::streaming::HEARTBEAT_INTERVAL;
 use crate::types::AppState;
 use events::EventsRoute;
 
 pub use wire::{
     CancelRunRequest, ListRunsQuery, ListRunsResponse, ListSessionsQuery, ListSessionsResponse,
-    RunEventsQuery, RunSummary, SessionEventsQuery, SessionSummary,
+    RunEventsQuery, RunMetadata, RunMetadataError, RunSummary, RunTimeout, SessionEventsQuery,
+    SessionSummary, StartRunRequest,
 };
 
 /// The last event a reader saw on a session's stream, and whether the
@@ -86,7 +95,7 @@ pub fn routes() -> Router<Arc<AppState>> {
             "/aura/sessions/{id}/events",
             get(session_events).head(head_session_events),
         )
-        .route("/aura/runs", get(list_runs))
+        .route("/aura/runs", get(list_runs).post(start_run))
         .route("/aura/runs/{id}", get(get_run))
         .route(
             "/aura/runs/{id}/events",
@@ -235,6 +244,141 @@ async fn list_runs(
         Ok(page) => Json(ListRunsResponse::from(&page)).into_response(),
         Err(error) => store_fault(&error),
     }
+}
+
+/// `POST /aura/runs`: starts a run with no client attached and responds as
+/// soon as the run is accepted.
+///
+/// - A bad body gets the error [`refused_body`] gives.
+/// - [`start_for_request`] turns the body into a start. An unknown agent
+///   gets [`no_agent`]'s 400, and any other problem gets
+///   [`PrepareError::into_http_response`].
+/// - The start goes to
+///   [`AgentRuntime::start_accepted`](aura::runtime::AgentRuntime::start_accepted).
+///   On success the response is 202 with the run's [`RunSummary`], and the
+///   run id goes on the request's span as `http.request_id`. From then on
+///   the caller can read, follow or cancel the run.
+/// - If the runtime refuses the start, the refusal is recorded on the run's
+///   span and the response comes from [`refused_start`].
+///
+/// The caller doesn't need to stay connected. Nothing watches the run, so
+/// it keeps going after the response is sent.
+#[tracing::instrument(name = "start_run", skip_all, fields(otel.kind = "server"))]
+async fn start_run(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    request: Result<Json<StartRunRequest>, JsonRejection>,
+) -> Response {
+    let Json(request) = match request {
+        Ok(request) => request,
+        Err(rejection) => return refused_body(&rejection),
+    };
+    let start = match start_for_request(&state, &headers, request) {
+        Ok(start) => start,
+        Err(PrepareError::NotFound(name)) => return no_agent(&name),
+        Err(refusal) => return refusal.into_http_response(),
+    };
+    // The runtime takes ownership of the start and its span, so keep a
+    // handle to the span in case we need to record a refusal on it.
+    let run_span = start.span.clone();
+    // The run's task prepares the agent under the span the start is made
+    // in. Make it the run's span, so the request's span ends with the 202.
+    let accepted =
+        tracing::Instrument::instrument(state.runtime.start_accepted(start), run_span.clone());
+    match accepted.await {
+        Ok(snapshot) => {
+            aura::logging::set_span_attribute(
+                &tracing::Span::current(),
+                "http.request_id",
+                snapshot.facts().run().run_id.to_string(),
+            );
+            (StatusCode::ACCEPTED, Json(RunSummary::from(&snapshot))).into_response()
+        }
+        Err(refused) => {
+            record_refused_start(&run_span, &refused);
+            refused_start(&refused)
+        }
+    }
+}
+
+/// Builds the runtime start for a `POST /aura/runs` request, or returns why
+/// the request is bad.
+///
+/// - Agent: a named `agent` must match a loaded agent's alias, or its
+///   name if it has no alias. An unknown name is
+///   [`PrepareError::NotFound`]. With no `agent`, we use whatever
+///   [`AppState::resolve_config`] picks, or [`PrepareError::BadRequest`]
+///   when it picks none.
+/// - Messages: the last message is the prompt and the rest is history,
+///   parsed the same way as chat completions ([`convert_chat_messages`]).
+///   Client tools are off, since no client is there to run them.
+/// - Session: a `session_id` goes through [`SessionId::from_name`].
+///   With none, the run gets a new session.
+/// - Liveness: `liveness_policy` from the request, or `Continue` if it
+///   isn't set, with no grace period.
+/// - Timeout: `timeout_secs` from the request, or the server's
+///   streaming timeout through [`optional_secs`] if it isn't set.
+/// - Headers and metadata: the run gets the request's headers.
+///   `x-aura-metadata` headers are parsed by
+///   [`RunMetadata::from_headers`], and a bad one is
+///   [`PrepareError::BadRequest`]. If there's metadata, it goes on the
+///   run's caller, with no `user`.
+fn start_for_request(
+    state: &AppState,
+    headers: &HeaderMap,
+    request: StartRunRequest,
+) -> Result<StartRun, PrepareError> {
+    let StartRunRequest {
+        agent,
+        fail_on_agent_mismatch,
+        liveness_policy,
+        messages,
+        session_id,
+        timeout_secs,
+    } = request;
+    let config = match agent {
+        Some(name) => state
+            .configs
+            .iter()
+            .find(|config| config.agent_id() == name)
+            .cloned()
+            .ok_or(PrepareError::NotFound(name))?,
+        None => state.resolve_config(None).ok_or_else(|| {
+            PrepareError::BadRequest(
+                "several agents are loaded and none is the default; name one as `agent`".to_owned(),
+            )
+        })?,
+    };
+    let serves_skills = !config.agent.skills.local.is_empty();
+    let (prompt, history) = convert_chat_messages(&messages, false, serves_skills)?;
+    let target = match session_id {
+        Some(name) => RunTarget::Session(SessionId::from_name(name)),
+        None => RunTarget::Fresh,
+    };
+    let metadata = RunMetadata::from_headers(headers)
+        .map_err(|error| PrepareError::BadRequest(error.to_string()))?;
+    Ok(StartRun {
+        agent: Some(config.agent_id().to_owned()),
+        fail_on_agent_mismatch,
+        req_headers: Some(text_headers(headers)),
+        client_tools: None,
+        run_tools: state.run_tools(&config),
+        target,
+        prompt,
+        history,
+        timeout: timeout_secs
+            .map(Duration::from)
+            .or_else(|| optional_secs(state.streaming_timeout_secs)),
+        liveness: Liveness {
+            policy: liveness_policy.map_or(LivenessPolicy::Continue, LivenessPolicy::from),
+            grace: Duration::ZERO,
+        },
+        caller: metadata.map(|metadata| Caller {
+            user: None,
+            metadata: Some(metadata.into()),
+        }),
+        span: agent_stream_span(),
+    })
 }
 
 /// `GET /aura/runs/{id}`: the run's [`RunSummary`], or 404 for a run neither
@@ -637,6 +781,59 @@ fn refused_attach(error: &AttachError) -> Response {
     }
 }
 
+/// The HTTP response for a start the runtime refused:
+///
+/// - The session already has a run going: 409 `session_busy`, naming that
+///   run.
+/// - The session has a claimant: 409 `session_claimed`, the same as a
+///   refused claim gets from [`refused_attach`].
+/// - `fail_on_agent_mismatch` was set and the session's last run used a
+///   different agent: 400 `invalid_request_error`, naming both agents.
+/// - The server is shutting down: [`shutting_down_response`].
+/// - The session store failed, either on this start or on an earlier
+///   write the start was waiting behind: [`store_refused_write_response`].
+/// - Anything else, including a run that ended before it was accepted:
+///   500 `internal_error`. The message is generic and the full error is
+///   logged.
+fn refused_start(error: &StartError) -> Response {
+    match error {
+        StartError::RunInProgress(_) => {
+            error_response(StatusCode::CONFLICT, error.to_string(), "session_busy")
+        }
+        StartError::AlreadyClaimed { .. } => {
+            error_response(StatusCode::CONFLICT, error.to_string(), "session_claimed")
+        }
+        StartError::SessionAgentMismatch { .. } => error_response(
+            StatusCode::BAD_REQUEST,
+            error.to_string(),
+            "invalid_request_error",
+        ),
+        StartError::ShuttingDown => shutting_down_response(),
+        StartError::Store(refusal) | StartError::BehindRefusedWrite { refusal } => {
+            store_refused_write_response(refusal)
+        }
+        StartError::InvalidSessionId(_)
+        | StartError::AgentRequired
+        | StartError::NoSuchAgent(_)
+        | StartError::ConversationBusy { .. }
+        | StartError::PolicyUnsupported { .. }
+        | StartError::RunEndedBeforeAccepted { .. } => start_failed_response(error),
+        // `StartError` is non-exhaustive, so new variants land here.
+        _ => start_failed_response(error),
+    }
+}
+
+/// A 500 for a start refusal this route has no specific response for. The
+/// client gets a generic message, and the full error is logged here.
+fn start_failed_response(error: &StartError) -> Response {
+    tracing::error!(%error, "the runtime refused a start over the runtime API");
+    error_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "The run could not be started",
+        "internal_error",
+    )
+}
+
 /// The answer to a session store that failed a runtime API request, with a
 /// message that names no store error: a 503 when a later try can get
 /// through, and a 500 otherwise. The error is logged here in full, at
@@ -663,6 +860,14 @@ fn no_session(id: &SessionId) -> Response {
         StatusCode::NOT_FOUND,
         format!("no session `{id}`"),
         "not_found",
+    )
+}
+
+fn no_agent(name: &str) -> Response {
+    error_response(
+        StatusCode::BAD_REQUEST,
+        format!("no agent `{name}`"),
+        "invalid_request_error",
     )
 }
 

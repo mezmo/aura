@@ -434,31 +434,50 @@ pub(crate) async fn start_run(
     }
 }
 
-/// Records on the run's `agent.stream` span why the run never started. A
-/// run cancelled before `Started` gets the ending its cancel stands for, as
-/// the runtime records an ending, so a shutdown or a client that left is
-/// not an error; the runtime may already have recorded the same ending. A
-/// start refused because the runtime is shutting down gets a shutdown's
-/// ending as well. Any other refusal is an error with the refusal's text.
+/// Records on the run's `agent.stream` span why the run never started.
+///
+/// - A start the runtime refused goes to [`record_refused_start`].
+/// - A run cancelled before `Started` is recorded as cancelled, with the
+///   cancel's cause, the same way the runtime records it. A shutdown or a
+///   client that left is not an error. The runtime may have recorded this
+///   already.
+/// - Anything else (the run failed, its stream ended, or the session store
+///   refused the start) is recorded as an error with its message.
 fn record_refusal(span: &tracing::Span, refused: &StartChatError) {
-    let ending = match refused {
-        StartChatError::CancelledBeforeStart { cause, reason } => RunEnding::Cancelled {
-            cause: *cause,
-            reason: reason.clone(),
-        },
-        StartChatError::Start(StartError::ShuttingDown) => RunEnding::Cancelled {
-            cause: CancelCause::Shutdown,
-            reason: None,
-        },
-        StartChatError::Start(_)
-        | StartChatError::FailedBeforeStart { .. }
+    match refused {
+        StartChatError::Start(refused) => record_refused_start(span, refused),
+        StartChatError::CancelledBeforeStart { cause, reason } => {
+            aura::runtime::record_ending(
+                span,
+                &RunEnding::Cancelled {
+                    cause: *cause,
+                    reason: reason.clone(),
+                },
+            );
+        }
+        StartChatError::FailedBeforeStart { .. }
         | StartChatError::EndedBeforeStart
         | StartChatError::StoreRefusedStart { .. } => {
             aura::logging::set_span_error(span, refused.to_string());
-            return;
         }
-    };
-    aura::runtime::record_ending(span, &ending);
+    }
+}
+
+/// Records on a run's `agent.stream` span that the runtime refused to start
+/// the run. A refusal because the server is shutting down is recorded as a
+/// cancel for shutdown, not an error, the same way the runtime records it.
+/// Any other refusal is recorded as an error with its message.
+pub(crate) fn record_refused_start(span: &tracing::Span, refused: &StartError) {
+    match refused {
+        StartError::ShuttingDown => aura::runtime::record_ending(
+            span,
+            &RunEnding::Cancelled {
+                cause: CancelCause::Shutdown,
+                reason: None,
+            },
+        ),
+        other => aura::logging::set_span_error(span, other.to_string()),
+    }
 }
 
 /// Reads the given followed run until its `Started` event is recorded. The
@@ -716,21 +735,25 @@ pub async fn complete_chat(
     ))
 }
 
+/// A new `agent.stream` span for a run. It starts its own trace, and its
+/// `run.id` is left empty for the runtime to fill in.
+pub(crate) fn agent_stream_span() -> tracing::Span {
+    tracing::info_span!(parent: None, "agent.stream", run.id = tracing::field::Empty)
+}
+
 /// Serves a chat completion from the runtime. The request runs under the
 /// same span the request-bound path opens for that kind of response
-/// (`streaming_completion` or `non_streaming_completion`). The run's
-/// `agent.stream` span is the root of its own trace.
+/// (`streaming_completion` or `non_streaming_completion`). The run's span
+/// is [`agent_stream_span`].
 async fn serve_from_runtime(
     state: &AppState,
     req: ChatCompletionRequest,
     session: aura::SessionId,
     headers: HashMap<String, String>,
 ) -> Response {
-    let agent_span =
-        || tracing::info_span!(parent: None, "agent.stream", run.id = tracing::field::Empty);
     if req.stream == Some(true) {
         let request_span = tracing::info_span!("streaming_completion", session.id = %session);
-        match stream_chat(state, req, session, headers, agent_span)
+        match stream_chat(state, req, session, headers, agent_stream_span)
             .instrument(request_span)
             .await
         {
@@ -760,7 +783,7 @@ async fn serve_from_runtime(
         }
     } else {
         let request_span = tracing::info_span!("non_streaming_completion", session.id = %session);
-        match complete_chat(state, req, session, headers, agent_span)
+        match complete_chat(state, req, session, headers, agent_stream_span)
             .instrument(request_span)
             .await
         {
@@ -1208,11 +1231,7 @@ pub async fn chat_completions(
         }
     };
 
-    // Convert HeaderMap to HashMap for framework-agnostic passing
-    let req_headers_map: HashMap<String, String> = headers
-        .iter()
-        .filter_map(|(k, v)| v.to_str().ok().map(|val| (k.to_string(), val.to_string())))
-        .collect();
+    let req_headers_map = text_headers(&headers);
 
     if state.runtime_chat_completions {
         return serve_from_runtime(&state, req, chat_session_id, req_headers_map).await;
@@ -1230,13 +1249,22 @@ pub async fn chat_completions(
     }
 }
 
+/// The request's headers as a plain name-to-value map, for code outside
+/// axum. Headers whose value is not valid text are skipped.
+pub(crate) fn text_headers(headers: &HeaderMap) -> HashMap<String, String> {
+    headers
+        .iter()
+        .filter_map(|(k, v)| v.to_str().ok().map(|val| (k.to_string(), val.to_string())))
+        .collect()
+}
+
 /// A timeout flag as the window it configures, where zero means no window.
 ///
 /// The streaming, first-chunk and inactivity flags each document zero as
 /// disabling themselves and are each an `Option` downstream, so the sentinel is
 /// resolved here rather than at every place that consults one. A flag whose
 /// zero means something else must not use this.
-fn optional_secs(secs: u64) -> Option<std::time::Duration> {
+pub(crate) fn optional_secs(secs: u64) -> Option<std::time::Duration> {
     (secs > 0).then(|| std::time::Duration::from_secs(secs))
 }
 
@@ -1722,7 +1750,7 @@ async fn handle_streaming_completion(
 /// Returns `(query, chat_history)`. The query is extracted from the trailing user
 /// message — or from the user message preceding a `Role::Tool` follow-up when
 /// client tools are enabled — and removed from the history.
-fn convert_chat_messages(
+pub(crate) fn convert_chat_messages(
     messages: &[ChatMessage],
     client_tools_enabled: bool,
     serves_skills: bool,
@@ -2064,11 +2092,7 @@ pub async fn info(
     let agents: Vec<AgentInfo> = if detail == ToolDetail::None {
         visible.map(aura::agent_info).collect()
     } else {
-        // Convert HeaderMap to HashMap for framework-agnostic passing
-        let req_headers: HashMap<String, String> = headers
-            .iter()
-            .filter_map(|(k, v)| v.to_str().ok().map(|val| (k.to_string(), val.to_string())))
-            .collect();
+        let req_headers = text_headers(&headers);
 
         let req_headers = &req_headers;
         let state = &state;
@@ -2224,13 +2248,7 @@ fn chat_session_id(
         .or_else(|| header("X-Chat-Session-Id"))
         .or_else(|| header("x-openwebui-chat-id"))
         .map(aura::SessionId::new)
-        .unwrap_or_else(|| Ok(generate_chat_session_id()))
-}
-
-/// Generate a chat session ID (simple GUID)
-fn generate_chat_session_id() -> aura::SessionId {
-    aura::SessionId::new(format!("cs_{}", Uuid::new_v4().simple()))
-        .expect("the id starts with \"cs_\", so it is not blank")
+        .unwrap_or_else(|| Ok(aura::SessionId::mint()))
 }
 
 /// The HMAC-ON ingress path for `resolve_approval`: buffer the raw bytes
