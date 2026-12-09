@@ -5,6 +5,12 @@
 ## Overview
 AURA is a TOML-based configuration system for composing Rig.rs AI agents with MCP tools and RAG pipelines.
 
+### Experimental SQLite journal
+
+The SQLite journal adapter is WIP and is not the adopted live execution path.
+See [its adoption status](crates/aura-web-server/src/session_store/epoch_journal/DESIGN.md#adoption-status)
+before treating its code or tests as deployment evidence.
+
 ## Current Status: Production Ready
 
 All major features complete:
