@@ -390,7 +390,6 @@ pub(crate) async fn start_run(
                 client_tools,
                 run_tools: state.run_tools(&config),
                 target: RunTarget::Conversation { chat: chat.clone() },
-                continues: None,
                 prompt,
                 history,
                 timeout: optional_secs(state.streaming_timeout_secs),

@@ -1523,7 +1523,6 @@ mod tests {
                 latest_event: accepted,
                 pending_approvals,
                 checkpoint: None,
-                continues: None,
             },
         )
     }

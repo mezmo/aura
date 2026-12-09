@@ -1008,12 +1008,10 @@ async fn a_run_journals_its_lifecycle_around_the_agents_events() {
         SessionEventPayload::Lifecycle(LifecycleEvent::Accepted {
             agent,
             liveness,
-            continues,
             lane,
         }) => {
             assert_eq!(agent, "a");
             assert_eq!(*liveness, Liveness::default());
-            assert_eq!(*continues, None);
             assert_eq!(*lane, None);
         }
         other => panic!("not Accepted: {other:?}"),
@@ -1206,14 +1204,7 @@ async fn a_sessions_runs_continue_one_sequence() {
 
     let first = h.runtime.start(on_session("s1", "q")).await.unwrap();
     let first = h.ended(first).await;
-    let second = h
-        .runtime
-        .start(StartRun {
-            continues: Some(first.run().run_id),
-            ..on_session("s1", "q")
-        })
-        .await
-        .unwrap();
+    let second = h.runtime.start(on_session("s1", "q")).await.unwrap();
     let second = h.ended(second).await;
 
     assert_eq!(
@@ -1221,7 +1212,6 @@ async fn a_sessions_runs_continue_one_sequence() {
         first.run().latest_event.seq.next(),
         "the second run's Accepted follows the first run's ending"
     );
-    assert_eq!(second.run().continues, Some(first.run().run_id));
     let events = h.journal(&SessionId::new("s1").unwrap()).await;
     let started: Vec<_> = events
         .iter()

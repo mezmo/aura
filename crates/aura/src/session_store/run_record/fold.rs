@@ -21,8 +21,8 @@ use super::{RunDetails, RunFacts, RunStatus};
 impl RunFacts {
     /// The facts of the given `Accepted` event's run, as they stand at that
     /// event. The run is preparing. It is on the session the event is on,
-    /// with the agent, liveness and continued run the event gives, and has
-    /// no usage, pending approval, checkpoint or ending. The event is both
+    /// with the agent and liveness the event gives, and has no usage,
+    /// pending approval, checkpoint or ending. The event is both
     /// the run's first and its newest event, and the event's time is when
     /// the run started. A run on a lane is on the lane of the conversation
     /// between the lane's chat id and the run's agent.
@@ -33,9 +33,8 @@ impl RunFacts {
     /// - is not an `Accepted`,
     /// - has no run id,
     /// - gives a lane number past a conversation's last lane,
-    /// - gives a lane whose session id is not valid,
-    /// - gives a lane whose session id is not the event's, or
-    /// - gives its own run as the run it continues.
+    /// - gives a lane whose session id is not valid, or
+    /// - gives a lane whose session id is not the event's.
     pub(crate) fn from_accepted_event(event: &SessionEvent) -> Result<Self, InvalidAcceptedEvent> {
         let refuse = |refusal: InvalidAcceptedEvent| {
             tracing::warn!(session_id = %event.session_id, run_id = ?event.run_id, %refusal, "the session event cannot start a run's facts; the run is left without facts");
@@ -44,7 +43,6 @@ impl RunFacts {
         let SessionEventPayload::Lifecycle(LifecycleEvent::Accepted {
             agent,
             liveness,
-            continues,
             lane,
         }) = &event.payload
         else {
@@ -75,9 +73,6 @@ impl RunFacts {
                 RunSession::Lane(lane)
             }
         };
-        if *continues == Some(run_id) {
-            return refuse(InvalidAcceptedEvent::SelfContinuation);
-        }
         let accepted = SessionEventRef::from(event);
         Ok(Self {
             session,
@@ -93,7 +88,6 @@ impl RunFacts {
                 latest_event: accepted,
                 pending_approvals: Vec::new(),
                 checkpoint: None,
-                continues: *continues,
             },
         })
     }
@@ -298,9 +292,6 @@ pub(crate) enum InvalidAcceptedEvent {
         lane_session: SessionId,
         event_session: SessionId,
     },
-    /// The `Accepted` names its own run as the run it continues.
-    #[error("the `Accepted` names its own run as the run it continues")]
-    SelfContinuation,
 }
 
 #[cfg(test)]

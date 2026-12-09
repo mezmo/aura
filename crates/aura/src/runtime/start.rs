@@ -24,8 +24,6 @@ pub struct StartRun {
     /// Tools the agent executes that exist for this run only.
     pub run_tools: RunToolFactory,
     pub target: RunTarget,
-    /// The run this one continues.
-    pub continues: Option<RunId>,
     pub prompt: String,
     pub history: Vec<Message>,
     /// The longest the run may take.
@@ -84,7 +82,6 @@ impl StartRun {
             client_tools: None,
             run_tools: no_run_tools(),
             target: RunTarget::Fresh,
-            continues: None,
             prompt: prompt.into(),
             history: Vec::new(),
             timeout: None,
@@ -100,7 +97,6 @@ impl std::fmt::Debug for StartRun {
         f.debug_struct("StartRun")
             .field("agent", &self.agent)
             .field("target", &self.target)
-            .field("continues", &self.continues)
             .field("history", &self.history.len())
             .field("timeout", &self.timeout)
             .field("liveness", &self.liveness)
