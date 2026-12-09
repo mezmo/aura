@@ -209,13 +209,75 @@ impl AgentRuntime {
     ///
     /// A start that names no agent runs the default agent. A fresh start
     /// gets a new session. A session runs one run at a time, so a start on a
-    /// named session with a live run is refused with that run's id; the
-    /// agent may change from one run to the next. A start on a conversation
-    /// takes one of its lanes, picked by `Shared::admit_lane`. Once
-    /// [`drain`](Self::drain) has begun, every start is refused.
+    /// named session with a live run is refused with that run's id. The
+    /// agent may change from one run to the next.
+    ///
+    /// With [`StartRun::fail_on_agent_mismatch`] set, a start on a named
+    /// session is refused with [`StartError::SessionAgentMismatch`] if the
+    /// session's last accepted run used a different agent. This check comes
+    /// before the busy check. If the live run hasn't been accepted yet, we
+    /// don't know its agent, so the start is refused as busy instead. A
+    /// session with no accepted run accepts any agent. The last accepted
+    /// run is looked up only in the run store and in the session held in
+    /// memory, so a run from before a restart, one the run store no longer
+    /// holds, or one that ran and was let go while this start was being
+    /// admitted, is not compared and the start is accepted.
+    ///
+    /// A start on a conversation takes one of its lanes, picked by
+    /// `Shared::admit_lane`. Once [`drain`](Self::drain) has begun, every
+    /// start is refused.
     pub async fn start(&self, start: StartRun) -> Result<RunId, StartError> {
         let launched = self.launch(start, |_, _| Ok(())).await?;
         Ok(launched.record.id)
+    }
+
+    /// Starts a run like [`start`](Self::start), but waits until the run's
+    /// `Accepted` event is journaled and then returns its snapshot. Once
+    /// this returns, the run can be read and its events followed.
+    ///
+    /// If the run is never accepted, the start fails:
+    ///
+    /// - The journal refused the `Accepted`: [`StartError::Store`] with that
+    ///   refusal.
+    /// - Anything else: `Shared::refusal_for_a_run_never_accepted`.
+    ///
+    /// The wait also ends if a drain lets the run go.
+    ///
+    /// A session with a claimant is refused with
+    /// [`StartError::AlreadyClaimed`]. This run has no observer, so on a
+    /// claimed session it would run under someone else's claim.
+    ///
+    /// If the caller stops waiting, the run keeps going. Nothing is
+    /// watching it, so there is nobody to stop it for.
+    pub async fn start_accepted(&self, start: StartRun) -> Result<RunSnapshot, StartError> {
+        // This runs with the session locked, after the live-run check. So a
+        // session that is both busy and claimed is reported as busy.
+        let Launched { record, .. } = self
+            .launch(start, |state, _| match state.observers.claimant() {
+                Some(claimant) => Err(StartError::AlreadyClaimed {
+                    by: claimant.clone(),
+                }),
+                None => Ok(()),
+            })
+            .await?;
+        // A drain can let the run go before it is accepted or settled, and
+        // then neither ever happens. So stop waiting at shutdown too.
+        tokio::select! {
+            biased;
+            _ = record.wait_for_acceptance() => {}
+            () = self.shared.shut_down.cancelled() => {}
+        }
+        if let Some(snapshot) = self.snapshot_from_record(&record) {
+            return Ok(snapshot);
+        }
+        Err(record.refusal_that_stopped_run().map_or_else(
+            || {
+                self.shared
+                    .refusal_for_a_run_never_accepted(record.id)
+                    .into()
+            },
+            |refusal_that_stopped_run| StartError::Store(refusal_that_stopped_run.refusal.clone()),
+        ))
     }
 
     /// Starts a run as [`start`](Self::start) does, attaches an observer as
@@ -303,13 +365,53 @@ impl AgentRuntime {
             });
         }
 
+        // With `fail_on_agent_mismatch`, check the agent before admitting
+        // the session, so a refused start opens no session and creates no
+        // run.
+        //
+        // The session in memory is read after the run store and wins when
+        // it knows the agent: the projection writes the store before it
+        // publishes to memory, so memory is never older. The store answers
+        // for a session the runtime doesn't hold, or holds with no accepted
+        // run. A live run that isn't accepted yet is reported as busy, as
+        // the locked check below reports it.
+        //
+        // Fresh sessions have no runs, and a lane's id already includes its
+        // agent, so neither is checked.
+        let session_to_check = match &start.target {
+            RunTarget::Session(id) if start.fail_on_agent_mismatch => Some(id),
+            RunTarget::Session(_) | RunTarget::Fresh | RunTarget::Conversation { .. } => None,
+        };
+        if let Some(id) = session_to_check {
+            let filter = SessionFilter {
+                session: Some(id.clone()),
+                limit: 1,
+                ..SessionFilter::default()
+            };
+            let newest = self.shared.run_store.newest_per_session(&filter).await?;
+            let held_session = self.shared.lock_sessions().get(id).cloned();
+            let in_memory = held_session.map_or(SessionAgentInMemory::Unknown, |session| {
+                SessionAgentInMemory::of(&session.lock())
+            });
+            let session_agent = match in_memory {
+                SessionAgentInMemory::LiveRunNotAccepted(live) => {
+                    return Err(StartError::RunInProgress(live));
+                }
+                SessionAgentInMemory::Agent(agent) => Some(agent),
+                SessionAgentInMemory::Unknown => {
+                    newest.first().map(|row| row.newest().run().agent.clone())
+                }
+            };
+            match_session_agent(id, session_agent.as_deref(), config.agent_id())?;
+        }
+
         // `admission` is held from here until the run's task is spawned, so
         // two starts on one session cannot both find it idle. Nothing below
         // awaits before the spawn. So a caller that drops this future cannot
         // leave the session holding a run that no task will finish.
         let (_admitted, session, run_session) = match &start.target {
             RunTarget::Fresh => {
-                let id = new_session_id();
+                let id = SessionId::mint();
                 let (admitted, session) = self.shared.admit(&id).await?;
                 (admitted, session, RunSession::Plain(id))
             }
@@ -329,6 +431,19 @@ impl AgentRuntime {
         let run_id = RunId::mint();
         let (record, joined) = {
             let mut state = session.lock();
+            // Check again under the lock, in case a run was accepted after
+            // the check above. This comes before the busy check, so a wrong
+            // agent gets the same error whether or not the session is busy.
+            // A live run that isn't accepted yet has no agent to compare.
+            if let Some(id) = session_to_check {
+                let session_agent = match SessionAgentInMemory::of(&state) {
+                    SessionAgentInMemory::Agent(agent) => Some(agent),
+                    SessionAgentInMemory::LiveRunNotAccepted(_) | SessionAgentInMemory::Unknown => {
+                        None
+                    }
+                };
+                match_session_agent(id, session_agent.as_deref(), config.agent_id())?;
+            }
             if let Some(live) = &state.live {
                 return Err(StartError::RunInProgress(live.id));
             }
@@ -1609,11 +1724,13 @@ impl Drop for Registered {
 }
 
 impl Shared {
-    /// Why an attach started together with the given run is refused, when
-    /// the run was never accepted and the journal store refused nothing. If
-    /// a drain has begun, it aborted the run's task, and the refusal is that
-    /// the runtime is shutting down. Otherwise the run's task ended before
-    /// its `Accepted` for a reason of its own, such as a panic.
+    /// The error for a run that was never accepted, when the journal store
+    /// didn't refuse anything. Used by a start that waits for acceptance and
+    /// by an attach started with the run.
+    ///
+    /// If a drain has begun, it aborted the run's task, so the error is
+    /// shutting down. Otherwise the run's task ended early on its own, for
+    /// example from a panic.
     fn refusal_for_a_run_never_accepted(&self, run: RunId) -> Refused {
         if self.draining.load(Ordering::Acquire) {
             return Refused::ShuttingDown;
@@ -1641,6 +1758,51 @@ fn honours(config: &Config, liveness: Liveness) -> bool {
     }
 }
 
+/// A session's agent, as the session held in memory knows it.
+enum SessionAgentInMemory {
+    /// The live run, which isn't accepted yet, so its agent isn't known.
+    LiveRunNotAccepted(RunId),
+    /// The agent (`Config::agent_id`) of the session's newest accepted run.
+    Agent(String),
+    Unknown,
+}
+
+impl SessionAgentInMemory {
+    /// The live run's agent once it has facts, else the agent of the
+    /// session's last accepted run.
+    fn of(state: &SessionState) -> Self {
+        match &state.live {
+            Some(live) => match live.facts() {
+                Some(facts) => Self::Agent(facts.run().agent.clone()),
+                None => Self::LiveRunNotAccepted(live.id),
+            },
+            None => state
+                .agent_of_newest_accepted_run
+                .clone()
+                .map_or(Self::Unknown, Self::Agent),
+        }
+    }
+}
+
+/// Refuses the start if the session already has a different agent. A
+/// session with no agent yet accepts any.
+fn match_session_agent(
+    session: &SessionId,
+    session_agent: Option<&str>,
+    requested_agent: &str,
+) -> Result<(), StartError> {
+    match session_agent {
+        Some(session_agent) if session_agent != requested_agent => {
+            Err(StartError::SessionAgentMismatch {
+                session: session.clone(),
+                session_agent: session_agent.to_owned(),
+                requested_agent: requested_agent.to_owned(),
+            })
+        }
+        Some(_) | None => Ok(()),
+    }
+}
+
 /// A new id: `prefix`, an underscore, and a random UUID.
 fn mint_id(prefix: &str) -> String {
     format!("{prefix}_{}", uuid::Uuid::new_v4().simple())
@@ -1649,9 +1811,4 @@ fn mint_id(prefix: &str) -> String {
 /// A new observer id.
 fn new_observer_id() -> ObserverId {
     ObserverId::new(mint_id("ob")).expect("a minted id starts with its prefix, so it is not blank")
-}
-
-/// A new session id, in the form the server gives a chat session it mints.
-fn new_session_id() -> SessionId {
-    SessionId::new(mint_id("cs")).expect("a minted id starts with its prefix, so it is not blank")
 }

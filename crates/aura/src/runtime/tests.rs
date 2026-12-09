@@ -47,6 +47,7 @@ mod introspect;
 mod lanes;
 mod observe;
 mod refusals;
+mod starts;
 
 // ---------------------------------------------------------------------------
 // Test agents

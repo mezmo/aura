@@ -17,6 +17,8 @@ use super::observe::Subscription;
 pub struct StartRun {
     /// The agent to run, by its `Config::agent_id`.
     pub agent: Option<String>,
+    /// Whether the start requires the session's current agent.
+    pub fail_on_agent_mismatch: bool,
     /// The headers of the request that started the run.
     pub req_headers: Option<HashMap<String, String>>,
     /// Tools the client executes.
@@ -74,10 +76,12 @@ impl std::fmt::Debug for Caller {
 
 impl StartRun {
     /// A run of `prompt` on a new session with the default agent, no
-    /// history, no extra tools, no timeout, and the default liveness.
+    /// history, no extra tools, no timeout, the default liveness, and
+    /// `fail_on_agent_mismatch` off.
     pub fn new(prompt: impl Into<String>) -> Self {
         Self {
             agent: None,
+            fail_on_agent_mismatch: false,
             req_headers: None,
             client_tools: None,
             run_tools: no_run_tools(),
@@ -117,8 +121,8 @@ pub enum StartError {
     /// The session's live run.
     #[error("the session is already running `{0}`; it runs one run at a time")]
     RunInProgress(RunId),
-    /// A claimed start on a session that already has a claimant.
-    #[error("observer `{by}` holds the session's claim; a session has one claimant at a time")]
+    /// The session already has a claimant.
+    #[error("observer `{by}` holds the session's claim")]
     AlreadyClaimed {
         /// The current claimant.
         by: ObserverId,
@@ -134,6 +138,17 @@ pub enum StartError {
     PolicyUnsupported {
         policy: LivenessPolicy,
         agent: String,
+    },
+    /// The session's agent is not the one the start asked for.
+    #[error(
+        "session `{session}`'s newest run is by agent `{session_agent}`, not `{requested_agent}`"
+    )]
+    SessionAgentMismatch {
+        session: SessionId,
+        /// The session's agent.
+        session_agent: String,
+        /// The agent the start asked for.
+        requested_agent: String,
     },
     #[error("the runtime is shutting down and starts no new runs")]
     ShuttingDown,

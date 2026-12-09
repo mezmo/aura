@@ -145,9 +145,11 @@ pub(super) fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
 /// given error and the run's usage so far, which the journal's projection
 /// applies to the run's facts. The ending is appended until the journal
 /// takes it, as any run's is. The panic may have come from the journal
-/// store, so a panic here is only logged. Then frees the session, makes the
-/// run its last run (see [`set_last_run`]), and counts the run as retained,
-/// like any other ended run, so `retire` lets it go the same way.
+/// store, so a panic here is only logged. Then, like any other ended run:
+/// frees the session, records the run as the session's last run
+/// ([`set_last_run`]) and its agent as the session's agent
+/// ([`set_agent_of_newest_accepted_run`]), and counts the run as retained so
+/// `retire` releases it later.
 ///
 /// A panic after `finish_run` freed the session changes nothing: the run
 /// already has the ending it reached, and `finish_run` already counted it.
@@ -179,6 +181,7 @@ async fn fail_after_ending_panicked(
     if free(shared, &mut state, record) {
         state.retained += 1;
         set_last_run(&mut state, record);
+        set_agent_of_newest_accepted_run(&mut state, record);
         record.unbind_context();
     }
 }
@@ -1085,11 +1088,12 @@ async fn journal_ending(
     let _ = journal.append_until_recorded(emitted_terminal).await;
 }
 
-/// Frees the session and makes the run its last run (see
-/// [`set_last_run`]). If the caller asks, also counts the run as held for
-/// the retention window. Then cancels any approvals still waiting under the
-/// run's id, as the server does when a request ends, and marks the run's
-/// ending settled.
+/// Frees the session, records the run as the session's last run
+/// ([`set_last_run`]) and its agent as the session's agent
+/// ([`set_agent_of_newest_accepted_run`]). If the caller asks, also counts
+/// the run as held for the retention window. Then cancels any approvals
+/// still waiting under the run's id, as the server does when a request
+/// ends, and marks the run's ending settled.
 ///
 /// Callers call this once [`journal_ending`] returns: when the journal has
 /// taken the run's ending, or when the journal is fenced (two writers
@@ -1110,6 +1114,7 @@ async fn finish_run(shared: &Shared, session: &SessionRecord, record: &RunRecord
         let mut state = session.lock();
         free(shared, &mut state, record);
         set_last_run(&mut state, record);
+        set_agent_of_newest_accepted_run(&mut state, record);
         if retained {
             state.retained += 1;
         }
@@ -1134,6 +1139,15 @@ fn set_last_run(state: &mut super::record::SessionState, record: &RunRecord) {
         .filter(|status| status.is_terminal());
     if let Some(status) = ending_status {
         state.last_run = Some((record.id, status));
+    }
+}
+
+/// Records the run's agent as the session's agent, if the run was ever
+/// accepted (it has facts). This holds even if its ending never made it
+/// into the journal. A run that was never accepted changes nothing.
+fn set_agent_of_newest_accepted_run(state: &mut super::record::SessionState, record: &RunRecord) {
+    if let Some(facts) = record.facts() {
+        state.agent_of_newest_accepted_run = Some(facts.run().agent.clone());
     }
 }
 
