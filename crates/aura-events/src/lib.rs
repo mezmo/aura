@@ -375,6 +375,56 @@ impl From<SessionId> for String {
 
 string_newtype_surface!(SessionId);
 
+/// The UUID namespace for session ids made from a name.
+const SESSION_NAME_NAMESPACE: uuid::Uuid =
+    uuid::Uuid::from_u128(0x8832_e28e_2d5c_4439_928d_4307_5c0a_00b2);
+
+impl SessionId {
+    /// A new session's id: `cs_` and the 32 hex digits of a random UUID.
+    pub fn mint() -> Self {
+        Self(format!("cs_{}", uuid::Uuid::new_v4().simple()))
+    }
+
+    /// Turns a session name into a session id of the form `cs_` plus 32
+    /// lowercase hex digits, the same form [`SessionId::mint`] makes.
+    ///
+    /// ASCII letters are lowercased first, so `Nightly` and `nightly` give
+    /// the same id. Other characters are kept as they are. Then:
+    ///
+    /// - `cs_` plus 32 hex digits is already an id, and is kept.
+    /// - 32 hex digits on their own get `cs_` added.
+    /// - A hyphenated UUID drops its hyphens and gets `cs_` added, so it
+    ///   gives the same id as its 32 hex digits.
+    /// - Anything else is hashed into a version 5 UUID under
+    ///   `SESSION_NAME_NAMESPACE`.
+    ///
+    /// The same name always gives the same id, and an id passed back in
+    /// comes out unchanged.
+    pub fn from_name(name: Self) -> Self {
+        let is_32_hex_digits =
+            |text: &str| text.len() == 32 && text.bytes().all(|byte| byte.is_ascii_hexdigit());
+        // 36 characters is the hyphenated form alone: the parser also reads
+        // the braced and `urn:uuid:` forms, which are longer.
+        let hyphenated_uuid = |text: &str| {
+            (text.len() == 36)
+                .then(|| uuid::Uuid::try_parse(text).ok())
+                .flatten()
+        };
+        let mut name = name.0;
+        name.make_ascii_lowercase();
+        match name.strip_prefix("cs_") {
+            Some(digits) if is_32_hex_digits(digits) => Self(name),
+            _ if is_32_hex_digits(&name) => Self(format!("cs_{name}")),
+            _ => {
+                let uuid = hyphenated_uuid(&name).unwrap_or_else(|| {
+                    uuid::Uuid::new_v5(&SESSION_NAME_NAMESPACE, name.as_bytes())
+                });
+                Self(format!("cs_{}", uuid.simple()))
+            }
+        }
+    }
+}
+
 uuid_newtype! {
     /// Identifier for one run: a unit of work within a session, from a prompt
     /// to a terminal state. It is not [`EmittingAgent::agent_id`], which
@@ -1989,6 +2039,156 @@ mod tests {
         assert_eq!(nonempty, String::from("s"));
         assert_eq!(nonempty.as_str(), plain.as_str());
         assert_eq!(nonempty.to_string(), plain.into_string());
+    }
+
+    fn session_id(id: &str) -> SessionId {
+        SessionId::new(id).expect("a session id")
+    }
+
+    /// The id `SessionId::from_name` gives for the given name.
+    fn id_for(name: &str) -> String {
+        SessionId::from_name(session_id(name)).into()
+    }
+
+    /// Whether the given id is `cs_` and 32 lowercase hex digits.
+    fn is_in_the_minted_form(id: &str) -> bool {
+        id.strip_prefix("cs_").is_some_and(|digits| {
+            digits.len() == 32
+                && digits
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+    }
+
+    #[test]
+    fn a_minted_id_is_cs_and_32_lowercase_hex_digits_and_each_is_new() {
+        let first = SessionId::mint();
+        let second = SessionId::mint();
+        assert_ne!(first, second);
+        for id in [&first, &second] {
+            assert!(is_in_the_minted_form(id.as_str()), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_minted_id_is_itself_as_a_name() {
+        let minted = SessionId::mint();
+        assert_eq!(SessionId::from_name(minted.clone()), minted);
+    }
+
+    /// Each row is a name and the id it turns into.
+    #[test]
+    fn a_name_that_is_an_id_or_its_digits_stands_for_that_id_in_lower_case() {
+        for (name, id) in [
+            (
+                "cs_0123456789abcdef0123456789abcdef",
+                "cs_0123456789abcdef0123456789abcdef",
+            ),
+            (
+                "CS_0123456789ABCDEF0123456789abcdef",
+                "cs_0123456789abcdef0123456789abcdef",
+            ),
+            (
+                "cs_0123456789AbCdEf0123456789aBcDeF",
+                "cs_0123456789abcdef0123456789abcdef",
+            ),
+            (
+                "0123456789ABCDEF0123456789ABCDEF",
+                "cs_0123456789abcdef0123456789abcdef",
+            ),
+            (
+                "0123456789abcdef0123456789abcdef",
+                "cs_0123456789abcdef0123456789abcdef",
+            ),
+            (
+                "01234567-89ab-cdef-0123-456789abcdef",
+                "cs_0123456789abcdef0123456789abcdef",
+            ),
+            (
+                "01234567-89AB-CDEF-0123-456789ABCDEF",
+                "cs_0123456789abcdef0123456789abcdef",
+            ),
+        ] {
+            assert_eq!(id_for(name), id, "{name}");
+        }
+    }
+
+    /// The expected id for `foobar` was worked out by hand, not with this
+    /// code. If the namespace or the hashing changes, every hashed name
+    /// would point at a different session, and this test catches that.
+    #[test]
+    fn other_text_is_hashed_with_its_ascii_letters_in_lower_case() {
+        assert_eq!(id_for("foobar"), "cs_4687a6a039fb57c4bb29818011c25f6c");
+        assert_eq!(id_for("Foobar"), id_for("foobar"));
+        assert_eq!(id_for("FOOBAR"), id_for("foobar"));
+        assert_eq!(id_for("foobar"), id_for("foobar"));
+        assert_ne!(id_for("nightly-report"), id_for("foobar"));
+        assert!(is_in_the_minted_form(&id_for("nightly-report")));
+    }
+
+    #[test]
+    fn only_ascii_letters_are_folded() {
+        assert_ne!(id_for("É"), id_for("é"));
+        assert_ne!(id_for("AΣ"), id_for("aσ"));
+        for name in ["É", "é", "AΣ", "aσ"] {
+            assert_eq!(id_for(name), id_for(name), "{name}");
+            assert!(is_in_the_minted_form(&id_for(name)), "{name}");
+        }
+    }
+
+    /// These are all hashed like plain text, and none is used as an id
+    /// directly:
+    ///
+    /// - `cs_` followed by something other than 32 hex digits.
+    /// - A UUID written any way but hyphenated or as 32 hex digits.
+    /// - A hyphenated UUID with a hyphen out of place or a letter past `f`.
+    /// - A lane id.
+    #[test]
+    fn a_name_not_in_the_minted_form_is_hashed() {
+        let id_from_the_uuid = "cs_0123456789abcdef0123456789abcdef";
+        for name in [
+            "{01234567-89ab-cdef-0123-456789abcdef}",
+            "urn:uuid:01234567-89ab-cdef-0123-456789abcdef",
+            "cs_01234567-89ab-cdef-0123-456789abcdef",
+            "012345678-9ab-cdef-0123-456789abcdef",
+            "01234567-89ab-cdef-0123-456789abcdeg",
+        ] {
+            assert_ne!(id_for(name), id_from_the_uuid, "{name}");
+            assert!(is_in_the_minted_form(&id_for(name)), "{name}");
+        }
+        for name in [
+            "cs_",
+            "cs_0123456789abcdef0123456789abcde",
+            "cs_0123456789abcdef0123456789abcdef0",
+            "cs_0123456789abcdef0123456789abcdeg",
+            "cs-0123456789abcdef0123456789abcdef",
+            "0123456789abcdef0123456789abcde",
+            "cs_0123456789abcdef0123456789abcdef:solo:0",
+            "chat:solo:0",
+        ] {
+            let id = id_for(name);
+            assert!(is_in_the_minted_form(&id), "{name}: {id}");
+            assert_ne!(id, name.to_ascii_lowercase(), "{name}");
+            assert_ne!(id, format!("cs_{}", name.to_ascii_lowercase()), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_id_a_name_gives_stands_for_itself() {
+        for name in [
+            "foobar",
+            "Foobar",
+            "É",
+            "aσ",
+            "01234567-89ab-cdef-0123-456789abcdef",
+            "0123456789ABCDEF0123456789ABCDEF",
+            "CS_0123456789ABCDEF0123456789ABCDEF",
+            "chat:solo:0",
+        ] {
+            let once = SessionId::from_name(session_id(name));
+            let twice = SessionId::from_name(once.clone());
+            assert_eq!(twice, once, "{name}");
+        }
     }
 }
 
