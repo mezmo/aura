@@ -11,9 +11,9 @@ use aura_events::{AgentInfo, McpServerOverview};
 
 use super::registry::CommandContext;
 use crate::theme::{AuraStyle, Themed};
-use crate::ui::prompt::redraw_input_frame;
+use crate::ui::prompt::{InputFrameDrawn, redraw_input_frame};
 
-pub(crate) fn handle_mcp(ctx: &mut CommandContext, args: &str) {
+pub(crate) fn handle_mcp(ctx: &mut CommandContext, args: &str) -> InputFrameDrawn {
     match args.trim() {
         "" => {
             let agent = ctx.rt.block_on(ctx.backend.startup_agent_overview());
@@ -33,7 +33,7 @@ pub(crate) fn handle_mcp(ctx: &mut CommandContext, args: &str) {
              Run /mcp to list configured servers, or /mcp add to set one up."
         ),
     }
-    redraw_input_frame();
+    redraw_input_frame()
 }
 
 /// A known-empty server set gets the setup nudge, mirroring the startup CTA;

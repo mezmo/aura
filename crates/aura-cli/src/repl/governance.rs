@@ -3,6 +3,7 @@
 use super::registry::{CommandContext, CommandOutcome};
 use crate::backend::Backend;
 use crate::theme::{AuraStyle, Themed};
+use crate::ui::prompt::redraw_input_frame;
 
 /// Handle `/governance [subcommand]`.
 ///
@@ -26,7 +27,7 @@ pub(crate) fn handle_governance(ctx: &mut CommandContext, args: &str) -> Command
                     .themed(AuraStyle::Muted),
                 "Display the instance ID for each loaded agent config".themed(AuraStyle::Muted),
             );
-            CommandOutcome::Handled
+            CommandOutcome::Handled(redraw_input_frame())
         }
     }
 }
@@ -46,7 +47,7 @@ fn handle_sync(ctx: &mut CommandContext) -> CommandOutcome {
                  • pass --config <path> to specify a config file or directory"
                     .themed(AuraStyle::Muted)
             );
-            CommandOutcome::Handled
+            CommandOutcome::Handled(redraw_input_frame())
         }
         #[cfg(feature = "standalone-cli")]
         Backend::Direct(direct) => ctx.rt.block_on(run_sync_standalone(direct)),
@@ -68,7 +69,7 @@ fn handle_info(ctx: &mut CommandContext) -> CommandOutcome {
                  • pass --config <path> to specify a config file or directory"
                     .themed(AuraStyle::Muted)
             );
-            CommandOutcome::Handled
+            CommandOutcome::Handled(redraw_input_frame())
         }
         #[cfg(feature = "standalone-cli")]
         Backend::Direct(direct) => run_info_standalone(direct),
@@ -113,7 +114,7 @@ async fn run_sync_standalone(direct: &crate::backend::direct::DirectBackend) -> 
                         "Failed to create webhook client".themed(AuraStyle::Emphasis),
                         format!("{e}").themed(AuraStyle::Error)
                     );
-                    return CommandOutcome::Handled;
+                    return CommandOutcome::Handled(redraw_input_frame());
                 }
             };
 
@@ -147,7 +148,7 @@ async fn run_sync_standalone(direct: &crate::backend::direct::DirectBackend) -> 
         "Finished governence sync".themed(AuraStyle::Primary)
     );
 
-    CommandOutcome::Handled
+    CommandOutcome::Handled(redraw_input_frame())
 }
 
 /// Display instance IDs in standalone mode.
@@ -177,5 +178,5 @@ fn run_info_standalone(direct: &crate::backend::direct::DirectBackend) -> Comman
         );
     }
     println!();
-    CommandOutcome::Handled
+    CommandOutcome::Handled(redraw_input_frame())
 }

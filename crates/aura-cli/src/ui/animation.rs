@@ -249,6 +249,10 @@ impl WaveAnimation {
                 }
 
                 if check_resize().is_some() {
+                    // The input line is copied before the terminal is locked:
+                    // a key reader holds the input line while it waits for the
+                    // terminal, so the locks are taken in that order only.
+                    let typed = input_buf.lock().map(|buf| buf.clone()).unwrap_or_default();
                     let _term = lock_term();
                     let mut stdout = io::stdout();
                     let _ = execute!(
@@ -282,9 +286,7 @@ impl WaveAnimation {
                     println!("{bottom}");
                     cache_anim_lines(&top, &bottom);
                     redraw_input_frame();
-                    if let Ok(buf) = input_buf.lock() {
-                        render_input_line(&buf);
-                    }
+                    render_input_line(&typed);
                     continue;
                 }
 
@@ -575,6 +577,10 @@ impl ToolStatusAnimation {
                 }
 
                 if check_resize().is_some() {
+                    // The input line is copied before the terminal is locked:
+                    // a key reader holds the input line while it waits for the
+                    // terminal, so the locks are taken in that order only.
+                    let typed = input_buf.lock().map(|buf| buf.clone()).unwrap_or_default();
                     let _term = lock_term();
                     let mut stdout = io::stdout();
                     let _ = execute!(
@@ -595,9 +601,7 @@ impl ToolStatusAnimation {
                     println!("{tl}");
                     cache_anim_lines(&bl, &tl);
                     redraw_input_frame();
-                    if let Ok(buf) = input_buf.lock() {
-                        render_input_line(&buf);
-                    }
+                    render_input_line(&typed);
                     continue;
                 }
 

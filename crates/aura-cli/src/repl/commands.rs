@@ -6,20 +6,20 @@ use std::sync::atomic::Ordering;
 
 use crate::api::types::DisplayEvent;
 use crate::backend::Backend;
-use crate::event_names;
-use crate::repl::conversations::ConversationStore;
+use crate::repl::conversations::{ConversationStore, short_conversation_id};
 use crate::repl::history::ConversationHistory;
 use crate::repl::input_reader::{AuraHelper, HISTORY_COUNT, HISTORY_DEPTH};
 use crate::ui::prompt::{
-    clear_display_events, clear_stream_events, clear_stream_panel_in_place, extend_display_events,
-    get_model_cache, get_model_matches, is_expanded_output, last_sse_event, list_conversations,
-    load_and_restore_sse_events, print_help, print_welcome_state, record_session_event,
+    InputFrameDrawn, clear_display_events, clear_stream_events, clear_stream_panel_in_place,
+    extend_display_events, get_model_cache, get_model_matches, is_expanded_output,
+    list_conversations, load_and_restore_sse_events, print_help, print_welcome_state,
     redraw_input_frame, replay_event_log_global, reset_session_status, reset_status_bar_tokens,
     seed_model_cache, set_expanded_output, set_mid_stream_history, set_selected_model,
     set_stream_conv_dir, set_stream_show_all, set_welcome_state, toggle_stream_panel,
     with_event_log,
 };
 use crate::ui::state::{RESUME_MATCHES, get_tab_select_index, set_tab_select_index};
+use crate::ui::status_bar::{ConversationReadings, take_up_conversation};
 use crate::ui::welcome::WelcomeState;
 
 fn set_model_and_print_overview(
@@ -29,6 +29,18 @@ fn set_model_and_print_overview(
     backend: &Backend,
 ) {
     set_selected_model(Some(model_id.clone()));
+    // The pick may change the agent of a session that already has runs, so
+    // its first start goes unchecked. A new session's first start has
+    // nothing to check against, so it stays checked, which catches a run
+    // another client starts there first.
+    if let Some(http) = backend.as_http()
+        && matches!(
+            crate::ui::state::shown_session(),
+            Some(crate::ui::state::ShownSession::MaybeOnServer(_))
+        )
+    {
+        http.skip_agent_check_on_next_start();
+    }
     if let Some(store) = conv_store {
         store.save_model(&model_id);
     }
@@ -58,34 +70,38 @@ fn model_matches_for_command(filter: &str) -> Vec<String> {
 /// Handle the `/clear` command: save/delete the current conversation, reset state,
 /// and redisplay the welcome screen.
 pub(crate) fn handle_clear(
+    backend: &Backend,
     conversation: &mut ConversationHistory,
     conv_store: &mut Option<ConversationStore>,
     input_reader: &mut Editor<AuraHelper, DefaultHistory>,
-) {
+) -> InputFrameDrawn {
     // Save current conversation if it has content, or delete if never started
     if let Some(store) = conv_store {
-        if conversation.messages().len() > 1 {
-            with_event_log(|log| {
-                store.save_all(conversation.messages(), log, is_expanded_output())
-            });
-        } else {
-            store.delete();
-        }
+        store.save_or_delete(conversation);
     }
     conversation.clear();
+    crate::ui::session_watch::stop();
+    if let Some(http) = backend.as_http() {
+        http.check_agent_on_every_start();
+    }
     clear_display_events();
     clear_stream_events();
     set_selected_model(None);
     crate::ui::prompt::reset_orch_tools();
     crate::ui::prompt::reset_task_colors();
-    *conv_store = ConversationStore::new().ok();
-    set_stream_conv_dir(conv_store.as_ref().map(|s| s.dir().to_path_buf()));
+    *conv_store = backend.new_conversation().ok();
+    set_stream_conv_dir(
+        conv_store
+            .as_ref()
+            .and_then(|s| s.dir().map(std::path::Path::to_path_buf)),
+    );
     // Reset history for the new conversation
     input_reader.clear_history().ok();
     HISTORY_COUNT.store(0, Ordering::Relaxed);
     HISTORY_DEPTH.store(0, Ordering::Relaxed);
     set_mid_stream_history(Vec::new());
     // Pick fresh welcome for the new conversation
+    crate::repl::r#loop::show_session_of_conversation(backend, conversation, conv_store);
     set_welcome_state(WelcomeState::pick());
 
     // Clear the screen and reprint the welcome
@@ -99,20 +115,20 @@ pub(crate) fn handle_clear(
     reset_session_status();
     print_welcome_state();
 
-    redraw_input_frame();
+    redraw_input_frame()
 }
 
 /// Handle the `/help` command.
-pub(crate) fn handle_help() {
+pub(crate) fn handle_help() -> InputFrameDrawn {
     print_help();
-    redraw_input_frame();
+    redraw_input_frame()
 }
 
 /// Handle the `/expand` command: toggle expanded output and replay the event log.
 pub(crate) fn handle_expand(
     conversation: &ConversationHistory,
     conv_store: &Option<ConversationStore>,
-) {
+) -> InputFrameDrawn {
     let expanded = !is_expanded_output();
     set_expanded_output(expanded);
     set_stream_show_all(expanded);
@@ -121,7 +137,7 @@ pub(crate) fn handle_expand(
     if let Some(store) = conv_store {
         with_event_log(|log| store.save_all(conversation.messages(), log, expanded));
     }
-    redraw_input_frame();
+    redraw_input_frame()
 }
 
 /// Handle the `/stream` command: toggle the stream panel.
@@ -129,18 +145,184 @@ pub(crate) fn handle_expand(
 /// Called after the main loop has already erased the input frame and
 /// reset geometry, so we only need to clear old panel content, toggle,
 /// and redraw.
-pub(crate) fn handle_stream() {
+pub(crate) fn handle_stream() -> InputFrameDrawn {
     // Clear the panel area BEFORE toggling so we erase the old content
     // when hiding, or clear stale content when showing.
     clear_stream_panel_in_place();
     toggle_stream_panel();
-    redraw_input_frame();
+    redraw_input_frame()
 }
 
 /// Handle the `/conversations` command.
-pub(crate) fn handle_conversations() {
-    list_conversations();
-    redraw_input_frame();
+/// Handle the `/conversations` command. Over the runtime API the
+/// conversations are the server's sessions a prompt can run on; otherwise
+/// they are the ones kept on disk.
+pub(crate) fn handle_conversations(
+    rt: &tokio::runtime::Runtime,
+    backend: &Backend,
+) -> InputFrameDrawn {
+    match backend
+        .as_http()
+        .filter(|http| http.runtime_client().is_some())
+    {
+        Some(http) => list_conversations_on_server(rt, http),
+        None => list_conversations(),
+    }
+    redraw_input_frame()
+}
+
+/// Lists the conversations kept on the server, newest first as the server
+/// lists them, with each one's agent and state.
+fn list_conversations_on_server(
+    rt: &tokio::runtime::Runtime,
+    http: &crate::backend::http::HttpBackend,
+) {
+    let sessions = match rt.block_on(http.list_sessions()) {
+        Ok(sessions) => sessions,
+        Err(error) => {
+            println!(
+                "{}",
+                format!("error: could not list the server's sessions: {error}")
+                    .themed(AuraStyle::Error)
+            );
+            return;
+        }
+    };
+    let conversations: Vec<_> = sessions
+        .into_iter()
+        .filter(|session| crate::api::runtime::starts_run_on(&session.session_id))
+        .collect();
+    if conversations.is_empty() {
+        println!("No conversations on the server.");
+        return;
+    }
+    println!("Conversations on the server:");
+    println!();
+    for session in &conversations {
+        println!(
+            "  {} {} {}",
+            short_conversation_id(session.session_id.as_str()).themed(AuraStyle::Identifier),
+            session.agent.as_str().themed(AuraStyle::Primary),
+            session.state.as_str().themed(AuraStyle::Muted),
+        );
+    }
+    println!();
+    println!(
+        "{}",
+        "Use /resume <id> to continue a conversation.".themed(AuraStyle::Muted),
+    );
+}
+
+/// The session the given text names when it is a whole session id: 32 hex
+/// digits, with or without `cs_`.
+pub(crate) fn whole_session_id(text: &str) -> Option<aura_events::SessionId> {
+    let digits = text.strip_prefix("cs_").unwrap_or(text);
+    let is_whole = digits.len() == 32
+        && digits
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    is_whole
+        .then(|| aura_events::SessionId::new(format!("cs_{digits}")).ok())
+        .flatten()
+}
+
+/// The conversation kept on the server that the given id or start of an id
+/// names, with or without `cs_`.
+///
+/// A whole id is taken as it is, so a session the server does not list can
+/// still be named. A start of an id is matched against the server's list
+/// and the sessions saved on this machine.
+/// While `AURA_EXTRA_HEADERS` locks the CLI to a session, only that session
+/// can be resumed.
+///
+/// Returns why none can be resumed otherwise, for the caller to show.
+pub(crate) fn find_conversation_on_server(
+    rt: &tokio::runtime::Runtime,
+    http: &crate::backend::http::HttpBackend,
+    id_or_start: &str,
+) -> Result<aura_events::SessionId, String> {
+    let session = match whole_session_id(id_or_start) {
+        Some(session) => session,
+        None => {
+            // The sessions saved on this machine count too, so a session
+            // the server no longer lists, or a server that cannot list
+            // them, can still be resumed from its saved copy.
+            let listed = rt.block_on(http.list_sessions());
+            let mut sessions = crate::api::session_history::saved_session_ids();
+            if let Ok(listed) = &listed {
+                sessions.extend(listed.iter().map(|session| session.session_id.clone()));
+            }
+            let mut matches = conversations_starting_with(sessions, id_or_start);
+            if let (true, Err(error)) = (matches.is_empty(), &listed) {
+                return Err(format!("could not list the server's sessions: {error}"));
+            }
+            match matches.len() {
+                1 => matches.remove(0),
+                0 => {
+                    return Err(format!(
+                        "No conversation found matching '{id_or_start}' on the server or saved on this machine."
+                    ));
+                }
+                _ => {
+                    let listed: Vec<&str> = matches
+                        .iter()
+                        .map(|session| short_conversation_id(session.as_str()))
+                        .collect();
+                    return Err(format!(
+                        "Ambiguous id '{id_or_start}'. Matching conversations: {}",
+                        listed.join(", ")
+                    ));
+                }
+            }
+        }
+    };
+    if let Some(conflict) = http.session_name_from_headers().and_then(|name| {
+        ConversationStore::kept_on_server(&session).conflict_with_session_name_from_headers(name)
+    }) {
+        return Err(conflict);
+    }
+    Ok(session)
+}
+
+/// The given sessions that are conversations whose id starts with the given
+/// start, with or without `cs_`, sorted with no repeats.
+fn conversations_starting_with(
+    sessions: Vec<aura_events::SessionId>,
+    id_or_start: &str,
+) -> Vec<aura_events::SessionId> {
+    let mut matches: Vec<aura_events::SessionId> = sessions
+        .into_iter()
+        .filter(crate::api::runtime::starts_run_on)
+        .filter(|session| {
+            crate::repl::conversations::conversation_id_starts_with(session.as_str(), id_or_start)
+        })
+        .collect();
+    matches.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    matches.dedup();
+    matches
+}
+
+/// Puts the prompts of a conversation read back from the server in the
+/// input history, oldest first.
+pub(crate) fn load_input_history_from_conversation(
+    conversation: &ConversationHistory,
+    input_reader: &mut Editor<AuraHelper, DefaultHistory>,
+) {
+    let mut entries: Vec<String> = conversation
+        .messages()
+        .iter()
+        .filter(|message| message.role == "user")
+        .filter_map(|message| message.content.clone())
+        .collect();
+    // Collapse contiguous duplicate entries so up/down navigation skips them.
+    entries.dedup();
+    input_reader.clear_history().ok();
+    HISTORY_COUNT.store(entries.len(), Ordering::Relaxed);
+    for entry in &entries {
+        let _ = input_reader.add_history_entry(entry);
+    }
+    set_mid_stream_history(entries);
+    HISTORY_DEPTH.store(0, Ordering::Relaxed);
 }
 
 /// Repaint everything after a theme switch — erases the input frame,
@@ -150,23 +332,21 @@ pub(crate) fn handle_conversations() {
 ///
 /// Call this after `set_theme(...)` (or after `restore_style_preview_original`)
 /// to make the change visible.
-pub(crate) fn repaint_after_style_change() {
+pub(crate) fn repaint_after_style_change() -> InputFrameDrawn {
     crate::ui::prompt::erase_input_frame();
     replay_event_log_global();
-    redraw_input_frame();
+    let input_frame = redraw_input_frame();
     crate::ui::state::FORCE_REPAINT.store(true, std::sync::atomic::Ordering::Relaxed);
+    input_frame
 }
 
 /// Apply a style by name and live-repaint the visible scrollback. Used by
-/// `handle_style` (Enter path) and the Tab preview handler. Returns `true`
-/// if the name resolved to a known theme and was applied.
-pub(crate) fn apply_style_live(name: &str) -> bool {
-    let Some(t) = crate::theme::theme_by_name(name) else {
-        return false;
-    };
+/// `handle_style` (Enter path) and the Tab preview handler. Returns `None`
+/// if the name is not a known theme.
+pub(crate) fn apply_style_live(name: &str) -> Option<InputFrameDrawn> {
+    let t = crate::theme::theme_by_name(name)?;
     crate::theme::set_theme(t);
-    repaint_after_style_change();
-    true
+    Some(repaint_after_style_change())
 }
 
 /// Persist the active theme to `~/.aura/cli.toml` after a `/style` commit.
@@ -190,7 +370,7 @@ fn save_active_style() {
 /// With an argument: switches to the named style. Tab-completion populates
 /// `STYLE_MATCHES`; if the user pressed Tab and then Enter, the selected
 /// match wins over the literal arg text.
-pub(crate) fn handle_style(arg: &str) {
+pub(crate) fn handle_style(arg: &str) -> InputFrameDrawn {
     use crate::theme::{STYLE_NAMES, theme};
     use crate::ui::state::STYLE_MATCHES;
 
@@ -231,14 +411,15 @@ pub(crate) fn handle_style(arg: &str) {
                 format!("Available: {}", STYLE_NAMES.join(", ")).themed(AuraStyle::Muted),
             );
             println!("{}", "Usage: /style <name>".themed(AuraStyle::Muted));
-            redraw_input_frame();
+            redraw_input_frame()
         }
         Some(name) => {
             // Tab-preview may have already applied this theme; commit by
             // dropping the captured "revert target" so Esc no longer reverts.
             crate::ui::prompt::clear_style_preview_original();
-            if apply_style_live(&name) {
+            if let Some(input_frame) = apply_style_live(&name) {
                 save_active_style();
+                input_frame
             } else {
                 println!(
                     "{}",
@@ -248,34 +429,54 @@ pub(crate) fn handle_style(arg: &str) {
                     "{}",
                     format!("Available: {}", STYLE_NAMES.join(", ")).themed(AuraStyle::Muted),
                 );
-                redraw_input_frame();
+                redraw_input_frame()
             }
         }
     }
 }
 
 /// Handle the `/rename <name>` command.
-pub(crate) fn handle_rename(arg: &str, conv_store: &Option<ConversationStore>) {
+pub(crate) fn handle_rename(arg: &str, conv_store: &Option<ConversationStore>) -> InputFrameDrawn {
     if arg.is_empty() {
         println!("Usage: /rename <name>");
+    } else if let Some(store) = conv_store.as_ref().filter(|store| store.dir().is_none()) {
+        // The server keeps no name for a session.
+        println!(
+            "Conversation {} is kept on the server, which keeps no name for it.",
+            short_conversation_id(&store.uuid)
+        );
     } else if let Some(store) = conv_store {
         store.set_name(arg);
         println!("Conversation renamed to: {}", arg);
     } else {
         println!("No active conversation to rename.");
     }
-    redraw_input_frame();
+    redraw_input_frame()
+}
+
+/// What `/resume` did.
+pub(crate) enum ResumeOutcome {
+    NotResumed(InputFrameDrawn),
+    /// A conversation was resumed, with the input it had pending.
+    Resumed {
+        pending_input: Option<String>,
+        input_frame: InputFrameDrawn,
+    },
+    /// The conversation to resume is kept on the server as the given
+    /// session, which the REPL reads back.
+    OnServer(aura_events::SessionId),
 }
 
 /// Handle the `/resume <id or name>` command.
-/// Returns the new initial_input if any was loaded from the resumed conversation.
 pub(crate) fn handle_resume(
     arg: &str,
     conversation: &mut ConversationHistory,
     conv_store: &mut Option<ConversationStore>,
     input_reader: &mut Editor<AuraHelper, DefaultHistory>,
     system_prompt: Option<&str>,
-) -> Option<String> {
+    rt: &tokio::runtime::Runtime,
+    backend: &Backend,
+) -> ResumeOutcome {
     // Check if a conversation was selected via Tab (before empty check)
     if let Some(tab_idx) = get_tab_select_index() {
         let resume_matches = RESUME_MATCHES.lock().map(|g| g.clone()).unwrap_or_default();
@@ -288,6 +489,8 @@ pub(crate) fn handle_resume(
                 conv_store,
                 input_reader,
                 system_prompt,
+                rt,
+                backend,
             );
         }
         set_tab_select_index(None);
@@ -295,8 +498,19 @@ pub(crate) fn handle_resume(
     if arg.is_empty() {
         println!("Usage: /resume <id or name>");
         println!("Use /conversations to list available conversations.");
-        redraw_input_frame();
-        return None;
+        return ResumeOutcome::NotResumed(redraw_input_frame());
+    }
+    if let Some(http) = backend
+        .as_http()
+        .filter(|http| http.runtime_client().is_some())
+    {
+        return match find_conversation_on_server(rt, http, arg) {
+            Ok(session) => ResumeOutcome::OnServer(session),
+            Err(why) => {
+                println!("{}", why.themed(AuraStyle::Error));
+                ResumeOutcome::NotResumed(redraw_input_frame())
+            }
+        };
     }
     // Use find_matching to resolve by UUID prefix or name substring
     let matches = ConversationStore::find_matching(arg);
@@ -305,13 +519,12 @@ pub(crate) fn handle_resume(
     } else if matches.is_empty() {
         println!("No conversation found matching '{}'.", arg);
         println!("Use /conversations to list available conversations.");
-        redraw_input_frame();
-        return None;
+        return ResumeOutcome::NotResumed(redraw_input_frame());
     } else {
         // Ambiguous — shouldn't happen if Enter gating works, but handle gracefully
         println!("Ambiguous match '{}'. Matching conversations:", arg);
         for (uuid, name) in &matches {
-            let short = &uuid[..8.min(uuid.len())];
+            let short = short_conversation_id(uuid);
             let display_name = if name.is_empty() {
                 "(untitled)"
             } else {
@@ -319,62 +532,58 @@ pub(crate) fn handle_resume(
             };
             println!("  {} {}", short, display_name);
         }
-        redraw_input_frame();
-        return None;
+        return ResumeOutcome::NotResumed(redraw_input_frame());
     };
+    if let Some(conflict) = backend.session_name_from_headers().and_then(|name| {
+        ConversationStore::open(&full_uuid)
+            .ok()?
+            .conflict_with_session_name_from_headers(name)
+    }) {
+        println!("{}", conflict.themed(AuraStyle::Error));
+        return ResumeOutcome::NotResumed(redraw_input_frame());
+    }
     // Save current conversation before switching, or delete if never started
     if let Some(store) = conv_store {
-        if conversation.messages().len() > 1 {
-            with_event_log(|log| {
-                store.save_all(conversation.messages(), log, is_expanded_output())
-            });
-        } else {
-            store.delete();
-        }
+        store.save_or_delete(conversation);
     }
     let mut new_initial_input = None;
-    match resume_conversation(&full_uuid, system_prompt) {
+    let input_frame = match resume_conversation(&full_uuid, system_prompt) {
         Some((store, history, events, was_expanded, _usage_totals)) => {
             *conv_store = Some(store);
-            set_stream_conv_dir(conv_store.as_ref().map(|s| s.dir().to_path_buf()));
+            crate::ui::session_watch::stop();
+            set_stream_conv_dir(
+                conv_store
+                    .as_ref()
+                    .and_then(|s| s.dir().map(std::path::Path::to_path_buf)),
+            );
             *conversation = history;
             clear_display_events();
             extend_display_events(events);
             set_expanded_output(was_expanded);
             // Restore SSE stream panel events
-            if let Some(s) = conv_store {
-                load_and_restore_sse_events(s.dir());
+            if let Some(dir) = conv_store.as_ref().and_then(ConversationStore::dir) {
+                load_and_restore_sse_events(dir);
             }
-            // A different conversation: drop the previous one's reported
-            // model, window, MCP tally, and context size before replaying.
-            reset_session_status();
-            // Restore selected model and model cache
-            if let Some(s) = conv_store {
-                if let Some(model) = s.load_model() {
-                    set_selected_model(Some(model));
-                } else {
-                    set_selected_model(None);
-                }
-                if let Some(models) = s.load_models_cache() {
-                    seed_model_cache(models);
-                }
-            }
-            // The display-event replay below carries no session metadata, so
-            // seed the model, window, and MCP tally from the resumed
-            // conversation's own last report — unless the selected model has
-            // changed since that turn, in which case they describe another
-            // model and stay blank until the next turn reports, as after
-            // /model. This runs after the selected model is restored because
-            // that forgets the window on a change.
-            if conv_store
-                .as_ref()
-                .is_some_and(ConversationStore::selected_model_matches_last_turn)
-            {
-                for name in [event_names::SESSION_INFO, event_names::MCP_STATUS] {
-                    if let Some(val) = last_sse_event(name) {
-                        record_session_event(name, &val);
+            // A different conversation takes the status line, with its
+            // selected model. The display-event replay below carries no
+            // session metadata, so the model, window, and MCP tally come
+            // from the resumed conversation's own last report, unless the
+            // selected model has changed since that turn. Then they describe
+            // another model and stay blank until the next turn reports, as
+            // after /model. The replay restores the context size.
+            match conv_store {
+                Some(s) => {
+                    let readings = if s.selected_model_matches_last_turn() {
+                        ConversationReadings::newest_in_stream_panel()
+                    } else {
+                        ConversationReadings::default()
+                    };
+                    take_up_conversation(s.load_model(), &readings);
+                    if let Some(models) = s.load_models_cache() {
+                        seed_model_cache(models);
                     }
                 }
+                None => reset_session_status(),
             }
             // Load per-conversation input history for the resumed conversation
             input_reader.clear_history().ok();
@@ -391,23 +600,22 @@ pub(crate) fn handle_resume(
             }
             HISTORY_DEPTH.store(0, Ordering::Relaxed);
             // Pick fresh welcome for the resumed conversation
+            crate::repl::r#loop::show_session_of_conversation(backend, conversation, conv_store);
             set_welcome_state(WelcomeState::pick());
             // Replay the event log so the user sees the conversation
             crate::ui::prompt::erase_input_frame();
             // Replay seeds the token counters from the usage ledger.
             replay_event_log_global();
-            println!(
-                "{}",
-                "Resumed conversation. Continue below.".themed(AuraStyle::Success),
-            );
-            println!();
-            redraw_input_frame();
+            redraw_input_frame()
         }
         None => {
-            redraw_input_frame();
+            return ResumeOutcome::NotResumed(redraw_input_frame());
         }
+    };
+    ResumeOutcome::Resumed {
+        pending_input: new_initial_input,
+        input_frame,
     }
-    new_initial_input
 }
 
 /// Handle the `/model` or `/model <filter>` command.
@@ -416,7 +624,7 @@ pub(crate) fn handle_model(
     conv_store: &Option<ConversationStore>,
     rt: &tokio::runtime::Runtime,
     backend: &Backend,
-) {
+) -> InputFrameDrawn {
     // Check if a model was selected via Tab
     if let Some(tab_idx) = get_tab_select_index() {
         let matches = model_matches_for_command(filter);
@@ -424,8 +632,7 @@ pub(crate) fn handle_model(
             let model_id = model_id.clone();
             set_model_and_print_overview(model_id, conv_store, rt, backend);
             set_tab_select_index(None);
-            redraw_input_frame();
-            return;
+            return redraw_input_frame();
         }
         set_tab_select_index(None);
     }
@@ -470,7 +677,7 @@ pub(crate) fn handle_model(
             }
         }
     }
-    redraw_input_frame();
+    redraw_input_frame()
 }
 
 /// Returned tuple: (store, history, events, expanded,
@@ -500,8 +707,11 @@ pub(crate) fn resume_conversation(
             let was_expanded = store.load_view_expanded();
             let usage_totals = store.load_usage_totals();
 
-            if messages.is_empty() {
-                println!("Conversation {} has no history.", &full_uuid[..8]);
+            if !ConversationStore::is_started(&messages, &events) {
+                println!(
+                    "Conversation {} has no history.",
+                    short_conversation_id(&full_uuid)
+                );
                 return None;
             }
 
@@ -530,7 +740,7 @@ pub(crate) fn resume_conversation(
         Err(matches) => {
             println!("Ambiguous ID '{}'. Matching conversations:", id_prefix);
             for uuid in &matches {
-                println!("  {}", &uuid[..8.min(uuid.len())]);
+                println!("  {}", short_conversation_id(uuid));
             }
             None
         }
@@ -570,7 +780,10 @@ impl TelemetrySubcommand {
 
 /// Handle `/telemetry status | recent [N] | disable`. Inspection and
 /// disable only — opting in happens by sending a message, never here.
-pub(crate) fn handle_telemetry(arg: &str, telemetry: &aura_telemetry::TelemetryHandle) {
+pub(crate) fn handle_telemetry(
+    arg: &str,
+    telemetry: &aura_telemetry::TelemetryHandle,
+) -> InputFrameDrawn {
     let body = match TelemetrySubcommand::parse(arg) {
         TelemetrySubcommand::Status => format_telemetry_status(telemetry),
         TelemetrySubcommand::Recent(n) => format_telemetry_recent(telemetry, n),
@@ -586,7 +799,7 @@ pub(crate) fn handle_telemetry(arg: &str, telemetry: &aura_telemetry::TelemetryH
         ),
     };
     println!("{body}");
-    redraw_input_frame();
+    redraw_input_frame()
 }
 
 pub(crate) fn format_telemetry_disable_result(
@@ -677,6 +890,252 @@ pub(crate) fn format_telemetry_recent(
         }
         Err(e) => format!("could not read inspection log: {e}"),
     }
+}
+
+/// `/sessions`: lists the sessions the server's runtime holds.
+pub(crate) fn handle_sessions(rt: &tokio::runtime::Runtime, backend: &Backend) {
+    let Some(http) = backend.as_http() else {
+        println!("/sessions needs HTTP mode (--api-url).");
+        return;
+    };
+    let sessions = match rt.block_on(http.list_sessions()) {
+        Ok(sessions) => sessions,
+        Err(error) => {
+            println!("{}", format!("error: {error}").themed(AuraStyle::Muted));
+            return;
+        }
+    };
+    if sessions.is_empty() {
+        println!("No sessions.");
+        return;
+    }
+    let id_width = sessions
+        .iter()
+        .map(|session| session.session_id.as_str().len())
+        .max()
+        .unwrap_or(0);
+    println!("Sessions:");
+    println!();
+    for session in &sessions {
+        let client_session = session
+            .client_session_id
+            .as_ref()
+            .map(|id| format!("  chat {}", id.as_str()))
+            .unwrap_or_default();
+        println!(
+            "  {:<id_width$}  {}  {}{}",
+            session.session_id.as_str(),
+            session.state.as_str().themed(AuraStyle::Connector),
+            session.agent.as_str().themed(AuraStyle::Muted),
+            client_session.themed(AuraStyle::Muted),
+        );
+    }
+    println!();
+    println!(
+        "{}",
+        "/attach <session id> to watch one or take control of it".themed(AuraStyle::Muted)
+    );
+}
+
+/// The session `/attach` attaches to.
+///
+/// That is the session picked with Tab, else the only session that matches
+/// what was typed, else the id as typed. Prints a message and returns `None`
+/// when there is no id or the id is not valid.
+pub(crate) fn session_to_attach(args: &str) -> Option<aura_events::SessionId> {
+    let matches = crate::ui::session_list::session_matches();
+    let picked = get_tab_select_index().and_then(|index| matches.get(index).cloned());
+    set_tab_select_index(None);
+    let id = picked
+        .or_else(|| (matches.len() == 1).then(|| matches[0].clone()))
+        .or_else(|| (!args.is_empty()).then(|| args.to_owned()));
+    let Some(id) = id else {
+        println!("Usage: /attach <session id>");
+        return None;
+    };
+    match aura_events::SessionId::new(&id) {
+        // The conversation's prompts already go on its own session. It may
+        // be typed as its id or as the name the id comes from.
+        Ok(session)
+            if crate::ui::state::shown_session().is_some_and(|current| {
+                let current = current.id();
+                *current == session
+                    || *current == aura_events::SessionId::from_name(session.clone())
+            }) =>
+        {
+            println!(
+                "{}",
+                format!(
+                    "{session} is this conversation's session, so there is nothing to attach to."
+                )
+                .themed(AuraStyle::Muted)
+            );
+            None
+        }
+        Ok(session) => Some(session),
+        Err(error) => {
+            println!("{}", format!("error: {error}").themed(AuraStyle::Muted));
+            None
+        }
+    }
+}
+
+/// Asks whether to watch the given session or take control of it.
+///
+/// The question and the answer share one line. When control is locked, only
+/// watching is offered. Returns `None` when Esc or Ctrl-C is pressed.
+pub(crate) fn ask_attach_mode(
+    session: &aura_events::SessionId,
+    is_control_locked: bool,
+) -> Option<super::registry::AttachMode> {
+    use super::registry::AttachMode;
+    use std::io::Write;
+    use unicode_width::UnicodeWidthStr;
+    const ESC: char = '\u{1b}';
+    const CTRL_C: char = '\u{3}';
+    // When `AURA_EXTRA_HEADERS` locks the session, every prompt runs on that
+    // session, so control of another session is not offered.
+    const CONTROL_LOCKED: &str = "  Control sessions locked by AURA_EXTRA_HEADERS. Remove x-chat-session-id from header \
+         to continue.";
+    let (choices, keys): (&str, &[char]) = if is_control_locked {
+        println!("{}", CONTROL_LOCKED.themed(AuraStyle::Error));
+        ("[w]atch / Esc", &['w', ESC, CTRL_C])
+    } else {
+        ("[w]atch / [c]ontrol / Esc", &['w', 'c', ESC, CTRL_C])
+    };
+    let question = format!("  Attach to {}?", session.as_str());
+    print!(
+        "{}  {} ",
+        question.as_str().themed(AuraStyle::Warning),
+        choices.themed(AuraStyle::Muted),
+    );
+    let _ = std::io::stdout().flush();
+    let mode = match crate::permissions::read_single_key(keys) {
+        'w' => Some(AttachMode::Watch),
+        'c' => Some(AttachMode::Control),
+        _ => None,
+    };
+
+    // Erase the question, and the warning above it, however many rows they
+    // wrapped onto. The cursor is on the question's last row.
+    let (width, _) = crate::ui::state::term_size();
+    let rows_of = |text: &str| text.width().div_ceil(usize::from(width.max(1))).max(1);
+    let question_rows = rows_of(&format!("{question}  {choices} "));
+    let warning_rows = if is_control_locked {
+        rows_of(CONTROL_LOCKED)
+    } else {
+        0
+    };
+    let rows_up = u16::try_from(question_rows - 1 + warning_rows).unwrap_or(u16::MAX);
+    let mut stdout = std::io::stdout();
+    if rows_up > 0 {
+        let _ = crossterm::execute!(stdout, crossterm::cursor::MoveUp(rows_up));
+    }
+    let _ = crossterm::execute!(
+        stdout,
+        crossterm::cursor::MoveToColumn(0),
+        crossterm::terminal::Clear(crossterm::terminal::ClearType::FromCursorDown),
+    );
+
+    // On Esc, clear the question. On a choice, print it as one line.
+    let label = match mode? {
+        AttachMode::Watch => "[w]atch",
+        AttachMode::Control => "[c]ontrol",
+    };
+    println!(
+        "{} {}",
+        format!("  Attach to {}:", session.as_str()).themed(AuraStyle::Warning),
+        label.themed(AuraStyle::Primary),
+    );
+    mode
+}
+
+/// The agent to send a prompt with, after the server refused it because the
+/// session's newest run is by another agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AgentAfterMismatch {
+    /// The session's agent.
+    SessionAgent,
+    /// The agent the prompt was sent with.
+    TriedAgent,
+}
+
+/// Says that the session's newest run is by another agent than the one the
+/// prompt was sent with, and asks which to send the prompt with. When
+/// `/model` picked the agent before another client's run went on the
+/// session, it says that.
+///
+/// The question and the answer share one line. Returns `None` when Esc or
+/// Ctrl-C is pressed.
+pub(crate) fn ask_agent_after_mismatch(
+    mismatch: &crate::api::runtime::AgentMismatch,
+    tried_agent: Option<&str>,
+) -> Option<AgentAfterMismatch> {
+    use std::io::Write;
+    use unicode_width::UnicodeWidthStr;
+    const ESC: char = '\u{1b}';
+    const CTRL_C: char = '\u{3}';
+    let session_agent = mismatch.session_agent.as_str();
+    let tried_agent = tried_agent.unwrap_or("the server's default agent");
+    let (warning, choices) = if mismatch.is_after_model_pick {
+        (
+            format!(
+                "  Another client ran {session_agent} on this session after you picked \
+                 {tried_agent} with /model."
+            ),
+            format!("[s]till switch the session to {tried_agent} / [u]se {session_agent} / Esc"),
+        )
+    } else {
+        (
+            format!(
+                "  This session's agent is {session_agent}, not {tried_agent}: another client \
+                 may have changed it."
+            ),
+            format!("[u]se {session_agent} / [s]witch the session to {tried_agent} / Esc"),
+        )
+    };
+    println!("{}", warning.themed(AuraStyle::Warning));
+    let question = "  Send the prompt with";
+    print!(
+        "{}  {} ",
+        question.themed(AuraStyle::Warning),
+        choices.as_str().themed(AuraStyle::Muted),
+    );
+    let _ = std::io::stdout().flush();
+    let choice = match crate::permissions::read_single_key(&['u', 's', ESC, CTRL_C]) {
+        'u' => Some(AgentAfterMismatch::SessionAgent),
+        's' => Some(AgentAfterMismatch::TriedAgent),
+        _ => None,
+    };
+
+    // Erase the question, however many rows it wrapped onto, and print the
+    // choice in its place. The cursor is on the question's last row.
+    let (width, _) = crate::ui::state::term_size();
+    let question_rows = format!("{question}  {choices} ")
+        .width()
+        .div_ceil(usize::from(width.max(1)))
+        .max(1);
+    let rows_up = u16::try_from(question_rows - 1).unwrap_or(u16::MAX);
+    let mut stdout = std::io::stdout();
+    if rows_up > 0 {
+        let _ = crossterm::execute!(stdout, crossterm::cursor::MoveUp(rows_up));
+    }
+    let _ = crossterm::execute!(
+        stdout,
+        crossterm::cursor::MoveToColumn(0),
+        crossterm::terminal::Clear(crossterm::terminal::ClearType::FromCursorDown),
+    );
+    let answer = match choice {
+        Some(AgentAfterMismatch::SessionAgent) => session_agent.to_owned(),
+        Some(AgentAfterMismatch::TriedAgent) => format!("{tried_agent}, switching the session"),
+        None => "not sent; the prompt is back on the input line".to_owned(),
+    };
+    println!(
+        "{} {}",
+        format!("{question}:").themed(AuraStyle::Warning),
+        answer.themed(AuraStyle::Primary),
+    );
+    choice
 }
 
 #[cfg(test)]
@@ -773,5 +1232,90 @@ mod telemetry_command_tests {
             TelemetrySubcommand::parse("recent 5"),
             TelemetrySubcommand::Recent(5)
         ));
+    }
+}
+
+#[cfg(test)]
+mod conversations_on_server_tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::backend::http::HttpBackend;
+    use crate::chat_path::HttpTurnPath;
+    use crate::test_fixtures::{CannedResponse, serve_responses};
+
+    const FIRST: &str = "cs_aaaa0000000000000000000000000001";
+    const SECOND: &str = "cs_aaaa0000000000000000000000000002";
+    const OTHER: &str = "cs_bbbb0000000000000000000000000003";
+
+    /// A backend over a server that answers each request with the next of
+    /// the given responses.
+    fn backend_answering(responses: Vec<CannedResponse>) -> (tokio::runtime::Runtime, HttpBackend) {
+        let rt = tokio::runtime::Runtime::new().expect("a runtime");
+        let (address, _) = rt.block_on(serve_responses(responses));
+        let mut config = crate::test_fixtures::app_config();
+        config.api_url = format!("http://{address}");
+        (
+            rt,
+            crate::test_fixtures::http_backend(config, HttpTurnPath::RuntimeApi),
+        )
+    }
+
+    fn listing(ids: &[&str]) -> CannedResponse {
+        let sessions: Vec<_> = ids
+            .iter()
+            .map(|id| json!({ "session_id": id, "agent": "solo", "state": "idle" }))
+            .collect();
+        CannedResponse::json(200, json!({ "sessions": sessions, "next_cursor": null }))
+    }
+
+    #[test]
+    fn the_start_of_an_id_names_the_one_conversation_it_starts() {
+        let lane = format!("{FIRST}:solo:0");
+        let (rt, http) = backend_answering(vec![listing(&[&lane, FIRST, OTHER])]);
+        let session = find_conversation_on_server(&rt, &http, "aaaa").expect("one match");
+        assert_eq!(session.as_str(), FIRST, "a chat lane is not a conversation");
+    }
+
+    #[test]
+    fn the_start_of_two_ids_or_none_names_no_conversation() {
+        let (rt, http) = backend_answering(vec![listing(&[FIRST, SECOND]), listing(&[OTHER])]);
+        let ambiguous = find_conversation_on_server(&rt, &http, "cs_aaaa").expect_err("two");
+        assert!(ambiguous.contains("Ambiguous"), "{ambiguous}");
+        let none = find_conversation_on_server(&rt, &http, "aaaa").expect_err("none");
+        assert!(none.contains("No conversation found"), "{none}");
+    }
+
+    /// Saves an empty copy of the given session where the tests save them.
+    fn save_copy_of(session: &str) {
+        let dir = crate::api::session_history::saved_sessions_dir();
+        std::fs::create_dir_all(&dir).expect("the saved sessions directory");
+        std::fs::write(dir.join(format!("{session}.jsonl")), "").expect("a saved session");
+    }
+
+    #[test]
+    fn the_start_of_an_id_is_matched_against_saved_sessions_the_server_does_not_list() {
+        const SAVED: &str = "cs_cccc0000000000000000000000000004";
+        save_copy_of(SAVED);
+        let (rt, http) = backend_answering(vec![listing(&[OTHER])]);
+        let session = find_conversation_on_server(&rt, &http, "cccc").expect("the saved one");
+        assert_eq!(session.as_str(), SAVED);
+
+        // Nothing listens on the discard port.
+        let mut config = crate::test_fixtures::app_config();
+        config.api_url = "http://127.0.0.1:9".to_owned();
+        let unreachable = crate::test_fixtures::http_backend(config, HttpTurnPath::RuntimeApi);
+        let session =
+            find_conversation_on_server(&rt, &unreachable, "cs_cccc").expect("the saved one");
+        assert_eq!(session.as_str(), SAVED, "a server that cannot list them");
+        let none = find_conversation_on_server(&rt, &unreachable, "dddd").expect_err("none");
+        assert!(none.contains("could not list"), "{none}");
+    }
+
+    #[test]
+    fn a_whole_id_is_taken_without_a_listing() {
+        let (rt, http) = backend_answering(Vec::new());
+        let session = find_conversation_on_server(&rt, &http, &FIRST[3..]).expect("a whole id");
+        assert_eq!(session.as_str(), FIRST);
     }
 }

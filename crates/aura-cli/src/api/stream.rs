@@ -176,13 +176,16 @@ pub trait StreamHandler {
     fn on_approval_completed(&mut self, _completed: &ApprovalCompleted) {}
 
     /// Called for each lifecycle event read from the runtime API's session
-    /// stream: a run's own (started, stop requested, its ending) and the
-    /// session's (observers attaching and detaching). The chat completions
+    /// stream.
+    ///
+    /// These are a run's events (started, stop requested, its ending) and the
+    /// session's (an observer attaching or detaching). The chat completions
     /// stream carries none.
     fn on_lifecycle_event(&mut self, _event: &aura_events::run::SessionEvent) {}
 
     /// Called when the runtime API's session stream skipped events the
-    /// server no longer holds; it carries on at the given sequence number.
+    /// server no longer holds. The stream goes on at the given sequence
+    /// number.
     fn on_session_gap(&mut self, _resumed_at: u64) {}
 }
 
@@ -192,21 +195,23 @@ pub struct NoopHandler;
 
 impl StreamHandler for NoopHandler {}
 
-/// Hands each named `aura.*` event to its [`StreamHandler`] callback,
-/// whichever stream it came from.
+/// Hands each named `aura.*` event to its [`StreamHandler`] callback, from
+/// either the chat stream or the runtime API's session stream.
 #[derive(Default)]
 pub(crate) struct AuraEventDispatch {
     tool_timers: HashMap<String, Instant>,
-    /// Server-side tool results keyed by tool_call_id, from
-    /// `aura.tool_complete` events.
+    /// Server-side tool results from `aura.tool_complete` events, by tool
+    /// call id.
     pub(crate) server_results: HashMap<String, String>,
 }
 
 impl AuraEventDispatch {
     /// Parses the payload by the event's name and calls the handler's
-    /// callback for it. Selecting the payload by name means extra fields
-    /// cannot make an untagged enum choose a different event's shape. A
-    /// payload that does not parse reaches no callback.
+    /// callback for it.
+    ///
+    /// Picking the payload type by name stops extra fields from making an
+    /// untagged enum choose another event's shape. A payload that does not
+    /// parse reaches no callback.
     pub(crate) fn dispatch(
         &mut self,
         event_name: &str,

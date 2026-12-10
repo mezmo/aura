@@ -10,9 +10,13 @@ use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 use tokio::runtime::Runtime;
 
 use crate::api::mcp_status::McpNotice;
+use crate::api::runtime::{ObserverRole, RuntimeApiError};
+use crate::api::session_follow::{AcceptedRun, NextRunUpTo, ReadStop};
 use crate::api::stream::{StreamHandler, StreamResult};
 use crate::api::types::{DisplayEvent, ShellCallDetail, ToolCallInfo, snake_to_pascal_case};
 use crate::backend::Backend;
@@ -40,14 +44,21 @@ use crate::ui::prompt::{
     set_mid_stream_history, set_mid_turn_context_estimate, set_noncanonical_noecho, set_processing,
     set_readline_active, set_selected_model, set_startup_status, set_status_bar_tokens,
     set_stream_conv_dir, set_welcome_state, setup_terminal, stop_and_clear_animation,
-    styled_prompt, take_pending_command, take_queued_input, task_color_for, text_lines,
+    styled_prompt, take_pending_commands, take_queued_input, task_color_for, text_lines,
     update_status_bar, update_status_bar_unlocked, with_event_log, with_event_log_mut,
 };
+use crate::ui::session_notes;
+use crate::ui::session_watch::ReadOnlyCause;
 use crate::ui::welcome::WelcomeState;
+use aura_events::RunId;
+use aura_events::run::SessionEventRef;
 
 /// Context fill at which an over-long tool result is retried against a
 /// compacted conversation.
 const AUTO_COMPACT_FILL: f64 = 0.85;
+/// How long a prompt waits for the session watch to read the start of a
+/// run the server says is going.
+const WATCH_CATCH_UP: Duration = Duration::from_secs(1);
 /// Context fill at which the user is nudged to compact.
 const COMPACT_NUDGE_FILL: f64 = 0.75;
 /// Fill the conversation must drop back below before a further nudge is armed,
@@ -676,13 +687,17 @@ pub fn run_repl(
     // Initialize selected model from config (so config/CLI --model is respected)
     set_selected_model(config.model.clone());
     backend.setup_model_cache(&config);
-    let mut conv_store: Option<ConversationStore> = ConversationStore::new().ok();
+    let mut conv_store: Option<ConversationStore> = backend.new_conversation().ok();
     // Per-process UUID used as the chat-session-id fallback when ConversationStore
     // can't be created (e.g. ~/.aura/conversations is unwritable). Without it, every
     // request would share a blank x-chat-session-id and collapse server-side
     // tracing/cancellation across unrelated turns.
     let fallback_session_uuid = uuid::Uuid::new_v4().to_string();
-    set_stream_conv_dir(conv_store.as_ref().map(|s| s.dir().to_path_buf()));
+    set_stream_conv_dir(
+        conv_store
+            .as_ref()
+            .and_then(|s| s.dir().map(std::path::Path::to_path_buf)),
+    );
 
     // Persist the resolved system prompt for this conversation (enables comparison on resume)
     if let (Some(store), Some(prompt)) = (&conv_store, &config.system_prompt) {
@@ -693,8 +708,22 @@ pub fn run_repl(
     let mut compact_nudge_armed = true;
     let mut compact_hint: Option<ContextWindowUsage> = None;
 
-    // Handle --resume flag: load conversation from disk
-    if let Some(ref resume_id) = config.resume {
+    // Handle --resume flag. A conversation kept on the server is read back
+    // from its session once the prompt is ready, below. Otherwise it is
+    // loaded from disk.
+    let runtime_http = backend
+        .as_http()
+        .filter(|http| http.runtime_client().is_some());
+    let mut session_to_resume: Option<aura_events::SessionId> = None;
+    if let (Some(resume_id), Some(http)) = (&config.resume, runtime_http) {
+        match commands::find_conversation_on_server(rt, http, resume_id) {
+            Ok(session) => session_to_resume = Some(session),
+            Err(why) => {
+                eprintln!("{why}");
+                anyhow::bail!("Could not resume conversation '{resume_id}'");
+            }
+        }
+    } else if let Some(ref resume_id) = config.resume {
         match commands::resume_conversation(resume_id, config.system_prompt.as_deref()) {
             Some((store, history, events, was_expanded, _usage_totals)) => {
                 // Delete the empty conversation that was just created
@@ -702,14 +731,20 @@ pub fn run_repl(
                     old.delete();
                 }
                 conv_store = Some(store);
-                set_stream_conv_dir(conv_store.as_ref().map(|s| s.dir().to_path_buf()));
+                set_stream_conv_dir(
+                    conv_store
+                        .as_ref()
+                        .and_then(|s| s.dir().map(std::path::Path::to_path_buf)),
+                );
                 conversation = history;
                 clear_display_events();
                 extend_display_events(events);
                 set_expanded_output(was_expanded);
                 // Restore SSE stream panel events
                 if let Some(ref s) = conv_store {
-                    load_and_restore_sse_events(s.dir());
+                    if let Some(dir) = s.dir() {
+                        load_and_restore_sse_events(dir);
+                    }
 
                     if let Some(model) = s.load_model() {
                         set_selected_model(Some(model));
@@ -738,6 +773,7 @@ pub fn run_repl(
         input_reader::AuraHelper,
         rustyline::history::FileHistory,
     > = input_reader::create_input_reader()?;
+    crate::ui::prompt_handoff::install(&mut input_reader);
     // Load per-conversation input history when resuming; otherwise start fresh.
     HISTORY_DEPTH.store(0, Ordering::Relaxed);
     if let Some(ref store) = conv_store {
@@ -772,6 +808,15 @@ pub fn run_repl(
         crate::repl::telemetry_notice::present_notice();
     }
 
+    show_session_of_conversation(backend, &conversation, &conv_store);
+    // The status line names the session --resume reads back, which becomes
+    // the conversation once it is read. A resume that does not take it over
+    // names the conversation's own session again (`resume_from_server`).
+    if let Some(session) = &session_to_resume {
+        crate::ui::state::set_shown_session(Some(crate::ui::state::ShownSession::MaybeOnServer(
+            session.clone(),
+        )));
+    }
     // Pick the welcome content + colors once; reused on /expand and /resume replays.
     set_welcome_state(WelcomeState::pick());
     // Visual flourish gate: only run the fade-in animation under `--pretty`.
@@ -806,11 +851,6 @@ pub fn run_repl(
         erase_input_frame();
         // Replay seeds the token counters from the usage ledger.
         replay_event_log_global();
-        println!(
-            "{}",
-            "Resumed conversation. Continue below.".themed(AuraStyle::Success),
-        );
-        println!();
         redraw_input_frame();
     }
 
@@ -837,12 +877,49 @@ pub fn run_repl(
         .and_then(|s| s.load_pending_input())
         .unwrap_or_default();
     let mut auto_submit = false;
+    // The lines that wait while a command typed meanwhile runs: the
+    // commands typed after it, then the prompt or text that waited. The
+    // next one goes on the input line once the command is handled.
+    let mut waiting_lines = WaitingLines::default();
+    // The echo of a prompt the server refused for its agent stays on screen
+    // above the question, so the prompt is not echoed again when it is sent.
+    let mut is_refused_prompt_still_shown = false;
+
+    // Read back the conversation kept on the server that --resume named.
+    let mut is_quit_at_start = false;
+    if let Some(session) = session_to_resume {
+        // The reading prints below the welcome, in place of the frame
+        // drawn under it.
+        erase_input_frame();
+        match resume_from_server(
+            rt,
+            backend,
+            &input_buf,
+            session,
+            &config,
+            &mut conversation,
+            &mut conv_store,
+            &mut input_reader,
+        ) {
+            InputAfterFollowing::Quit => is_quit_at_start = true,
+            InputAfterFollowing::Lines(lines) => {
+                WaitingLine {
+                    text: initial_input,
+                    is_submitted: auto_submit,
+                } = waiting_lines.next_line_after_adding(lines);
+            }
+        }
+    }
 
     // Every outer-loop exit assigns this before the post-loop read;
     // leaving it uninitialized lets the compiler prove complete coverage.
     let exit_reason: aura_telemetry::events::ExitReason;
 
     loop {
+        if is_quit_at_start {
+            exit_reason = aura_telemetry::events::ExitReason::Quit;
+            break;
+        }
         // Frame is already drawn (by setup or previous iteration).
         // Restore normal terminal mode and show cursor for readline.
         let _ = execute!(io::stdout(), cursor::Show);
@@ -867,6 +944,49 @@ pub fn run_repl(
             result
         };
 
+        // A run another client started on the session, or notes on the
+        // session, took over the prompt. Show them, then give the typed text
+        // back to the prompt.
+        if !was_auto_submit && crate::ui::prompt_handoff::after_readline(&readline) {
+            let typed = LAST_READLINE_INPUT
+                .lock()
+                .map(|line| line.clone())
+                .unwrap_or_default();
+            move_to_frame_end_after_readline();
+            erase_input_frame();
+            reset_input_geometry();
+            for note in crate::ui::session_watch::take_notes_for_the_prompt() {
+                session_notes::print_note(&note);
+            }
+            let runs = runs_of_other_clients_to_show(rt, backend, &conv_store);
+            let (Some((session, first_run)), Some(http)) = (runs, backend.as_http()) else {
+                redraw_input_frame();
+                initial_input = typed;
+                continue;
+            };
+            let mut followed = follow_runs_of_other_clients(
+                rt,
+                http,
+                &input_buf,
+                &session,
+                FollowStart::Run(first_run),
+                ReasonToFollow::StartedAtThePrompt(typed),
+            );
+            add_turns_of_other_clients(&mut followed, &mut conversation, &conv_store);
+            let InputAfterFollowing::Lines(lines) = input_after_following(
+                WaitingInput::TypedLine(followed.on_input_line),
+                &followed.end,
+            ) else {
+                exit_reason = aura_telemetry::events::ExitReason::Quit;
+                break;
+            };
+            WaitingLine {
+                text: initial_input,
+                is_submitted: auto_submit,
+            } = waiting_lines.next_line_after_adding(lines);
+            continue;
+        }
+
         match readline {
             Ok(line) => {
                 clear_input_hint();
@@ -875,7 +995,10 @@ pub fn run_repl(
                 if let Ok(mut g) = LAST_READLINE_INPUT.lock() {
                     g.clear();
                 }
-                let input = line.trim().to_string();
+                let mut input = line.trim().to_string();
+                // What happens to the turn's run once nothing claims it, for
+                // example when the CLI quits.
+                let mut turn_liveness = aura_events::run::LivenessPolicy::Cancel;
                 if input.is_empty() {
                     if !was_auto_submit {
                         // Readline's Enter moved cursor to bottom border line.
@@ -929,6 +1052,9 @@ pub fn run_repl(
                     reset_input_geometry();
                 }
 
+                // The lines that waited go on while commands are handled.
+                // Anything else drops them.
+                let lines_after_command = std::mem::take(&mut waiting_lines);
                 if input.starts_with('/') {
                     let mut ctx = CommandContext {
                         conversation: &mut conversation,
@@ -947,7 +1073,68 @@ pub fn run_repl(
                             initial_input = new_input;
                             continue;
                         }
-                        Some(CommandOutcome::Handled) => continue,
+                        Some(CommandOutcome::Handled(_)) => {
+                            waiting_lines = lines_after_command;
+                            WaitingLine {
+                                text: initial_input,
+                                is_submitted: auto_submit,
+                            } = waiting_lines.next_line();
+                            continue;
+                        }
+                        Some(CommandOutcome::Attach(session, mode)) => {
+                            waiting_lines = lines_after_command;
+                            match attach_to_session(
+                                rt,
+                                backend,
+                                &input_buf,
+                                session,
+                                mode,
+                                &config,
+                                &mut conversation,
+                                &mut conv_store,
+                            ) {
+                                InputAfterFollowing::Quit => {
+                                    exit_reason = aura_telemetry::events::ExitReason::Quit;
+                                    break;
+                                }
+                                InputAfterFollowing::Lines(lines) => {
+                                    WaitingLine {
+                                        text: initial_input,
+                                        is_submitted: auto_submit,
+                                    } = waiting_lines.next_line_after_adding(lines);
+                                    continue;
+                                }
+                            }
+                        }
+                        Some(CommandOutcome::ResumeFromServer(session)) => {
+                            waiting_lines = lines_after_command;
+                            match resume_from_server(
+                                rt,
+                                backend,
+                                &input_buf,
+                                session,
+                                &config,
+                                &mut conversation,
+                                &mut conv_store,
+                                &mut input_reader,
+                            ) {
+                                InputAfterFollowing::Quit => {
+                                    exit_reason = aura_telemetry::events::ExitReason::Quit;
+                                    break;
+                                }
+                                InputAfterFollowing::Lines(lines) => {
+                                    WaitingLine {
+                                        text: initial_input,
+                                        is_submitted: auto_submit,
+                                    } = waiting_lines.next_line_after_adding(lines);
+                                    continue;
+                                }
+                            }
+                        }
+                        Some(CommandOutcome::SendDetached(prompt)) => {
+                            input = prompt;
+                            turn_liveness = aura_events::run::LivenessPolicy::Continue;
+                        }
                         None => {
                             // Unknown command — don't send to API
                             println!("Unknown command: {}", input);
@@ -963,6 +1150,56 @@ pub fn run_repl(
                             .themed(AuraStyle::Muted),
                     );
                     redraw_input_frame();
+                    continue;
+                }
+
+                // The conversation's session is read-only: the server does
+                // not have it, or cannot be reached. A prompt cannot run on
+                // it, and the CLI never starts another session in its place.
+                // Commands still work, and the prompt stays on the input
+                // line.
+                if let Some(cause) = session_of_conversation(&conv_store)
+                    .and_then(|session| crate::ui::session_watch::read_only_cause_of(&session))
+                {
+                    println!(
+                        "{}",
+                        format!("read-only: {}; the prompt was not sent", cause.describe())
+                            .themed(AuraStyle::Error),
+                    );
+                    redraw_input_frame();
+                    initial_input = prompt_as_typed(&input, turn_liveness);
+                    continue;
+                }
+
+                // If another client's run on the session is going, or has not
+                // been shown yet, the prompt waits for it. The prompt is
+                // queued, like a prompt typed during a turn.
+                if let Some((session, first_run)) =
+                    runs_of_other_clients_to_show(rt, backend, &conv_store)
+                {
+                    let prompt = prompt_as_typed(&input, turn_liveness);
+                    let Some(http) = backend.as_http() else {
+                        continue;
+                    };
+                    let mut followed = follow_runs_of_other_clients(
+                        rt,
+                        http,
+                        &input_buf,
+                        &session,
+                        FollowStart::Run(first_run),
+                        ReasonToFollow::QueuedPrompt(prompt.clone()),
+                    );
+                    add_turns_of_other_clients(&mut followed, &mut conversation, &conv_store);
+                    let InputAfterFollowing::Lines(lines) =
+                        input_after_following(WaitingInput::QueuedPrompt(prompt), &followed.end)
+                    else {
+                        exit_reason = aura_telemetry::events::ExitReason::Quit;
+                        break;
+                    };
+                    WaitingLine {
+                        text: initial_input,
+                        is_submitted: auto_submit,
+                    } = waiting_lines.next_line_after_adding(lines);
                     continue;
                 }
 
@@ -999,12 +1236,28 @@ pub fn run_repl(
                 let event_log_turn_start = with_event_log(|log| log.len());
 
                 // Echo user input then start animation (which draws the frame)
-                print_user_echo(&input);
-                println!();
+                let is_turn_detached = turn_liveness == aura_events::run::LivenessPolicy::Continue;
+                // The rows the echo takes, with the note under it.
+                let rows_of_prompt_echo = if std::mem::take(&mut is_refused_prompt_still_shown) {
+                    0
+                } else {
+                    print_user_echo(&input);
+                    println!();
+                    let rows_of_echo = crate::ui::event_replay::user_echo_rows(&input) + 1;
+                    if is_turn_detached {
+                        crate::ui::session_notes::print_note(DETACHED_TURN_NOTE);
+                        rows_of_echo + rows_of_note(DETACHED_TURN_NOTE)
+                    } else {
+                        rows_of_echo
+                    }
+                };
+                crate::ui::state::IS_TURN_DETACHED.store(is_turn_detached, Ordering::Relaxed);
 
                 // Record UserInput event now (before streaming) so it
                 // precedes any orchestrator events pushed during the turn.
                 push_display_event(DisplayEvent::UserInput(input.clone()));
+                // The prompt starts a run on the session, so it is not new.
+                show_session_of_conversation(backend, &conversation, &conv_store);
 
                 // Clear input buffer and enter non-canonical no-echo mode for processing
                 if let Ok(mut buf) = input_buf.lock() {
@@ -1040,6 +1293,7 @@ pub fn run_repl(
                     Arc::new(Mutex::new(std::collections::HashMap::new()));
                 let worker_reasoning_seen = Arc::new(AtomicBool::new(false));
                 let session_info_seen = Arc::new(AtomicBool::new(false));
+                let run_notes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
 
                 let (anim, stop_flag) = WaveAnimation::start(
                     "Thinking",
@@ -1160,9 +1414,10 @@ pub fn run_repl(
                 // server's /v1/approvals/{id} ingress; standalone mode
                 // has no HTTP server to POST to.
                 let approval_poster = match backend {
-                    Backend::Http(_) => Some(crate::api::approval::ApprovalPoster::new(Arc::new(
-                        config.clone(),
-                    ))),
+                    Backend::Http(http) => Some(crate::api::approval::ApprovalPoster::new(
+                        Arc::new(config.clone()),
+                        http.api_url().clone(),
+                    )),
                     #[cfg(feature = "standalone-cli")]
                     Backend::Direct(_) => None,
                 };
@@ -1178,14 +1433,18 @@ pub fn run_repl(
                 // Tool execution loop: send request → process stream → if tool calls,
                 // execute locally and send results back → repeat until text response.
                 'tool_loop: loop {
-                    let chat_session_id = crate::api::session::resolve_chat_session_id(
-                        &config.extra_headers,
-                        conv_store
-                            .as_ref()
-                            .map(|s| s.uuid.as_str())
-                            .unwrap_or(&fallback_session_uuid),
+                    let chat_session_id = session_name_of_conversation(
+                        &config,
+                        &conv_store,
+                        &fallback_session_uuid,
                         crate::api::session::SessionKind::Chat,
                     )?;
+                    if backend
+                        .as_http()
+                        .is_some_and(|http| http.runtime_client().is_some())
+                    {
+                        crate::ui::session_watch::set_claimed_by_this_cli(true);
+                    }
                     let result = rt.block_on(async {
                         let mut handler = ReplStreamHandler {
                             pending_args: pending_args.clone(),
@@ -1203,20 +1462,39 @@ pub fn run_repl(
                             needs_blank: needs_blank.clone(),
                             in_update_group: in_update_group.clone(),
                             approval_poster: approval_poster.clone(),
+                            live_run_approvals: None,
                             #[cfg(feature = "standalone-cli")]
                             pending_approvals: pending_approvals.clone(),
                             turn_context_peak: 0,
+                            run_notes: run_notes.clone(),
+                            // The turn records what it reports on the
+                            // status line as it comes.
+                            readings: Arc::default(),
                         };
                         backend
                             .stream_chat(
                                 conversation.messages(),
                                 tool_defs_arg,
                                 &chat_session_id,
+                                turn_liveness,
                                 cancel_for_stream.clone(),
                                 &mut handler,
                             )
                             .await
                     });
+                    crate::ui::session_watch::set_claimed_by_this_cli(false);
+                    // Once a run has gone on the conversation's session, watch
+                    // the session to see who claims it.
+                    if let Some(http) = backend.as_http()
+                        && let Some(client) = http.runtime_client()
+                        && let Some(session) = http.session_of_last_run()
+                    {
+                        let read_through = http.read_through_of_last_run();
+                        crate::ui::session_watch::watch(client, session, read_through, None);
+                        if let Some(event) = read_through {
+                            crate::ui::session_watch::note_conversation_read_through(event);
+                        }
+                    }
 
                     // Close any live reasoning blocks left open by the stream
                     // (e.g., reasoning was the last thing the model emitted
@@ -1233,8 +1511,20 @@ pub fn run_repl(
                         store.save_turn_model(get_selected_model().as_deref());
                     }
 
-                    // Check for cancellation
+                    // Check for cancellation. What the run answered before it
+                    // stopped goes into the conversation, marked as cancelled.
                     if cancel_flag.load(Ordering::Relaxed) {
+                        match &result {
+                            Ok(
+                                StreamResult::TextResponse(text)
+                                | StreamResult::ToolCalls { text, .. },
+                            ) => final_text.clone_from(text),
+                            Err(e) => {
+                                if let Some(failure) = crate::api::client::turn_failure(e) {
+                                    final_text.clone_from(&failure.partial_answer);
+                                }
+                            }
+                        }
                         break 'tool_loop;
                     }
 
@@ -1845,6 +2135,7 @@ pub fn run_repl(
 
                 // Erase any remaining input frame before printing
                 erase_input_frame();
+                print_run_notes(&run_notes);
 
                 // Finalize any active Update group when the tool loop ends
                 if let Some(ctx) = active_update.take() {
@@ -1873,6 +2164,14 @@ pub fn run_repl(
                 };
 
                 let was_cancelled = cancel_flag.load(Ordering::Relaxed);
+                // The prompt whose start the server refused because a run
+                // is going on the session.
+                let mut prompt_refused_as_busy: Option<String> = None;
+                let mut prompt_refused_for_agent: Option<PromptRefusedForAgent> = None;
+                crate::ui::state::IS_TURN_DETACHED.store(false, Ordering::Relaxed);
+                let detached_run = backend
+                    .as_http()
+                    .and_then(crate::backend::http::HttpBackend::take_detached_run);
 
                 // Turn outcome telemetry, paired 1:1 with the started event.
                 // Success = the turn produced a response without erroring or
@@ -1881,7 +2180,52 @@ pub fn run_repl(
                     success: !was_cancelled && tool_loop_error.is_none(),
                 });
 
-                if was_cancelled {
+                if let Some(run) = detached_run {
+                    // The run keeps going without this CLI. Its turn is taken
+                    // out of the conversation and the view. The whole turn,
+                    // prompt and answer, comes back once the run ends and the
+                    // prompt shows it.
+                    println!(
+                        "{} {}",
+                        "●"
+                            .with(random_bullet_color())
+                            .attribute(crossterm::style::Attribute::Bold),
+                        "Detached: the run goes on".attribute(crossterm::style::Attribute::Bold),
+                    );
+                    let next = if crate::ui::state::is_quit_pending() {
+                        match (
+                            &conv_store,
+                            backend
+                                .as_http()
+                                .and_then(crate::backend::http::HttpBackend::session_of_last_run),
+                        ) {
+                            (Some(_), _) => {
+                                "resume this conversation to read its answer".to_owned()
+                            }
+                            (None, Some(session)) => {
+                                format!("/attach {session} to read its answer")
+                            }
+                            (None, None) => "attach to its session to read its answer".to_owned(),
+                        }
+                    } else {
+                        crate::ui::session_watch::show_once_ended(run);
+                        "its answer is shown here once it ends".to_owned()
+                    };
+                    crate::ui::session_watch::note_detached_run_of_this_cli(run.run_id);
+                    println!(
+                        "{} {}",
+                        "└─".themed(AuraStyle::Connector),
+                        next.themed(AuraStyle::Muted),
+                    );
+                    println!();
+                    with_event_log_mut(|log| log.truncate(event_log_turn_start));
+                    conversation.pop_last_user();
+                } else if was_cancelled {
+                    // The partial answer is drawn as an answer is, above the
+                    // cancellation, since the conversation keeps it.
+                    if !final_text.is_empty() {
+                        push_display_event(render_answer(&final_text));
+                    }
                     // Display cancellation message in the Thinking style
                     println!(
                         "{} {}",
@@ -1897,8 +2241,49 @@ pub fn run_repl(
                     );
                     println!();
                     push_display_event(DisplayEvent::Cancelled);
-                    // Remove the user message that got no response
+                    conversation
+                        .add_assistant(&crate::api::run_reply::cancelled_answer(&final_text));
+                } else if let Some(mismatch) = tool_loop_error
+                    .as_ref()
+                    .and_then(crate::api::client::agent_mismatch)
+                {
+                    // The turn is taken back. Its prompt waits for the user
+                    // to choose an agent, below.
+                    with_event_log_mut(|log| log.truncate(event_log_turn_start));
                     conversation.pop_last_user();
+                    prompt_refused_for_agent = Some(PromptRefusedForAgent {
+                        prompt: prompt_as_typed(&input, turn_liveness),
+                        mismatch,
+                    });
+                } else if tool_loop_error
+                    .as_ref()
+                    .is_some_and(crate::api::client::is_refused_as_session_busy)
+                {
+                    // The turn is taken back. Its prompt waits for the run
+                    // going on the session, below.
+                    with_event_log_mut(|log| log.truncate(event_log_turn_start));
+                    conversation.pop_last_user();
+                    // The prompt is echoed again once it is sent, after the
+                    // runs it waits for.
+                    erase_rows_above(rows_of_prompt_echo);
+                    prompt_refused_as_busy = Some(prompt_as_typed(&input, turn_liveness));
+                } else if let Some(failure) = tool_loop_error
+                    .as_ref()
+                    .and_then(crate::api::client::turn_failure)
+                {
+                    // The run failed or was cancelled after the server
+                    // accepted it, or the turn's read stopped before the
+                    // run's ending. What the
+                    // turn read of the answer is drawn as an answer is, above
+                    // the error, and the conversation keeps both.
+                    let partial_answer = failure.partial_answer.trim();
+                    if !partial_answer.is_empty() {
+                        push_display_event(render_answer(partial_answer));
+                    }
+                    let error = failure.cause.error_message();
+                    crate::ui::event_replay::print_error(&error);
+                    push_display_event(DisplayEvent::Error(error.into_owned()));
+                    conversation.add_assistant(&failure.answer_for_history());
                 } else if let Some(e) = tool_loop_error {
                     println!(
                         "{} {}",
@@ -1952,12 +2337,10 @@ pub fn run_repl(
                             );
                             prepare_input_line(&input_buf, Some(&cancel_flag));
 
-                            let summary_session_id = crate::api::session::resolve_chat_session_id(
-                                &config.extra_headers,
-                                conv_store
-                                    .as_ref()
-                                    .map(|s| s.uuid.as_str())
-                                    .unwrap_or(&fallback_session_uuid),
+                            let summary_session_id = session_name_of_conversation(
+                                &config,
+                                &conv_store,
+                                &fallback_session_uuid,
                                 crate::api::session::SessionKind::Summary,
                             );
                             let summarize_result = summary_session_id
@@ -2049,6 +2432,76 @@ pub fn run_repl(
                     });
                 }
 
+                // The session's agent is not the one the prompt was sent
+                // with. The user picks one, and the prompt is sent again
+                // with it.
+                if let Some(refused) = prompt_refused_for_agent
+                    && let Some(http) = backend.as_http()
+                {
+                    set_processing(false);
+                    let tried_agent = get_selected_model();
+                    let choice = commands::ask_agent_after_mismatch(
+                        &refused.mismatch,
+                        tried_agent.as_deref(),
+                    );
+                    println!();
+                    match choice {
+                        // The session's agent becomes the selected model.
+                        Some(commands::AgentAfterMismatch::SessionAgent) => {
+                            let session_agent = refused.mismatch.session_agent;
+                            if let Some(store) = &conv_store {
+                                store.save_model(&session_agent);
+                            }
+                            set_selected_model(Some(session_agent));
+                            http.check_agent_on_every_start();
+                        }
+                        // The next start goes unchecked, which switches the
+                        // session to the agent the prompt was sent with.
+                        Some(commands::AgentAfterMismatch::TriedAgent) => {
+                            http.skip_agent_check_on_next_start();
+                        }
+                        None => {}
+                    }
+                    initial_input = refused.prompt;
+                    auto_submit = choice.is_some();
+                    is_refused_prompt_still_shown = auto_submit;
+                    redraw_input_frame();
+                    continue;
+                }
+
+                // A run went on the session that the watch had not noted
+                // before the prompt was sent, for example while its stream
+                // was reconnecting. The prompt waits for that run and every
+                // run before it that the conversation has not read, as a
+                // prompt waits for the runs the watch noted.
+                if let Some(prompt) = prompt_refused_as_busy
+                    && let Some(http) = backend.as_http()
+                    && let Some(session) = session_of_conversation(&conv_store)
+                {
+                    set_processing(false);
+                    let read_after = crate::ui::session_watch::conversation_read_through(&session);
+                    let mut followed = follow_runs_of_other_clients(
+                        rt,
+                        http,
+                        &input_buf,
+                        &session,
+                        FollowStart::AfterConversation(read_after),
+                        ReasonToFollow::QueuedPrompt(prompt.clone()),
+                    );
+                    add_turns_of_other_clients(&mut followed, &mut conversation, &conv_store);
+                    let InputAfterFollowing::Lines(lines) =
+                        input_after_following(WaitingInput::QueuedPrompt(prompt), &followed.end)
+                    else {
+                        exit_reason = aura_telemetry::events::ExitReason::Quit;
+                        break;
+                    };
+                    WaitingLine {
+                        text: initial_input,
+                        is_submitted: auto_submit,
+                    } = waiting_lines.next_line_after_adding(lines);
+                    continue;
+                }
+
                 // Drain any chars typed during rendering, then check for queued input
                 if let Ok(mut buf) = input_buf.lock() {
                     drain_stdin(&mut buf);
@@ -2081,7 +2534,19 @@ pub fn run_repl(
 
                 // Run any command deferred from mid-stream input through the
                 // same registry dispatch the prompt uses.
-                if let Some(pending) = take_pending_command() {
+                // The commands typed after the first, and then the input that
+                // waited, go on the input line once the first is handled.
+                let mut pending_commands = take_pending_commands().into_iter();
+                if let Some(pending) = pending_commands.next() {
+                    let mut lines: Vec<WaitingLine> =
+                        pending_commands.map(WaitingLine::command).collect();
+                    if !initial_input.is_empty() {
+                        lines.push(WaitingLine {
+                            text: std::mem::take(&mut initial_input),
+                            is_submitted: std::mem::take(&mut auto_submit),
+                        });
+                    }
+                    waiting_lines.add(lines);
                     let mut ctx = CommandContext {
                         conversation: &mut conversation,
                         conv_store: &mut conv_store,
@@ -2096,10 +2561,69 @@ pub fn run_repl(
                             break;
                         }
                         CommandOutcome::Reinject(new_input) => {
+                            waiting_lines = WaitingLines::default();
                             initial_input = new_input;
                             continue;
                         }
-                        CommandOutcome::Handled => continue,
+                        CommandOutcome::Handled(_) => {
+                            WaitingLine {
+                                text: initial_input,
+                                is_submitted: auto_submit,
+                            } = waiting_lines.next_line();
+                            continue;
+                        }
+                        CommandOutcome::Attach(session, mode) => match attach_to_session(
+                            rt,
+                            backend,
+                            &input_buf,
+                            session,
+                            mode,
+                            &config,
+                            &mut conversation,
+                            &mut conv_store,
+                        ) {
+                            InputAfterFollowing::Quit => {
+                                exit_reason = aura_telemetry::events::ExitReason::Quit;
+                                break;
+                            }
+                            InputAfterFollowing::Lines(lines) => {
+                                WaitingLine {
+                                    text: initial_input,
+                                    is_submitted: auto_submit,
+                                } = waiting_lines.next_line_after_adding(lines);
+                                continue;
+                            }
+                        },
+                        CommandOutcome::ResumeFromServer(session) => match resume_from_server(
+                            rt,
+                            backend,
+                            &input_buf,
+                            session,
+                            &config,
+                            &mut conversation,
+                            &mut conv_store,
+                            &mut input_reader,
+                        ) {
+                            InputAfterFollowing::Quit => {
+                                exit_reason = aura_telemetry::events::ExitReason::Quit;
+                                break;
+                            }
+                            InputAfterFollowing::Lines(lines) => {
+                                WaitingLine {
+                                    text: initial_input,
+                                    is_submitted: auto_submit,
+                                } = waiting_lines.next_line_after_adding(lines);
+                                continue;
+                            }
+                        },
+                        // A detached send is queued like a message, not
+                        // deferred. If one lands here, put it back on the
+                        // input line to send.
+                        CommandOutcome::SendDetached(prompt) => {
+                            waiting_lines = WaitingLines::default();
+                            initial_input = format!("/send-detached {prompt}");
+                            continue;
+                        }
                     }
                 }
 
@@ -2123,21 +2647,7 @@ pub fn run_repl(
                 // After Interrupted, rustyline left cursor one row below the
                 // text end (same as Enter). Navigate to the frame's last input
                 // row so erase_input_frame's contract is satisfied.
-                let _ = execute!(io::stdout(), cursor::Hide);
-                let fl = i32::from(frame_lines());
-                let tl = i32::from(text_lines());
-                let move_to_frame_end = (fl - 1) - tl;
-                if move_to_frame_end >= 0 {
-                    let _ = execute!(
-                        io::stdout(),
-                        cursor::MoveDown(u16::try_from(move_to_frame_end).unwrap_or(u16::MAX))
-                    );
-                } else {
-                    let _ = execute!(
-                        io::stdout(),
-                        cursor::MoveUp(u16::try_from(-move_to_frame_end).unwrap_or(u16::MAX))
-                    );
-                }
+                move_to_frame_end_after_readline();
                 erase_input_frame();
                 redraw_input_frame();
                 continue;
@@ -2155,15 +2665,17 @@ pub fn run_repl(
 
     telemetry_lifecycle.finish(exit_reason);
 
-    // Save conversation on exit, or delete if conversation was never started
+    // Save conversation on exit, or delete if conversation was never started.
+    // A conversation kept on the server was started once a run went on its
+    // session, which the CLI then watches, even when the run left it as a
+    // detached run.
+    let is_conversation_started = conv_store.as_ref().is_some_and(|store| {
+        store.save_or_delete(&conversation)
+            || store
+                .server_session()
+                .is_some_and(|session| crate::ui::session_watch::watched_session() == Some(session))
+    });
     if let Some(ref store) = conv_store {
-        if conversation.messages().len() > 1 {
-            with_event_log(|log| {
-                store.save_all(conversation.messages(), log, is_expanded_output())
-            });
-        } else {
-            store.delete();
-        }
         // Save any partially-typed input so it can be restored on resume
         let pending = LAST_READLINE_INPUT
             .lock()
@@ -2184,9 +2696,9 @@ pub fn run_repl(
 
     // Print resume hint if the conversation had content
     if let Some(ref store) = conv_store
-        && conversation.messages().len() > 1
+        && is_conversation_started
     {
-        let short_id = &store.uuid[..8.min(store.uuid.len())];
+        let short_id = crate::repl::conversations::short_conversation_id(&store.uuid);
         println!(
             "Resume this conversation with: {} {}",
             "aura --resume".themed(AuraStyle::Identifier),
@@ -2257,6 +2769,1644 @@ impl<'a> ReplTelemetryLifecycle<'a> {
     }
 }
 
+/// Prints the notes a run left, as dim lines, and clears them.
+/// The note under the echo of a prompt sent detached.
+const DETACHED_TURN_NOTE: &str =
+    "sent detached: Esc or quitting leaves the run going; /stop cancels it";
+
+/// How many terminal rows `print_note` takes for the given note.
+fn rows_of_note(note: &str) -> u16 {
+    use unicode_width::UnicodeWidthStr;
+    let (width, _) = crate::ui::state::term_size();
+    let rows = format!("· {note}")
+        .width()
+        .div_ceil(usize::from(width.max(1)))
+        .max(1);
+    u16::try_from(rows).unwrap_or(u16::MAX)
+}
+
+/// Erases the given number of rows above the cursor, and what is below them.
+fn erase_rows_above(rows: u16) {
+    if rows == 0 {
+        return;
+    }
+    let _ = execute!(
+        io::stdout(),
+        cursor::MoveUp(rows),
+        cursor::MoveToColumn(0),
+        crossterm::terminal::Clear(crossterm::terminal::ClearType::FromCursorDown)
+    );
+}
+
+fn print_run_notes(run_notes: &Mutex<Vec<String>>) {
+    print_notes(&take_run_notes(run_notes));
+}
+
+fn take_run_notes(run_notes: &Mutex<Vec<String>>) -> Vec<String> {
+    run_notes
+        .lock()
+        .map(|mut notes| std::mem::take(&mut *notes))
+        .unwrap_or_default()
+}
+
+fn print_notes(notes: &[String]) {
+    if notes.is_empty() {
+        return;
+    }
+    for note in notes {
+        session_notes::print_note(note);
+    }
+    println!();
+}
+
+/// The notes on a watched session read between its runs, such as lifecycle
+/// events and gaps.
+#[derive(Default)]
+struct WatchIdleHandler {
+    notes: Vec<String>,
+}
+
+impl WatchIdleHandler {
+    /// Prints the given note above the frame [`SessionReading`] draws, and
+    /// keeps it for a replay to draw again.
+    fn print_note(&mut self, note: String) {
+        {
+            let _term = lock_term();
+            erase_input_frame();
+            session_notes::print_note(&note);
+            redraw_input_frame();
+        }
+        self.notes.push(note);
+    }
+
+    /// The notes printed since the last call, as display events.
+    fn take_notes(&mut self) -> impl Iterator<Item = DisplayEvent> {
+        std::mem::take(&mut self.notes)
+            .into_iter()
+            .map(DisplayEvent::SessionNote)
+    }
+}
+
+impl StreamHandler for WatchIdleHandler {
+    fn on_lifecycle_event(&mut self, event: &aura_events::run::SessionEvent) {
+        if let Some(note) = session_notes::lifecycle_note(event, session_notes::NoteScope::Watch) {
+            self.print_note(note);
+        }
+    }
+
+    fn on_session_gap(&mut self, resumed_at: u64) {
+        self.print_note(session_notes::gap_note(resumed_at));
+    }
+}
+
+/// Standard output held back while the ended runs of a session are read,
+/// to be drawn at once afterwards.
+struct CatchUp {
+    quiet_output: crate::ui::quiet_output::QuietOutput,
+}
+
+impl CatchUp {
+    /// `None` where standard output cannot be sent nowhere. The runs are
+    /// then drawn as they are read.
+    fn begin() -> Option<Self> {
+        crate::ui::quiet_output::QuietOutput::begin().map(|quiet_output| Self { quiet_output })
+    }
+
+    /// Puts standard output back and draws the given events below what the
+    /// screen showed before the catch-up began.
+    fn draw(self, display_events: &[DisplayEvent]) {
+        drop(self.quiet_output);
+        let _term = lock_term();
+        erase_input_frame();
+        crate::ui::event_replay::replay_display_events_below_output(display_events);
+        redraw_input_frame();
+    }
+}
+
+/// What reading a session's runs through its newest one gave.
+struct RunsThroughNewest {
+    /// The prompt and answer of each run read to its ending.
+    turns: Vec<(String, String)>,
+    /// What the runs drew, and the notes between them, in order.
+    display_events: Vec<DisplayEvent>,
+    /// What the runs reported for the status line, the newest of each.
+    readings: crate::ui::status_bar::ConversationReadings,
+    /// Whether the reading got through the newest run's ending.
+    is_caught_up: bool,
+}
+
+/// Reads the session's runs through the given newest run.
+///
+/// The runs that had ended when the reading began are read out of sight and
+/// drawn at once. The run going on then, if any, is drawn as it is read,
+/// and the approvals it still waits on are answered with the given
+/// answering, if there is one.
+fn read_runs_through_newest(
+    rt: &Runtime,
+    follow: &mut crate::api::session_follow::SessionFollow,
+    reading: &SessionReading,
+    input_buf: &Arc<Mutex<String>>,
+    newest_run: aura_events::RunId,
+    live_run: Option<aura_events::RunId>,
+    live_run_approvals: Option<&crate::api::approval::LiveRunApprovals>,
+) -> RunsThroughNewest {
+    let mut idle = WatchIdleHandler::default();
+    let mut catch_up = CatchUp::begin();
+    let mut turns = Vec::new();
+    let mut display_events = Vec::new();
+    let mut readings = crate::ui::status_bar::ConversationReadings::default();
+    let is_caught_up = loop {
+        let next = rt.block_on(follow.next_run_up_to(newest_run, &reading.cancel, &mut idle));
+        display_events.extend(idle.take_notes());
+        let run = match next {
+            Some(NextRunUpTo::Started(run)) => run,
+            // A gap took the rest of the newest run, its ending included.
+            Some(NextRunUpTo::LastRunOver) => break true,
+            None => break false,
+        };
+        if Some(run.run_id) == live_run
+            && let Some(catch_up) = catch_up.take()
+        {
+            catch_up.draw(&display_events);
+        }
+        let run_id = run.run_id;
+        let prompt = run.prompt.clone();
+        // Only the run going on can still wait on an approval.
+        let approvals = live_run_approvals
+            .filter(|_| Some(run.run_id) == live_run)
+            .cloned();
+        let read = reading.read_run(rt, follow, run, input_buf, approvals);
+        display_events.extend(read.display_events);
+        readings.update_with(read.readings);
+        if !matches!(read.stop, ReadStop::RunEnded | ReadStop::RunEndingLost) {
+            break false;
+        }
+        if let Some(prompt) = prompt
+            && !read.answer_for_history.is_empty()
+        {
+            turns.push((prompt, read.answer_for_history));
+        }
+        if run_id == newest_run {
+            break true;
+        }
+    };
+    if let Some(catch_up) = catch_up {
+        catch_up.draw(&display_events);
+    }
+    RunsThroughNewest {
+        turns,
+        display_events,
+        readings,
+        is_caught_up,
+    }
+}
+
+/// Which keys stop a [`SessionReading`] early.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadingStopsOn {
+    /// Esc, or Ctrl-C once.
+    EscOrCtrlC,
+    /// Only quitting (Ctrl-C twice). Esc does what it does at the prompt.
+    Quitting,
+}
+
+/// Shows the runs of a session as it reads them, and reads the keys that
+/// can stop it.
+struct SessionReading {
+    cancel: Arc<AtomicBool>,
+    is_reading: Arc<AtomicBool>,
+    /// Held by the one thread that reads the keyboard: the key reader
+    /// between runs, and the run being rendered while it renders.
+    keyboard: Arc<Mutex<()>>,
+    key_reader: Option<thread::JoinHandle<()>>,
+}
+
+impl SessionReading {
+    /// Prints the given title for the session, and the hint under it if
+    /// there is one. Then starts reading keys.
+    fn begin(
+        input_buf: &Arc<Mutex<String>>,
+        title: &str,
+        session: &aura_events::SessionId,
+        hint: Option<&str>,
+        stops_on: ReadingStopsOn,
+    ) -> Self {
+        println!(
+            "{} {} {}",
+            "●"
+                .with(random_bullet_color())
+                .attribute(crossterm::style::Attribute::Bold),
+            title.attribute(crossterm::style::Attribute::Bold),
+            session.as_str().themed(AuraStyle::Muted),
+        );
+        if let Some(hint) = hint {
+            println!(
+                "{} {}",
+                "└─".themed(AuraStyle::Connector),
+                hint.themed(AuraStyle::Muted),
+            );
+        }
+        println!();
+
+        if let Ok(mut buf) = input_buf.lock() {
+            buf.clear();
+        }
+        set_noncanonical_noecho();
+        set_processing(true);
+        crate::ui::state::CTRLC_STOPS_WATCHING
+            .store(stops_on == ReadingStopsOn::EscOrCtrlC, Ordering::Relaxed);
+        crate::ui::state::IS_ESC_IGNORED
+            .store(stops_on == ReadingStopsOn::Quitting, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        // Between runs, no animation reads the keyboard. This thread reads
+        // it instead, to catch the key that stops the reading. While a run
+        // renders, its animation reads the keyboard and this thread waits,
+        // so the two never take the input line and the terminal at once.
+        let is_reading = Arc::new(AtomicBool::new(true));
+        let keyboard = Arc::new(Mutex::new(()));
+        let key_reader = {
+            let is_reading = is_reading.clone();
+            let cancel = cancel.clone();
+            let input_buf = input_buf.clone();
+            let keyboard = keyboard.clone();
+            thread::spawn(move || {
+                while is_reading.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
+                    // The keyboard is let go before the sleep, so a run
+                    // about to render can take it.
+                    let stop_pressed = match keyboard.lock() {
+                        Ok(_keyboard) => input_buf
+                            .lock()
+                            .map(|mut buf| drain_stdin(&mut buf))
+                            .unwrap_or(false),
+                        Err(_) => return,
+                    };
+                    if stop_pressed {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+            })
+        };
+        // Keep the frame drawn between runs. The status rows then stay at the
+        // bottom, and the closing line has a frame to erase.
+        redraw_input_frame();
+        Self {
+            cancel,
+            is_reading,
+            keyboard,
+            key_reader: Some(key_reader),
+        }
+    }
+
+    /// Renders the given run the way a turn renders, in place of the frame
+    /// drawn between runs. Stops when the run ends or the reading is stopped.
+    ///
+    /// The approvals the run still waits on are answered here when the
+    /// answering is given. Without it they are left to the session's
+    /// claimant.
+    fn read_run(
+        &self,
+        rt: &Runtime,
+        follow: &mut crate::api::session_follow::SessionFollow,
+        run: crate::api::session_follow::RunStart,
+        input_buf: &Arc<Mutex<String>>,
+        live_run_approvals: Option<crate::api::approval::LiveRunApprovals>,
+    ) -> RunAsRead {
+        // The run's animation reads the keyboard while it renders, so the
+        // key reader waits until it is done.
+        let _keyboard = self.keyboard.lock();
+        erase_input_frame();
+        let read = watch_run(rt, follow, run, input_buf, &self.cancel, live_run_approvals);
+        redraw_input_frame();
+        read
+    }
+
+    /// Whether Esc or Ctrl-C stopped the reading.
+    fn was_stopped(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    /// Stops reading keys and prints the given closing line, if any.
+    ///
+    /// Returns what was typed and not yet sent, for the next prompt. A
+    /// message or command queued meanwhile is left for the caller.
+    fn finish(mut self, input_buf: &Arc<Mutex<String>>, closing: Option<&str>) -> String {
+        self.is_reading.store(false, Ordering::Relaxed);
+        if let Some(key_reader) = self.key_reader.take() {
+            let _ = key_reader.join();
+        }
+        crate::ui::state::CTRLC_STOPS_WATCHING.store(false, Ordering::Relaxed);
+        crate::ui::state::IS_ESC_IGNORED.store(false, Ordering::Relaxed);
+        let typed = input_buf
+            .lock()
+            .map(|mut buf| std::mem::take(&mut *buf))
+            .unwrap_or_default();
+        erase_input_frame();
+        if let Some(closing) = closing {
+            println!(
+                "{} {}",
+                "└─".themed(AuraStyle::Connector),
+                closing.themed(AuraStyle::Muted),
+            );
+            println!();
+        }
+        set_processing(false);
+        redraw_input_frame();
+        typed
+    }
+}
+
+/// `/attach`: watches the session or takes control of it, as the given mode
+/// asks.
+///
+/// Quitting while it reads another client's run quits the CLI. Otherwise
+/// the prompt comes back with what was typed meanwhile, after a command
+/// typed meanwhile runs.
+#[allow(clippy::too_many_arguments)]
+fn attach_to_session(
+    rt: &Runtime,
+    backend: &Backend,
+    input_buf: &Arc<Mutex<String>>,
+    session: aura_events::SessionId,
+    mode: registry::AttachMode,
+    config: &AppConfig,
+    conversation: &mut ConversationHistory,
+    conv_store: &mut Option<ConversationStore>,
+) -> InputAfterFollowing {
+    match mode {
+        registry::AttachMode::Watch => {
+            watch_session(rt, backend, input_buf, session, conversation, conv_store)
+        }
+        registry::AttachMode::Control => take_control_of_session(
+            rt,
+            backend,
+            input_buf,
+            session,
+            SessionAdoption::TakingControl,
+            config,
+            conversation,
+            conv_store,
+        ),
+    }
+}
+
+/// `--resume` or `/resume` of a conversation kept on the server: reads it
+/// back from its session and puts its prompts in the input history.
+#[allow(clippy::too_many_arguments)]
+fn resume_from_server(
+    rt: &Runtime,
+    backend: &Backend,
+    input_buf: &Arc<Mutex<String>>,
+    session: aura_events::SessionId,
+    config: &AppConfig,
+    conversation: &mut ConversationHistory,
+    conv_store: &mut Option<ConversationStore>,
+    input_reader: &mut rustyline::Editor<input_reader::AuraHelper, rustyline::history::FileHistory>,
+) -> InputAfterFollowing {
+    let input = take_control_of_session(
+        rt,
+        backend,
+        input_buf,
+        session.clone(),
+        SessionAdoption::Resuming,
+        config,
+        conversation,
+        conv_store,
+    );
+    // A resume that did not make the session the conversation leaves the
+    // conversation as it was, so the status line names that one again.
+    if session_of_conversation(conv_store).as_ref() != Some(&session) {
+        show_session_of_conversation(backend, conversation, conv_store);
+        update_status_bar();
+    }
+    commands::load_input_history_from_conversation(conversation, input_reader);
+    input
+}
+
+/// `/attach` to watch: renders each run of the session as it comes, the
+/// way a turn renders.
+///
+/// Reading starts at the start of what the server holds. It goes on until
+/// Esc or Ctrl-C, or until the server ends the stream. Nothing joins the
+/// conversation.
+///
+/// The status rows stay at the bottom the whole time, under a border and a
+/// hint where the input box would be. Keys other than Esc and Ctrl-C are
+/// ignored.
+///
+/// When the watch ends, the CLI returns to the conversation it was on
+/// ([`return_to_conversation`]). Returns what goes on the input line.
+fn watch_session(
+    rt: &Runtime,
+    backend: &Backend,
+    input_buf: &Arc<Mutex<String>>,
+    session: aura_events::SessionId,
+    conversation: &mut ConversationHistory,
+    conv_store: &Option<ConversationStore>,
+) -> InputAfterFollowing {
+    let Some(http) = backend.as_http() else {
+        println!("/attach needs HTTP mode (--api-url).");
+        redraw_input_frame();
+        return InputAfterFollowing::unsent(String::new());
+    };
+    let opened = rt.block_on(http.follow_session(session.clone(), ObserverRole::Watcher));
+    let mut follow = match opened {
+        Ok(follow) => follow,
+        Err(error) => {
+            println!("{}", format!("error: {error}").themed(AuraStyle::Muted));
+            redraw_input_frame();
+            return InputAfterFollowing::unsent(String::new());
+        }
+    };
+    let conversation_view = crate::ui::conversation_view::ConversationView::put_aside();
+    // The status line names the watched session until the view is put back.
+    crate::ui::state::set_shown_session(Some(crate::ui::state::ShownSession::MaybeOnServer(
+        session.clone(),
+    )));
+    crate::ui::state::IS_WATCHING_SESSION.store(true, Ordering::Relaxed);
+    let _ = execute!(io::stdout(), cursor::Hide);
+    // The hint for Esc sits at the bottom, where the input box would be.
+    let reading = SessionReading::begin(
+        input_buf,
+        "Watching",
+        &session,
+        None,
+        ReadingStopsOn::EscOrCtrlC,
+    );
+    // The runs so far are drawn at once, then the watch follows new ones.
+    let newest_runs = rt
+        .block_on(http.session(&session))
+        .ok()
+        .and_then(|summary| {
+            Some((
+                summary.current_run.or(summary.last_run)?,
+                summary.current_run,
+            ))
+        });
+    let is_caught_up = newest_runs.is_none_or(|(newest_run, live_run)| {
+        read_runs_through_newest(
+            rt,
+            &mut follow,
+            &reading,
+            input_buf,
+            newest_run,
+            live_run,
+            None,
+        )
+        .is_caught_up
+    });
+    let mut idle = WatchIdleHandler::default();
+    while is_caught_up && let Some(run) = rt.block_on(follow.next_run(&reading.cancel, &mut idle)) {
+        let read = reading.read_run(rt, &mut follow, run, input_buf, None);
+        if !matches!(read.stop, ReadStop::RunEnded | ReadStop::RunEndingLost) {
+            break;
+        }
+    }
+    drop(follow);
+    let closing = if reading.was_stopped() {
+        "Stopped watching"
+    } else {
+        "The server ended the session's stream"
+    };
+    // The watch's frame has the same rows as the input frame. With the flag
+    // off, `finish` erases it as an input frame.
+    crate::ui::state::IS_WATCHING_SESSION.store(false, Ordering::Relaxed);
+    // A watch reads no keys but Esc and Ctrl-C, so nothing was typed.
+    let _ = reading.finish(input_buf, Some(closing));
+    return_to_conversation(
+        rt,
+        backend,
+        input_buf,
+        conversation_view,
+        conversation,
+        conv_store,
+    )
+}
+
+/// Returns to the conversation the CLI was on before `/attach` watched
+/// another session.
+///
+/// The conversation is shown below what the watch showed, so the watch
+/// stays in the scrollback.
+///
+/// A conversation that shows a prompt (sent from this process, or resumed)
+/// is replayed from what this CLI holds of it. Then, if the CLI follows the
+/// conversation's session, the runs other clients started there meanwhile
+/// are read from the server and join the conversation. The read starts
+/// after the first event of the first run the conversation does not have.
+///
+/// A conversation with nothing sent yet is shown the way a newly opened
+/// CLI shows it.
+///
+/// Returns what goes on the input line.
+fn return_to_conversation(
+    rt: &Runtime,
+    backend: &Backend,
+    input_buf: &Arc<Mutex<String>>,
+    conversation_view: crate::ui::conversation_view::ConversationView,
+    conversation: &mut ConversationHistory,
+    conv_store: &Option<ConversationStore>,
+) -> InputAfterFollowing {
+    // The watch is over, so what it read of the session is saved now.
+    crate::api::session_history::save_sessions_read();
+    erase_input_frame();
+    if !conversation_view.shows_a_prompt() {
+        // As at startup: the banner, the agent's overview and its call to
+        // action, a blank line, and the input frame.
+        conversation_view.put_back_as_just_opened();
+        if let Some(agent) = rt.block_on(backend.startup_agent_overview()) {
+            crate::ui::agent_overview::print_agent_overview(&agent);
+            crate::ui::agent_overview::print_startup_cta(&agent);
+        }
+        println!();
+        redraw_input_frame();
+        return InputAfterFollowing::unsent(String::new());
+    }
+    conversation_view.put_back_below_output();
+    let runs = runs_of_other_clients_to_show(rt, backend, conv_store);
+    let (Some((session, first_run)), Some(http)) = (runs, backend.as_http()) else {
+        redraw_input_frame();
+        return InputAfterFollowing::unsent(String::new());
+    };
+    let mut followed = follow_runs_of_other_clients(
+        rt,
+        http,
+        input_buf,
+        &session,
+        FollowStart::Run(first_run),
+        ReasonToFollow::StartedAtThePrompt(String::new()),
+    );
+    add_turns_of_other_clients(&mut followed, conversation, conv_store);
+    input_after_following(
+        WaitingInput::TypedLine(followed.on_input_line),
+        &followed.end,
+    )
+}
+
+/// How far `/attach` to control read the session it takes over.
+enum ControlReading {
+    /// Read through the session's newest run, which has ended.
+    CaughtUp,
+    /// Did not reach the end of the newest run: quitting stopped the
+    /// reading, or the stream ended.
+    CutShort,
+}
+
+/// Why the CLI reads a session's runs to make the session its
+/// conversation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionAdoption {
+    /// `/attach` to take control of another client's session.
+    TakingControl,
+    /// `--resume` or `/resume` of a conversation kept on the server.
+    Resuming,
+}
+
+/// Makes the session this conversation, so the next prompts run on it:
+/// `/attach` to control takes another client's session over, and
+/// `--resume` or `/resume` reads back a conversation kept on the server.
+///
+/// The session's id must be `cs_` and 32 hex digits, so a prompt can start a
+/// run on it. Taking control attaches as the session's claimant, so if
+/// another client claims the session, the attach is refused.
+///
+/// The session's stream is read from the start of what the server holds.
+/// Each run renders as `/attach` to watch renders it, through the session's
+/// newest run. A run still going is followed to its ending. Esc does
+/// nothing, since the run may be another client's. Only quitting stops the
+/// reading, and the run goes on. A command typed meanwhile acts as if the
+/// reading had been instant: `/stop` stops the run going on the session,
+/// and other commands and a prompt sent meanwhile go once the session is
+/// the conversation.
+///
+/// The conversation is then rebuilt from each run's prompt and answer, and
+/// the session's agent becomes the selected model. From then on the
+/// session's id names the session the prompts run on
+/// ([`session_name_of_conversation`]).
+///
+/// Returns what goes on the input line: the commands typed meanwhile, then
+/// a prompt sent meanwhile, which is sent once the session is the
+/// conversation, or the text typed.
+#[allow(clippy::too_many_arguments)]
+fn take_control_of_session(
+    rt: &Runtime,
+    backend: &Backend,
+    input_buf: &Arc<Mutex<String>>,
+    session: aura_events::SessionId,
+    reason: SessionAdoption,
+    config: &AppConfig,
+    conversation: &mut ConversationHistory,
+    conv_store: &mut Option<ConversationStore>,
+) -> InputAfterFollowing {
+    let refuse = |why: String| {
+        println!("{}", format!("error: {why}").themed(AuraStyle::Muted));
+        redraw_input_frame();
+        input_after_following(WaitingInput::TypedLine(String::new()), &FollowEnd::Stopped)
+    };
+    let Some(http) = backend.as_http() else {
+        return refuse("/attach needs HTTP mode (--api-url).".to_owned());
+    };
+    if !crate::api::runtime::starts_run_on(&session) {
+        return refuse(format!(
+            "{session} can be watched but not controlled: a prompt can only start a run on a session whose id is cs_ and 32 hex digits, and a chat completions lane is not one"
+        ));
+    }
+    let summary = match rt.block_on(http.session(&session)) {
+        Ok(summary) => summary,
+        Err(error) => {
+            let cause = ReadOnlyCause::of_failed_read(&error);
+            if reason == SessionAdoption::Resuming
+                && let Some(cause) = cause
+                && let Some(typed) = resume_from_saved_copy(
+                    rt,
+                    http,
+                    input_buf,
+                    &session,
+                    cause,
+                    config,
+                    conversation,
+                    conv_store,
+                )
+            {
+                // The saved copy is read-only, so a prompt sent meanwhile
+                // cannot go.
+                return input_after_following(WaitingInput::TypedLine(typed), &FollowEnd::Stopped);
+            }
+            // With no copy saved on this machine, there is nothing to show
+            // of a session the server no longer has.
+            return match cause {
+                Some(ReadOnlyCause::SessionNotFound) => refuse(format!(
+                    "remote session {session} is not available: the server does not have it"
+                )),
+                _ => refuse(error.to_string()),
+            };
+        }
+    };
+    // Taking control reads as the session's claimant, so another client's
+    // claim refuses it. Resuming only reads.
+    let (role, title) = match reason {
+        SessionAdoption::TakingControl => (ObserverRole::Claimant, "Taking control of"),
+        SessionAdoption::Resuming => (ObserverRole::Watcher, "Resuming"),
+    };
+    // With no run going, the wait is only the reading of the ended runs.
+    let hint = match (summary.current_run, reason) {
+        (None, _) => "reading what the session holds",
+        (Some(_), SessionAdoption::TakingControl) => {
+            "the session is yours once its newest run ends"
+        }
+        (Some(_), SessionAdoption::Resuming) => "the prompt comes back once its newest run ends",
+    };
+    let opened = rt.block_on(http.follow_session(session.clone(), role));
+    let mut follow = match opened {
+        Ok(follow) => follow,
+        Err(RuntimeApiError::SessionClaimed { .. }) => {
+            return refuse(format!(
+                "another client controls {session}; /attach and [w]atch to follow it instead"
+            ));
+        }
+        Err(error) => return refuse(error.to_string()),
+    };
+
+    // The session's runs may be another client's, so Esc neither stops
+    // them nor stops reading them.
+    let reading = SessionReading::begin(
+        input_buf,
+        title,
+        &session,
+        Some(hint),
+        ReadingStopsOn::Quitting,
+    );
+    // Taking control claims the session with presence, so this CLI answers
+    // the approvals of the run going on. Resuming only reads, and leaves them
+    // to the session's claimant.
+    let live_run_approvals = match (reason, http.runtime_client()) {
+        (SessionAdoption::TakingControl, Some(runtime)) => {
+            Some(crate::api::approval::LiveRunApprovals::new(
+                crate::api::approval::ApprovalPoster::new(
+                    Arc::new(config.clone()),
+                    http.api_url().clone(),
+                ),
+                runtime,
+                session.clone(),
+            ))
+        }
+        _ => None,
+    };
+    // Only quitting stops the reading. A run going on goes on, unless
+    // `/stop` is typed meanwhile.
+    let take_up = http.runtime_client().map(|client| {
+        crate::ui::mid_stream::SessionBeingTakenUp {
+            session: session.clone(),
+            client,
+            runtime: rt.handle().clone(),
+        }
+        .begin()
+    });
+    let runs_read = match summary.current_run.or(summary.last_run) {
+        None => RunsThroughNewest {
+            turns: Vec::new(),
+            display_events: Vec::new(),
+            readings: crate::ui::status_bar::ConversationReadings::default(),
+            is_caught_up: true,
+        },
+        Some(newest_run) => read_runs_through_newest(
+            rt,
+            &mut follow,
+            &reading,
+            input_buf,
+            newest_run,
+            summary.current_run,
+            live_run_approvals.as_ref(),
+        ),
+    };
+    drop(take_up);
+    let (control_reading, end) = if runs_read.is_caught_up {
+        (ControlReading::CaughtUp, FollowEnd::RunEnded)
+    } else {
+        (ControlReading::CutShort, FollowEnd::Stopped)
+    };
+    let read_through = follow.last_seen();
+    drop(follow);
+    // Once the session is the conversation, print nothing more, since the
+    // status line names it. When it isn't, say why.
+    let closing = match control_reading {
+        ControlReading::CutShort => {
+            // A command typed meanwhile waited to run on the session, which
+            // is not the conversation, so it is not run on the conversation
+            // either. Quitting still quits.
+            crate::ui::state::drop_pending_commands_that_do_not_quit();
+            Some(
+                "Stopped before the session's newest run; your conversation is unchanged"
+                    .to_owned(),
+            )
+        }
+        ControlReading::CaughtUp => {
+            http.check_agent_on_every_start();
+            adopt_session(
+                &session,
+                &summary.agent,
+                runs_read,
+                config,
+                conversation,
+                conv_store,
+            );
+            // Watch the session from here on, to see who claims it and
+            // which runs other clients start on it.
+            if let Some(newest_run) = summary.current_run.or(summary.last_run) {
+                crate::ui::session_watch::note_run_in_conversation(newest_run);
+            }
+            if let Some(client) = http.runtime_client() {
+                crate::ui::session_watch::watch(client, session.clone(), read_through, None);
+            }
+            None
+        }
+    };
+    let typed = reading.finish(input_buf, closing.as_deref());
+    // Once the session is the conversation, a prompt sent meanwhile goes on
+    // it. When the reading was cut short, it goes back on the input line.
+    input_after_following(WaitingInput::TypedLine(typed), &end)
+}
+
+/// `--resume` or `/resume` of a session that the server does not have or
+/// that cannot be read because the server is unreachable: shows the copy
+/// of the session saved on this machine and makes the session the
+/// conversation, as a resume does. The session is then read-only for the
+/// given cause, until its watch finds it on the server.
+///
+/// The saved runs are drawn at once, as a resume draws the runs that had
+/// ended. A saved run without its ending is drawn as far as it was saved,
+/// and gives the conversation no turn.
+///
+/// Returns what was typed meanwhile, for the next prompt. `None`, with
+/// nothing shown, when no run of the session was saved.
+#[allow(clippy::too_many_arguments)]
+fn resume_from_saved_copy(
+    rt: &Runtime,
+    http: &crate::backend::http::HttpBackend,
+    input_buf: &Arc<Mutex<String>>,
+    session: &aura_events::SessionId,
+    cause: ReadOnlyCause,
+    config: &AppConfig,
+    conversation: &mut ConversationHistory,
+    conv_store: &mut Option<ConversationStore>,
+) -> Option<String> {
+    let client = http.runtime_client()?;
+    let events = crate::api::session_events::SessionEventStream::saved_copy(
+        client.clone(),
+        session.clone(),
+    )?;
+    let newest = crate::api::session_history::newest_run_read(session)?;
+    let mut follow = crate::api::session_follow::SessionFollow::new(events);
+    let reading = SessionReading::begin(
+        input_buf,
+        "Resuming",
+        session,
+        Some("reading the copy saved on this machine"),
+        ReadingStopsOn::Quitting,
+    );
+    let runs_read = read_runs_through_newest(
+        rt,
+        &mut follow,
+        &reading,
+        input_buf,
+        newest.run_id,
+        None,
+        None,
+    );
+    let read_through = follow.last_seen();
+    drop(follow);
+    http.check_agent_on_every_start();
+    adopt_session(
+        session,
+        &newest.agent,
+        runs_read,
+        config,
+        conversation,
+        conv_store,
+    );
+    crate::ui::session_watch::note_run_in_conversation(newest.run_id);
+    crate::ui::session_watch::watch(client, session.clone(), read_through, Some(cause));
+    let closing = format!(
+        "read-only: {}; prompts are not sent until the server has the session again",
+        cause.describe()
+    );
+    Some(reading.finish(input_buf, Some(&closing)))
+}
+
+/// Hides the cursor and moves it to the frame's last input row, where
+/// [`erase_input_frame`] expects it. `readline` leaves the cursor one row
+/// below the end of the text.
+fn move_to_frame_end_after_readline() {
+    let _ = execute!(io::stdout(), cursor::Hide);
+    let rows_down = i32::from(frame_lines()) - 1 - i32::from(text_lines());
+    if rows_down >= 0 {
+        let _ = execute!(
+            io::stdout(),
+            cursor::MoveDown(u16::try_from(rows_down).unwrap_or(u16::MAX))
+        );
+    } else {
+        let _ = execute!(
+            io::stdout(),
+            cursor::MoveUp(u16::try_from(-rows_down).unwrap_or(u16::MAX))
+        );
+    }
+}
+
+/// Why the REPL follows the runs other clients started on its session.
+enum ReasonToFollow {
+    /// A prompt waiting for the runs.
+    QueuedPrompt(String),
+    /// The runs took over the prompt. Holds the text typed there.
+    StartedAtThePrompt(String),
+}
+
+/// How following other clients' runs ended.
+enum FollowEnd {
+    /// The session's newest run ended, or there was none to wait for.
+    RunEnded,
+    /// Following stopped before then.
+    Stopped,
+}
+
+/// What waited while other clients' runs were followed.
+enum WaitingInput {
+    /// A prompt sent to the session, which waited for the runs.
+    QueuedPrompt(String),
+    /// Text on the input line, not sent.
+    TypedLine(String),
+}
+
+/// What the input line holds once other clients' runs were followed.
+enum InputAfterFollowing {
+    Quit,
+    /// The lines that go on the input line, one after another.
+    Lines(Vec<WaitingLine>),
+}
+
+impl InputAfterFollowing {
+    /// The given text on the input line, not sent.
+    fn unsent(line: String) -> Self {
+        if line.is_empty() {
+            return Self::Lines(Vec::new());
+        }
+        Self::Lines(vec![WaitingLine {
+            text: line,
+            is_submitted: false,
+        }])
+    }
+}
+
+/// A line that waits to go on the input line.
+#[derive(Debug, PartialEq, Eq)]
+struct WaitingLine {
+    text: String,
+    /// Whether the line is sent once it is on the input line.
+    is_submitted: bool,
+}
+
+impl WaitingLine {
+    /// The line of the given command, sent once it is on the input line.
+    fn command(pending: crate::repl::registry::PendingCommand) -> Self {
+        Self {
+            text: format!("{} {}", pending.command.name, pending.args)
+                .trim_end()
+                .to_owned(),
+            is_submitted: true,
+        }
+    }
+}
+
+/// The lines that wait to go on the input line, in order.
+#[derive(Default)]
+struct WaitingLines(std::collections::VecDeque<WaitingLine>);
+
+impl WaitingLines {
+    /// Puts the given lines behind the lines waiting.
+    fn add(&mut self, lines: Vec<WaitingLine>) {
+        self.0.extend(lines);
+    }
+
+    /// Takes the next line for the input line. With no line waiting, the
+    /// input line is empty.
+    fn next_line(&mut self) -> WaitingLine {
+        self.0.pop_front().unwrap_or(WaitingLine {
+            text: String::new(),
+            is_submitted: false,
+        })
+    }
+
+    /// Puts the given lines behind the lines waiting, then takes the next
+    /// line for the input line.
+    fn next_line_after_adding(&mut self, lines: Vec<WaitingLine>) -> WaitingLine {
+        self.add(lines);
+        self.next_line()
+    }
+}
+
+/// The input line once other clients' runs were followed, from what waited
+/// for them and what was typed while they were shown.
+fn input_after_following(waiting: WaitingInput, end: &FollowEnd) -> InputAfterFollowing {
+    input_from_what_waited(waiting, end, take_pending_commands(), take_queued_input())
+}
+
+/// The commands typed while the runs were shown, such as `/stop` or
+/// `/clear`, run first, in the order they were typed, and what waited then
+/// goes on the input line unsent, since a command may change what to send.
+/// Quitting quits.
+///
+/// Without one, a prompt queued while the runs were shown takes the place
+/// of what waited. A prompt is sent once the newest run ended, and typed
+/// text goes back on the input line unsent.
+fn input_from_what_waited(
+    waiting: WaitingInput,
+    end: &FollowEnd,
+    pending: Vec<crate::repl::registry::PendingCommand>,
+    queued: String,
+) -> InputAfterFollowing {
+    if pending
+        .iter()
+        .any(crate::repl::registry::PendingCommand::quits)
+    {
+        return InputAfterFollowing::Quit;
+    }
+    let (text, is_prompt) = match waiting {
+        _ if !queued.is_empty() => (queued, true),
+        WaitingInput::QueuedPrompt(prompt) => (prompt, true),
+        WaitingInput::TypedLine(typed) => (typed, false),
+    };
+    let is_submitted = pending.is_empty() && is_prompt && matches!(end, FollowEnd::RunEnded);
+    let mut lines: Vec<WaitingLine> = pending.into_iter().map(WaitingLine::command).collect();
+    if !text.is_empty() {
+        lines.push(WaitingLine { text, is_submitted });
+    }
+    InputAfterFollowing::Lines(lines)
+}
+
+/// What following other clients' runs left.
+struct FollowedRuns {
+    end: FollowEnd,
+    /// The runs followed to their ending.
+    ended_runs: Vec<RunId>,
+    /// The prompt and answer of each run followed to its ending. The
+    /// answer is empty for a run that ended without one.
+    turns: Vec<(String, String)>,
+    /// What the runs followed to their ending drew, and the notes between
+    /// them, in order.
+    display_events: Vec<DisplayEvent>,
+    /// What is on the input line.
+    on_input_line: String,
+    /// The run whose following was stopped before its ending.
+    unfinished_run: Option<AcceptedRun>,
+    /// The last event of the session the conversation has read.
+    read_through: Option<SessionEventRef>,
+}
+
+/// A prompt whose start the server refused because the session's newest
+/// run is by another agent than the one the prompt was sent with.
+struct PromptRefusedForAgent {
+    /// The prompt as it is typed to send again.
+    prompt: String,
+    /// The agent of the session's newest run, and how it came to differ.
+    mismatch: crate::api::runtime::AgentMismatch,
+}
+
+/// The given prompt as it is typed to send again: a prompt sent detached
+/// keeps its `/send-detached`.
+fn prompt_as_typed(prompt: &str, liveness: aura_events::run::LivenessPolicy) -> String {
+    if liveness == aura_events::run::LivenessPolicy::Continue {
+        format!("/send-detached {prompt}")
+    } else {
+        prompt.to_owned()
+    }
+}
+
+/// Where following other clients' runs starts.
+#[derive(Clone, Copy, Debug)]
+enum FollowStart {
+    /// At the given run, read from its `Accepted`.
+    Run(AcceptedRun),
+    /// After the given event, the last one the conversation has read. With
+    /// none, at the start of what the server holds.
+    AfterConversation(Option<SessionEventRef>),
+}
+
+/// Renders the runs other clients started on the session, from the given
+/// start through the session's newest run. A run this CLI sent detached is
+/// rendered alone.
+///
+/// Each run renders the way `/attach` to watch renders it. Esc or Ctrl-C
+/// stops following a run this CLI sent detached. For another client's run,
+/// only quitting stops it.
+///
+/// A queued prompt is queued like a prompt typed during a turn. Text typed
+/// at the prompt stays on the input line.
+///
+/// The runs are not this CLI's, so stopping does not cancel them.
+fn follow_runs_of_other_clients(
+    rt: &Runtime,
+    http: &crate::backend::http::HttpBackend,
+    input_buf: &Arc<Mutex<String>>,
+    session: &aura_events::SessionId,
+    start: FollowStart,
+    reason: ReasonToFollow,
+) -> FollowedRuns {
+    let typed = match &reason {
+        ReasonToFollow::QueuedPrompt(_) => String::new(),
+        ReasonToFollow::StartedAtThePrompt(typed) => typed.clone(),
+    };
+    let (read_after, first_run) = match start {
+        FollowStart::Run(run) => (Some(run.accepted_event), Some(run)),
+        FollowStart::AfterConversation(read_after) => (read_after, None),
+    };
+    let opened = rt.block_on(async {
+        let summary = http.session(session).await?;
+        let newest_run = summary
+            .current_run
+            .or(summary.last_run)
+            .or(first_run.map(|run| run.run_id));
+        let follow = http
+            .follow_session_after(session.clone(), read_after)
+            .await?;
+        Ok::<_, RuntimeApiError>((follow, newest_run))
+    });
+    let (mut follow, newest_run) = match opened {
+        Ok((follow, Some(newest_run))) => (follow, newest_run),
+        // The session has no run to follow. A queued prompt goes back on
+        // the input line rather than being sent again at once.
+        Ok((_, None)) => {
+            redraw_input_frame();
+            return FollowedRuns {
+                end: FollowEnd::Stopped,
+                ended_runs: Vec::new(),
+                turns: Vec::new(),
+                display_events: Vec::new(),
+                on_input_line: typed,
+                unfinished_run: None,
+                read_through: None,
+            };
+        }
+        Err(error) => {
+            println!("{}", format!("error: {error}").themed(AuraStyle::Muted));
+            redraw_input_frame();
+            return FollowedRuns {
+                end: FollowEnd::Stopped,
+                ended_runs: Vec::new(),
+                turns: Vec::new(),
+                display_events: Vec::new(),
+                on_input_line: typed,
+                unfinished_run: first_run,
+                read_through: None,
+            };
+        }
+    };
+    let is_prompt_queued = matches!(reason, ReasonToFollow::QueuedPrompt(_));
+    // The first run may be one this CLI sent detached and stopped reading.
+    // It is shown here once it ends, under its own title. Esc stops
+    // following it, so the follow ends with it, and other clients' runs
+    // after it are followed next under theirs. Followed from the
+    // conversation's place, the newest run is the one that may be this
+    // CLI's.
+    let run_to_title = first_run.map_or(newest_run, |run| run.run_id);
+    let is_detached_run_of_this_cli =
+        crate::ui::session_watch::is_detached_run_of_this_cli(run_to_title);
+    let last_run_to_read = if is_detached_run_of_this_cli {
+        run_to_title
+    } else {
+        newest_run
+    };
+    // Esc stops following a run this CLI started. Another client's run is
+    // followed until it ends, and Esc does what it does at the prompt.
+    let (title, hint, stops_on) = match (reason, is_detached_run_of_this_cli) {
+        (ReasonToFollow::QueuedPrompt(prompt), true) => {
+            crate::ui::state::set_queued_input(prompt);
+            (
+                "Queued behind your detached run on",
+                "your prompt is sent when it ends; Esc or Ctrl-C to stop waiting",
+                ReadingStopsOn::EscOrCtrlC,
+            )
+        }
+        (ReasonToFollow::QueuedPrompt(prompt), false) => {
+            crate::ui::state::set_queued_input(prompt);
+            (
+                "Queued behind another client's run on",
+                "your prompt is sent when it ends",
+                ReadingStopsOn::Quitting,
+            )
+        }
+        (ReasonToFollow::StartedAtThePrompt(_), true) => (
+            "Your detached run on",
+            "Esc or Ctrl-C to stop following it; the run goes on",
+            ReadingStopsOn::EscOrCtrlC,
+        ),
+        (ReasonToFollow::StartedAtThePrompt(_), false) => (
+            "Another client's run on",
+            "a prompt you send now goes once it ends",
+            ReadingStopsOn::Quitting,
+        ),
+    };
+    let reading = SessionReading::begin(input_buf, title, session, Some(hint), stops_on);
+    if let Ok(mut buf) = input_buf.lock() {
+        buf.push_str(&typed);
+    }
+    let mut ended_runs = Vec::new();
+    let mut turns = Vec::new();
+    let mut display_events = Vec::new();
+    let mut idle = WatchIdleHandler::default();
+    let mut is_last_ended = false;
+    let mut unfinished_run = first_run;
+    while let Some(next) =
+        rt.block_on(follow.next_run_up_to(last_run_to_read, &reading.cancel, &mut idle))
+    {
+        display_events.extend(idle.take_notes());
+        let started = match next {
+            NextRunUpTo::Started(started) => started,
+            // A gap took the rest of the last run, its ending included.
+            NextRunUpTo::LastRunOver => {
+                ended_runs.push(last_run_to_read);
+                is_last_ended = true;
+                unfinished_run = None;
+                break;
+            }
+        };
+        let run_id = started.run_id;
+        let prompt = started.prompt.clone();
+        let read = reading.read_run(rt, &mut follow, started, input_buf, None);
+        let is_ended = matches!(read.stop, ReadStop::RunEnded | ReadStop::RunEndingLost);
+        if is_ended {
+            ended_runs.push(run_id);
+            display_events.extend(read.display_events);
+        }
+        if is_ended && let Some(prompt) = prompt {
+            turns.push((prompt, read.answer_for_history));
+        }
+        if run_id == last_run_to_read || !is_ended {
+            is_last_ended = is_ended && run_id == last_run_to_read;
+            unfinished_run = if is_ended {
+                None
+            } else {
+                first_run
+                    .filter(|run| run.run_id == run_id)
+                    .or_else(|| follow.accepted_run(run_id))
+            };
+            break;
+        }
+    }
+    let (end, closing) = match (is_last_ended, is_prompt_queued) {
+        (true, true) => (FollowEnd::RunEnded, "The run ended; sending your prompt"),
+        (true, false) => (FollowEnd::RunEnded, "The run ended"),
+        (false, _) if !reading.was_stopped() => {
+            (FollowEnd::Stopped, "The server ended the session's stream")
+        }
+        (false, true) => (FollowEnd::Stopped, "Stopped waiting; the run goes on"),
+        (false, false) => (FollowEnd::Stopped, "Stopped following; the run goes on"),
+    };
+    // The follow showed the session's notes as far as it read.
+    if let Some(last_seen) = follow.last_seen() {
+        crate::ui::session_watch::drop_notes_through(last_seen.seq);
+    }
+    // The conversation has read the session up to the run it stopped
+    // following, which is read whole once it ends. A run stopped before its
+    // `Accepted` was read leaves the conversation where it was.
+    let read_through = match (unfinished_run, is_last_ended) {
+        (Some(run), _) => Some(run.accepted_event),
+        (None, false) if ended_runs.is_empty() => read_after,
+        (None, _) => follow.last_seen(),
+    };
+    let on_input_line = reading.finish(input_buf, Some(closing));
+    // Another client's run may have changed the session's agent since
+    // `/model` picked one, so the next start is checked again and asks
+    // before switching the session.
+    if !ended_runs.is_empty() || unfinished_run.is_some() {
+        http.check_agent_after_other_run();
+    }
+    FollowedRuns {
+        end,
+        ended_runs,
+        turns,
+        display_events,
+        on_input_line,
+        unfinished_run,
+        read_through,
+    }
+}
+
+/// The runs other clients started on the conversation's server session
+/// that this CLI has not shown yet.
+///
+/// Returns the session and the first of those runs, the first run the
+/// session watch noted.
+///
+/// A prompt waits for these runs, so it is never sent before the
+/// conversation has them. When the server says another client's run is
+/// going that the watch has not noted yet, the watch is given a moment to
+/// read its start.
+fn runs_of_other_clients_to_show(
+    rt: &Runtime,
+    backend: &Backend,
+    conv_store: &Option<ConversationStore>,
+) -> Option<(aura_events::SessionId, AcceptedRun)> {
+    let http = backend.as_http()?;
+    http.runtime_client()?;
+    let session =
+        session_of_conversation(conv_store).or_else(crate::ui::session_watch::watched_session)?;
+    let first_unshown_run = || {
+        crate::ui::session_watch::take_first_unshown_run_of_another_client()
+            .filter(|(watched, _)| *watched == session)
+            .map(|(_, run)| (session.clone(), run))
+    };
+    if let Some(first) = first_unshown_run() {
+        return Some(first);
+    }
+    let summary = rt.block_on(http.session(&session)).ok()?;
+    let run = summary.current_run?;
+    if http.stopped_run() == Some(run)
+        || crate::ui::session_watch::is_shown_once_ended(run)
+        || crate::ui::session_watch::is_in_conversation(run)
+    {
+        return None;
+    }
+    let waited_since = std::time::Instant::now();
+    while waited_since.elapsed() < WATCH_CATCH_UP {
+        std::thread::sleep(WATCH_CATCH_UP / 20);
+        if let Some(first) = first_unshown_run() {
+            return Some(first);
+        }
+    }
+    None
+}
+
+/// Adds the followed turns of other clients to the conversation and saves
+/// it, so the next prompt is sent with them.
+///
+/// A run whose following was stopped is shown again once it ends, so its
+/// turn can join too.
+fn add_turns_of_other_clients(
+    followed: &mut FollowedRuns,
+    conversation: &mut ConversationHistory,
+    conv_store: &Option<ConversationStore>,
+) {
+    for run in &followed.ended_runs {
+        crate::ui::session_watch::note_run_in_conversation(*run);
+    }
+    if let Some(run) = followed.unfinished_run {
+        crate::ui::session_watch::show_once_ended(run);
+    }
+    if let Some(event) = followed.read_through {
+        crate::ui::session_watch::note_conversation_read_through(event);
+    }
+    if followed.turns.is_empty() && followed.display_events.is_empty() {
+        return;
+    }
+    for (prompt, answer) in followed.turns.drain(..) {
+        // A run that finished with no text gives the history no turn. The
+        // view still shows what it drew.
+        if answer.is_empty() {
+            continue;
+        }
+        conversation.add_user(&prompt);
+        conversation.add_assistant(&answer);
+    }
+    extend_display_events(std::mem::take(&mut followed.display_events));
+    if let Some(store) = conv_store {
+        with_event_log(|log| store.save_all(conversation.messages(), log, is_expanded_output()));
+    }
+}
+
+/// Makes the given session this CLI's conversation, kept on the server.
+///
+/// The current conversation is saved, or deleted if it never started, as
+/// `/clear` does. The conversation's id is the session's, so its turns run
+/// on the session.
+///
+/// A run with no answer has no turn here, like a cancelled turn.
+fn adopt_session(
+    session: &aura_events::SessionId,
+    agent: &str,
+    runs_read: RunsThroughNewest,
+    config: &AppConfig,
+    conversation: &mut ConversationHistory,
+    conv_store: &mut Option<ConversationStore>,
+) {
+    let store = ConversationStore::kept_on_server(session);
+    if let Some(current) = conv_store.as_ref()
+        && current.uuid != store.uuid
+    {
+        current.save_or_delete(conversation);
+    }
+    let mut history = ConversationHistory::new(config.system_prompt.as_deref());
+    for (prompt, answer) in &runs_read.turns {
+        history.add_user(prompt);
+        history.add_assistant(answer);
+    }
+    clear_display_events();
+    extend_display_events(runs_read.display_events);
+    *conversation = history;
+    crate::ui::status_bar::take_up_conversation(Some(agent.to_owned()), &runs_read.readings);
+    *conv_store = Some(store);
+    set_stream_conv_dir(None);
+    crate::ui::state::set_shown_session(Some(crate::ui::state::ShownSession::MaybeOnServer(
+        session.clone(),
+    )));
+}
+
+/// The server session the conversation's runs go on, if there is a
+/// conversation.
+fn session_of_conversation(
+    conv_store: &Option<ConversationStore>,
+) -> Option<aura_events::SessionId> {
+    conv_store.as_ref()?.server_session()
+}
+
+/// Sets the session the status line shows (runtime API path
+/// only).
+///
+/// The server has no session until a run starts on it, so a new
+/// conversation's session shows as new until its first prompt. A session
+/// named in `AURA_EXTRA_HEADERS` may already be in use, so it never shows
+/// as new.
+pub(crate) fn show_session_of_conversation(
+    backend: &Backend,
+    conversation: &ConversationHistory,
+    conv_store: &Option<ConversationStore>,
+) {
+    use crate::ui::state::ShownSession;
+    let session = backend
+        .as_http()
+        .filter(|http| http.runtime_client().is_some())
+        .and_then(|http| {
+            let id = session_of_conversation(conv_store)
+                .or_else(|| http.session_from_headers())
+                .or_else(|| {
+                    let conversation_id = conv_store.as_ref()?.uuid.clone();
+                    aura_events::SessionId::new(conversation_id)
+                        .ok()
+                        .map(aura_events::SessionId::from_name)
+                })?;
+            // A run has gone on the session once the CLI watches it.
+            let is_new = http.session_from_headers().is_none()
+                && crate::ui::session_watch::watched_session().as_ref() != Some(&id)
+                && !with_event_log(|log| {
+                    ConversationStore::is_started(conversation.messages(), log)
+                });
+            Some(if is_new {
+                ShownSession::NotOnServerYet(id)
+            } else {
+                ShownSession::MaybeOnServer(id)
+            })
+        });
+    crate::ui::state::set_shown_session(session);
+}
+
+/// `/stop`: cancels the run going on the conversation's server session.
+/// Leaving a detached run never cancels it, so `/stop` is how to stop one.
+pub(crate) fn stop_run_of_conversation(
+    rt: &Runtime,
+    backend: &Backend,
+    conv_store: &Option<ConversationStore>,
+) {
+    let say = |text: String| println!("{}", text.themed(AuraStyle::Muted));
+    let Some(http) = backend.as_http() else {
+        say("/stop needs HTTP mode (--api-url).".to_owned());
+        return;
+    };
+    let session = session_of_conversation(conv_store)
+        .or_else(crate::ui::session_watch::watched_session)
+        .or_else(|| http.session_from_headers());
+    let Some(session) = session else {
+        say("No run has gone on this conversation's session yet.".to_owned());
+        return;
+    };
+    // The session `AURA_EXTRA_HEADERS` locks this CLI to has no run going
+    // before any run goes on it, since the server does not have it yet.
+    match rt.block_on(http.cancel_run_going_on(&session)) {
+        Ok(Some(run)) => {
+            crate::ui::session_notes::print_note(&format!("asked the server to stop run {run}"))
+        }
+        Ok(None) => say(format!("No run is going on {session}.")),
+        Err(error) => say(format!(
+            "error: the run going on {session} could not be stopped: {error}"
+        )),
+    }
+}
+
+/// The name of the session that the conversation's requests of the given
+/// kind go on. In order, it is:
+/// - the server session the conversation's runs go on, so a resumed
+///   conversation keeps its session
+/// - else the session `x-chat-session-id` in `AURA_EXTRA_HEADERS` names, if
+///   it names one
+/// - else the conversation's own id, or the given id when there is no
+///   conversation
+///
+/// While the header is set, a conversation on a different server session
+/// is not resumed (`conflict_with_session_name_from_headers`).
+fn session_name_of_conversation(
+    config: &AppConfig,
+    conv_store: &Option<ConversationStore>,
+    id_without_conversation: &str,
+    kind: crate::api::session::SessionKind,
+) -> Result<aura_events::SessionId, aura_events::InvalidSessionId> {
+    match session_of_conversation(conv_store) {
+        Some(session) => crate::api::session::resolve_chat_session_id(&[], session.as_str(), kind),
+        None => crate::api::session::resolve_chat_session_id(
+            &config.extra_headers,
+            conv_store
+                .as_ref()
+                .map_or(id_without_conversation, |store| store.uuid.as_str()),
+            kind,
+        ),
+    }
+}
+
+/// Renders one run of a watched session: its prompt, then its events as a
+/// turn renders them, then its answer. Returns what stopped the read, and
+/// the answer.
+fn watch_run(
+    rt: &Runtime,
+    follow: &mut crate::api::session_follow::SessionFollow,
+    run: crate::api::session_follow::RunStart,
+    input_buf: &Arc<Mutex<String>>,
+    cancel: &Arc<AtomicBool>,
+    live_run_approvals: Option<crate::api::approval::LiveRunApprovals>,
+) -> RunAsRead {
+    let prompt_shown = run
+        .prompt
+        .clone()
+        .unwrap_or_else(|| "(the run had started before the stream joined it)".to_owned());
+    print_user_echo(&prompt_shown);
+    println!();
+    // The handler records some of what it draws in the event log and the
+    // rest in the turn's events. Both are taken back below, so the run's
+    // display events stay together and in order.
+    let log_length_before_run = with_event_log(<[DisplayEvent]>::len);
+    let turn_events: Arc<Mutex<Vec<DisplayEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    crate::ui::prompt::clear_agent_reasoning();
+    crate::ui::prompt::reset_orch_tools();
+    crate::ui::prompt::clear_turn_notices();
+
+    let live_reasoning: Arc<Mutex<Option<LiveReasoning>>> = Arc::new(Mutex::new(None));
+    let live_worker_reasoning: LiveWorkerReasoningMap =
+        Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let run_notes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let readings = Arc::new(Mutex::new(
+        crate::ui::status_bar::ConversationReadings::default(),
+    ));
+    let anim_cleared = Arc::new(AtomicBool::new(false));
+    #[allow(clippy::type_complexity)]
+    let post_tool_wave: Arc<Mutex<Option<(WaveAnimation, Arc<AtomicBool>)>>> =
+        Arc::new(Mutex::new(None));
+    let (anim, stop_flag) =
+        WaveAnimation::start("Thinking", vec![], input_buf.clone(), Some(cancel.clone()));
+    prepare_input_line(input_buf, Some(cancel));
+
+    let mut handler = ReplStreamHandler {
+        pending_args: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        turn_events: turn_events.clone(),
+        live_reasoning: live_reasoning.clone(),
+        live_worker_reasoning: live_worker_reasoning.clone(),
+        worker_reasoning_seen: Arc::new(AtomicBool::new(false)),
+        session_info_seen: Arc::new(AtomicBool::new(false)),
+        stop_flag,
+        anim_cleared: anim_cleared.clone(),
+        cancel: cancel.clone(),
+        post_tool_wave: post_tool_wave.clone(),
+        input_buf: input_buf.clone(),
+        orch_state: Arc::new(Mutex::new(OrchDisplayState {
+            tasks: std::collections::HashMap::new(),
+        })),
+        needs_blank: Arc::new(AtomicBool::new(false)),
+        in_update_group: Arc::new(AtomicBool::new(false)),
+        approval_poster: live_run_approvals
+            .as_ref()
+            .map(|approvals| approvals.poster().clone()),
+        live_run_approvals,
+        #[cfg(feature = "standalone-cli")]
+        pending_approvals: None,
+        turn_context_peak: 0,
+        run_notes: run_notes.clone(),
+        readings: readings.clone(),
+    };
+    let (reply, stop) = rt.block_on(follow.read_run(run.run_id, cancel, &mut handler));
+    drop(handler);
+
+    flush_live_reasoning(&live_reasoning);
+    flush_all_worker_reasoning(&live_worker_reasoning);
+    if anim_cleared.load(Ordering::Relaxed) {
+        drop(anim);
+    } else {
+        anim.finish();
+    }
+    if let Ok(mut guard) = post_tool_wave.lock()
+        && let Some((post_tool_anim, _)) = guard.take()
+    {
+        post_tool_anim.finish();
+    }
+    erase_input_frame();
+    let notes = take_run_notes(&run_notes);
+    print_notes(&notes);
+
+    let mut display_events = vec![DisplayEvent::UserInput(prompt_shown)];
+    display_events.extend(with_event_log_mut(|log| {
+        log.split_off(log_length_before_run.min(log.len()))
+    }));
+    if let Ok(mut events) = turn_events.lock() {
+        display_events.append(&mut events);
+    }
+    display_events.extend(notes.into_iter().map(DisplayEvent::SessionNote));
+
+    display_events.extend(render_run_answer(&reply));
+    RunAsRead {
+        stop,
+        answer_for_history: reply.answer_for_history(),
+        display_events,
+        readings: readings
+            .lock()
+            .map(|mut readings| std::mem::take(&mut *readings))
+            .unwrap_or_default(),
+    }
+}
+
+/// Draws an answer as a turn draws it: its first line as the summary, then
+/// the rest as markdown. Returns the display event that draws it again.
+fn render_answer(answer: &str) -> DisplayEvent {
+    let (summary, text) = crate::api::session::split_first_line_summary(answer);
+    if !summary.is_empty() {
+        render_summary(&summary);
+    }
+    if !text.is_empty() {
+        println!();
+        render_markdown(&text);
+    }
+    println!();
+    DisplayEvent::AssistantResponse { summary, text }
+}
+
+/// Draws what a run answered, then its error if it failed, as a turn draws
+/// them. Returns the display events that draw them again.
+fn render_run_answer(reply: &crate::api::run_reply::RunReply) -> Vec<DisplayEvent> {
+    let mut display_events = Vec::new();
+    let text = reply.text().trim();
+    if !text.is_empty() {
+        display_events.push(render_answer(text));
+    }
+    if let Some(aura_events::run::RunEnding::Failed { error }) = reply.ending() {
+        crate::ui::event_replay::print_error(error);
+        display_events.push(DisplayEvent::Error(error.clone()));
+    }
+    display_events
+}
+
+/// A run as [`watch_run`] read it.
+struct RunAsRead {
+    stop: ReadStop,
+    /// What the run gives the conversation's history.
+    answer_for_history: String,
+    /// What the run drew, for a replay to draw again.
+    display_events: Vec<DisplayEvent>,
+    /// What the run reported for the status line.
+    readings: crate::ui::status_bar::ConversationReadings,
+}
+
 /// Streaming event handler for the interactive REPL: drives the live
 /// "Thinking" animation, tool-call rendering, reasoning blocks, and the
 /// orchestrator task tree. State is shared via `Arc` so each turn's stream
@@ -2284,6 +4434,9 @@ struct ReplStreamHandler {
     /// HTTP client for POSTing approval decisions. `None` in standalone
     /// mode (no HTTP ingress endpoint to POST to).
     approval_poster: Option<crate::api::approval::ApprovalPoster>,
+    /// The answering of the approvals of a session's live run read from the
+    /// run's start.
+    live_run_approvals: Option<crate::api::approval::LiveRunApprovals>,
     /// In-process approval registry for standalone (direct) mode. When set,
     /// conversational approvals are resolved locally via
     /// `PendingApprovals::resolve()` instead of an HTTP POST.
@@ -2291,6 +4444,10 @@ struct ReplStreamHandler {
     pending_approvals: Option<aura::hitl::PendingApprovals>,
     /// Largest context size any `aura.tool_usage` reported this request.
     turn_context_peak: u64,
+    /// Notes on what happened to the run.
+    run_notes: Arc<Mutex<Vec<String>>>,
+    /// What the run reported for the status line.
+    readings: Arc<Mutex<crate::ui::status_bar::ConversationReadings>>,
 }
 
 impl ReplStreamHandler {
@@ -2433,6 +4590,20 @@ impl StreamHandler for ReplStreamHandler {
     // accumulated silently and the animation keeps running until a later
     // event needs to display.
 
+    fn on_lifecycle_event(&mut self, event: &aura_events::run::SessionEvent) {
+        if let Some(note) = session_notes::lifecycle_note(event, session_notes::NoteScope::Turn)
+            && let Ok(mut notes) = self.run_notes.lock()
+        {
+            notes.push(note);
+        }
+    }
+
+    fn on_session_gap(&mut self, resumed_at: u64) {
+        if let Ok(mut notes) = self.run_notes.lock() {
+            notes.push(session_notes::gap_note(resumed_at));
+        }
+    }
+
     fn on_tool_requested(
         &mut self,
         tool_id: &str,
@@ -2567,6 +4738,9 @@ impl StreamHandler for ReplStreamHandler {
         }
         set_context_window_usage(context_tokens, response_tokens, context_window);
         update_status_bar();
+        if let Ok(mut readings) = self.readings.lock() {
+            readings.note_context_usage(context_tokens, response_tokens, context_window);
+        }
         if let Ok(mut events) = self.turn_events.lock() {
             events.push(DisplayEvent::ContextUsage {
                 context_tokens,
@@ -2853,6 +5027,9 @@ impl StreamHandler for ReplStreamHandler {
 
     fn on_orchestrator_event(&mut self, event_name: &str, val: &serde_json::Value) {
         record_session_event(event_name, val);
+        if let Ok(mut readings) = self.readings.lock() {
+            readings.note_event(event_name, val);
+        }
         if event_name == event_names::SESSION_INFO {
             self.session_info_seen.store(true, Ordering::Relaxed);
             update_status_bar();
@@ -3022,6 +5199,9 @@ impl StreamHandler for ReplStreamHandler {
             return;
         }
         crate::ui::prompt::mark_orchestrated();
+        if let Ok(mut readings) = self.readings.lock() {
+            readings.note_orchestrated();
+        }
 
         // Worker reasoning deltas carry the `task_id` that demultiplexes
         // concurrent same-wave workers, so orchestrated runs render from
@@ -3543,19 +5723,31 @@ impl StreamHandler for ReplStreamHandler {
         #[cfg(not(feature = "standalone-cli"))]
         let has_registry = false;
 
+        // A reader that does not answer the run's approvals leaves them to
+        // the session's claimant. The request line and the "Awaiting
+        // approval" wave already show the call waits, and the outcome is
+        // drawn when it lands.
         if !has_poster && !has_registry {
-            let _term = lock_term();
-            erase_input_frame();
-            eprintln!(
-                "error: approval received but no resolver available. \
-                 The tool call will time out and fail closed."
-            );
             return;
+        }
+        // An approval read from a run's start may have been answered or
+        // expired since. Its outcome is drawn when the read reaches it.
+        if let Some(approvals) = &self.live_run_approvals {
+            let is_waiting = tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current()
+                    .block_on(approvals.is_waiting_on(&pending.decision_id))
+            });
+            if !is_waiting {
+                return;
+            }
         }
 
         // Render the prompt and read the human's decision.
         let decision_id = pending.decision_id.clone();
         let response = {
+            // The keys are taken first, since a drain going on may wait on
+            // the terminal before it lets go of them.
+            let _stdin_reads = crate::ui::state::lock_stdin_reads();
             let _term = lock_term();
             erase_input_frame();
 
@@ -4066,5 +6258,193 @@ mod tests {
                 "line makes a route claim: {line}",
             );
         }
+    }
+
+    /// A reply read from the given events of one run, numbered from 2.
+    fn reply_of_run(payloads: Vec<serde_json::Value>) -> crate::api::run_reply::RunReply {
+        use crate::test_fixtures::session_events::frame;
+        const RUN: &str = "0193b1a0-0000-7000-8000-000000000001";
+        let mut reply = crate::api::run_reply::RunReply::new(RUN.parse().expect("a run id"));
+        for (seq, payload) in (2..).zip(payloads) {
+            let message = frame(seq, Some(RUN), payload);
+            let data = message
+                .strip_prefix("data: ")
+                .expect("an SSE data line")
+                .trim_end();
+            let event: aura_events::run::SessionEvent =
+                serde_json::from_str(data).expect("a session event");
+            reply.apply(&event, &mut crate::api::stream::NoopHandler);
+        }
+        reply
+    }
+
+    #[test]
+    fn a_watched_run_that_failed_draws_its_error_under_its_answer() {
+        use crate::api::types::DisplayEvent;
+        use crate::test_fixtures::session_events::{lifecycle, started, text_delta};
+
+        let reply = reply_of_run(vec![
+            started("What is the capital of France?"),
+            text_delta("Par"),
+            lifecycle(serde_json::json!({
+                "type": "failed", "error": "provider timed out",
+                "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
+            })),
+        ]);
+
+        let display_events = super::render_run_answer(&reply);
+
+        let [
+            DisplayEvent::AssistantResponse { summary, text },
+            DisplayEvent::Error(error),
+        ] = display_events.as_slice()
+        else {
+            panic!("the answer, then the error: {display_events:?}");
+        };
+        assert_eq!((summary.as_str(), text.as_str()), ("Par", ""));
+        assert_eq!(error, "provider timed out");
+        assert_eq!(
+            reply.answer_for_history(),
+            "Par\n\n[Error: provider timed out]"
+        );
+    }
+
+    /// A line that waits, for comparing with the lines a follow left.
+    fn waiting_line(text: &str, is_submitted: bool) -> super::WaitingLine {
+        super::WaitingLine {
+            text: text.to_owned(),
+            is_submitted,
+        }
+    }
+
+    fn lines_of(input: super::InputAfterFollowing) -> Vec<super::WaitingLine> {
+        match input {
+            super::InputAfterFollowing::Lines(lines) => lines,
+            super::InputAfterFollowing::Quit => panic!("lines, not a quit"),
+        }
+    }
+
+    #[test]
+    fn a_command_typed_while_a_prompt_waited_runs_before_it() {
+        use super::{FollowEnd, InputAfterFollowing, WaitingInput, input_from_what_waited};
+        let pending = |name: &str, args: &str| registry::PendingCommand {
+            command: registry::lookup(name).expect("a command"),
+            args: args.to_owned(),
+        };
+        let prompt = || WaitingInput::QueuedPrompt("hello".to_owned());
+
+        let after_clear = input_from_what_waited(
+            prompt(),
+            &FollowEnd::Stopped,
+            vec![pending("/clear", "")],
+            String::new(),
+        );
+        assert_eq!(
+            lines_of(after_clear),
+            [waiting_line("/clear", true), waiting_line("hello", false)]
+        );
+
+        let after_quit = input_from_what_waited(
+            prompt(),
+            &FollowEnd::Stopped,
+            vec![pending("/clear", ""), pending("/quit", "")],
+            String::new(),
+        );
+        assert!(matches!(after_quit, InputAfterFollowing::Quit));
+
+        let after_run =
+            input_from_what_waited(prompt(), &FollowEnd::RunEnded, Vec::new(), String::new());
+        assert_eq!(lines_of(after_run), [waiting_line("hello", true)]);
+    }
+
+    #[test]
+    fn commands_typed_while_runs_were_shown_run_in_the_order_typed() {
+        use super::{FollowEnd, WaitingInput, input_from_what_waited};
+        let pending = |name: &str, args: &str| registry::PendingCommand {
+            command: registry::lookup(name).expect("a command"),
+            args: args.to_owned(),
+        };
+        let after_commands = input_from_what_waited(
+            WaitingInput::TypedLine(String::new()),
+            &FollowEnd::RunEnded,
+            vec![pending("/rename", "triage"), pending("/conversations", "")],
+            "what changed?".to_owned(),
+        );
+        assert_eq!(
+            lines_of(after_commands),
+            [
+                waiting_line("/rename triage", true),
+                waiting_line("/conversations", true),
+                waiting_line("what changed?", false),
+            ]
+        );
+    }
+
+    #[test]
+    fn waiting_lines_go_on_the_input_line_one_after_another() {
+        let mut waiting = super::WaitingLines::default();
+        waiting.add(vec![waiting_line("/rename triage", true)]);
+        assert_eq!(
+            waiting.next_line_after_adding(vec![waiting_line("hello", true)]),
+            waiting_line("/rename triage", true)
+        );
+        assert_eq!(waiting.next_line(), waiting_line("hello", true));
+        assert_eq!(waiting.next_line(), waiting_line("", false));
+    }
+
+    #[test]
+    fn text_typed_while_runs_were_shown_goes_back_on_the_input_line_unsent() {
+        use super::{FollowEnd, WaitingInput, input_from_what_waited};
+        let typed = || WaitingInput::TypedLine("half a prompt".to_owned());
+
+        let after_run =
+            input_from_what_waited(typed(), &FollowEnd::RunEnded, Vec::new(), String::new());
+        assert_eq!(lines_of(after_run), [waiting_line("half a prompt", false)]);
+
+        let help = registry::PendingCommand {
+            command: registry::lookup("/help").expect("the /help command"),
+            args: String::new(),
+        };
+        let after_command =
+            input_from_what_waited(typed(), &FollowEnd::Stopped, vec![help], String::new());
+        assert_eq!(
+            lines_of(after_command),
+            [
+                waiting_line("/help", true),
+                waiting_line("half a prompt", false)
+            ]
+        );
+
+        // A prompt sent meanwhile goes once the newest run ended, as once a
+        // take-control or resume has caught up.
+        let after_queued = input_from_what_waited(
+            typed(),
+            &FollowEnd::RunEnded,
+            Vec::new(),
+            "a whole prompt".to_owned(),
+        );
+        assert_eq!(
+            lines_of(after_queued),
+            [waiting_line("a whole prompt", true)]
+        );
+
+        let cut_short = input_from_what_waited(
+            typed(),
+            &FollowEnd::Stopped,
+            Vec::new(),
+            "a whole prompt".to_owned(),
+        );
+        assert_eq!(lines_of(cut_short), [waiting_line("a whole prompt", false)]);
+
+        let nothing_typed = input_from_what_waited(
+            WaitingInput::TypedLine(String::new()),
+            &FollowEnd::Stopped,
+            vec![registry::PendingCommand {
+                command: registry::lookup("/clear").expect("the /clear command"),
+                args: String::new(),
+            }],
+            String::new(),
+        );
+        assert_eq!(lines_of(nothing_typed), [waiting_line("/clear", true)]);
     }
 }

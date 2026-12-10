@@ -51,6 +51,7 @@ impl Hinter for AuraHelper {
             g.clear();
             g.push_str(line);
         }
+        crate::ui::prompt_handoff::on_prompt_redrawn(line);
         // Unfocus stream panel when user types regular characters
         if is_stream_panel_focused() && !line.is_empty() {
             exit_stream_focus();
@@ -292,6 +293,10 @@ impl ConditionalEventHandler for TabHandler {
             RESUME_MATCHES.lock().map(|g| g.len()).unwrap_or(0)
         } else if line == "/style" || line.starts_with("/style ") {
             get_style_matches().len()
+        } else if crate::ui::session_list::is_enabled()
+            && (line == "/attach" || line.starts_with("/attach "))
+        {
+            crate::ui::session_list::session_matches().len()
         } else {
             return None; // not in a list context, pass through
         };
@@ -331,6 +336,10 @@ impl ConditionalEventHandler for ShiftTabHandler {
             RESUME_MATCHES.lock().map(|g| g.len()).unwrap_or(0)
         } else if line == "/style" || line.starts_with("/style ") {
             get_style_matches().len()
+        } else if crate::ui::session_list::is_enabled()
+            && (line == "/attach" || line.starts_with("/attach "))
+        {
+            crate::ui::session_list::session_matches().len()
         } else {
             return None;
         };

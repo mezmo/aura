@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Write as _};
+use std::io::{self, IsTerminal as _, Write as _};
 use std::sync::atomic::Ordering;
 
 use crossterm::cursor;
@@ -499,7 +499,9 @@ pub(crate) fn render_stream_panel_in_place() {
     // Check available space
     let (_, term_h) = term_size();
     let _ = stdout.flush();
-    let cur_row = cursor::position().map(|(_, r)| i32::from(r)).unwrap_or(0);
+    let Some(cur_row) = cursor_row_on_terminal().map(i32::from) else {
+        return;
+    };
     let available_below = i32::from(term_h) - cur_row; // rows from cursor to bottom
     let need_scroll = (rows_below_cursor - available_below).max(0) as u16;
 
@@ -644,13 +646,27 @@ pub fn toggle_stream_panel() {
     }
 }
 
+/// The row the cursor is on, or `None` when standard output is not the
+/// terminal, such as while a catch-up sends it to `/dev/null`.
+///
+/// The terminal answers only a question written to it, and crossterm waits
+/// 2s for the answer, so it is asked only when standard output is the
+/// terminal. A terminal that does not answer gives row 0.
+fn cursor_row_on_terminal() -> Option<u16> {
+    io::stdout()
+        .is_terminal()
+        .then(|| cursor::position().map(|(_, row)| row).unwrap_or(0))
+}
+
 /// Clear the stream panel area on screen (used when toggling the panel off).
 pub(crate) fn clear_stream_panel_in_place() {
     let mut stdout = io::stdout();
     let _ = stdout.flush();
 
     // Record actual cursor row before navigating
-    let start_row = cursor::position().map(|(_, r)| r).unwrap_or(0);
+    let Some(start_row) = cursor_row_on_terminal() else {
+        return;
+    };
 
     let fl = i32::from(FRAME_LINES.load(Ordering::Relaxed));
     let cr = i32::from(CURSOR_ROW.load(Ordering::Relaxed));
@@ -673,7 +689,7 @@ pub(crate) fn clear_stream_panel_in_place() {
     // Return to the exact original row (MoveDown may have been clamped
     // at the terminal bottom, so we can't just MoveUp by the same amount).
     let _ = stdout.flush();
-    let end_row = cursor::position().map(|(_, r)| r).unwrap_or(0);
+    let end_row = cursor_row_on_terminal().unwrap_or(start_row);
     let actual_down = end_row.saturating_sub(start_row);
     if actual_down > 0 {
         let _ = execute!(stdout, cursor::MoveUp(actual_down), cursor::MoveToColumn(0));
@@ -891,6 +907,17 @@ pub fn toggle_stream_expand() {
 mod tests {
     use super::{last_sse_event, push_sse_event};
     use serde_json::json;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_terminal_is_not_asked_while_output_is_quiet() {
+        let quiet = crate::ui::quiet_output::QuietOutput::begin().expect("output sent nowhere");
+        let asked_at = std::time::Instant::now();
+        let row = super::cursor_row_on_terminal();
+        drop(quiet);
+        assert_eq!(row, None);
+        assert!(asked_at.elapsed() < std::time::Duration::from_millis(500));
+    }
 
     #[test]
     fn last_sse_event_returns_the_newest_payload_for_the_name() {

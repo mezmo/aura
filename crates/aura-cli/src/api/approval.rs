@@ -10,10 +10,14 @@
 //! endpoint to POST to.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use aura_events::ApprovalDecisionWire;
+use aura_events::SessionId;
 use reqwest::Client;
 
+use crate::api::api_url::ApiUrl;
+use crate::api::runtime::RuntimeClient;
 use crate::config::AppConfig;
 
 /// The human's decision on an approval prompt.
@@ -101,6 +105,7 @@ pub enum PostError {
 pub struct ApprovalPoster {
     http: Client,
     config: Arc<AppConfig>,
+    api_url: ApiUrl,
 }
 
 impl Clone for ApprovalPoster {
@@ -108,16 +113,67 @@ impl Clone for ApprovalPoster {
         Self {
             http: self.http.clone(),
             config: Arc::clone(&self.config),
+            api_url: self.api_url.clone(),
+        }
+    }
+}
+
+/// How long the CLI waits for the server's summary of a session before it
+/// asks about an approval anyway.
+const SUMMARY_WAIT: Duration = Duration::from_secs(5);
+
+/// The answering of a session's live run's approvals, by a reader that read
+/// the run from its start: the poster that sends a decision, and the session
+/// whose summary names the approvals the run still waits on.
+#[derive(Clone)]
+pub struct LiveRunApprovals {
+    poster: ApprovalPoster,
+    runtime: RuntimeClient,
+    session: SessionId,
+}
+
+impl LiveRunApprovals {
+    #[must_use]
+    pub fn new(poster: ApprovalPoster, runtime: RuntimeClient, session: SessionId) -> Self {
+        Self {
+            poster,
+            runtime,
+            session,
+        }
+    }
+
+    pub fn poster(&self) -> &ApprovalPoster {
+        &self.poster
+    }
+
+    /// Whether the session's run still waits on the approval with the given
+    /// decision id. A reader that reads the run from its start also reads
+    /// the approvals another client answered, and the ones that expired, so
+    /// it asks the server which are still open. When the summary cannot be
+    /// read within [`SUMMARY_WAIT`], the approval counts as waiting, and the
+    /// server refuses a decision it no longer waits on.
+    pub async fn is_waiting_on(&self, decision_id: &str) -> bool {
+        match tokio::time::timeout(SUMMARY_WAIT, self.runtime.session(&self.session)).await {
+            Ok(Ok(summary)) => summary.is_waiting_on_decision(decision_id),
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "could not read which approvals the session waits on");
+                true
+            }
+            Err(_) => {
+                tracing::warn!("the session's summary took too long to read");
+                true
+            }
         }
     }
 }
 
 impl ApprovalPoster {
     #[must_use]
-    pub fn new(config: Arc<AppConfig>) -> Self {
+    pub fn new(config: Arc<AppConfig>, api_url: ApiUrl) -> Self {
         Self {
             http: Client::new(),
             config,
+            api_url,
         }
     }
 
@@ -135,12 +191,12 @@ impl ApprovalPoster {
         decision_id: &str,
         response: ApprovalResponse,
     ) -> Result<PostOutcome, PostError> {
-        let url = self.config.approvals_url(decision_id);
+        let url = self.api_url.approvals_url(decision_id);
         let body = ApprovalDecisionWire::from(response);
 
         let req = crate::api::client::apply_common_headers(
             &self.config,
-            self.http.post(&url).json(&body),
+            self.http.post(url).json(&body),
             None,
         );
 
