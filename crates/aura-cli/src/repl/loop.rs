@@ -208,20 +208,17 @@ struct LiveReasoning {
     /// `true` once the header line has been printed to scrollback.
     #[allow(dead_code)]
     started: bool,
-    /// Scrollback line number of the FIRST body row (top-level reasoning
-    /// may now span multiple rows, growing as newlines arrive). For worker
-    /// reasoning this is the single in-place updated row.
+    /// Scrollback line number of the first body row. For worker reasoning
+    /// this is the single in-place updated row.
     body_line_num: u32,
-    /// Text currently displayed on the body (worker: one row; top-level:
-    /// multi-line content rendered across `body_visual_rows` rows).
+    /// The body's text so far (worker: shown flattened on one row;
+    /// top-level: wrapped across rows).
     body_line_text: String,
-    /// Number of scrollback rows the body region currently occupies. Always
-    /// `1` for worker reasoning. For top-level reasoning this grows by one
-    /// for each newline encountered in incoming chunks — the growth is
-    /// committed to scrollback via a brief halt+extend+restart of the
-    /// WaveAnimation (same pattern `tool_call_started` uses to push the
-    /// frame down when a new tree entry is added).
-    body_visual_rows: u32,
+    /// Scrollback line number of the top-level body's last row, the one
+    /// still taking text.
+    open_row_line_num: u32,
+    /// Byte offset in `body_line_text` where the open row's text starts.
+    open_row_text_start: usize,
     is_worker: bool,
 }
 
@@ -251,6 +248,17 @@ fn worker_reasoning_body_for_terminal(text: &str) -> String {
     }
 }
 
+/// How many rows above the input line the cursor can move up to: the input
+/// line's row on screen, since the bottom border, the status rows and the
+/// stream panel sit below it. A `MoveUp` past this stops at the top row, so
+/// a rewrite of a row further up would draw over whatever is on the top row.
+fn rows_reachable_above_input_line() -> u32 {
+    let (_, th) = crate::ui::prompt::term_size();
+    let below_input_line =
+        1 + crate::ui::state::status_rows() + crate::ui::stream_panel::stream_panel_rows();
+    u32::from(th.saturating_sub(1 + below_input_line))
+}
+
 /// In-place rewrite of the worker reasoning body row.
 /// Caller must already hold `lock_term()`. The WaveAnimation is restarted
 /// after the worker block opens, so the cursor lives at the input line and
@@ -260,8 +268,7 @@ fn rewrite_worker_reasoning_body_inplace(state: &LiveReasoning, body_text: &str)
     use std::io::Write;
     let total_sb = crate::ui::prompt::current_orch_scrollback();
     let body_up = (total_sb + 3).saturating_sub(state.body_line_num);
-    let (_, th) = crate::ui::prompt::term_size();
-    if body_up == 0 || body_up >= u32::from(th) {
+    if body_up == 0 || body_up > rows_reachable_above_input_line() {
         return;
     }
     let mut stdout = std::io::stdout();
@@ -316,14 +323,15 @@ fn open_top_level_reasoning_block(state: &mut LiveReasoning, agent_id: &str) {
     );
     crate::ui::prompt::increment_orch_scrollback();
     // Body row: print "⎿ " (no content yet) and commit with a newline so
-    // the body has a stable scrollback index. The `⎿` corner is final —
-    // streaming chunks update only the body text (single-line, flattened);
-    // multi-line content remains visible via `/expand` replay.
+    // the body has a stable scrollback index. It is the open row until
+    // text fills it and the body moves on to the next.
     print!("{} ", "⎿".themed(AuraStyle::Connector));
     println!();
     crate::ui::prompt::increment_orch_scrollback();
     state.body_line_num = crate::ui::prompt::current_orch_scrollback() - 1;
     state.body_line_text = String::new();
+    state.open_row_line_num = state.body_line_num;
+    state.open_row_text_start = 0;
     state.started = true;
     // Trailing blank separator row — counted in scrollback so the next
     // event (Plan/Task/Thinking) has a visible gap from the body row.
@@ -374,115 +382,232 @@ fn apply_reasoning_chunk(state: &mut LiveReasoning, delta: &str) {
         let display = worker_reasoning_body_for_terminal(&state.body_line_text);
         rewrite_worker_reasoning_body_inplace(state, &display);
     } else {
-        let lines = top_level_reasoning_body_for_terminal(&state.body_line_text);
-        rewrite_top_level_reasoning_body_inplace(state, &lines);
+        let (rows, _) = rows_from_open_row(
+            &state.body_line_text,
+            state.open_row_text_start,
+            reasoning_row_width(),
+        );
+        rewrite_open_reasoning_row_inplace(state, rows.first().map_or("", String::as_str));
     }
 }
 
-/// Split top-level body content into one display string per visual row.
-/// Each logical line (separated by `\n` in the streamed content) is
-/// flattened (consecutive whitespace collapsed) and then word-wrapped to
-/// fit `term_width - 2` columns (the 2 columns are reserved for the
-/// `⎿ ` / `  ` row prefix). The wrap prefers word boundaries; if a single
-/// token is longer than the available width it hard-wraps in the middle.
-///
-/// Returns at least one (possibly empty) string so the body always has a
-/// visible row.
-fn top_level_reasoning_body_for_terminal(text: &str) -> Vec<String> {
-    let prefix_cols: usize = 2;
+/// One row of a top-level reasoning body.
+#[derive(Debug, PartialEq)]
+struct ReasoningRow {
+    text: String,
+    /// Byte offset in the wrapped text where the row after this one starts.
+    next_row_start: usize,
+}
+
+/// How many columns a top-level reasoning row's text may take: the terminal
+/// width less the 2 columns of the `⎿ ` / `  ` row prefix.
+fn reasoning_row_width() -> usize {
     let (term_w, _) = crate::ui::prompt::term_size();
-    let avail = (term_w as usize).saturating_sub(prefix_cols).max(8);
-    let mut visual: Vec<String> = Vec::new();
+    (term_w as usize).saturating_sub(2).max(8)
+}
+
+/// Split top-level body content into rows of at most the given width.
+/// Each logical line (separated by `\n` in the streamed content) is
+/// flattened (consecutive whitespace collapsed) and then word-wrapped. The
+/// wrap prefers word boundaries; if a single token is longer than the width
+/// it hard-wraps in the middle.
+///
+/// Each row records where the row after it starts in the given text, so
+/// the text from there can be wrapped on its own: a row starts at a word, or
+/// inside one it hard-wrapped, so the rows of that text are the rows after
+/// it. Returns at least one (possibly empty) row.
+fn reasoning_rows(text: &str, row_width: usize) -> Vec<ReasoningRow> {
+    let mut rows = Vec::new();
+    let mut line_start = 0;
     for line in text.split('\n') {
-        let flat: String = line.split_whitespace().collect::<Vec<_>>().join(" ");
-        if flat.is_empty() {
-            visual.push(String::new());
-            continue;
+        let line_end = line_start + line.len();
+        let next_line_start = if line_end < text.len() {
+            line_end + 1
+        } else {
+            line_end
+        };
+        // The line's words joined by single spaces, with the offset in the
+        // text of each char. A joining space gets its next word's offset.
+        let mut chars: Vec<char> = Vec::new();
+        let mut char_starts: Vec<usize> = Vec::new();
+        for word in line.split_whitespace() {
+            let word_start = line_start + (word.as_ptr() as usize - line.as_ptr() as usize);
+            if !chars.is_empty() {
+                chars.push(' ');
+                char_starts.push(word_start);
+            }
+            for (offset, c) in word.char_indices() {
+                chars.push(c);
+                char_starts.push(word_start + offset);
+            }
         }
-        let chars: Vec<char> = flat.chars().collect();
+        if chars.is_empty() {
+            rows.push(ReasoningRow {
+                text: String::new(),
+                next_row_start: next_line_start,
+            });
+        }
         let mut start = 0;
         while start < chars.len() {
-            let remaining = chars.len() - start;
-            if remaining <= avail {
-                let seg: String = chars[start..].iter().collect();
-                visual.push(seg);
+            if chars.len() - start <= row_width {
+                rows.push(ReasoningRow {
+                    text: chars[start..].iter().collect(),
+                    next_row_start: next_line_start,
+                });
                 break;
             }
-            let hard_end = start + avail;
+            let hard_end = start + row_width;
             // Prefer a soft break at the last space within [start, hard_end).
             let mut soft_end = hard_end;
             while soft_end > start && chars[soft_end - 1] != ' ' {
                 soft_end -= 1;
             }
             let wrap_end = if soft_end > start { soft_end } else { hard_end };
-            let seg: String = chars[start..wrap_end].iter().collect();
-            // Strip the trailing space we broke at, if any.
-            visual.push(seg.trim_end().to_string());
-            start = wrap_end;
-            // Skip the run of spaces we just broke on.
-            while start < chars.len() && chars[start] == ' ' {
-                start += 1;
+            // The next row starts past the spaces broken on.
+            let mut next = wrap_end;
+            while next < chars.len() && chars[next] == ' ' {
+                next += 1;
             }
+            let row_text: String = chars[start..wrap_end].iter().collect();
+            rows.push(ReasoningRow {
+                text: row_text.trim_end().to_string(),
+                next_row_start: char_starts.get(next).copied().unwrap_or(next_line_start),
+            });
+            start = next;
         }
+        line_start = next_line_start;
     }
-    if visual.is_empty() {
-        visual.push(String::new());
+    if rows.is_empty() {
+        rows.push(ReasoningRow {
+            text: String::new(),
+            next_row_start: text.len(),
+        });
     }
-    visual
+    rows
 }
 
-/// In-place rewrite of the top-level body. The WaveAnimation is running
-/// (cursor at the input line); we use the same `+3` offset that the
-/// animation thread uses for tool durations so `MoveUp` lands on the body's
-/// FIRST scrollback row, above the anim overlay. Subsequent body rows are
-/// rewritten by `MoveDown`-ing one row at a time.
+/// The rows of the given body text from its open row on, wrapped at the
+/// given width, and the offset where the last of them, the open row once
+/// they are printed, starts. Every row before the last is complete: text
+/// arriving later changes only the last.
+fn rows_from_open_row(
+    text: &str,
+    open_row_text_start: usize,
+    row_width: usize,
+) -> (Vec<String>, usize) {
+    let rows = reasoning_rows(&text[open_row_text_start..], row_width);
+    let last_row_start = rows
+        .len()
+        .checked_sub(2)
+        .map_or(0, |before_last| rows[before_last].next_row_start);
+    (
+        rows.into_iter().map(|row| row.text).collect(),
+        open_row_text_start + last_row_start,
+    )
+}
+
+/// The connector a top-level body row starts with: `⎿` on the first row
+/// (descent from the bullet), two spaces on the rest so the text stays
+/// aligned under the connector.
+fn reasoning_row_connector(state: &LiveReasoning, line_num: u32) -> &'static str {
+    if line_num == state.body_line_num {
+        "⎿"
+    } else {
+        " "
+    }
+}
+
+/// In-place rewrite of the top-level body's open row with the given text.
+/// The WaveAnimation is running (cursor at the input line); we use the same
+/// `+3` offset that the animation thread uses for tool durations to find
+/// how far up the row is, above the anim overlay. A row the cursor cannot
+/// reach is skipped rather than drawn over the top row of the screen.
 ///
-/// `state.body_visual_rows` rows in scrollback are owned by the body — the
-/// caller must extend that allocation BEFORE calling this with more logical
-/// lines than the body currently has rows for (otherwise the trailing
-/// logical lines are silently dropped).
-fn rewrite_top_level_reasoning_body_inplace(state: &LiveReasoning, lines: &[String]) {
+/// Caller must already hold `lock_term()`.
+fn rewrite_open_reasoning_row_inplace(state: &LiveReasoning, row_text: &str) {
     use std::io::Write;
     let total_sb = crate::ui::prompt::current_orch_scrollback();
-    let body_up = (total_sb + 3).saturating_sub(state.body_line_num);
-    let (_, th) = crate::ui::prompt::term_size();
-    if body_up == 0 || body_up >= u32::from(th) {
+    let row_up = (total_sb + 3).saturating_sub(state.open_row_line_num);
+    if row_up == 0 || row_up > rows_reachable_above_input_line() {
         return;
     }
     let mut stdout = std::io::stdout();
-    let _ = execute!(stdout, crossterm::cursor::SavePosition);
     let _ = execute!(
         stdout,
-        crossterm::cursor::MoveUp(u16::try_from(body_up).unwrap_or(u16::MAX)),
-        crossterm::cursor::MoveToColumn(0)
+        crossterm::cursor::SavePosition,
+        crossterm::cursor::MoveUp(u16::try_from(row_up).unwrap_or(u16::MAX)),
+        crossterm::cursor::MoveToColumn(0),
+        crossterm::terminal::Clear(crossterm::terminal::ClearType::CurrentLine)
     );
-
-    let rows = state.body_visual_rows as usize;
-    for i in 0..rows {
-        let _ = execute!(
-            stdout,
-            crossterm::terminal::Clear(crossterm::terminal::ClearType::CurrentLine)
-        );
-        // First row gets the `⎿ ` connector (descent from the bullet);
-        // subsequent rows use 2 spaces so the body content stays aligned
-        // visually under the connector.
-        let connector = if i == 0 { "⎿" } else { " " };
-        let content = lines.get(i).map(|s| s.as_str()).unwrap_or("");
-        print!(
-            "{} {}",
-            connector.themed(AuraStyle::Connector),
-            content.themed(AuraStyle::Muted),
-        );
-        if i + 1 < rows {
-            let _ = execute!(
-                stdout,
-                crossterm::cursor::MoveDown(1),
-                crossterm::cursor::MoveToColumn(0)
-            );
-        }
-    }
+    print!(
+        "{} {}",
+        reasoning_row_connector(state, state.open_row_line_num).themed(AuraStyle::Connector),
+        row_text.themed(AuraStyle::Muted),
+    );
     let _ = execute!(stdout, crossterm::cursor::RestorePosition);
     let _ = stdout.flush();
+}
+
+/// Prints the top-level body's rows from its open row on, each with its
+/// text, then a blank separator row, and moves the open row to the last of
+/// them. A complete row is printed once and never drawn again, so a body
+/// taller than the screen keeps every row, and a resize changes only the
+/// rows not printed yet.
+///
+/// The rows start on the open row, which sits above the separator, both
+/// overwritten in place. On a screen too short to reach the open row from
+/// the cursor, they start at the cursor instead.
+///
+/// Caller must already hold `lock_term()` and have erased the input frame,
+/// so the cursor is on the row below the separator.
+fn print_reasoning_rows_from_open_row(state: &mut LiveReasoning) {
+    use std::io::Write;
+    let (rows, last_row_start) = rows_from_open_row(
+        &state.body_line_text,
+        state.open_row_text_start,
+        reasoning_row_width(),
+    );
+    let total_sb = crate::ui::prompt::current_orch_scrollback();
+    let open_row_up = total_sb.saturating_sub(state.open_row_line_num);
+    // The cursor is on the frame's top border, one row above the input line.
+    let reachable_above_cursor = rows_reachable_above_input_line().saturating_sub(1);
+    let mut stdout = std::io::stdout();
+    let first_line_num = if open_row_up > 0 && open_row_up <= reachable_above_cursor {
+        let _ = execute!(
+            stdout,
+            crossterm::cursor::MoveUp(u16::try_from(open_row_up).unwrap_or(u16::MAX))
+        );
+        state.open_row_line_num
+    } else {
+        total_sb
+    };
+    let mut line_num = first_line_num;
+    for row_text in &rows {
+        let _ = execute!(
+            stdout,
+            crossterm::cursor::MoveToColumn(0),
+            crossterm::terminal::Clear(crossterm::terminal::ClearType::CurrentLine)
+        );
+        println!(
+            "{} {}",
+            reasoning_row_connector(state, line_num).themed(AuraStyle::Connector),
+            row_text.as_str().themed(AuraStyle::Muted),
+        );
+        line_num += 1;
+    }
+    let _ = execute!(
+        stdout,
+        crossterm::cursor::MoveToColumn(0),
+        crossterm::terminal::Clear(crossterm::terminal::ClearType::CurrentLine)
+    );
+    println!();
+    let _ = stdout.flush();
+    // Each row printed past the old cursor is a new scrollback row.
+    for _ in total_sb..line_num + 1 {
+        crate::ui::prompt::increment_orch_scrollback();
+    }
+    state.open_row_line_num = line_num - 1;
+    state.open_row_text_start = last_row_start;
 }
 
 /// Persist the live reasoning block as a `DisplayEvent::Reasoning` so
@@ -4489,9 +4614,13 @@ impl ReplStreamHandler {
         }
         if let Ok(mut guard) = self.live_reasoning.lock()
             && let Some(state) = guard.as_mut()
-            && state.body_line_num >= shift.at
         {
-            state.body_line_num += shift.by;
+            if state.body_line_num >= shift.at {
+                state.body_line_num += shift.by;
+            }
+            if state.open_row_line_num >= shift.at {
+                state.open_row_line_num += shift.by;
+            }
         }
     }
 
@@ -4556,7 +4685,8 @@ impl ReplStreamHandler {
                 started: false,
                 body_line_num: 0,
                 body_line_text: String::new(),
-                body_visual_rows: 1,
+                open_row_line_num: 0,
+                open_row_text_start: 0,
                 is_worker: true,
             };
             let tree_shift = {
@@ -4858,7 +4988,8 @@ impl StreamHandler for ReplStreamHandler {
                 started: false,
                 body_line_num: 0,
                 body_line_text: String::new(),
-                body_visual_rows: 1,
+                open_row_line_num: 0,
+                open_row_text_start: 0,
                 is_worker: effective_worker,
             };
             let tree_shift = {
@@ -4907,42 +5038,26 @@ impl StreamHandler for ReplStreamHandler {
             }
         }
 
-        // For top-level reasoning, decide whether
-        // this chunk grows the body row-count
-        // BEFORE we update state — extension needs
-        // to release the live_reasoning lock so
-        // the animation halt+restart can re-acquire
-        // it safely.
-        let extend_by: u32 = {
-            if let Ok(guard) = self.live_reasoning.lock() {
-                if let Some(state) = guard.as_ref() {
-                    if state.is_worker {
-                        0
-                    } else {
-                        let mut candidate = state.body_line_text.clone();
-                        candidate.push_str(content);
-                        let lines = top_level_reasoning_body_for_terminal(&candidate);
-                        let required = u32::try_from(lines.len()).unwrap_or(u32::MAX);
-                        required.saturating_sub(state.body_visual_rows)
-                    }
-                } else {
-                    0
+        // For top-level reasoning, decide whether this chunk completes a
+        // row BEFORE we update state: printing the completed rows halts and
+        // restarts the animation, which needs the live_reasoning lock free.
+        let completes_rows = self.live_reasoning.lock().is_ok_and(|guard| {
+            guard.as_ref().is_some_and(|state| {
+                if state.is_worker {
+                    return false;
                 }
-            } else {
-                0
-            }
-        };
+                let mut text = state.body_line_text.clone();
+                text.push_str(content);
+                let (rows, _) =
+                    rows_from_open_row(&text, state.open_row_text_start, reasoning_row_width());
+                rows.len() > 1
+            })
+        });
 
-        if extend_by > 0 {
-            // Halt anim, extend scrollback by
-            // `extend_by` rows (overwriting the
-            // current trailing-blank separator with
-            // body content + appending a new
-            // separator at the end), restart anim.
-            // Same halt-restart shape as
-            // `tool_call_started`; spinner only
-            // pauses for the extension itself, not
-            // for the chunk.
+        if completes_rows {
+            // Halt anim, print the completed rows and the open row below
+            // them in scrollback, restart anim. Same halt-restart shape as
+            // `tool_call_started`; the spinner pauses only for the print.
             let had_ptw = if let Ok(mut guard) = self.post_tool_wave.lock() {
                 if let Some((ptw_anim, _)) = guard.take() {
                     ptw_anim.finish();
@@ -4957,37 +5072,14 @@ impl StreamHandler for ReplStreamHandler {
                 stop_and_clear_animation(&self.stop_flag);
                 self.anim_cleared.store(true, Ordering::Relaxed);
             }
+            if let Ok(mut guard) = self.live_reasoning.lock()
+                && let Some(state) = guard.as_mut()
             {
                 let _term = lock_term();
                 erase_input_frame();
-                // After `erase_input_frame`, the
-                // cursor sits where the frame's
-                // top border was — exactly one row
-                // below the existing trailing
-                // separator. Println `extend_by`
-                // blank rows from here: each
-                // println commits one new
-                // scrollback row below the prior
-                // separator. The old separator
-                // (still blank at its row) becomes
-                // the first new body row when
-                // `rewrite_top_level_reasoning_body_inplace`
-                // fills the expanded body region;
-                // the LAST println becomes the
-                // new trailing separator.
-                //
-                // Do NOT `MoveUp(1) + Clear` here:
-                // that overwrites the existing
-                // separator row WITHOUT committing
-                // a new scrollback row, but still
-                // increments the counter, leaving
-                // it ahead by 1 and making the
-                // next body rewrite's `MoveUp`
-                // land on the header.
-                for _ in 0..extend_by {
-                    println!();
-                    crate::ui::prompt::increment_orch_scrollback();
-                }
+                state.combined.push_str(content);
+                state.body_line_text.push_str(content);
+                print_reasoning_rows_from_open_row(state);
             }
             let (wave_anim, wave_stop) = {
                 let _term = lock_term();
@@ -5004,12 +5096,7 @@ impl StreamHandler for ReplStreamHandler {
             prepare_input_line(&self.input_buf, Some(&self.cancel));
             self.anim_cleared
                 .store(false, std::sync::atomic::Ordering::Relaxed);
-
-            if let Ok(mut guard) = self.live_reasoning.lock()
-                && let Some(s) = guard.as_mut()
-            {
-                s.body_visual_rows += extend_by;
-            }
+            return;
         }
 
         if let Ok(mut guard) = self.live_reasoning.lock() {
@@ -5976,11 +6063,113 @@ impl StreamHandler for ReplStreamHandler {
 mod tests {
     use super::{
         COMMAND_ALIASES, COMPACT_NUDGE_FILL, ReplTelemetryLifecycle, approval_outcome_line,
-        approval_requested_line, command_hint, compaction_note, should_nudge_at_fill,
+        approval_requested_line, command_hint, compaction_note, reasoning_rows, rows_from_open_row,
+        should_nudge_at_fill,
     };
     use crate::repl::registry;
     use crate::ui::prompt::ContextWindowUsage;
     use std::num::NonZeroU64;
+
+    const REASONING: &str = "The user is asking how to update so they run the version with \
+        the fix.\n\nOptions:\n1. respond_directly with general knowledge about \
+        upgrading. A_long_token_that_is_wider_than_any_row_would_be_split_in_the_middle_of_it_\
+        when_no_space_is_found.\n   Indented   text  with   runs of  spaces.\n\n\n";
+
+    fn texts_of(text: &str, row_width: usize) -> Vec<String> {
+        reasoning_rows(text, row_width)
+            .into_iter()
+            .map(|row| row.text)
+            .collect()
+    }
+
+    /// Streams the given chunks, each wrapped at its width, as the live
+    /// body does, and returns every row it prints and the width it was
+    /// printed at: each complete row once, then the open row at the end.
+    fn rows_printed_while_streaming(chunks: &[(&str, usize)]) -> Vec<(String, usize)> {
+        let mut text = String::new();
+        let mut open_row_text_start = 0;
+        let mut printed = Vec::new();
+        let mut last_width = 0;
+        for &(chunk, row_width) in chunks {
+            text.push_str(chunk);
+            let (rows, last_row_start) = rows_from_open_row(&text, open_row_text_start, row_width);
+            let complete_rows = &rows[..rows.len() - 1];
+            printed.extend(complete_rows.iter().map(|row| (row.clone(), row_width)));
+            open_row_text_start = last_row_start;
+            last_width = row_width;
+        }
+        let (rows, _) = rows_from_open_row(&text, open_row_text_start, last_width);
+        printed.push((rows[0].clone(), last_width));
+        printed
+    }
+
+    /// The text after a row wraps into the rows after it, so the live body
+    /// can wrap only what follows its open row.
+    #[test]
+    fn the_text_after_a_row_wraps_into_the_rows_after_it() {
+        for row_width in [8, 20, 33, 80] {
+            let rows = reasoning_rows(REASONING, row_width);
+            for (index, row) in rows.iter().enumerate().take(rows.len() - 1) {
+                assert_eq!(
+                    texts_of(&REASONING[row.next_row_start..], row_width),
+                    texts_of(REASONING, row_width)[index + 1..],
+                    "after row {index} at width {row_width}"
+                );
+            }
+        }
+    }
+
+    /// Printing each row once, as it completes, gives the rows the whole
+    /// text wraps into, however the text arrives.
+    #[test]
+    fn a_streamed_body_prints_the_rows_of_its_whole_text() {
+        let by_char: Vec<String> = REASONING.chars().map(String::from).collect();
+        let chunks: Vec<(&str, usize)> = by_char.iter().map(|c| (c.as_str(), 20)).collect();
+        let printed: Vec<String> = rows_printed_while_streaming(&chunks)
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect();
+        assert_eq!(printed, texts_of(REASONING, 20));
+
+        // One chunk that completes many rows at once prints them all.
+        let printed: Vec<String> = rows_printed_while_streaming(&[(REASONING, 20)])
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect();
+        assert_eq!(printed, texts_of(REASONING, 20));
+    }
+
+    /// A resize mid-stream wraps only the text not printed yet, so no text
+    /// is lost and every row fits the width it was printed at.
+    #[test]
+    fn a_resize_while_streaming_loses_no_text() {
+        let by_char: Vec<String> = REASONING.chars().map(String::from).collect();
+        for (before, after) in [(20, 60), (60, 20)] {
+            let chunks: Vec<(&str, usize)> = by_char
+                .iter()
+                .enumerate()
+                .map(|(index, c)| (c.as_str(), if index < 90 { before } else { after }))
+                .collect();
+            let printed = rows_printed_while_streaming(&chunks);
+            for (text, row_width) in &printed {
+                assert!(
+                    text.chars().count() <= *row_width,
+                    "{text:?} at {row_width}"
+                );
+            }
+            let printed_text: String = printed
+                .iter()
+                .map(|(text, _)| text.as_str())
+                .collect::<Vec<_>>()
+                .join("");
+            let whole_text: String = REASONING.split_whitespace().collect();
+            assert_eq!(
+                printed_text.split_whitespace().collect::<String>(),
+                whole_text,
+                "{before} then {after}"
+            );
+        }
+    }
 
     #[test]
     fn compaction_note_reports_window_fill() {
