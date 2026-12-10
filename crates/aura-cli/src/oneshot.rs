@@ -140,6 +140,7 @@ pub fn run_oneshot(
                     conversation.messages(),
                     tool_defs_arg,
                     &chat_session_id,
+                    aura_events::run::LivenessPolicy::Cancel,
                     cancel.clone(),
                     &mut OneshotStreamHandler {
                         approval_required: approval_required.clone(),

@@ -10,10 +10,11 @@ use crossterm::style::Stylize;
 use unicode_width::UnicodeWidthStr;
 
 use crate::api::types::ModelEntry;
-use crate::repl::conversations::ConversationStore;
+use crate::repl::conversations::{ConversationStore, short_conversation_id};
 use crate::repl::registry::{lookup, matching_commands, split_command};
 
 use super::input_frame::resize_status_area;
+use super::session_list::{self, SessionHint};
 use super::state::{
     CTRLC_HINT_VISIBLE, LAST_HINT_LINE, MODEL_CACHE, MODEL_ERROR, MODEL_FETCH_CONFIG,
     MODEL_FETCH_IN_PROGRESS, MODEL_MATCHES, RESUME_MATCHES, STATUS_HINT, STATUS_ROWS,
@@ -105,6 +106,24 @@ fn trigger_model_fetch_cached() {
 fn refresh_model_hints() {
     let line = LAST_HINT_LINE.lock().map(|g| g.clone()).unwrap_or_default();
     if line == "/model" || line.starts_with("/model ") {
+        update_input_hint(&line);
+    }
+}
+
+/// Called once the session listing has an answer. Re-run
+/// `update_input_hint` if the user is still typing `/attach`.
+fn refresh_attach_hints() {
+    let line = LAST_HINT_LINE.lock().map(|g| g.clone()).unwrap_or_default();
+    if line == "/attach" || line.starts_with("/attach ") {
+        update_input_hint(&line);
+    }
+}
+
+/// Called once the session listing has an answer. Re-run
+/// `update_input_hint` if the user is still typing `/resume`.
+fn refresh_resume_hints() {
+    let line = LAST_HINT_LINE.lock().map(|g| g.clone()).unwrap_or_default();
+    if line == "/resume" || line.starts_with("/resume ") {
         update_input_hint(&line);
     }
 }
@@ -399,7 +418,14 @@ pub fn update_input_hint(line: &str) {
         ]
     } else if line == "/resume" || line.starts_with("/resume ") {
         let filter = line.strip_prefix("/resume").unwrap_or("").trim_start();
-        let matches = ConversationStore::find_matching(filter);
+        // Over the runtime API the conversations are kept on the server, so
+        // they come from its session listing, named by their agent.
+        let matches = if session_list::is_enabled() {
+            session_list::refresh_listing(refresh_resume_hints);
+            session_list::conversation_matches(filter)
+        } else {
+            ConversationStore::find_matching(filter)
+        };
         if let Ok(mut guard) = RESUME_MATCHES.lock() {
             *guard = matches.clone();
         }
@@ -410,7 +436,7 @@ pub fn update_input_hint(line: &str) {
             )]
         } else if matches.len() == 1 {
             let (uuid, name) = &matches[0];
-            let short = &uuid[..8.min(uuid.len())];
+            let short = short_conversation_id(uuid);
             let display_name = if name.is_empty() {
                 "(untitled)"
             } else {
@@ -429,7 +455,7 @@ pub fn update_input_hint(line: &str) {
             let entries: Vec<String> = matches
                 .iter()
                 .map(|(uuid, name)| {
-                    let short = &uuid[..8.min(uuid.len())];
+                    let short = short_conversation_id(uuid);
                     let display_name = if name.is_empty() {
                         "(untitled)"
                     } else {
@@ -439,6 +465,38 @@ pub fn update_input_hint(line: &str) {
                 })
                 .collect();
             build_columnar_hints(&entries, tab_idx)
+        }
+    } else if session_list::is_enabled() && (line == "/attach" || line.starts_with("/attach ")) {
+        let filter = line.strip_prefix("/attach").unwrap_or("").trim_start();
+        session_list::refresh_listing(refresh_attach_hints);
+        match session_list::hint_for_filter(filter) {
+            SessionHint::Loading => {
+                vec![format!(
+                    "{}",
+                    "loading sessions...".themed(AuraStyle::Muted)
+                )]
+            }
+            SessionHint::Failed(error) => vec![format!(
+                "{}",
+                format!("error: {error}").themed(AuraStyle::Muted)
+            )],
+            SessionHint::NoMatches if filter.is_empty() => {
+                vec![format!("{}", "no sessions".themed(AuraStyle::Muted))]
+            }
+            SessionHint::NoMatches => vec![format!(
+                "{}  {}",
+                "no matching sessions".themed(AuraStyle::Muted),
+                "press enter to attach anyway".with(random_bullet_color()),
+            )],
+            SessionHint::Matches(session_ids) if session_ids.len() == 1 => vec![format!(
+                "{}  {}  {}",
+                "▸".themed(AuraStyle::Connector),
+                session_ids[0].as_str().themed(AuraStyle::Muted),
+                "press enter to attach".with(random_bullet_color()),
+            )],
+            SessionHint::Matches(session_ids) => {
+                build_columnar_hints(&session_ids, get_tab_select_index())
+            }
         }
     } else if line == "/model" || line.starts_with("/model ") {
         let filter = line.strip_prefix("/model").unwrap_or("").trim_start();

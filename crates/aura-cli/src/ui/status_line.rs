@@ -12,6 +12,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::api::mcp_status::McpCounts;
 use crate::theme::{AuraStyle, Themed};
+use crate::ui::session_watch::{ReadOnlyCause, SessionClaim};
 use crate::ui::text::strip_control_chars;
 
 /// One unit of the status line, in display order.
@@ -25,10 +26,11 @@ pub enum Segment {
     Tokens,
     Scratchpad,
     Mcp,
+    Claim,
 }
 
 impl Segment {
-    pub const ALL: [Segment; 8] = [
+    pub const ALL: [Segment; 9] = [
         Segment::Model,
         Segment::Server,
         Segment::Cwd,
@@ -37,6 +39,7 @@ impl Segment {
         Segment::Tokens,
         Segment::Scratchpad,
         Segment::Mcp,
+        Segment::Claim,
     ];
 
     /// The `cli.toml` spelling of this segment.
@@ -50,6 +53,7 @@ impl Segment {
             Segment::Tokens => "tokens",
             Segment::Scratchpad => "scratchpad",
             Segment::Mcp => "mcp",
+            Segment::Claim => "claim",
         }
     }
 }
@@ -98,6 +102,8 @@ pub struct Snapshot {
     /// Address of the aura-web-server the agent runs on, already in display
     /// form (see [`server_display`]).
     pub server: Option<String>,
+    /// The server session the conversation's prompts go on.
+    pub session: Option<String>,
     /// Working directory, already home-abbreviated for display.
     pub cwd: Option<String>,
     pub git_branch: Option<String>,
@@ -114,6 +120,10 @@ pub struct Snapshot {
     /// Tokens read back into context from the scratchpad.
     pub scratchpad_extracted: u64,
     pub mcp: Option<McpCounts>,
+    /// Who claims the server session the conversation runs on.
+    pub claim: Option<SessionClaim>,
+    /// Why the server session the conversation runs on takes no prompts.
+    pub read_only: Option<ReadOnlyCause>,
 }
 
 const SEPARATOR: &str = " │ ";
@@ -173,10 +183,16 @@ fn piece(segment: Segment, snapshot: &Snapshot) -> Option<Piece> {
             strip_control_chars(snapshot.model.as_deref()?),
             AuraStyle::StatusModel,
         ),
-        Segment::Server => (
-            format!("⇄ {}", strip_control_chars(snapshot.server.as_deref()?)),
-            AuraStyle::StatusPath,
-        ),
+        // The session shows with the server it is on, so it moves with
+        // the server segment.
+        Segment::Server => {
+            let server = strip_control_chars(snapshot.server.as_deref()?);
+            let text = match snapshot.session.as_deref() {
+                Some(session) => format!("⇄ {server} · {}", strip_control_chars(session)),
+                None => format!("⇄ {server}"),
+            };
+            (text, AuraStyle::StatusPath)
+        }
         Segment::Cwd => (
             strip_control_chars(snapshot.cwd.as_deref()?),
             AuraStyle::StatusPath,
@@ -230,6 +246,15 @@ fn piece(segment: Segment, snapshot: &Snapshot) -> Option<Piece> {
             };
             (format!("mcp {connected}/{total}"), style)
         }
+        Segment::Claim if let Some(cause) = snapshot.read_only => {
+            (format!("read-only: {}", cause.describe()), AuraStyle::Error)
+        }
+        Segment::Claim => match snapshot.claim? {
+            SessionClaim::ThisCli => ("claimed by you".to_owned(), AuraStyle::Success),
+            SessionClaim::AnotherClient => {
+                ("claimed by another client".to_owned(), AuraStyle::Warning)
+            }
+        },
     };
     Some(Piece {
         segment,
@@ -462,6 +487,7 @@ mod tests {
         Snapshot {
             model: Some("claude-sonnet-4-5".to_owned()),
             server: None,
+            session: None,
             cwd: Some("~/src/aura".to_owned()),
             git_branch: Some("main".to_owned()),
             context: Some(ContextUsage {
@@ -477,6 +503,8 @@ mod tests {
                 connected: 3,
                 total: 3,
             }),
+            claim: None,
+            read_only: None,
         }
     }
 
@@ -520,6 +548,42 @@ mod tests {
             line,
             "claude-sonnet-4-5 │ ~/src/aura │ ⎇ main │ ctx ███░░░░░ 38% 76k/200k │ in 182k / out 41k │ mcp 3/3"
         );
+    }
+
+    #[test]
+    fn the_session_shows_inside_the_server_segment() {
+        let snapshot = Snapshot {
+            server: Some("127.0.0.1:8080".to_owned()),
+            session: Some("cs_d3a992821bdc48048086c0a991103558".to_owned()),
+            cwd: None,
+            git_branch: None,
+            ..snapshot()
+        };
+        let line = strip_ansi(&render(
+            &snapshot,
+            &[Segment::Server, Segment::Model],
+            200,
+            "",
+        ));
+        assert_eq!(
+            line,
+            "⇄ 127.0.0.1:8080 · cs_d3a992821bdc48048086c0a991103558 │ claude-sonnet-4-5"
+        );
+    }
+
+    #[test]
+    fn no_session_shows_without_a_server() {
+        let snapshot = Snapshot {
+            session: Some("cs_d3a992821bdc48048086c0a991103558".to_owned()),
+            ..snapshot()
+        };
+        let line = strip_ansi(&render(
+            &snapshot,
+            &[Segment::Server, Segment::Model],
+            200,
+            "",
+        ));
+        assert_eq!(line, "claude-sonnet-4-5");
     }
 
     #[test]
@@ -648,6 +712,39 @@ mod tests {
         };
         let line = strip_ansi(&render(&snapshot, &[Segment::Tokens], 80, ""));
         assert_eq!(line, "in 182k (150k cached) / out 41k");
+    }
+
+    #[test]
+    fn claim_says_who_claims_the_session() {
+        let line = |claim| {
+            let snapshot = Snapshot {
+                claim,
+                ..Snapshot::default()
+            };
+            strip_ansi(&render(&snapshot, &[Segment::Claim], 80, ""))
+        };
+        assert_eq!(line(Some(SessionClaim::ThisCli)), "claimed by you");
+        assert_eq!(
+            line(Some(SessionClaim::AnotherClient)),
+            "claimed by another client"
+        );
+        assert_eq!(line(None), "");
+        let read_only = |cause| {
+            let snapshot = Snapshot {
+                claim: Some(SessionClaim::AnotherClient),
+                read_only: Some(cause),
+                ..Snapshot::default()
+            };
+            strip_ansi(&render(&snapshot, &[Segment::Claim], 80, ""))
+        };
+        assert_eq!(
+            read_only(ReadOnlyCause::SessionNotFound),
+            "read-only: session not found on server"
+        );
+        assert_eq!(
+            read_only(ReadOnlyCause::ServerUnreachable),
+            "read-only: server unreachable"
+        );
     }
 
     #[test]

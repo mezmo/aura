@@ -136,7 +136,7 @@ impl DirectBackend {
             tool_result_mode: ToolResultMode::Aura,
             tool_result_max_length: 0,
             streaming_buffer_size: 400,
-            runtime_chat_completions: ChatCompletionsPath::from_env()
+            runtime_chat_completions: ChatCompletionsPath::selected()
                 == ChatCompletionsPath::Runtime,
             aura_custom_events: true,
             aura_emit_reasoning: true,

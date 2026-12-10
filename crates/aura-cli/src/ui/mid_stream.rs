@@ -8,18 +8,19 @@ use crossterm::terminal;
 
 use crate::theme::{AuraStyle, Themed};
 use std::io::{self, Write};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use super::event_replay::{list_conversations, print_help, replay_event_log_global};
-use super::input_frame::{erase_input_frame, redraw_input_frame};
+use super::input_frame::{erase_input_frame, input_row_while_watching, redraw_input_frame};
 use super::input_hint::update_input_hint;
 use super::state::{
-    CTRLC_HINT_VISIBLE, EXPANDED_OUTPUT, LAST_ANIM_LINES, MID_STREAM_HISTORY,
-    MID_STREAM_HISTORY_POS, MID_STREAM_SAVED_INPUT, PROCESSING, QUEUED_INPUT, RESUME_MATCHES,
-    SIGINT_RECEIVED, STYLE_MATCHES, capture_style_preview_original, clear_style_preview_original,
-    get_model_matches, get_selected_model, get_tab_select_index, lock_term, set_pending_command,
-    set_queued_input, set_tab_select_index, term_size,
+    CTRLC_HINT_VISIBLE, CTRLC_STOPS_WATCHING, EXPANDED_OUTPUT, IS_ESC_IGNORED, IS_WATCHING_SESSION,
+    LAST_ANIM_LINES, MID_STREAM_HISTORY, MID_STREAM_HISTORY_POS, MID_STREAM_SAVED_INPUT,
+    PROCESSING, QUEUED_INPUT, RESUME_MATCHES, SIGINT_RECEIVED, STYLE_MATCHES, add_pending_command,
+    capture_style_preview_original, clear_style_preview_original, get_model_matches,
+    get_selected_model, get_tab_select_index, lock_term, set_queued_input, set_tab_select_index,
+    term_size,
 };
 use super::status_bar::{handle_ctrlc, reset_ctrlc_state, update_status_bar};
 use super::stream_panel::{
@@ -72,14 +73,126 @@ fn execute_immediate_command(input: &str) -> ImmediateResult {
                 ImmediateResult::Handled
             }
             MidStream::Defer => {
-                set_pending_command(PendingCommand {
+                let command = PendingCommand {
                     command: cmd,
                     args: args.to_string(),
-                });
-                ImmediateResult::HandledCancel
+                };
+                let session_taken_up = SESSION_BEING_TAKEN_UP
+                    .lock()
+                    .ok()
+                    .and_then(|session| session.clone());
+                match effect_of_deferred_command(command, session_taken_up) {
+                    DeferredCommandEffect::StopsTheStream(command) => {
+                        add_pending_command(command);
+                        ImmediateResult::HandledCancel
+                    }
+                    DeferredCommandEffect::StopsTheRunOf(session) => {
+                        session.stop_its_run();
+                        ImmediateResult::Handled
+                    }
+                    DeferredCommandEffect::WaitsForTheSessionTakenUp(command) => {
+                        add_pending_command(command);
+                        ImmediateResult::Handled
+                    }
+                }
             }
+            MidStream::Queue => ImmediateResult::NotHandled,
         },
         None => ImmediateResult::NotHandled,
+    }
+}
+
+/// What a command that runs in the main loop does when it is typed while a
+/// response streams or a session is read.
+enum DeferredCommandEffect {
+    /// Stops the stream or the reading, and runs once it has stopped.
+    StopsTheStream(PendingCommand),
+    /// Stops the run going on the session being taken up. The reading goes
+    /// on, to that run's ending.
+    StopsTheRunOf(Arc<SessionBeingTakenUp>),
+    /// Runs once the session being read is the conversation.
+    WaitsForTheSessionTakenUp(PendingCommand),
+}
+
+/// While a take-control or a resume reads a session to make it the
+/// conversation, a command typed acts as if the reading had been instant:
+/// `/stop` stops the run going on that session now, and another command
+/// runs on the session once it is the conversation. Only quitting stops the
+/// reading. Otherwise a command stops the stream or the reading, and runs
+/// on the conversation as it is.
+fn effect_of_deferred_command(
+    command: PendingCommand,
+    session_taken_up: Option<Arc<SessionBeingTakenUp>>,
+) -> DeferredCommandEffect {
+    match session_taken_up {
+        Some(_) if command.quits() => DeferredCommandEffect::StopsTheStream(command),
+        Some(session) if command.stops_the_run_going() => {
+            DeferredCommandEffect::StopsTheRunOf(session)
+        }
+        Some(_) => DeferredCommandEffect::WaitsForTheSessionTakenUp(command),
+        None => DeferredCommandEffect::StopsTheStream(command),
+    }
+}
+
+/// The session a take-control or a resume is reading to make it the
+/// conversation, while it reads it.
+static SESSION_BEING_TAKEN_UP: Mutex<Option<Arc<SessionBeingTakenUp>>> = Mutex::new(None);
+
+/// A session the CLI reads to make it the conversation, and the client and
+/// runtime to reach the server that holds it.
+pub(crate) struct SessionBeingTakenUp {
+    pub(crate) session: aura_events::SessionId,
+    pub(crate) client: crate::api::runtime::RuntimeClient,
+    pub(crate) runtime: tokio::runtime::Handle,
+}
+
+impl SessionBeingTakenUp {
+    /// Reads the commands typed from now on as typed while this session is
+    /// taken up, until the returned take-up drops.
+    pub(crate) fn begin(self) -> SessionTakeUp {
+        if let Ok(mut session) = SESSION_BEING_TAKEN_UP.lock() {
+            *session = Some(Arc::new(self));
+        }
+        SessionTakeUp(())
+    }
+
+    /// Cancels the run going on the session, in the background, so the
+    /// reading goes on meanwhile. A cancel the server refuses is warned
+    /// about on stderr, since the run may keep going.
+    fn stop_its_run(&self) {
+        let session = self.session.clone();
+        let client = self.client.clone();
+        self.runtime.spawn(async move {
+            stop_run_going_on(&client, &session).await;
+        });
+    }
+}
+
+/// Cancels the run going on the given session, if there is one, as `/stop`
+/// asks. A cancel the server refuses is warned about on stderr.
+async fn stop_run_going_on(
+    client: &crate::api::runtime::RuntimeClient,
+    session: &aura_events::SessionId,
+) {
+    let cancel = client
+        .cancel_run_going_on(session, crate::backend::http::CANCEL_REASON)
+        .await;
+    if let Err(error) = cancel {
+        tracing::warn!(%session, %error, "the run going on the session could not be cancelled");
+        eprintln!(
+            "warning: the run going on {session} could not be stopped and may still be going: {error}"
+        );
+    }
+}
+
+/// The reading of a session to make it the conversation, while it lasts.
+pub(crate) struct SessionTakeUp(());
+
+impl Drop for SessionTakeUp {
+    fn drop(&mut self) {
+        if let Ok(mut session) = SESSION_BEING_TAKEN_UP.lock() {
+            *session = None;
+        }
     }
 }
 
@@ -270,12 +383,40 @@ fn mid_stream_cycle_matches(buf: &str, forward: bool) -> bool {
     true
 }
 
+/// Whether the given byte after an Esc makes the pair Alt+Backspace.
+///
+/// A terminal sends Alt+Backspace as Esc and Backspace in one write. Esc
+/// followed by any other key is read as Esc, then that key.
+fn is_alt_backspace(byte_after_esc: Option<u8>) -> bool {
+    matches!(byte_after_esc, Some(0x7F | 0x08))
+}
+
+/// Deletes the last word of the input, and any non-word characters after
+/// it, as Alt+Backspace does in the input box.
+fn delete_last_word(buf: &mut String) {
+    let before_trailing = buf.trim_end_matches(|c: char| !c.is_alphanumeric());
+    let word_start = before_trailing
+        .trim_end_matches(char::is_alphanumeric)
+        .len();
+    buf.truncate(word_start);
+}
+
 /// Drain all available bytes from stdin into the buffer.
 /// Returns `true` if a standalone ESC key press was detected.
+///
+/// While an approval prompt reads the terminal's keys, it drains nothing,
+/// so the prompt gets every key typed at it.
 pub fn drain_stdin(buf: &mut String) -> bool {
+    let Some(_stdin_reads) = crate::ui::state::try_lock_stdin_reads() else {
+        return false;
+    };
     let mut esc_pressed = false;
-    if SIGINT_RECEIVED.swap(false, Ordering::Relaxed) && handle_ctrlc() {
-        set_pending_command(PendingCommand {
+    if CTRLC_STOPS_WATCHING.load(Ordering::Relaxed)
+        && SIGINT_RECEIVED.swap(false, Ordering::Relaxed)
+    {
+        esc_pressed = true;
+    } else if SIGINT_RECEIVED.swap(false, Ordering::Relaxed) && handle_ctrlc() {
+        add_pending_command(PendingCommand {
             command: &QUIT_COMMAND,
             args: String::new(),
         });
@@ -301,8 +442,10 @@ pub fn drain_stdin(buf: &mut String) -> bool {
             while i < bytes.len() {
                 let b = bytes[i];
                 if b == 0x03 {
-                    if handle_ctrlc() {
-                        set_pending_command(PendingCommand {
+                    if CTRLC_STOPS_WATCHING.load(Ordering::Relaxed) {
+                        esc_pressed = true;
+                    } else if handle_ctrlc() {
+                        add_pending_command(PendingCommand {
                             command: &QUIT_COMMAND,
                             args: String::new(),
                         });
@@ -313,6 +456,23 @@ pub fn drain_stdin(buf: &mut String) -> bool {
                 }
                 if CTRLC_HINT_VISIBLE.load(Ordering::Relaxed) {
                     reset_ctrlc_state();
+                }
+                if IS_WATCHING_SESSION.load(Ordering::Relaxed) {
+                    // A watched session has no input box, so only Esc does
+                    // anything. An escape sequence, such as an arrow key, is
+                    // skipped whole.
+                    if b == 0x1B && matches!(bytes.get(i + 1), Some(b'[' | b'O')) {
+                        i += 2;
+                        while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
+                            i += 1;
+                        }
+                    } else if b == 0x1B && is_alt_backspace(bytes.get(i + 1).copied()) {
+                        i += 1;
+                    } else if b == 0x1B {
+                        esc_pressed = !IS_ESC_IGNORED.load(Ordering::Relaxed);
+                    }
+                    i += 1;
+                    continue;
                 }
                 if b == 0x1B {
                     if i + 1 < bytes.len() && (bytes[i + 1] == b'[' || bytes[i + 1] == b'O') {
@@ -364,8 +524,14 @@ pub fn drain_stdin(buf: &mut String) -> bool {
                         } else if i < bytes.len() {
                             i += 1;
                         }
+                    } else if is_alt_backspace(bytes.get(i + 1).copied()) {
+                        // Deletes a word, as in the input box.
+                        delete_last_word(buf);
+                        i += 2;
                     } else {
-                        esc_pressed = true;
+                        // Esc does nothing while another client's run is
+                        // shown.
+                        esc_pressed = !IS_ESC_IGNORED.load(Ordering::Relaxed);
                         i += 1;
                     }
                     continue;
@@ -422,7 +588,10 @@ pub fn render_input_line(buf: &str) {
     let _ = execute!(stdout, cursor::MoveToColumn(0));
     let _ = execute!(stdout, terminal::Clear(terminal::ClearType::CurrentLine));
 
-    if CTRLC_HINT_VISIBLE.load(Ordering::Relaxed) {
+    if let Some(input_row) = input_row_while_watching() {
+        print!("{input_row}");
+        let _ = execute!(stdout, cursor::MoveToColumn(0));
+    } else if CTRLC_HINT_VISIBLE.load(Ordering::Relaxed) {
         print!(
             "{}{}",
             prompt,
@@ -456,7 +625,9 @@ pub fn prepare_input_line(input_buf: &Mutex<String>, cancel: Option<&AtomicBool>
         let _term = lock_term();
         render_input_line(&buf);
     }
-    let _ = execute!(io::stdout(), cursor::Show);
+    if !IS_WATCHING_SESSION.load(Ordering::Relaxed) {
+        let _ = execute!(io::stdout(), cursor::Show);
+    }
 }
 
 /// Poll stdin for new keystrokes and re-render the input line only if new
@@ -473,5 +644,142 @@ pub fn poll_input(input_buf: &Mutex<String>, cancel: Option<&AtomicBool>) {
         if buf.len() != prev_len {
             render_input_line(&buf);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_fixtures::{CannedResponse, serve_responses};
+
+    const SESSION: &str = "cs_4687a6a039fb57c4bb29818011c25f6c";
+    const RUN: &str = "01890a5d-ac96-774b-bcce-b302099a8057";
+
+    fn command(name: &str) -> PendingCommand {
+        // `lookup` leaves out the commands of the runtime API path, `/stop`
+        // among them, outside HTTP mode.
+        let command = crate::repl::registry::COMMANDS
+            .iter()
+            .chain(crate::repl::registry::RUNTIME_COMMANDS)
+            .find(|command| command.name == name)
+            .expect("a command");
+        PendingCommand {
+            command,
+            args: String::new(),
+        }
+    }
+
+    fn session_taken_up(api_url: String) -> SessionBeingTakenUp {
+        let config = crate::config::AppConfig {
+            api_url,
+            ..crate::test_fixtures::app_config()
+        };
+        SessionBeingTakenUp {
+            session: aura_events::SessionId::new(SESSION).expect("a session id"),
+            client: crate::test_fixtures::runtime_client(config),
+            runtime: tokio::runtime::Handle::current(),
+        }
+    }
+
+    fn session_with_run_going() -> CannedResponse {
+        CannedResponse::json(
+            200,
+            serde_json::json!({
+                "session_id": SESSION,
+                "agent": "solo",
+                "state": "running",
+                "current_run": RUN,
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_command_typed_while_a_session_is_taken_up_acts_on_that_session() {
+        let taken_up = || {
+            Some(Arc::new(session_taken_up(
+                "http://localhost:8080".to_owned(),
+            )))
+        };
+        assert!(matches!(
+            effect_of_deferred_command(command("/stop"), taken_up()),
+            DeferredCommandEffect::StopsTheRunOf(session) if session.session.as_str() == SESSION
+        ));
+        assert!(matches!(
+            effect_of_deferred_command(command("/sessions"), taken_up()),
+            DeferredCommandEffect::WaitsForTheSessionTakenUp(pending)
+                if pending.command.name == "/sessions"
+        ));
+        assert!(matches!(
+            effect_of_deferred_command(command("/quit"), taken_up()),
+            DeferredCommandEffect::StopsTheStream(pending) if pending.quits()
+        ));
+    }
+
+    #[test]
+    fn a_command_typed_with_no_session_taken_up_stops_the_stream() {
+        for name in ["/stop", "/sessions", "/quit"] {
+            assert!(matches!(
+                effect_of_deferred_command(command(name), None),
+                DeferredCommandEffect::StopsTheStream(pending) if pending.command.name == name
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn stopping_the_run_of_a_session_cancels_the_run_going_on_it() {
+        let (address, received) = serve_responses(vec![
+            session_with_run_going(),
+            CannedResponse::json(202, serde_json::json!({})),
+        ])
+        .await;
+        let taken_up = session_taken_up(format!("http://{address}"));
+        stop_run_going_on(&taken_up.client, &taken_up.session).await;
+        let lines: Vec<String> = received
+            .lock()
+            .expect("the requests")
+            .iter()
+            .map(|request| request.line.clone())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                format!("GET /aura/sessions/{SESSION} HTTP/1.1"),
+                format!("POST /aura/runs/{RUN}/cancel HTTP/1.1"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn stopping_a_session_with_no_run_going_cancels_nothing() {
+        let (address, received) =
+            serve_responses(vec![CannedResponse::json(404, serde_json::json!({}))]).await;
+        let taken_up = session_taken_up(format!("http://{address}"));
+        stop_run_going_on(&taken_up.client, &taken_up.session).await;
+        assert_eq!(received.lock().expect("the requests").len(), 1);
+    }
+
+    #[test]
+    fn only_esc_with_backspace_is_alt_backspace() {
+        assert!(!is_alt_backspace(None));
+        assert!(!is_alt_backspace(Some(0x1B)));
+        assert!(is_alt_backspace(Some(0x7F)));
+        assert!(is_alt_backspace(Some(0x08)));
+        assert!(!is_alt_backspace(Some(b'w')));
+    }
+
+    #[test]
+    fn alt_backspace_deletes_the_last_word() {
+        let mut input = "summarize the logs".to_owned();
+        delete_last_word(&mut input);
+        assert_eq!(input, "summarize the ");
+        let mut input = "read ./src/main.rs  ".to_owned();
+        delete_last_word(&mut input);
+        assert_eq!(input, "read ./src/main.");
+        let mut input = "word".to_owned();
+        delete_last_word(&mut input);
+        assert_eq!(input, "");
+        let mut input = String::new();
+        delete_last_word(&mut input);
+        assert_eq!(input, "");
     }
 }

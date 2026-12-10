@@ -6,7 +6,7 @@
 // top of `prompt.rs` now lives here.  Other `ui::*` modules import from this
 // module instead of reaching into prompt.rs directly.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
@@ -37,6 +37,27 @@ pub(crate) static TERM_WRITE: Mutex<()> = Mutex::new(());
 /// for the entire cursor-manipulation sequence.
 pub(crate) fn lock_term() -> std::sync::MutexGuard<'static, ()> {
     TERM_WRITE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Held by whoever reads the keys typed at the terminal: an approval prompt
+/// for its whole question, and [`crate::ui::mid_stream::drain_stdin`] for
+/// each drain.
+static STDIN_READS: Mutex<()> = Mutex::new(());
+
+/// Takes the terminal's keys for the guard's lifetime, waiting for a drain
+/// going on to finish.
+pub(crate) fn lock_stdin_reads() -> std::sync::MutexGuard<'static, ()> {
+    STDIN_READS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Takes the terminal's keys for the guard's lifetime, or gives `None` while
+/// another reader holds them.
+pub(crate) fn try_lock_stdin_reads() -> Option<std::sync::MutexGuard<'static, ()>> {
+    match STDIN_READS.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
 }
 
 pub fn term_size() -> (u16, u16) {
@@ -114,14 +135,34 @@ pub(crate) static WELCOME_STATE: Mutex<Option<WelcomeState>> = Mutex::new(None);
 /// Status line shown under the welcome banner (cli version + connected server).
 /// Computed once at startup and reused across `/clear` and `/resume` re-renders.
 pub(crate) static STARTUP_STATUS: Mutex<String> = Mutex::new(String::new());
+/// The server session the status line names.
+pub(crate) static SHOWN_SESSION: Mutex<Option<ShownSession>> = Mutex::new(None);
+
+/// A server session the status line names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ShownSession {
+    /// A new conversation's session, before any prompt has gone on it.
+    NotOnServerYet(aura_events::SessionId),
+    /// A session the server may hold.
+    MaybeOnServer(aura_events::SessionId),
+}
+
+impl ShownSession {
+    pub(crate) fn id(&self) -> &aura_events::SessionId {
+        match self {
+            Self::NotOnServerYet(id) | Self::MaybeOnServer(id) => id,
+        }
+    }
+}
 
 /// Cached last-rendered animation lines (so replay can reprint them).
 pub(crate) static LAST_ANIM_LINES: Mutex<(String, String)> =
     Mutex::new((String::new(), String::new()));
 
-/// A registry command typed mid-stream that must run in the main loop after
-/// the stream tears down, already resolved so no re-parsing is needed.
-pub(crate) static PENDING_COMMAND: Mutex<Option<PendingCommand>> = Mutex::new(None);
+/// The registry commands typed mid-stream that must run in the main loop
+/// after the stream tears down, in the order they were typed, already
+/// resolved so no re-parsing is needed.
+pub(crate) static PENDING_COMMANDS: Mutex<VecDeque<PendingCommand>> = Mutex::new(VecDeque::new());
 
 /// Flag set by a SIGINT handler so drain_stdin detects Ctrl-C even when ISIG
 /// is (unexpectedly) still enabled and the byte never reaches stdin.
@@ -131,6 +172,14 @@ pub(crate) static SIGINT_RECEIVED: AtomicBool = AtomicBool::new(false);
 pub(crate) static LAST_CTRLC: Mutex<Option<Instant>> = Mutex::new(None);
 /// Whether the "press Ctrl-C again to quit" hint is currently visible.
 pub(crate) static CTRLC_HINT_VISIBLE: AtomicBool = AtomicBool::new(false);
+/// Whether one Ctrl-C stops `/attach` reading a session.
+pub(crate) static CTRLC_STOPS_WATCHING: AtomicBool = AtomicBool::new(false);
+/// Whether Esc is ignored while a run is shown.
+pub(crate) static IS_ESC_IGNORED: AtomicBool = AtomicBool::new(false);
+/// Whether `/attach` is watching a session.
+pub(crate) static IS_WATCHING_SESSION: AtomicBool = AtomicBool::new(false);
+/// Whether the turn going on was sent with `/send-detached`.
+pub(crate) static IS_TURN_DETACHED: AtomicBool = AtomicBool::new(false);
 /// Skip one `reset_ctrlc_state` call.
 pub(crate) static CTRLC_RESET_SKIP: AtomicBool = AtomicBool::new(false);
 
@@ -333,6 +382,18 @@ pub(crate) fn startup_status() -> String {
         .clone()
 }
 
+/// Sets the server session the status line names.
+pub(crate) fn set_shown_session(session: Option<ShownSession>) {
+    *SHOWN_SESSION.lock().unwrap_or_else(|e| e.into_inner()) = session;
+}
+
+pub(crate) fn shown_session() -> Option<ShownSession> {
+    SHOWN_SESSION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
 pub fn print_welcome_state() {
     let w = WELCOME_STATE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(ref ws) = *w {
@@ -355,12 +416,31 @@ pub fn cache_anim_lines(top: &str, bottom: &str) {
     }
 }
 
-pub(crate) fn set_pending_command(cmd: PendingCommand) {
-    *PENDING_COMMAND.lock().unwrap() = Some(cmd);
+/// Adds the given command behind the commands waiting for the main loop.
+pub(crate) fn add_pending_command(cmd: PendingCommand) {
+    PENDING_COMMANDS.lock().unwrap().push_back(cmd);
 }
 
-pub(crate) fn take_pending_command() -> Option<PendingCommand> {
-    PENDING_COMMAND.lock().unwrap().take()
+/// Takes the commands waiting for the main loop, in the order they were
+/// typed.
+pub(crate) fn take_pending_commands() -> Vec<PendingCommand> {
+    PENDING_COMMANDS.lock().unwrap().drain(..).collect()
+}
+
+/// Whether a command waiting for the main loop quits the CLI. A second
+/// Ctrl-C, or `/quit` typed during a turn, leaves such a command.
+pub(crate) fn is_quit_pending() -> bool {
+    PENDING_COMMANDS
+        .lock()
+        .is_ok_and(|pending| pending.iter().any(PendingCommand::quits))
+}
+
+/// Drops the commands waiting for the main loop, except one that quits the
+/// CLI.
+pub(crate) fn drop_pending_commands_that_do_not_quit() {
+    if let Ok(mut pending) = PENDING_COMMANDS.lock() {
+        pending.retain(PendingCommand::quits);
+    }
 }
 
 /// Mark whether the app is actively processing a request.
@@ -634,5 +714,32 @@ pub fn check_resize() -> Option<u16> {
         Some(prev)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pending_commands_wait_in_order_and_a_quit_outlasts_dropping_them() {
+        let command = |name: &str| PendingCommand {
+            command: crate::repl::registry::lookup(name).expect("a command"),
+            args: String::new(),
+        };
+        add_pending_command(command("/clear"));
+        add_pending_command(command("/rename"));
+        let names: Vec<&str> = take_pending_commands()
+            .iter()
+            .map(|pending| pending.command.name)
+            .collect();
+        assert_eq!(names, ["/clear", "/rename"]);
+
+        add_pending_command(command("/clear"));
+        add_pending_command(command("/quit"));
+        add_pending_command(command("/rename"));
+        drop_pending_commands_that_do_not_quit();
+        let left = take_pending_commands();
+        assert_eq!(left.len(), 1);
+        assert!(left[0].quits());
     }
 }

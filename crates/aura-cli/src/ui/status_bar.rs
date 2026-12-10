@@ -34,6 +34,7 @@ use super::text::strip_control_chars;
 const IDLE_RIGHT_TEXT: &str = "AURA, by Mezmo!";
 /// Right-aligned on the status line while a request is in flight.
 const BUSY_RIGHT_TEXT: &str = "esc to stop";
+const DETACHED_TURN_RIGHT_TEXT: &str = "esc to detach";
 
 /// Where the agent the status line describes is running.
 #[derive(Debug)]
@@ -126,6 +127,105 @@ pub fn record_session_event(event_name: &str, val: &serde_json::Value) {
     }
 }
 
+/// The newest readings a conversation's runs reported for the status line.
+#[derive(Debug, Clone, Default)]
+pub struct ConversationReadings {
+    /// The newest `aura.session_info`.
+    session_info: Option<serde_json::Value>,
+    /// The newest `aura.mcp_status`.
+    mcp_status: Option<serde_json::Value>,
+    /// The conversation agent's newest `aura.context_usage`.
+    context_usage: Option<ContextUsageReading>,
+    is_orchestrated: bool,
+}
+
+/// One `aura.context_usage` reading.
+#[derive(Debug, Clone, Copy)]
+struct ContextUsageReading {
+    context_tokens: u64,
+    response_tokens: u64,
+    context_window: Option<u64>,
+}
+
+impl ConversationReadings {
+    /// The newest `aura.session_info` and `aura.mcp_status` the stream panel
+    /// holds.
+    pub fn newest_in_stream_panel() -> Self {
+        let mut readings = Self::default();
+        for name in [event_names::SESSION_INFO, event_names::MCP_STATUS] {
+            if let Some(value) = crate::ui::stream_panel::last_sse_event(name) {
+                readings.note_event(name, &value);
+            }
+        }
+        readings
+    }
+
+    /// Keeps the given event when it is `aura.session_info` or
+    /// `aura.mcp_status`, in place of the one kept before.
+    pub fn note_event(&mut self, event_name: &str, value: &serde_json::Value) {
+        if event_name == event_names::SESSION_INFO {
+            self.session_info = Some(value.clone());
+        } else if event_name == event_names::MCP_STATUS {
+            self.mcp_status = Some(value.clone());
+        }
+    }
+
+    /// Keeps the conversation agent's context reading, in place of the one
+    /// kept before.
+    pub fn note_context_usage(
+        &mut self,
+        context_tokens: u64,
+        response_tokens: u64,
+        context_window: Option<u64>,
+    ) {
+        self.context_usage = Some(ContextUsageReading {
+            context_tokens,
+            response_tokens,
+            context_window,
+        });
+    }
+
+    pub fn note_orchestrated(&mut self) {
+        self.is_orchestrated = true;
+    }
+
+    /// Takes the given later readings, keeping each earlier one the later
+    /// runs did not report.
+    pub fn update_with(&mut self, later: Self) {
+        self.session_info = later.session_info.or(self.session_info.take());
+        self.mcp_status = later.mcp_status.or(self.mcp_status.take());
+        self.context_usage = later.context_usage.or(self.context_usage);
+        self.is_orchestrated |= later.is_orchestrated;
+    }
+}
+
+/// Shows another conversation on the status line: forgets what it showed of
+/// the conversation before, selects the given model, then records the given
+/// readings of the conversation taken up.
+///
+/// Selecting a model forgets the context window of the one before, so the
+/// readings are recorded after it.
+pub fn take_up_conversation(selected_model: Option<String>, readings: &ConversationReadings) {
+    reset_session_status();
+    crate::ui::state::set_selected_model(selected_model);
+    if let Some(session_info) = &readings.session_info {
+        record_session_event(event_names::SESSION_INFO, session_info);
+    }
+    if let Some(mcp_status) = &readings.mcp_status {
+        record_session_event(event_names::MCP_STATUS, mcp_status);
+    }
+    if let Some(usage) = readings.context_usage {
+        set_context_window_usage(
+            usage.context_tokens,
+            usage.response_tokens,
+            usage.context_window,
+        );
+    }
+    if readings.is_orchestrated {
+        mark_orchestrated();
+    }
+}
+
 /// Record that this conversation is orchestrated.
 pub fn mark_orchestrated() {
     ORCHESTRATED.store(true, Ordering::Relaxed);
@@ -173,6 +273,14 @@ fn capture_snapshot() -> Snapshot {
     let context = (used > 0 || limit.is_some()).then_some(ContextUsage { used, limit });
     Snapshot {
         model: get_selected_model().or_else(|| SESSION_MODEL.lock().ok().and_then(|g| g.clone())),
+        session: server
+            .is_some()
+            .then(super::state::shown_session)
+            .flatten()
+            .map(|session| match session {
+                super::state::ShownSession::NotOnServerYet(_) => "(new session)".to_owned(),
+                super::state::ShownSession::MaybeOnServer(id) => id.into(),
+            }),
         server,
         cwd: cwd.map(|p| status_line::abbreviate_home(p, dirs::home_dir().as_deref())),
         git_branch: cwd.filter(|_| show_git).and_then(status_line::git_branch),
@@ -189,6 +297,8 @@ fn capture_snapshot() -> Snapshot {
             .map(|g| *g)
             .unwrap_or(0),
         mcp: MCP_COUNTS.lock().ok().and_then(|g| *g),
+        claim: super::session_watch::claim(),
+        read_only: super::session_watch::read_only_cause(),
     }
 }
 
@@ -196,8 +306,18 @@ fn capture_snapshot() -> Snapshot {
 /// terminal width.
 fn status_line_now() -> String {
     let (width, _) = term_size();
-    let right = if PROCESSING.load(Ordering::Relaxed) {
-        BUSY_RIGHT_TEXT
+    // Esc stops a turn. On a turn sent with `/send-detached`, Esc only
+    // detaches, and the run goes on.
+    // Esc does nothing while another client's run is shown, so don't offer
+    // it.
+    let right = if PROCESSING.load(Ordering::Relaxed)
+        && !super::state::IS_ESC_IGNORED.load(Ordering::Relaxed)
+    {
+        if super::state::IS_TURN_DETACHED.load(Ordering::Relaxed) {
+            DETACHED_TURN_RIGHT_TEXT
+        } else {
+            BUSY_RIGHT_TEXT
+        }
     } else {
         IDLE_RIGHT_TEXT
     };
@@ -573,6 +693,58 @@ mod tests {
 
     fn session_model() -> Option<String> {
         SESSION_MODEL.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn a_conversation_taken_up_shows_its_own_readings_under_another_model() {
+        let _guard = state_lock();
+        crate::ui::state::set_selected_model(Some("starting-agent".to_owned()));
+        record_session_event(
+            event_names::MCP_STATUS,
+            &json!({ "servers": [{ "name": "old", "status": "connected" }] }),
+        );
+        let mut readings = ConversationReadings::default();
+        readings.note_event(
+            event_names::SESSION_INFO,
+            &json!({ "model": "sonnet", "model_context_limit": 200_000 }),
+        );
+        readings.note_context_usage(1_500, 500, None);
+
+        take_up_conversation(Some("session-agent".to_owned()), &readings);
+
+        assert_eq!(
+            crate::ui::state::get_selected_model().as_deref(),
+            Some("session-agent")
+        );
+        assert_eq!(session_model().as_deref(), Some("sonnet"));
+        assert_eq!(MODEL_CONTEXT_LIMIT.load(Ordering::Relaxed), 200_000);
+        assert_eq!(CONTEXT_USED.load(Ordering::Relaxed), 2_000);
+        // The tally of the conversation before is not this one's.
+        assert!(MCP_COUNTS.lock().unwrap().is_none());
+        reset_session_status();
+    }
+
+    #[test]
+    fn later_runs_keep_the_readings_they_did_not_report() {
+        let mut earlier = ConversationReadings::default();
+        earlier.note_event(event_names::SESSION_INFO, &json!({ "model": "sonnet" }));
+        earlier.note_context_usage(10, 1, Some(200_000));
+        let mut later = ConversationReadings::default();
+        later.note_context_usage(20, 2, None);
+        later.note_orchestrated();
+
+        earlier.update_with(later);
+
+        assert_eq!(earlier.session_info, Some(json!({ "model": "sonnet" })));
+        assert!(matches!(
+            earlier.context_usage,
+            Some(ContextUsageReading {
+                context_tokens: 20,
+                context_window: None,
+                ..
+            })
+        ));
+        assert!(earlier.is_orchestrated);
     }
 
     #[test]
