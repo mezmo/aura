@@ -1021,12 +1021,11 @@ pub fn run_repl(
                 push_mid_stream_history(input.clone());
 
                 if was_auto_submit {
-                    // Auto-submit: frame is already drawn, just erase and echo
+                    // Auto-submit: the frame is already drawn, so erase it. The
+                    // prompt is echoed where it is sent, as a typed one is.
                     let _ = execute!(io::stdout(), cursor::Hide);
                     erase_input_frame();
                     reset_input_geometry();
-                    print_user_echo(&input);
-                    println!();
                 } else {
                     // After Enter, rustyline moved cursor one row below the text end
                     // (row = text_lines). Navigate to the frame's last input row
