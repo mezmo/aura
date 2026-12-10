@@ -311,6 +311,9 @@ pub(crate) static MODEL_ERROR: Mutex<String> = Mutex::new(String::new());
 // and the command dispatcher.
 pub(crate) static STYLE_MATCHES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 pub(crate) static SELECTED_MODEL: Mutex<Option<String>> = Mutex::new(None);
+/// The model a new conversation starts with: `--model`, `AURA_MODEL`, or
+/// the model in `cli.toml`.
+static STARTING_MODEL: Mutex<Option<String>> = Mutex::new(None);
 /// Whether a model fetch is currently in progress.
 pub(crate) static MODEL_FETCH_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 /// Last input line from the hinter.
@@ -533,6 +536,19 @@ pub fn last_mid_stream_history_entry() -> Option<String> {
 /// Get the currently selected model (None = let server decide).
 pub fn get_selected_model() -> Option<String> {
     SELECTED_MODEL.lock().ok().and_then(|g| g.clone())
+}
+
+/// The model a new conversation starts with.
+pub fn starting_model() -> Option<String> {
+    STARTING_MODEL.lock().ok().and_then(|g| g.clone())
+}
+
+/// Keeps the model a new conversation starts with, and selects it.
+pub fn set_starting_model(model: Option<String>) {
+    if let Ok(mut g) = STARTING_MODEL.lock() {
+        g.clone_from(&model);
+    }
+    set_selected_model(model);
 }
 
 /// Set the selected model.
