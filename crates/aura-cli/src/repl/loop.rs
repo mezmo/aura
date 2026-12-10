@@ -684,8 +684,9 @@ pub fn run_repl(
     // Reset shared globals for this REPL session
     clear_display_events();
     set_expanded_output(false);
-    // Initialize selected model from config (so config/CLI --model is respected)
-    set_selected_model(config.model.clone());
+    // The starting model (`--model`, `AURA_MODEL`, then `cli.toml`) is
+    // selected now and again for each new conversation `/clear` opens.
+    crate::ui::state::set_starting_model(config.model.clone());
     backend.setup_model_cache(&config);
     let mut conv_store: Option<ConversationStore> = backend.new_conversation().ok();
     // Per-process UUID used as the chat-session-id fallback when ConversationStore

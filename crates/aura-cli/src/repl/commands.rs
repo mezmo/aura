@@ -86,7 +86,8 @@ pub(crate) fn handle_clear(
     }
     clear_display_events();
     clear_stream_events();
-    set_selected_model(None);
+    // A new conversation starts with the starting model again.
+    set_selected_model(crate::ui::state::starting_model());
     crate::ui::prompt::reset_orch_tools();
     crate::ui::prompt::reset_task_colors();
     *conv_store = backend.new_conversation().ok();
