@@ -681,14 +681,10 @@ pub fn reset_ctrlc_state() {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::sync::{Mutex, MutexGuard};
-
-    // The status-line counters are process globals; tests that write them
-    // take turns so one test's reset does not land inside another's readings.
-    static STATE_LOCK: Mutex<()> = Mutex::new(());
+    use std::sync::MutexGuard;
 
     fn state_lock() -> MutexGuard<'static, ()> {
-        STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        crate::ui::state::lock_ui_state_for_tests()
     }
 
     fn session_model() -> Option<String> {

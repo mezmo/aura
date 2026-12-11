@@ -3218,8 +3218,10 @@ fn watch_session(
             return InputAfterFollowing::unsent(String::new());
         }
     };
-    let conversation_view = crate::ui::conversation_view::ConversationView::put_aside();
-    // The status line names the watched session until the view is put back.
+    // What the watch reads shows on its own, and the status line names the
+    // watched session, until the view is put back.
+    let conversation_view =
+        crate::ui::conversation_view::ConversationView::put_aside_and_start_blank();
     crate::ui::state::set_shown_session(Some(crate::ui::state::ShownSession::MaybeOnServer(
         session.clone(),
     )));
@@ -3467,6 +3469,10 @@ fn take_control_of_session(
         Err(error) => return refuse(error.to_string()),
     };
 
+    // The session's runs are read onto a blank view, kept if the session
+    // becomes the conversation and dropped if it does not.
+    let conversation_view =
+        crate::ui::conversation_view::ConversationView::put_aside_and_start_blank();
     // The session's runs may be another client's, so Esc neither stops
     // them nor stops reading them.
     let reading = SessionReading::begin(
@@ -3535,12 +3541,16 @@ fn take_control_of_session(
             // is not the conversation, so it is not run on the conversation
             // either. Quitting still quits.
             crate::ui::state::drop_pending_commands_that_do_not_quit();
+            conversation_view.put_back();
             Some(
                 "Stopped before the session's newest run; your conversation is unchanged"
                     .to_owned(),
             )
         }
         ControlReading::CaughtUp => {
+            // The session is now the conversation, so the conversation's
+            // old view goes.
+            drop(conversation_view);
             http.check_agent_on_every_start();
             adopt_session(
                 &session,
@@ -3597,6 +3607,10 @@ fn resume_from_saved_copy(
     )?;
     let newest = crate::api::session_history::newest_run_read(session)?;
     let mut follow = crate::api::session_follow::SessionFollow::new(events);
+    // The saved copy always becomes the conversation, so its runs are read
+    // onto a blank view that is kept.
+    let conversation_view =
+        crate::ui::conversation_view::ConversationView::put_aside_and_start_blank();
     let reading = SessionReading::begin(
         input_buf,
         "Resuming",
@@ -3615,6 +3629,9 @@ fn resume_from_saved_copy(
     );
     let read_through = follow.last_seen();
     drop(follow);
+    // The session is now the conversation, so the conversation's old view
+    // goes.
+    drop(conversation_view);
     http.check_agent_on_every_start();
     adopt_session(
         session,

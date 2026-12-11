@@ -19,7 +19,7 @@ use super::state::{
     EVENT_LOG, MCP_COUNTS, MODEL_CONTEXT_LIMIT, ORCHESTRATED, SESSION_MODEL, SHOWN_SESSION,
     STATUS_ROWS, STREAM_CONV_DIR, STREAM_PANEL, TURN_NOTICES, print_welcome_state, term_size,
 };
-use super::status_bar::notice_status_rows;
+use super::status_bar::{notice_status_rows, reset_session_status, reset_status_bar_tokens};
 use super::stream_panel::RawSseEvent;
 
 /// A copy of what the screen and status line show of the conversation: its
@@ -95,6 +95,29 @@ impl ConversationView {
         }
     }
 
+    /// Copies the conversation's view, as [`Self::put_aside`] does, and then
+    /// empties what the screen and status line show of it: its display and
+    /// stream events, what its runs reported and its token totals.
+    ///
+    /// A session read to take it up then fills them with its own runs only.
+    /// Dropping the copy keeps what was read, and going back to the
+    /// conversation is [`Self::put_back`].
+    pub(crate) fn put_aside_and_start_blank() -> Self {
+        let view = Self::put_aside();
+        put(&EVENT_LOG, Vec::new());
+        if let Ok(mut panel) = STREAM_PANEL.lock() {
+            panel.events = Vec::new();
+            panel.next_seq = 0;
+            panel.scroll_offset = 0;
+            panel.selected_index = 0;
+            panel.expanded_index = None;
+            panel.focused = false;
+        }
+        reset_session_status();
+        reset_status_bar_tokens();
+        view
+    }
+
     /// Whether the conversation shows a prompt. The prompt counts whether it
     /// was sent from this process or resumed, and even if its turn was
     /// cancelled.
@@ -106,7 +129,7 @@ impl ConversationView {
 
     /// Puts the conversation's view back as it was put aside, without
     /// drawing it.
-    fn put_back(self) {
+    pub(crate) fn put_back(self) {
         put(&EVENT_LOG, self.display_events);
         if let Ok(mut panel) = STREAM_PANEL.lock() {
             panel.events = self.stream_events;
@@ -159,5 +182,74 @@ impl ConversationView {
         let _ = execute!(io::stdout(), cursor::MoveTo(0, 0));
         print_welcome_state();
         let _ = io::stdout().flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stream_event_names() -> Vec<String> {
+        STREAM_PANEL
+            .lock()
+            .map(|panel| panel.events.iter().map(|e| e.event_name.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    fn token_totals() -> (u64, u64) {
+        (copy_of(&CUMULATIVE_PROMPT), copy_of(&CUMULATIVE_COMPLETION))
+    }
+
+    fn show_a_conversation(prompt: &str, stream_event: &str, tokens: (u64, u64)) {
+        put(&EVENT_LOG, vec![DisplayEvent::UserInput(prompt.to_owned())]);
+        if let Ok(mut panel) = STREAM_PANEL.lock() {
+            panel.events = Vec::new();
+            panel.next_seq = 0;
+        }
+        crate::ui::stream_panel::push_sse_event(stream_event, "{}");
+        reset_status_bar_tokens();
+        crate::ui::status_bar::set_status_bar_tokens(tokens.0, tokens.1);
+    }
+
+    fn read_a_session() {
+        crate::ui::state::push_display_event(DisplayEvent::UserInput("read".to_owned()));
+        crate::ui::stream_panel::push_sse_event("test.read", "{}");
+        crate::ui::status_bar::set_status_bar_tokens(3, 2);
+    }
+
+    #[test]
+    fn a_session_read_onto_a_blank_view_shows_only_its_own_runs() {
+        let _guard = crate::ui::state::lock_ui_state_for_tests();
+        show_a_conversation("old", "test.old", (10, 5));
+
+        let view = ConversationView::put_aside_and_start_blank();
+        assert!(copy_of(&EVENT_LOG).is_empty());
+        assert!(stream_event_names().is_empty());
+        assert_eq!(token_totals(), (0, 0));
+
+        read_a_session();
+        drop(view);
+        assert_eq!(stream_event_names(), ["test.read"]);
+        assert_eq!(token_totals(), (3, 2));
+        assert!(matches!(
+            copy_of(&EVENT_LOG).as_slice(),
+            [DisplayEvent::UserInput(prompt)] if prompt == "read"
+        ));
+    }
+
+    #[test]
+    fn a_session_read_and_not_taken_up_leaves_the_conversation_as_it_was() {
+        let _guard = crate::ui::state::lock_ui_state_for_tests();
+        show_a_conversation("old", "test.old", (10, 5));
+
+        let view = ConversationView::put_aside_and_start_blank();
+        read_a_session();
+        view.put_back();
+        assert_eq!(stream_event_names(), ["test.old"]);
+        assert_eq!(token_totals(), (10, 5));
+        assert!(matches!(
+            copy_of(&EVENT_LOG).as_slice(),
+            [DisplayEvent::UserInput(prompt)] if prompt == "old"
+        ));
     }
 }
