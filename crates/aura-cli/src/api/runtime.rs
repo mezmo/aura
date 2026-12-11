@@ -471,7 +471,7 @@ mod tests {
         assert!(named("cs_0123456789abcdef0123456789abcdef"));
         assert!(!named("cs_0123456789ABCDEF0123456789abcdef"));
         assert!(!named("cs_0123456789abcdef0123456789abcde"));
-        assert!(!named("cs_0123456789abcdef0123456789abcdef:solo:0"));
+        assert!(!named("cl_0123456789abcdef0123456789abcdef"), "a chat lane");
         assert!(!named("0123456789abcdef0123456789abcdef"));
     }
 

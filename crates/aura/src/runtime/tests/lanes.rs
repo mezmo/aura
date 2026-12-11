@@ -15,15 +15,12 @@ fn chat(name: &str) -> SessionId {
     SessionId::new(name).unwrap()
 }
 
-fn conversation(chat_id: &str, agent: &str) -> Conversation {
-    Conversation::new(chat(chat_id), agent).unwrap()
+fn conversation(chat_id: &str) -> Conversation {
+    Conversation::new(chat(chat_id))
 }
 
-fn lane(chat_id: &str, agent: &str, number: u8) -> Lane {
-    Lane::new(
-        conversation(chat_id, agent),
-        LaneNumber::new(number).unwrap(),
-    )
+fn lane(chat_id: &str, number: u8) -> Lane {
+    Lane::new(conversation(chat_id), LaneNumber::new(number).unwrap())
 }
 
 fn on_chat(chat_id: &str, prompt: &str) -> StartRun {
@@ -66,12 +63,6 @@ impl Harness {
     }
 }
 
-/// Checks that the run's lane belongs to the agent that ran it.
-fn assert_lane_is_the_agents(facts: &RunFacts) {
-    let lane = facts.lane().expect("the run is on a lane");
-    assert_eq!(lane.conversation().agent(), facts.run().agent);
-}
-
 /// Checks the stream of a run that a failed claimed start stopped: no
 /// observer events, no lost claim, no `Started`, and a `Cancelled` ending
 /// that says why.
@@ -94,29 +85,29 @@ fn assert_stopped_by_a_failed_start(events: &[Arc<SessionEvent>]) {
     }
 }
 
+/// A chat id at the longest a session id may be still starts on its home
+/// lane, since a lane's id is hashed from the chat id rather than holding it.
 #[tokio::test]
-async fn an_overlong_lane_id_is_refused_before_admission() {
-    let h = harness(TestPreparer::new(&["a"], vec![]));
-    let id = "é".repeat(SessionId::MAX_CHARS);
-    let refused = h.runtime.start(on_chat(&id, "q")).await;
-    assert!(matches!(
-        refused,
-        Err(StartError::InvalidSessionId(
-            aura_events::InvalidSessionId::TooLong
-        ))
+async fn a_chat_id_of_the_longest_length_starts_on_its_home_lane() {
+    let h = harness(TestPreparer::new(
+        &["a"],
+        vec![Prepared::Scripted(vec![ScriptedTurn::text("hello")])],
     ));
-    assert!(
-        h.runtime
-            .list(&RunFilter::default())
-            .await
-            .unwrap()
-            .is_empty()
+    let id = "é".repeat(SessionId::MAX_CHARS);
+
+    let run = h.runtime.start(on_chat(&id, "q")).await.unwrap();
+    let facts = h.ended(run).await;
+
+    assert_eq!(facts.run().status, RunStatus::Finished);
+    assert_eq!(
+        *facts.session(),
+        RunSession::Lane(Lane::home(conversation(&id)))
     );
     assert!(h.journal(&chat(&id)).await.is_empty());
 }
 
 /// The first start on a conversation takes its home lane. That lane's
-/// session id is built from the chat id, and the chat id itself is not a
+/// session id is hashed from the chat id, and the chat id itself is not a
 /// session.
 #[tokio::test]
 async fn a_conversations_first_start_lands_on_its_home_lane() {
@@ -128,11 +119,13 @@ async fn a_conversations_first_start_lands_on_its_home_lane() {
     let run = h.runtime.start(on_chat("c1", "q")).await.unwrap();
     let facts = h.ended(run).await;
 
-    let home = Lane::home(conversation("c1", "a"));
+    let home = Lane::home(conversation("c1"));
     assert_eq!(facts.run().status, RunStatus::Finished);
     assert_eq!(*facts.session(), RunSession::Lane(home.clone()));
-    assert_eq!(facts.session_id().as_str(), "c1:a:0");
-    assert_lane_is_the_agents(&facts);
+    assert_eq!(
+        facts.session_id().as_str(),
+        "cl_224733deeae15d9bbeb0f72b9ca591f4"
+    );
     assert_eq!(
         kinds(&h.journal(&home.session_id()).await)[..2],
         ["accepted", "started"]
@@ -163,12 +156,11 @@ async fn an_overlapping_start_takes_the_next_lane_and_both_run() {
     for run in [first, second] {
         let facts = h.ended(run).await;
         assert_eq!(facts.run().status, RunStatus::Finished);
-        assert_lane_is_the_agents(&facts);
     }
     let listed: Vec<RunId> = h
         .runtime
         .list(&RunFilter {
-            conversation: Some(conversation("c1", "a")),
+            chat: Some(SessionId::new("c1").unwrap()),
             ..RunFilter::default()
         })
         .await
@@ -240,7 +232,7 @@ async fn a_lane_with_a_claimant_is_skipped() {
             Prepared::Scripted(vec![ScriptedTurn::text("two")]),
         ],
     ));
-    let home = lane("c1", "a", 0).session_id();
+    let home = lane("c1", 0).session_id();
 
     let claim = h.runtime.attach(&home, Attach::claiming()).await.unwrap();
     let run = h.runtime.start(on_chat("c1", "q")).await.unwrap();
@@ -271,7 +263,7 @@ async fn a_lane_whose_claim_was_dropped_mid_append_takes_the_next_start() {
         &gate,
         observer_attached,
     );
-    let home = lane("c1", "a", 0).session_id();
+    let home = lane("c1", 0).session_id();
 
     let dropped = tokio::time::timeout(
         Duration::from_millis(20),
@@ -318,7 +310,7 @@ async fn a_start_on_a_conversation_with_every_lane_busy_is_refused() {
         .unwrap();
     let claim = h
         .runtime
-        .attach(&lane("c1", "a", 1).session_id(), Attach::claiming())
+        .attach(&lane("c1", 1).session_id(), Attach::claiming())
         .await
         .unwrap();
     let third = h.runtime.start(on_chat("c1", "q")).await.unwrap();
@@ -343,7 +335,7 @@ async fn a_start_on_a_conversation_with_every_lane_busy_is_refused() {
             conversation: busy,
             lanes,
         }) => {
-            assert_eq!(busy, conversation("c1", "a"));
+            assert_eq!(busy, conversation("c1"));
             assert_eq!(*lanes, expected);
             let refusal = StartError::ConversationBusy {
                 conversation: busy,
@@ -353,7 +345,7 @@ async fn a_start_on_a_conversation_with_every_lane_busy_is_refused() {
             assert_eq!(
                 refusal,
                 format!(
-                    "every lane of chat `c1` with agent `a` is busy: \
+                    "every lane of chat `c1` is busy: \
                      lane 0 running `{}`, claimed by observer `{}`; \
                      lane 1 claimed by observer `{}`; \
                      lane 2 running `{third}`; lane 3 running `{fourth}`",
@@ -375,7 +367,7 @@ async fn a_start_on_a_conversation_with_every_lane_busy_is_refused() {
     }
     assert_eq!(
         h.runtime
-            .observer_counts(&lane("c1", "a", 0).session_id())
+            .observer_counts(&lane("c1", 0).session_id())
             .map(|counts| counts.claiming),
         Some(1),
         "the refused start left no observer behind"
@@ -387,43 +379,45 @@ async fn a_start_on_a_conversation_with_every_lane_busy_is_refused() {
     h.runtime.drain(PATIENCE).await;
 }
 
-/// Two agents under one chat id are two conversations, and each gets its
-/// own home lane.
+/// Two agents under one chat id share its lanes. A run of `b` while a run
+/// of `a` holds lane 0 takes lane 1. Once both end, a run of `b` alone
+/// takes lane 0, the session `a`'s run was on.
 #[tokio::test]
-async fn two_agents_under_one_chat_id_each_take_their_own_home_lane() {
+async fn two_agents_under_one_chat_id_share_its_lanes() {
     let (one, two) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
     let h = harness(TestPreparer::new(
         &["a", "b"],
-        vec![waiting(&one), waiting(&two)],
+        vec![
+            waiting(&one),
+            waiting(&two),
+            Prepared::Scripted(vec![ScriptedTurn::text("hello")]),
+        ],
     ));
+    let of_b = |prompt| StartRun {
+        agent: Some("b".to_owned()),
+        ..on_chat("c1", prompt)
+    };
 
     let a = h.runtime.start(on_chat("c1", "q")).await.unwrap();
-    let b = h
-        .runtime
-        .start(StartRun {
-            agent: Some("b".to_owned()),
-            ..on_chat("c1", "q")
-        })
-        .await
-        .unwrap();
-
     h.running(a).await;
-    h.running(b).await;
-    assert_eq!(
-        *h.runtime.facts(&a).unwrap().session(),
-        RunSession::Lane(Lane::home(conversation("c1", "a")))
-    );
-    assert_eq!(
-        *h.runtime.facts(&b).unwrap().session(),
-        RunSession::Lane(Lane::home(conversation("c1", "b")))
-    );
+    let b_beside_a = h.runtime.start(of_b("q")).await.unwrap();
+    h.running(b_beside_a).await;
+    assert_eq!(h.lane_of(a), 0);
+    assert_eq!(h.lane_of(b_beside_a), 1);
     one.notify_one();
     two.notify_one();
-    for run in [a, b] {
-        let facts = h.ended(run).await;
-        assert_eq!(facts.run().status, RunStatus::Finished);
-        assert_lane_is_the_agents(&facts);
-    }
+    let a_facts = h.ended(a).await;
+    let b_beside_a_facts = h.ended(b_beside_a).await;
+    assert_eq!(a_facts.run().agent, "a");
+    assert_eq!(b_beside_a_facts.run().agent, "b");
+    assert_eq!(*b_beside_a_facts.session(), RunSession::Lane(lane("c1", 1)));
+
+    let b_alone = h.runtime.start(of_b("again")).await.unwrap();
+    let b_alone_facts = h.ended(b_alone).await;
+    assert_eq!(b_alone_facts.run().status, RunStatus::Finished);
+    assert_eq!(b_alone_facts.run().agent, "b");
+    assert_eq!(*b_alone_facts.session(), *a_facts.session());
+    assert_eq!(b_alone_facts.session_id(), lane("c1", 0).session_id());
 }
 
 /// All lanes of a conversation use one skill log, keyed by the chat id. A
@@ -500,7 +494,7 @@ async fn a_run_on_lane_1_rehydrates_skills_recorded_by_lane_0s_run() {
         h.preparer.requests.lock().unwrap()[1],
         (chat("c1"), Some(log))
     );
-    let events = h.journal(&lane("c1", "a", 1).session_id()).await;
+    let events = h.journal(&lane("c1", 1).session_id()).await;
     assert_eq!(
         kinds(&events)[..4],
         ["accepted", "started", "session_info", "skills_rehydrated"]
@@ -532,7 +526,7 @@ async fn a_lane_let_go_after_retention_is_reopened_with_its_sequence_continued()
         ),
         retention,
     );
-    let lane_1 = lane("c1", "a", 1).session_id();
+    let lane_1 = lane("c1", 1).session_id();
 
     let first = h.runtime.start(on_chat("c1", "q")).await.unwrap();
     let second = h.runtime.start(on_chat("c1", "q")).await.unwrap();
@@ -545,7 +539,7 @@ async fn a_lane_let_go_after_retention_is_reopened_with_its_sequence_continued()
     eventually("both lanes are let go", || {
         h.runtime.session_state(&lane_1).is_none()
             && h.runtime
-                .session_state(&lane("c1", "a", 0).session_id())
+                .session_state(&lane("c1", 0).session_id())
                 .is_none()
     })
     .await;
@@ -578,7 +572,7 @@ async fn a_fenced_idle_lane_is_reopened() {
             Prepared::Scripted(vec![ScriptedTurn::text("three")]),
         ],
     ));
-    let home = lane("c1", "a", 0).session_id();
+    let home = lane("c1", 0).session_id();
     let first = h.runtime.start(on_chat("c1", "q")).await.unwrap();
     h.ended(first).await;
 
@@ -678,10 +672,7 @@ async fn a_claimed_start_attaches_to_its_lane_before_the_run_starts() {
         .await
         .unwrap();
 
-    assert_eq!(
-        session,
-        RunSession::Lane(Lane::home(conversation("c1", "a")))
-    );
+    assert_eq!(session, RunSession::Lane(Lane::home(conversation("c1"))));
     assert_eq!(session, *h.runtime.facts(&run).unwrap().session());
     let mut seen = Vec::new();
     loop {
@@ -959,7 +950,7 @@ async fn a_claimed_start_whose_accepted_is_refused_fails_and_frees_its_lane() {
         }),
         journals,
     );
-    let home = lane("c1", "a", 0).session_id();
+    let home = lane("c1", 0).session_id();
 
     let refused = h
         .runtime
@@ -1006,60 +997,6 @@ async fn a_claimed_start_whose_accepted_is_refused_fails_and_frees_its_lane() {
     assert_eq!(session.id(), home, "the next start takes the freed lane");
     assert_eq!(h.ended(run).await.run().status, RunStatus::Finished);
     drop(subscription);
-}
-
-/// A run on a lane of another agent's conversation cannot be accepted
-/// there, so it fails before anything is journaled: it leaves nothing on
-/// the lane's stream and has no facts, and is still freed and settled. A
-/// start builds the lane and the run from one config, so the test admits
-/// the run itself.
-#[tokio::test]
-async fn a_run_on_another_agents_lane_journals_nothing_and_is_freed() {
-    let h = harness(TestPreparer::new(
-        &["a"],
-        vec![Prepared::Scripted(vec![ScriptedTurn::text("hello")])],
-    ));
-    let other_agents_lane = lane("c1", "b", 0);
-    let home = other_agents_lane.session_id();
-    let Ok((admitted, session)) = h.runtime.shared.admit(&home).await else {
-        panic!("the lane's session is admitted");
-    };
-    drop(admitted);
-    let record = Arc::new(RunRecord::new(
-        RunId::mint(),
-        RunSession::Lane(other_agents_lane),
-        Liveness::default(),
-        Arc::clone(session.session_writes()),
-        Arc::downgrade(&h.runtime.shared),
-        session.journal.refusals(),
-    ));
-    session.lock().live = Some(Arc::clone(&record));
-    h.runtime.shared.live_runs.send_modify(|live| *live += 1);
-
-    let task = tokio::spawn(crate::runtime::task::run(
-        Arc::clone(&h.runtime.shared),
-        session,
-        Arc::clone(&record),
-        config("a"),
-        on_chat("c1", "q"),
-        tracing::Span::none(),
-    ));
-    tokio::time::timeout(PATIENCE, record.settled())
-        .await
-        .expect("the run settles");
-
-    assert!(record.facts().is_none(), "the run has no facts");
-    let events = h.journal(&home).await;
-    assert!(
-        events.is_empty(),
-        "the run left nothing on the lane's stream: {:?}",
-        kinds(&events)
-    );
-    assert_eq!(h.runtime.session_state(&home), Some(AgentState::Done));
-    tokio::time::timeout(PATIENCE, h.runtime.idle())
-        .await
-        .expect("the run's lane is freed");
-    task.abort();
 }
 
 /// When the journal refuses the attach event, the start fails with the

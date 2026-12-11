@@ -420,9 +420,10 @@ fn cmd_sessions(ctx: &mut CommandContext, _args: &str) -> CommandOutcome {
 }
 
 fn cmd_attach(ctx: &mut CommandContext, args: &str) -> CommandOutcome {
-    let is_control_locked = ctx.backend.session_name_from_headers().is_some();
+    let is_locked_by_headers = ctx.backend.session_name_from_headers().is_some();
     let attach_mode = commands::session_to_attach(args).and_then(|session| {
-        commands::ask_attach_mode(&session, is_control_locked).map(|mode| (session, mode))
+        let control = commands::control_offer(&session, is_locked_by_headers);
+        commands::ask_attach_mode(&session, control).map(|mode| (session, mode))
     });
     match attach_mode {
         Some((session, mode)) => CommandOutcome::Attach(session, mode),

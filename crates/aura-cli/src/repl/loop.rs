@@ -3409,9 +3409,7 @@ fn take_control_of_session(
         return refuse("/attach needs HTTP mode (--api-url).".to_owned());
     };
     if !crate::api::runtime::starts_run_on(&session) {
-        return refuse(format!(
-            "{session} can be watched but not controlled: a prompt can only start a run on a session whose id is cs_ and 32 hex digits, and a chat completions lane is not one"
-        ));
+        return refuse(super::commands::why_session_is_watch_only(&session));
     }
     let summary = match rt.block_on(http.session(&session)) {
         Ok(summary) => summary,

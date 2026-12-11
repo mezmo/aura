@@ -1902,13 +1902,25 @@ async fn a_chat_query_lists_only_that_chats_lanes() {
         until_stopping(&h, run).await;
     }
 
+    let lane_of = |chat: &str, number: u8| {
+        Lane::new(
+            Conversation::new(session(chat)),
+            LaneNumber::new(number).unwrap(),
+        )
+        .session_id()
+    };
+    // Sessions are listed in the order of their ids.
+    let sorted = |mut ids: Vec<SessionId>| {
+        ids.sort();
+        ids
+    };
     let in_c1 = SessionQuery {
         chat: Some(session("c1")),
         ..SessionQuery::default()
     };
     assert_eq!(
         listed_session_ids(&h, in_c1.clone()).await,
-        (vec![session("c1:a:0"), session("c1:a:1")], None)
+        (sorted(vec![lane_of("c1", 0), lane_of("c1", 1)]), None)
     );
     assert_eq!(
         listed_session_ids(
@@ -1919,9 +1931,9 @@ async fn a_chat_query_lists_only_that_chats_lanes() {
             }
         )
         .await,
-        (vec![session("c1:a:1")], None)
+        (vec![lane_of("c1", 1)], None)
     );
-    let home_lane = session("c1:a:0");
+    let home_lane = lane_of("c1", 0);
     assert_eq!(
         listed_sessions(
             &h,
@@ -1935,7 +1947,7 @@ async fn a_chat_query_lists_only_that_chats_lanes() {
             vec![Shown {
                 id: home_lane.clone(),
                 run_session: RunSession::Lane(Lane::new(
-                    Conversation::new(session("c1"), "a").unwrap(),
+                    Conversation::new(session("c1")),
                     LaneNumber::HOME,
                 )),
                 agent: "a".to_owned(),
@@ -1951,7 +1963,7 @@ async fn a_chat_query_lists_only_that_chats_lanes() {
     assert_eq!(
         listed_session_ids(&h, in_state(AgentStateKind::Stopping)).await,
         (
-            vec![session("c1"), session("c1:a:0"), session("c2:a:0")],
+            sorted(vec![session("c1"), lane_of("c1", 0), lane_of("c2", 0)]),
             None
         ),
         "without a chat, every stopping session is listed"

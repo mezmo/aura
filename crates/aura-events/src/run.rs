@@ -204,7 +204,7 @@ impl std::fmt::Display for CancelCause {
 }
 
 /// One lane of a conversation, identified by the conversation's chat id and
-/// the lane's number. The conversation is that chat id and the run's agent.
+/// the lane's number.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatLane {
     /// The chat id the conversation runs under.
