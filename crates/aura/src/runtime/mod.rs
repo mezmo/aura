@@ -6,10 +6,9 @@
 //! and streams the run on a task of its own. Everything the run emits goes to
 //! the session's journal, between the run's `Accepted` event and its ending,
 //! and the run's facts are the fold of those events.
-//! A session runs one run at a time. A conversation, which is a chat id and
-//! the agent answering it, has up to
-//! [`LANES_PER_CONVERSATION`](crate::conversation::LANES_PER_CONVERSATION)
-//! sessions called lanes, so it can run several at once.
+//! A session runs one run at a time. A conversation, which is a chat id, has
+//! up to [`LANES_PER_CONVERSATION`](crate::conversation::LANES_PER_CONVERSATION)
+//! sessions called lanes, so it can run several at once, of any agent.
 //!
 //! Callers get snapshots: a run's [`RunFacts`], a session's [`AgentState`],
 //! or a listing read through the [`RunStore`]. The one live handle is the
@@ -376,8 +375,9 @@ impl AgentRuntime {
         // run. A live run that isn't accepted yet is reported as busy, as
         // the locked check below reports it.
         //
-        // Fresh sessions have no runs, and a lane's id already includes its
-        // agent, so neither is checked.
+        // Fresh sessions have no runs, and a start on a conversation takes
+        // whichever of its lanes is free, whatever agent ran there before,
+        // so neither is checked.
         let session_to_check = match &start.target {
             RunTarget::Session(id) if start.fail_on_agent_mismatch => Some(id),
             RunTarget::Session(_) | RunTarget::Fresh | RunTarget::Conversation { .. } => None,
@@ -416,14 +416,14 @@ impl AgentRuntime {
                 (admitted, session, RunSession::Plain(id))
             }
             // The id is admitted as it is, even when it is a lane's session
-            // id such as `c1:a:0`. The run then runs on that lane's session,
-            // but its facts record a plain session, with no lane.
+            // id. The run then runs on that lane's session, but its facts
+            // record a plain session, with no lane.
             RunTarget::Session(id) => {
                 let (admitted, session) = self.shared.admit(id).await?;
                 (admitted, session, RunSession::Plain(id.clone()))
             }
             RunTarget::Conversation { chat } => {
-                let conversation = Conversation::new(chat.clone(), config.agent_id())?;
+                let conversation = Conversation::new(chat.clone());
                 let (admitted, session, lane) = self.shared.admit_lane(&conversation).await?;
                 (admitted, session, RunSession::Lane(lane))
             }
@@ -964,7 +964,6 @@ impl AgentRuntime {
     pub async fn runs(&self, query: &RunQuery) -> Result<RunPage, SessionStoreError> {
         let filter = RunFilter {
             session: query.session.clone(),
-            conversation: None,
             chat: query.chat.clone(),
             status: query.status,
             pending_approval: query.pending_approval,

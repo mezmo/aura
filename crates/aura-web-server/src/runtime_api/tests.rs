@@ -38,10 +38,9 @@ use crate::types::AppState;
 const CHAT: &str = "cs_runtime_api";
 /// The agent most tests run.
 const AGENT: &str = "solo";
-/// The session id of lane 0 of the conversation between `CHAT` and `AGENT`.
-const LANE: &str = "cs_runtime_api:solo:0";
-/// `LANE` percent-encoded, as a client puts it in a path.
-const LANE_IN_PATH: &str = "cs_runtime_api%3Asolo%3A0";
+/// The session id of lane 0 of `CHAT`, worked out with Python's
+/// `uuid.uuid5`.
+const LANE: &str = "cl_6d7fcba806a35e0fadcd31ae56f9e9b0";
 /// The SSE comment a heartbeat sends.
 const HEARTBEAT: &str = ": heartbeat\n\n";
 /// How long a test waits for what it expects before it fails.
@@ -342,8 +341,7 @@ async fn start_next(state: &Arc<AppState>, start: impl Fn() -> StartRun) -> RunI
     .expect("the session's last run frees it in time")
 }
 
-/// A run of `q` by the default agent on a lane of the conversation between
-/// `chat` and that agent.
+/// A run of `q` by the default agent on a lane of `chat`.
 fn on_chat(chat: &str) -> StartRun {
     StartRun {
         target: RunTarget::Conversation {
@@ -1068,7 +1066,7 @@ mod summaries {
                 "latest_event": written_event(facts.run().latest_event),
                 "pending_approvals": [],
                 "checkpoint": null,
-                "session_id": "cs_runtime_api:solo:0",
+                "session_id": LANE,
                 "client_session_id": "cs_runtime_api",
                 "observers": { "collecting": 0, "claiming": 0, "present": 0 },
             })
@@ -1111,12 +1109,12 @@ mod summaries {
         let run = start(&state, on_chat(CHAT)).await;
         let facts = ended(&state, run).await;
 
-        let response = get(&state, &format!("/aura/sessions/{LANE_IN_PATH}")).await;
+        let response = get(&state, &format!("/aura/sessions/{LANE}")).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             json_body(response).await,
             json!({
-                "session_id": "cs_runtime_api:solo:0",
+                "session_id": LANE,
                 "client_session_id": "cs_runtime_api",
                 "agent": "solo",
                 "state": "done",
@@ -1177,31 +1175,57 @@ mod summaries {
         );
     }
 
-    /// The agent's id has a `:` in it, which the lane's session id escapes
-    /// as `%3A`. A client percent-encodes the whole id in a path, and the
-    /// route decodes it once.
+    /// The chat id has a `:` and a `/` in it. The lane's session id is
+    /// still `cl_` and 32 hex digits, so a client puts it in a path as it
+    /// is.
     #[tokio::test]
-    async fn a_lane_id_with_an_escaped_agent_reads_through_the_path() {
+    async fn a_lane_of_a_chat_with_a_colon_and_a_slash_reads_through_the_path() {
         let stores = Stores::new();
-        let state = state_over(vec![config("my:agent")], &stores, |_, run| {
-            answering(run, "answer")
-        });
-        let run = start(&state, on_chat("c1")).await;
+        let state = answering_state(&stores);
+        let run = start(&state, on_chat("c:1/2")).await;
         ended(&state, run).await;
-        let in_path = "c1%3Amy%253Aagent%3A0";
+        // Worked out with Python's `uuid.uuid5`.
+        let lane = "cl_22bd20a806c159b8ada3f5eb258d7799";
 
-        let session = json_body(get(&state, &format!("/aura/sessions/{in_path}")).await).await;
-        assert_eq!(session["session_id"], "c1:my%3Aagent:0");
-        assert_eq!(session["client_session_id"], "c1");
-        assert_eq!(session["agent"], "my:agent");
+        let session = json_body(get(&state, &format!("/aura/sessions/{lane}")).await).await;
+        assert_eq!(session["session_id"], lane);
+        assert_eq!(session["client_session_id"], "c:1/2");
+        assert_eq!(session["agent"], AGENT);
 
-        let runs = json_body(get(&state, &format!("/aura/runs?session_id={in_path}")).await).await;
+        let runs = json_body(get(&state, &format!("/aura/runs?session_id={lane}")).await).await;
         assert_eq!(run_ids_of(&runs), [run.to_string()]);
 
-        let response = get(&state, &format!("/aura/sessions/{in_path}/events")).await;
+        let response = get(&state, &format!("/aura/sessions/{lane}/events")).await;
         assert_event_stream(&response);
         let first = SseReader::new(response).next().await.expect("a message");
-        assert_eq!(first.data["session_id"], "c1:my%3Aagent:0");
+        assert_eq!(first.data["session_id"], lane);
+    }
+
+    /// A second run on a chat while the first is still going runs on another
+    /// session, and both summaries name the chat.
+    #[tokio::test]
+    async fn overlapping_runs_on_a_chat_go_on_two_sessions() {
+        let stores = Stores::new();
+        let gate = Arc::new(Semaphore::new(0));
+        let state = gated_state(&stores, &gate);
+        let home = start(&state, on_chat(CHAT)).await;
+        running(&state, home).await;
+        let second = start(&state, on_chat(CHAT)).await;
+        let second_facts = running(&state, second).await;
+
+        let home_summary = json_body(get(&state, &format!("/aura/runs/{home}")).await).await;
+        assert_eq!(home_summary["session_id"], LANE);
+        assert_eq!(home_summary["client_session_id"], CHAT);
+        let second_summary = json_body(get(&state, &format!("/aura/runs/{second}")).await).await;
+        assert_eq!(
+            second_summary["session_id"],
+            second_facts.session_id().as_str()
+        );
+        assert_ne!(second_summary["session_id"], LANE);
+        assert_eq!(second_summary["client_session_id"], CHAT);
+        gate.add_permits(2);
+        ended(&state, home).await;
+        ended(&state, second).await;
     }
 
     /// Once the runtime has let a run go, the run and its session are read
@@ -1225,7 +1249,7 @@ mod summaries {
             normalised_run(json_body(response).await),
             finished_run_summary(&facts, LANE, Some(CHAT))
         );
-        let response = get(&state, &format!("/aura/sessions/{LANE_IN_PATH}")).await;
+        let response = get(&state, &format!("/aura/sessions/{LANE}")).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             json_body(response).await,
@@ -1325,7 +1349,11 @@ mod listings {
         ended(&state, named_c1).await;
 
         let sessions = json_body(get(&state, "/aura/sessions?client_session_id=c1").await).await;
-        assert_eq!(session_ids_of(&sessions), ["c1:solo:0"]);
+        // Worked out with Python's `uuid.uuid5`.
+        assert_eq!(
+            session_ids_of(&sessions),
+            ["cl_224733deeae15d9bbeb0f72b9ca591f4"]
+        );
         let runs = json_body(get(&state, "/aura/runs?client_session_id=c1").await).await;
         assert_eq!(run_ids_of(&runs), [on_c1.to_string()]);
 
@@ -1374,7 +1402,7 @@ mod event_streams {
         let run = start(&state, on_chat(CHAT)).await;
         ended(&state, run).await;
 
-        let response = get(&state, &format!("/aura/sessions/{LANE_IN_PATH}/events")).await;
+        let response = get(&state, &format!("/aura/sessions/{LANE}/events")).await;
         assert_event_stream(&response);
         let messages = SseReader::new(response).take(7).await;
 
@@ -1543,10 +1571,7 @@ mod event_streams {
 
         let response = get(
             &state,
-            &format!(
-                "/aura/sessions/{LANE_IN_PATH}/events?{}",
-                after_query(last_seen)
-            ),
+            &format!("/aura/sessions/{LANE}/events?{}", after_query(last_seen)),
         )
         .await;
         assert_event_stream(&response);
@@ -2670,7 +2695,7 @@ mod failed_runs {
     /// `CHAT`.
     fn both_routes(run: RunId) -> [String; 2] {
         [
-            format!("/aura/sessions/{LANE_IN_PATH}/events"),
+            format!("/aura/sessions/{LANE}/events"),
             format!("/aura/runs/{run}/events"),
         ]
     }
@@ -4323,7 +4348,7 @@ url = "{uri}/mcp"
         let live_run = RunId::mint();
         let claimant = ObserverId::new("ob_holder").expect("an observer id");
         let busy_run = RunId::mint();
-        let conversation = Conversation::new(session_id("chat"), AGENT).expect("a conversation");
+        let conversation = Conversation::new(session_id("chat"));
         let lanes = Box::new(std::array::from_fn(|_| BusyLane::Running { run: busy_run }));
 
         // Each row: the refusal, the status, the error type, and text the
@@ -4389,12 +4414,6 @@ url = "{uri}/mcp"
             ),
             (
                 StartError::RunEndedBeforeAccepted { run: live_run },
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal_error",
-                None,
-            ),
-            (
-                StartError::InvalidSessionId(aura_events::InvalidSessionId::TooLong),
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal_error",
                 None,

@@ -981,13 +981,47 @@ pub(crate) fn session_to_attach(args: &str) -> Option<aura_events::SessionId> {
     }
 }
 
+/// What `/attach` offers besides watching a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ControlOffer {
+    Offered,
+    LockedByHeaders,
+    WatchOnlySession,
+}
+
+/// Whether `/attach` offers control of the given session. A session name in
+/// `AURA_EXTRA_HEADERS` locks control of every session, and a session no
+/// prompt can start a run on, a chat completions lane among them, can only
+/// be watched.
+pub(crate) fn control_offer(
+    session: &aura_events::SessionId,
+    is_locked_by_headers: bool,
+) -> ControlOffer {
+    if is_locked_by_headers {
+        ControlOffer::LockedByHeaders
+    } else if !crate::api::runtime::starts_run_on(session) {
+        ControlOffer::WatchOnlySession
+    } else {
+        ControlOffer::Offered
+    }
+}
+
+/// Why the given session, which no prompt can start a run on, can only be
+/// watched.
+pub(crate) fn why_session_is_watch_only(session: &aura_events::SessionId) -> String {
+    format!(
+        "{session} can be watched but not controlled: a prompt can only start a run on a session whose id is cs_ and 32 hex digits, and a chat completions lane (cl_) is not one"
+    )
+}
+
 /// Asks whether to watch the given session or take control of it.
 ///
-/// The question and the answer share one line. When control is locked, only
-/// watching is offered. Returns `None` when Esc or Ctrl-C is pressed.
+/// The question and the answer share one line. Unless the given offer is
+/// `Offered`, only watching is offered, with the reason above the question.
+/// Returns `None` when Esc or Ctrl-C is pressed.
 pub(crate) fn ask_attach_mode(
     session: &aura_events::SessionId,
-    is_control_locked: bool,
+    control: ControlOffer,
 ) -> Option<super::registry::AttachMode> {
     use super::registry::AttachMode;
     use std::io::Write;
@@ -998,11 +1032,20 @@ pub(crate) fn ask_attach_mode(
     // session, so control of another session is not offered.
     const CONTROL_LOCKED: &str = "  Control sessions locked by AURA_EXTRA_HEADERS. Remove x-chat-session-id from header \
          to continue.";
-    let (choices, keys): (&str, &[char]) = if is_control_locked {
-        println!("{}", CONTROL_LOCKED.themed(AuraStyle::Error));
-        ("[w]atch / Esc", &['w', ESC, CTRL_C])
-    } else {
-        ("[w]atch / [c]ontrol / Esc", &['w', 'c', ESC, CTRL_C])
+    let control_refusal = match control {
+        ControlOffer::Offered => None,
+        ControlOffer::LockedByHeaders => Some((CONTROL_LOCKED.to_owned(), AuraStyle::Error)),
+        ControlOffer::WatchOnlySession => Some((
+            format!("  {}", why_session_is_watch_only(session)),
+            AuraStyle::Muted,
+        )),
+    };
+    let (choices, keys): (&str, &[char]) = match &control_refusal {
+        Some((reason, style)) => {
+            println!("{}", reason.as_str().themed(*style));
+            ("[w]atch / Esc", &['w', ESC, CTRL_C])
+        }
+        None => ("[w]atch / [c]ontrol / Esc", &['w', 'c', ESC, CTRL_C]),
     };
     let question = format!("  Attach to {}?", session.as_str());
     print!(
@@ -1022,11 +1065,9 @@ pub(crate) fn ask_attach_mode(
     let (width, _) = crate::ui::state::term_size();
     let rows_of = |text: &str| text.width().div_ceil(usize::from(width.max(1))).max(1);
     let question_rows = rows_of(&format!("{question}  {choices} "));
-    let warning_rows = if is_control_locked {
-        rows_of(CONTROL_LOCKED)
-    } else {
-        0
-    };
+    let warning_rows = control_refusal
+        .as_ref()
+        .map_or(0, |(reason, _)| rows_of(reason));
     let rows_up = u16::try_from(question_rows - 1 + warning_rows).unwrap_or(u16::MAX);
     let mut stdout = std::io::stdout();
     if rows_up > 0 {
@@ -1233,6 +1274,38 @@ mod telemetry_command_tests {
             TelemetrySubcommand::parse("recent 5"),
             TelemetrySubcommand::Recent(5)
         ));
+    }
+}
+
+#[cfg(test)]
+mod attach_tests {
+    use super::*;
+
+    fn session(id: &str) -> aura_events::SessionId {
+        aura_events::SessionId::new(id).expect("a session id")
+    }
+
+    #[test]
+    fn a_chat_completions_lane_is_offered_only_for_watching() {
+        let conversation = session("cs_cccc0000000000000000000000000001");
+        let lane = session("cl_cccc0000000000000000000000000001");
+        assert_eq!(control_offer(&conversation, false), ControlOffer::Offered);
+        assert_eq!(control_offer(&lane, false), ControlOffer::WatchOnlySession);
+        assert_eq!(
+            control_offer(&conversation, true),
+            ControlOffer::LockedByHeaders
+        );
+    }
+
+    #[test]
+    fn a_chat_completions_lane_is_no_conversation_to_resume() {
+        let conversation = session("cs_cccc0000000000000000000000000001");
+        let lane = session("cl_cccc0000000000000000000000000002");
+        assert_eq!(
+            conversations_starting_with(vec![conversation.clone(), lane], "cccc"),
+            [conversation],
+            "a lane, listed or saved, never matches"
+        );
     }
 }
 

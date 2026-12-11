@@ -540,7 +540,7 @@ mod tests {
         };
         let on_lane = RunFacts::from_parts(
             RunSession::Lane(Lane::new(
-                Conversation::new(SessionId::new("c1").unwrap(), "a").unwrap(),
+                Conversation::new(SessionId::new("c1").unwrap()),
                 LaneNumber::new(1).unwrap(),
             )),
             details(2, RunStatus::Running),

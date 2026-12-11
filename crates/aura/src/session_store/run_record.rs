@@ -13,7 +13,7 @@ use aura_events::run::{CheckpointRef, Liveness, SessionEventRef};
 use aura_events::{RunId, SessionId, Timestamp, TokenUsage};
 use serde::{Deserialize, Serialize};
 
-use crate::conversation::{Conversation, Lane, RunSession};
+use crate::conversation::{Lane, RunSession};
 use crate::hitl::DecisionId;
 
 pub(crate) use fold::decision_id_from_event_text;
@@ -112,9 +112,7 @@ impl RunStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunFilter {
     pub session: Option<SessionId>,
-    /// The conversation whose lanes the run was on.
-    pub conversation: Option<Conversation>,
-    /// The chat id of the conversation the run's session is a lane of.
+    /// The chat id whose lanes the run was on.
     pub chat: Option<SessionId>,
     pub status: Option<RunStatus>,
     /// Whether the run is waiting on an approval.
@@ -129,7 +127,6 @@ impl Default for RunFilter {
     fn default() -> Self {
         Self {
             session: None,
-            conversation: None,
             chat: None,
             status: None,
             pending_approval: None,
@@ -149,11 +146,6 @@ impl RunFilter {
             .is_none_or(|session| match facts.session() {
                 RunSession::Plain(id) => id == session,
                 RunSession::Lane(lane) => lane.session_id() == *session,
-            })
-            && self.conversation.as_ref().is_none_or(|conversation| {
-                facts
-                    .lane()
-                    .is_some_and(|lane| lane.conversation() == conversation)
             })
             && self.chat.as_ref().is_none_or(|chat| {
                 facts
@@ -320,7 +312,7 @@ mod tests {
     use aura_events::{SequenceNumber, SessionEventId};
 
     use super::*;
-    use crate::conversation::LaneNumber;
+    use crate::conversation::{Conversation, LaneNumber};
 
     #[test]
     fn only_preparing_running_and_stopping_are_live() {
@@ -358,7 +350,7 @@ mod tests {
         };
         let on_lane = RunFacts::from_parts(
             RunSession::Lane(Lane::new(
-                Conversation::new(SessionId::new("chat-1").unwrap(), "math").unwrap(),
+                Conversation::new(SessionId::new("chat-1").unwrap()),
                 LaneNumber::new(2).unwrap(),
             )),
             details(RunStatus::Parked),
@@ -386,9 +378,9 @@ mod tests {
         SessionId::new(name).unwrap()
     }
 
-    fn lane(chat: &str, agent: &str, number: u8) -> RunSession {
+    fn lane(chat: &str, number: u8) -> RunSession {
         RunSession::Lane(Lane::new(
-            Conversation::new(id(chat), agent).unwrap(),
+            Conversation::new(id(chat)),
             LaneNumber::new(number).unwrap(),
         ))
     }
@@ -547,15 +539,15 @@ mod tests {
             ..RunFilter::default()
         };
 
-        assert!(in_c1.matches(&on(lane("c1", "a", 0), 1, Running)));
-        assert!(in_c1.matches(&on(lane("c1", "b", 2), 2, Finished)));
-        assert!(!in_c1.matches(&on(lane("c2", "a", 0), 3, Running)));
+        assert!(in_c1.matches(&on(lane("c1", 0), 1, Running)));
+        assert!(in_c1.matches(&on(lane("c1", 2), 2, Finished)));
+        assert!(!in_c1.matches(&on(lane("c2", 0), 3, Running)));
         assert!(
             !in_c1.matches(&on(RunSession::Plain(id("c1")), 4, Running)),
             "a plain session named for the chat is not a lane of it"
         );
         assert!(
-            !in_c1.matches(&on(RunSession::Plain(id("c1:a:0")), 5, Running)),
+            !in_c1.matches(&on(RunSession::Plain(lane("c1", 0).id()), 5, Running)),
             "a plain session named for a lane is not a lane"
         );
     }
@@ -569,15 +561,15 @@ mod tests {
         };
         let selects = |facts: RunFacts| in_c1.matches(&SessionRuns::new(facts));
 
-        assert!(selects(on(lane("c1", "a", 0), 1, Running)));
-        assert!(selects(on(lane("c1", "b", 2), 2, Finished)));
-        assert!(!selects(on(lane("c2", "a", 0), 3, Running)));
+        assert!(selects(on(lane("c1", 0), 1, Running)));
+        assert!(selects(on(lane("c1", 2), 2, Finished)));
+        assert!(!selects(on(lane("c2", 0), 3, Running)));
         assert!(
             !selects(on(RunSession::Plain(id("c1")), 4, Running)),
             "a plain session named for the chat is not a lane of it"
         );
         assert!(
-            !selects(on(RunSession::Plain(id("c1:a:0")), 5, Running)),
+            !selects(on(RunSession::Plain(lane("c1", 0).id()), 5, Running)),
             "a plain session named for a lane is not a lane"
         );
     }

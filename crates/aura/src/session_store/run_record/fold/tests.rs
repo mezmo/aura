@@ -674,8 +674,6 @@ fn an_accepted_event_on_a_plain_session_starts_the_run_preparing() {
     );
 }
 
-/// The agent id has a `:` in it, so the lane's session id is rebuilt with
-/// the `:` escaped.
 #[test]
 fn an_accepted_event_on_a_lane_starts_the_run_on_that_lane() {
     let run_id = RunId::mint();
@@ -684,14 +682,11 @@ fn an_accepted_event_on_a_lane_starts_the_run_on_that_lane() {
         grace: Duration::from_secs(5),
     };
     let lane_session = RunSession::Lane(Lane::new(
-        Conversation::new(SessionId::new("chat-1").unwrap(), "a:b").unwrap(),
+        Conversation::new(SessionId::new("chat-1").unwrap()),
         LaneNumber::new(2).unwrap(),
     ));
     let mut events = SessionEvents::on(lane_session.id());
-    let accepted = events.lifecycle(
-        run_id,
-        lane_session.accepted_event("a:b", liveness).unwrap(),
-    );
+    let accepted = events.lifecycle(run_id, lane_session.accepted_event("a:b", liveness));
 
     assert_eq!(
         RunFacts::from_accepted_event(&accepted).unwrap(),
@@ -742,7 +737,7 @@ fn an_accepted_event_that_names_no_run_starts_no_facts() {
 #[test]
 fn an_accepted_event_naming_a_lane_past_the_cap_starts_no_facts() {
     let cap = u8::try_from(LANES_PER_CONVERSATION).unwrap();
-    let mut events = SessionEvents::on(SessionId::new(format!("chat-1:{AGENT}:{cap}")).unwrap());
+    let mut events = SessionEvents::on(SessionId::new(format!("chat-1:{cap}")).unwrap());
     let accepted = events.lifecycle(
         RunId::mint(),
         LifecycleEvent::Accepted {
@@ -761,25 +756,32 @@ fn an_accepted_event_naming_a_lane_past_the_cap_starts_no_facts() {
     );
 }
 
-/// The lane is rebuilt from the event's chat id, lane number and agent, and
-/// its session id must be the envelope's.
+/// The lane is rebuilt from the event's chat id and lane number, and its
+/// session id must be the envelope's.
 #[test]
 fn an_accepted_event_naming_a_lane_of_another_session_starts_no_facts() {
     let lane_two = ChatLane {
         chat: SessionId::new("chat-1").unwrap(),
         number: 2,
     };
+    let lane_of = |chat: &str, number: u8| {
+        Lane::new(
+            Conversation::new(SessionId::new(chat).unwrap()),
+            LaneNumber::new(number).unwrap(),
+        )
+        .session_id()
+    };
     let cases = [
-        ("sess-1", AGENT, "chat-1:math:2"),
-        ("chat-1:math:1", AGENT, "chat-1:math:2"),
-        ("chat-1:math:2", "sre", "chat-1:sre:2"),
+        SessionId::new("sess-1").unwrap(),
+        lane_of("chat-1", 1),
+        lane_of("chat-2", 2),
     ];
-    for (envelope_session, agent, lane_session) in cases {
-        let mut events = SessionEvents::on(SessionId::new(envelope_session).unwrap());
+    for envelope_session in cases {
+        let mut events = SessionEvents::on(envelope_session.clone());
         let accepted = events.lifecycle(
             RunId::mint(),
             LifecycleEvent::Accepted {
-                agent: agent.to_owned(),
+                agent: AGENT.to_owned(),
                 liveness: Liveness::default(),
                 lane: Some(lane_two.clone()),
             },
@@ -788,10 +790,10 @@ fn an_accepted_event_naming_a_lane_of_another_session_starts_no_facts() {
         assert_eq!(
             RunFacts::from_accepted_event(&accepted),
             Err(InvalidAcceptedEvent::LaneSessionMismatch {
-                lane_session: SessionId::new(lane_session).unwrap(),
-                event_session: SessionId::new(envelope_session).unwrap(),
+                lane_session: lane_of("chat-1", 2),
+                event_session: envelope_session.clone(),
             }),
-            "an `Accepted` for {agent} on {envelope_session}"
+            "an `Accepted` on {envelope_session}"
         );
     }
 }

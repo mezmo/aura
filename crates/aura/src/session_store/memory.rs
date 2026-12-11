@@ -1586,14 +1586,14 @@ mod tests {
     }
 
     /// Listing by conversation returns the runs on any of its lanes. It
-    /// leaves out runs of another agent or another chat, and a run on the
-    /// chat id used as a plain session.
+    /// leaves out runs of another chat, and a run on the chat id used as a
+    /// plain session.
     #[tokio::test]
     async fn run_store_lists_a_conversations_runs_across_its_lanes() {
         use crate::conversation::{Conversation, Lane, LaneNumber};
         use RunStatus::*;
 
-        let math = Conversation::new(SessionId::new("chat-1").unwrap(), "math").unwrap();
+        let chat_1 = Conversation::new(SessionId::new("chat-1").unwrap());
         let on = |n, conversation: &Conversation, lane| {
             facts_on(
                 RunSession::Lane(Lane::new(
@@ -1607,28 +1607,20 @@ mod tests {
         };
         let store = InMemoryRunStore::new();
         for run in [
-            on(4, &math, 1),
-            on(1, &math, 0),
+            on(4, &chat_1, 1),
+            on(1, &chat_1, 0),
             facts(2, "chat-1", Finished),
-            on(
-                3,
-                &Conversation::new(SessionId::new("chat-1").unwrap(), "weather").unwrap(),
-                0,
-            ),
-            on(
-                5,
-                &Conversation::new(SessionId::new("chat-2").unwrap(), "math").unwrap(),
-                0,
-            ),
+            on(3, &chat_1, 2),
+            on(5, &Conversation::new(SessionId::new("chat-2").unwrap()), 0),
         ] {
             store.put(&run).await.unwrap();
         }
 
-        let by_math = RunFilter {
-            conversation: Some(math),
+        let by_chat_1 = RunFilter {
+            chat: Some(chat_1.chat().clone()),
             ..RunFilter::default()
         };
-        assert_eq!(listed(&store, by_math).await, vec![1, 4]);
+        assert_eq!(listed(&store, by_chat_1).await, vec![1, 3, 4]);
     }
 
     #[tokio::test]
@@ -1804,13 +1796,13 @@ mod tests {
     }
 
     /// A run with the given number and status, on the given lane of the
-    /// conversation between the given chat and the agent named `agent`.
+    /// given chat.
     fn on_lane(n: u128, chat: &str, lane: u8, status: RunStatus) -> RunFacts {
         use crate::conversation::{Conversation, Lane, LaneNumber};
 
         facts_on(
             RunSession::Lane(Lane::new(
-                Conversation::new(SessionId::new(chat).unwrap(), "agent").unwrap(),
+                Conversation::new(SessionId::new(chat).unwrap()),
                 LaneNumber::new(lane).unwrap(),
             )),
             n,
@@ -1857,15 +1849,15 @@ mod tests {
         ])
         .await;
 
-        assert_eq!(
-            newest(&store, SessionFilter::default()).await,
-            vec![
-                (facts(5, "b", Finished), None),
-                (facts(1, "c1", Finished), None),
-                (on_lane(4, "c1", 0, Running), Some(run_id(2))),
-                (on_lane(3, "c1", 1, Running), None),
-            ]
-        );
+        // Sessions are listed in the order of their ids.
+        let mut expected = vec![
+            (facts(5, "b", Finished), None),
+            (facts(1, "c1", Finished), None),
+            (on_lane(4, "c1", 0, Running), Some(run_id(2))),
+            (on_lane(3, "c1", 1, Running), None),
+        ];
+        expected.sort_by_key(|(newest, _)| newest.session_id());
+        assert_eq!(newest(&store, SessionFilter::default()).await, expected);
     }
 
     /// The newest run is the one with the greatest run id, whatever order the
@@ -1918,7 +1910,12 @@ mod tests {
         let approval_newest = facts(6, "s-approval", Finished);
         // A start on a lane's session id runs on that session as a plain
         // session, so one session id can have a lane run and a plain run.
-        let lane_newest = facts(8, "c1:agent:0", Finished);
+        let lane_newest = facts_on(
+            RunSession::Plain(on_lane(7, "c1", 0, Finished).session_id()),
+            8,
+            Finished,
+            Vec::new(),
+        );
         let store = store_holding(&[
             facts(1, "s-status", Finished),
             status_newest.clone(),

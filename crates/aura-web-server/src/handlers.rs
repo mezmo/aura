@@ -134,7 +134,6 @@ pub enum StartChatError {
 impl StartChatError {
     /// The HTTP response for the refusal, in the OpenAI error envelope:
     ///
-    /// - 400 when the conversation's lane id exceeds the session key bound.
     /// - 409 `session_busy` when every lane of the request's chat is busy,
     ///   with the reason each lane is busy. A start on one named session
     ///   gets 409 too when the session has a live run or another client
@@ -154,11 +153,6 @@ impl StartChatError {
     ///   know.
     pub fn into_http_response(self) -> Response {
         match &self {
-            Self::Start(StartError::InvalidSessionId(error)) => error_response(
-                StatusCode::BAD_REQUEST,
-                error.to_string(),
-                "invalid_request_error",
-            ),
             Self::Start(busy @ StartError::ConversationBusy { .. }) => error_response(
                 StatusCode::CONFLICT,
                 format!("{busy}; wait for a lane to finish or use another chat_session_id"),
@@ -348,8 +342,8 @@ pub(crate) fn parse_request(
 }
 
 /// Starts the run with the request's prompt, history and tools under
-/// `liveness` on a lane of the conversation between the request's chat id
-/// and its agent, attaches to that lane's session as `attach` says, and
+/// `liveness` on a lane of the request's chat id, attaches to that lane's
+/// session as `attach` says, and
 /// waits for the run's `Started` event before returning. A run that fails
 /// before it starts comes back as an error, not as a stream.
 ///
@@ -2259,6 +2253,9 @@ pub async fn resolve_approval(
 /// The chat session a request belongs to. Uses the first non-blank value of
 /// the `chat_session_id` metadata field, the `X-Chat-Session-Id` header, or
 /// the `x-openwebui-chat-id` header, and generates a new id if none is set.
+///
+/// The value's ASCII letters are read in lower case, so `CHat-1` and
+/// `chat-1` are one chat, and the response names it `chat-1`.
 fn chat_session_id(
     metadata: Option<&HashMap<String, String>>,
     headers: &HeaderMap,
@@ -2275,7 +2272,7 @@ fn chat_session_id(
         .filter(|value| !value.trim().is_empty())
         .or_else(|| header("X-Chat-Session-Id"))
         .or_else(|| header("x-openwebui-chat-id"))
-        .map(aura::SessionId::new)
+        .map(|value| aura::SessionId::new(value.to_ascii_lowercase()))
         .unwrap_or_else(|| Ok(aura::SessionId::mint()))
 }
 
@@ -2524,6 +2521,16 @@ mod tests {
                 &headers(&[("X-Chat-Session-Id", ""), ("x-openwebui-chat-id", "owui-1")]),
             )
             .unwrap();
+            assert_eq!(id, "owui-1");
+        }
+
+        #[test]
+        fn a_chat_id_is_read_in_lower_case() {
+            let id = chat_session_id(Some(&metadata("CHat-1")), &HeaderMap::new()).unwrap();
+            assert_eq!(id, "chat-1");
+            let id = chat_session_id(None, &headers(&[("X-Chat-Session-Id", "chAT-1")])).unwrap();
+            assert_eq!(id, "chat-1");
+            let id = chat_session_id(None, &headers(&[("x-openwebui-chat-id", "OWUI-1")])).unwrap();
             assert_eq!(id, "owui-1");
         }
 
@@ -4175,34 +4182,32 @@ source = '{}'
             SessionId::new(SESSION).expect("a session id")
         }
 
-        /// Lane `n` of the conversation between the test's chat id and
-        /// `agent`.
-        fn lane(agent: &str, n: usize) -> Lane {
+        /// Lane `n` of the test's chat id.
+        fn lane(n: usize) -> Lane {
             let n = u8::try_from(n).expect("a lane number fits a u8");
             Lane::new(
-                Conversation::new(session(), agent).unwrap(),
+                Conversation::new(session()),
                 LaneNumber::new(n).expect("a lane number below the cap"),
             )
         }
 
-        /// The runs on the lanes of the conversation between the test's chat
-        /// id and `agent`, in start order.
-        async fn runs_of(state: &AppState, agent: &str) -> Vec<RunFacts> {
+        /// The runs on the lanes of the test's chat id, in start order.
+        async fn runs_on_the_chat(state: &AppState) -> Vec<RunFacts> {
             state
                 .runtime
                 .list(&RunFilter {
-                    conversation: Some(Conversation::new(session(), agent).unwrap()),
+                    chat: Some(session()),
                     ..RunFilter::default()
                 })
                 .await
                 .expect("the run store lists runs")
         }
 
-        /// Waits until `count` runs of `agent`'s conversation are running.
-        async fn running(state: &AppState, agent: &str, count: usize) {
+        /// Waits until `count` runs on the test's chat id are running.
+        async fn running(state: &AppState, count: usize) {
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
-                    let runs = runs_of(state, agent).await;
+                    let runs = runs_on_the_chat(state).await;
                     if runs
                         .iter()
                         .filter(|facts| facts.run().status == RunStatus::Running)
@@ -4258,7 +4263,7 @@ source = '{}'
 
         /// The 409 text for a conversation whose lanes are busy as `lanes`
         /// says, one entry per lane from the home lane up.
-        fn every_lane_busy(agent: &str, lanes: &[String]) -> String {
+        fn every_lane_busy(lanes: &[String]) -> String {
             let lanes = lanes
                 .iter()
                 .enumerate()
@@ -4266,7 +4271,7 @@ source = '{}'
                 .collect::<Vec<_>>()
                 .join("; ");
             format!(
-                "every lane of chat `{SESSION}` with agent `{agent}` is busy: {lanes}; wait for a lane to finish or use another chat_session_id"
+                "every lane of chat `{SESSION}` is busy: {lanes}; wait for a lane to finish or use another chat_session_id"
             )
         }
 
@@ -4419,7 +4424,7 @@ source = '{}'
             let response = send(&state, chat(None, true)).await;
             assert_eq!(response.status(), StatusCode::CONFLICT);
             let (_, message, kind) = refusal(response).await;
-            assert_eq!(message, every_lane_busy("solo", &lanes));
+            assert_eq!(message, every_lane_busy(&lanes));
             assert_eq!(kind, "session_busy");
             state.runtime.drain(Duration::from_secs(1)).await;
         }
@@ -4431,7 +4436,7 @@ source = '{}'
             for n in 0..LANES_PER_CONVERSATION {
                 let holder = state
                     .runtime
-                    .attach(&lane("solo", n).session_id(), Attach::claiming())
+                    .attach(&lane(n).session_id(), Attach::claiming())
                     .await
                     .expect("the holder claims the lane");
                 holders.push(holder);
@@ -4444,7 +4449,7 @@ source = '{}'
             let response = send(&state, chat(None, true)).await;
             assert_eq!(response.status(), StatusCode::CONFLICT);
             let (_, message, kind) = refusal(response).await;
-            assert_eq!(message, every_lane_busy("solo", &lanes));
+            assert_eq!(message, every_lane_busy(&lanes));
             assert_eq!(kind, "session_busy");
         }
 
@@ -4460,7 +4465,7 @@ source = '{}'
             let headers = response.headers().clone();
             body_text(response).await;
 
-            let runs = runs_of(&state, "solo").await;
+            let runs = runs_on_the_chat(&state).await;
             let [run] = runs.as_slice() else {
                 panic!("one run: {runs:?}");
             };
@@ -4510,7 +4515,7 @@ source = '{}'
             for body in [&first, &second] {
                 assert_eq!(session_info_session_id(body), SESSION);
             }
-            let lanes = runs_of(&state, "solo")
+            let lanes = runs_on_the_chat(&state)
                 .await
                 .iter()
                 .map(|run| run.lane().map(|lane| lane.number().get()))
@@ -4553,7 +4558,7 @@ source = '{}'
             assert_eq!(kind, "session_busy");
             assert!(
                 message.starts_with(&format!(
-                    "every lane of chat `{SESSION}` with agent `solo` is busy: lane 0 running `"
+                    "every lane of chat `{SESSION}` is busy: lane 0 running `"
                 )),
                 "{message}"
             );
@@ -4570,8 +4575,8 @@ source = '{}'
             state.runtime.drain(Duration::ZERO).await;
         }
 
-        /// Two agents under one chat id are two conversations, so a request
-        /// to each runs at once, each on its own home lane.
+        /// Two agents under one chat id share its lanes, so a request to
+        /// each runs at once, the second on the lane after the first's.
         #[tokio::test]
         async fn requests_to_two_agents_under_one_chat_id_both_run() {
             let state = state_over(vec![config("a"), config("b")], |_, run| pending(run));
@@ -4579,13 +4584,14 @@ source = '{}'
             let b = send(&state, chat(Some("b"), true)).await;
             assert_eq!(a.status(), StatusCode::OK);
             assert_eq!(b.status(), StatusCode::OK);
-            for agent in ["a", "b"] {
-                let [run] = runs_of(&state, agent)
-                    .await
-                    .try_into()
-                    .expect("one run for each agent");
-                assert_eq!(*run.session(), RunSession::Lane(lane(agent, 0)));
-            }
+            let [run_of_a, run_of_b] = runs_on_the_chat(&state)
+                .await
+                .try_into()
+                .expect("one run for each agent");
+            assert_eq!(run_of_a.run().agent, "a");
+            assert_eq!(*run_of_a.session(), RunSession::Lane(lane(0)));
+            assert_eq!(run_of_b.run().agent, "b");
+            assert_eq!(*run_of_b.session(), RunSession::Lane(lane(1)));
             drop((a, b));
             state.runtime.drain(Duration::ZERO).await;
         }
@@ -4609,11 +4615,11 @@ source = '{}'
                 .await
                 .expect("the run store lists runs");
             assert!(on_chat_id.is_empty(), "{on_chat_id:?}");
-            let [run] = runs_of(&state, "solo")
+            let [run] = runs_on_the_chat(&state)
                 .await
                 .try_into()
                 .expect("one run on the conversation");
-            assert_eq!(*run.session(), RunSession::Lane(lane("solo", 0)));
+            assert_eq!(*run.session(), RunSession::Lane(lane(0)));
         }
 
         /// A refusal at the cap is recorded on the run's span, which the
@@ -5393,7 +5399,7 @@ source = '{}'
             assert_eq!(first.headers()["x-chat-session-id"], SESSION);
             assert_eq!(first.headers()["content-type"], "text/event-stream");
             let first = body_text(first).await;
-            running(&state, "solo", 0).await;
+            running(&state, 0).await;
 
             let second = send(&state, chat(None, true)).await;
             assert_eq!(second.status(), StatusCode::OK);
@@ -5410,22 +5416,12 @@ source = '{}'
             for body in [&first, &second] {
                 assert_eq!(body.matches("data: [DONE]").count(), 1, "{body}");
             }
-            let lanes = runs_of(&state, "solo")
+            let lanes = runs_on_the_chat(&state)
                 .await
                 .iter()
                 .map(|run| run.lane().map(|lane| lane.number().get()))
                 .collect::<Vec<_>>();
             assert_eq!(lanes, [Some(0), Some(0)]);
-        }
-
-        #[tokio::test]
-        async fn an_invalid_lane_id_is_a_bad_request() {
-            let error = super::super::StartChatError::Start(
-                aura::runtime::StartError::InvalidSessionId(aura_events::InvalidSessionId::TooLong),
-            );
-            let (status, _, kind) = refusal(error.into_http_response()).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST);
-            assert_eq!(kind, "invalid_request_error");
         }
 
         /// A start on one named session is 409 when the session has a live
@@ -5563,7 +5559,7 @@ source = '{}'
             let mut request = Box::pin(send(&state, chat(None, false)));
             tokio::select! {
                 _ = &mut request => panic!("the request answered before the run was released"),
-                () = running(&state, "solo", 1) => {}
+                () = running(&state, 1) => {}
             }
             // The client leaves.
             drop(request);
@@ -5571,7 +5567,7 @@ source = '{}'
             let mut resent = Box::pin(send(&state, chat(None, false)));
             tokio::select! {
                 _ = &mut resent => panic!("the resend answered before its run was released"),
-                () = running(&state, "solo", 2) => {}
+                () = running(&state, 2) => {}
             }
             gate.add_permits(2);
             let resent = resent.await;
@@ -5581,7 +5577,7 @@ source = '{}'
 
             let ended = tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
-                    let runs = runs_of(&state, "solo").await;
+                    let runs = runs_on_the_chat(&state).await;
                     if runs.iter().all(|facts| facts.run().status.is_terminal()) {
                         return runs
                             .iter()
@@ -5648,11 +5644,11 @@ source = '{}'
             tokio::select! {
                 _ = &mut request => panic!("the request answered before the run was released"),
                 () = async {
-                    running(&state, "solo", 1).await;
+                    running(&state, 1).await;
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 } => {}
             }
-            let run = runs_of(&state, "solo").await[0].run().run_id;
+            let run = runs_on_the_chat(&state).await[0].run().run_id;
             let opened_at = state
                 .runtime
                 .facts(&run)

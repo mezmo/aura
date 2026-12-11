@@ -812,8 +812,7 @@ fn refused_start(error: &StartError) -> Response {
         StartError::Store(refusal) | StartError::BehindRefusedWrite { refusal } => {
             store_refused_write_response(refusal)
         }
-        StartError::InvalidSessionId(_)
-        | StartError::AgentRequired
+        StartError::AgentRequired
         | StartError::NoSuchAgent(_)
         | StartError::ConversationBusy { .. }
         | StartError::PolicyUnsupported { .. }

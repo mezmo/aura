@@ -380,6 +380,10 @@ string_newtype_surface!(SessionId);
 const SESSION_NAME_NAMESPACE: uuid::Uuid =
     uuid::Uuid::from_u128(0x8832_e28e_2d5c_4439_928d_4307_5c0a_00b2);
 
+/// The UUID namespace for the session ids of a conversation's lanes.
+const LANE_NAME_NAMESPACE: uuid::Uuid =
+    uuid::Uuid::from_u128(0x0b7a_e3ce_4278_4739_ba2d_9651_784f_27f3);
+
 impl SessionId {
     /// A new session's id: `cs_` and the 32 hex digits of a random UUID.
     pub fn mint() -> Self {
@@ -423,6 +427,18 @@ impl SessionId {
                 Self(format!("cs_{}", uuid.simple()))
             }
         }
+    }
+
+    /// The session id of a conversation's lane: `cl_` and the 32 hex digits
+    /// of a version 5 UUID of the lane's name under `LANE_NAME_NAMESPACE`.
+    ///
+    /// The name is hashed as given, with no letters folded. The `cl_` prefix
+    /// tells a lane from every other session by its id alone, and since
+    /// [`SessionId::from_name`] keeps only a `cs_` id as it is, no session
+    /// name gives a lane's id.
+    pub fn from_lane_name(lane_name: &str) -> Self {
+        let uuid = uuid::Uuid::new_v5(&LANE_NAME_NAMESPACE, lane_name.as_bytes());
+        Self(format!("cl_{}", uuid.simple()))
     }
 }
 
@@ -2143,7 +2159,7 @@ mod tests {
     /// - `cs_` followed by something other than 32 hex digits.
     /// - A UUID written any way but hyphenated or as 32 hex digits.
     /// - A hyphenated UUID with a hyphen out of place or a letter past `f`.
-    /// - A lane id.
+    /// - Text shaped like a lane's name.
     #[test]
     fn a_name_not_in_the_minted_form_is_hashed() {
         let id_from_the_uuid = "cs_0123456789abcdef0123456789abcdef";
@@ -2189,6 +2205,29 @@ mod tests {
             let once = SessionId::from_name(session_id(name));
             let twice = SessionId::from_name(once.clone());
             assert_eq!(twice, once, "{name}");
+        }
+    }
+
+    /// The expected id was worked out with Python's `uuid.uuid5`, not with
+    /// this code. If the namespace or the hashing changes, every lane would
+    /// point at a different session, and this test catches that.
+    #[test]
+    fn a_lane_name_is_hashed_as_given_into_the_lane_form() {
+        let id = |name: &str| SessionId::from_lane_name(name).into_string();
+        assert_eq!(id("chat-1:0"), "cl_5242bbcf4cc7518ba598e13acaec6fad");
+        assert_eq!(id("chat-1:0"), id("chat-1:0"));
+        assert_ne!(id("chat-1:1"), id("chat-1:0"));
+        assert_ne!(id("Chat-1:0"), id("chat-1:0"));
+        for name in ["chat-1:0", "Chat-1:0", "é:a%3Ab:3"] {
+            let lane = id(name);
+            let digits = lane.strip_prefix("cl_").expect("a lane id starts with cl_");
+            assert!(is_in_the_minted_form(&format!("cs_{digits}")), "{name}");
+            assert_ne!(lane, id_for(name), "{name}");
+            assert_ne!(
+                id_for(&lane),
+                lane,
+                "a start naming {lane} is not on the lane"
+            );
         }
     }
 }

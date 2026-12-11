@@ -1,13 +1,13 @@
 //! Conversations and their lanes.
 //!
-//! A conversation is a chat id and the agent that answers it. It has up to
-//! [`LANES_PER_CONVERSATION`] sessions, called lanes, so that overlapping
-//! requests on one chat id each run on a session of their own.
+//! A conversation is a chat id. It has up to [`LANES_PER_CONVERSATION`]
+//! sessions, called lanes, so that overlapping requests on one chat id each
+//! run on a session of their own.
 
 use std::fmt;
 
+use aura_events::SessionId;
 use aura_events::run::{ChatLane, LifecycleEvent, Liveness};
-use aura_events::{InvalidSessionId, SessionId};
 use serde::{Deserialize, Serialize};
 
 /// The most lanes one conversation has.
@@ -16,30 +16,20 @@ pub const LANES_PER_CONVERSATION: usize = 4;
 // Every conversation has at least its home lane, and lane numbers are `u8`.
 const _: () = assert!(LANES_PER_CONVERSATION >= 1 && LANES_PER_CONVERSATION <= u8::MAX as usize);
 
-/// A chat id and the agent serving it. Two agents under one chat id are two
-/// conversations.
+/// A chat id, whose runs share up to [`LANES_PER_CONVERSATION`] lanes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(try_from = "ConversationFields")]
 pub struct Conversation {
     chat: SessionId,
-    /// The agent's `Config::agent_id`.
-    agent: String,
 }
 
 impl Conversation {
-    pub fn new(chat: SessionId, agent: impl Into<String>) -> Result<Self, InvalidSessionId> {
-        let agent = agent.into();
-        lane_session_id(&chat, &agent, LANES_PER_CONVERSATION - 1)?;
-        Ok(Self { chat, agent })
+    pub fn new(chat: SessionId) -> Self {
+        Self { chat }
     }
 
     /// The chat id the conversation runs under.
     pub fn chat(&self) -> &SessionId {
         &self.chat
-    }
-
-    pub fn agent(&self) -> &str {
-        &self.agent
     }
 
     /// Every lane of the conversation, from its home lane up.
@@ -48,32 +38,9 @@ impl Conversation {
     }
 }
 
-#[derive(Deserialize)]
-struct ConversationFields {
-    chat: SessionId,
-    agent: String,
-}
-
-impl TryFrom<ConversationFields> for Conversation {
-    type Error = InvalidSessionId;
-
-    fn try_from(fields: ConversationFields) -> Result<Self, Self::Error> {
-        Self::new(fields.chat, fields.agent)
-    }
-}
-
-fn lane_session_id(
-    chat: &SessionId,
-    agent: &str,
-    number: impl fmt::Display,
-) -> Result<SessionId, InvalidSessionId> {
-    let agent = agent.replace('%', "%25").replace(':', "%3A");
-    SessionId::new(format!("{chat}:{agent}:{number}"))
-}
-
 impl fmt::Display for Conversation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "chat `{}` with agent `{}`", self.chat, self.agent)
+        write!(f, "chat `{}`", self.chat)
     }
 }
 
@@ -97,21 +64,15 @@ impl Lane {
         Self::new(conversation, LaneNumber::HOME)
     }
 
-    /// The id of the session the lane runs on: `{chat}:{agent}:{n}`. Any `%`
-    /// or `:` in the agent id is escaped as `%25` or `%3A`.
+    /// The id of the session the lane runs on: `cl_` and 32 hex digits,
+    /// hashed from the lane's name (see [`SessionId::from_lane_name`]).
     ///
-    /// Two lanes never get the same id. The number comes after the last `:`.
-    /// The escaped agent id has no `:`, so it sits between that one and the
-    /// `:` before it, and everything before that is the chat id. `%` is
-    /// escaped first so that an agent id containing `%3A` and one containing
-    /// `:` stay different.
+    /// The name is `{chat}:{n}`. The number has no `:` and comes after the
+    /// last one, so everything before that `:` is the chat id, and two lanes
+    /// never get the same name whatever their chat ids hold.
     pub fn session_id(&self) -> SessionId {
-        lane_session_id(
-            &self.conversation.chat,
-            &self.conversation.agent,
-            self.number,
-        )
-        .expect("conversation construction validates every lane id")
+        let chat = self.conversation.chat.as_str();
+        SessionId::from_lane_name(&format!("{chat}:{}", self.number))
     }
 
     pub fn conversation(&self) -> &Conversation {
@@ -151,42 +112,16 @@ impl RunSession {
     /// The `Accepted` event that opens a run on this session, for a run of
     /// the given agent with the given liveness. On a lane, the event records
     /// the lane's chat id and number.
-    ///
-    /// Returns an error for a run on a lane whose conversation runs another
-    /// agent. The fold would refuse that event on replay, so it is never
-    /// built.
-    pub(crate) fn accepted_event(
-        &self,
-        agent: &str,
-        liveness: Liveness,
-    ) -> Result<LifecycleEvent, LaneAgentMismatch> {
-        if let Some(lane) = self.lane()
-            && lane.conversation().agent() != agent
-        {
-            return Err(LaneAgentMismatch {
-                lane: lane.session_id(),
-                lane_agent: lane.conversation().agent().to_owned(),
-                run_agent: agent.to_owned(),
-            });
-        }
-        Ok(LifecycleEvent::Accepted {
+    pub(crate) fn accepted_event(&self, agent: &str, liveness: Liveness) -> LifecycleEvent {
+        LifecycleEvent::Accepted {
             agent: agent.to_owned(),
             liveness,
             lane: self.lane().map(|lane| ChatLane {
                 chat: lane.conversation().chat().clone(),
                 number: lane.number().get(),
             }),
-        })
+        }
     }
-}
-
-/// A run of one agent on a lane whose conversation runs another agent.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("lane `{lane}` runs agent `{lane_agent}`, not `{run_agent}`")]
-pub(crate) struct LaneAgentMismatch {
-    lane: SessionId,
-    lane_agent: String,
-    run_agent: String,
 }
 
 /// A lane's place in its conversation, below [`LANES_PER_CONVERSATION`].
@@ -252,160 +187,140 @@ mod tests {
 
     use super::*;
 
-    fn conversation(chat: &str, agent: &str) -> Conversation {
-        Conversation::new(SessionId::new(chat).unwrap(), agent).unwrap()
+    fn conversation(chat: &str) -> Conversation {
+        Conversation::new(SessionId::new(chat).unwrap())
     }
 
-    fn lane(chat: &str, agent: &str, number: u8) -> Lane {
-        Lane::new(conversation(chat, agent), LaneNumber::new(number).unwrap())
+    fn lane(chat: &str, number: u8) -> Lane {
+        Lane::new(conversation(chat), LaneNumber::new(number).unwrap())
     }
 
+    /// Whether the given id is `cl_` and 32 lowercase hex digits.
+    fn is_in_the_lane_form(id: &SessionId) -> bool {
+        id.as_str().strip_prefix("cl_").is_some_and(|digits| {
+            digits.len() == 32
+                && digits
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+    }
+
+    /// The expected ids were worked out with Python's `uuid.uuid5`, not with
+    /// this code.
     #[test]
-    fn conversation_construction_and_deserialization_reject_overlong_lane_ids() {
-        let chat = SessionId::new("é".repeat(SessionId::MAX_CHARS - ":a%3Ab:3".len())).unwrap();
-        let valid = Conversation::new(chat.clone(), "a:b").unwrap();
-        assert!(
-            valid
-                .lanes()
-                .all(|lane| lane.session_id().as_str().chars().count() == SessionId::MAX_CHARS)
-        );
-        let json = serde_json::to_value(&valid).unwrap();
-        assert_eq!(serde_json::from_value::<Conversation>(json).unwrap(), valid);
-
+    fn a_lane_id_is_hashed_from_the_chat_and_the_number() {
         assert_eq!(
-            Conversation::new(chat.clone(), "a:bb"),
-            Err(InvalidSessionId::TooLong)
-        );
-        assert!(
-            serde_json::from_value::<Conversation>(serde_json::json!({
-                "chat": chat,
-                "agent": "a:bb",
-            }))
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn a_lane_id_is_the_chat_the_agent_and_the_number() {
-        assert_eq!(
-            lane("chat-1", "math", 0).session_id().as_str(),
-            "chat-1:math:0"
+            lane("chat-1", 0).session_id().as_str(),
+            "cl_5242bbcf4cc7518ba598e13acaec6fad"
         );
         assert_eq!(
-            lane("chat-1", "math", 3).session_id().as_str(),
-            "chat-1:math:3"
+            lane("chat-1", 3).session_id().as_str(),
+            "cl_7d94cf7cc8ac57d299608683aadb1f9a"
         );
         assert_eq!(
-            Lane::home(conversation("chat-1", "math"))
-                .session_id()
-                .as_str(),
-            "chat-1:math:0"
+            lane("a:b", 0).session_id().as_str(),
+            "cl_447608d70c1656309c6c763049ed7d2e"
+        );
+        assert_eq!(
+            Lane::home(conversation("chat-1")).session_id(),
+            lane("chat-1", 0).session_id()
+        );
+        assert_eq!(
+            lane("chat-1", 2).session_id(),
+            SessionId::from_lane_name("chat-1:2")
         );
     }
 
+    /// A lane's id is the same short form however long its chat id is, and
+    /// a conversation survives a round trip through JSON.
     #[test]
-    fn a_percent_or_colon_in_the_agent_id_is_escaped() {
-        assert_eq!(lane("c", "a:b", 0).session_id().as_str(), "c:a%3Ab:0");
-        assert_eq!(lane("c", "50%", 1).session_id().as_str(), "c:50%25:1");
-        assert_eq!(lane("c", "a%3Ab", 0).session_id().as_str(), "c:a%253Ab:0");
+    fn a_lane_id_is_cl_and_32_hex_digits_whatever_the_chat() {
+        let long_chat = "é".repeat(SessionId::MAX_CHARS);
+        for conversation in [
+            conversation("chat-1"),
+            conversation("/a/b?c#d"),
+            conversation(&long_chat),
+        ] {
+            for lane in conversation.lanes() {
+                assert!(
+                    is_in_the_lane_form(&lane.session_id()),
+                    "{}",
+                    lane.session_id()
+                );
+            }
+            let json = serde_json::to_value(&conversation).unwrap();
+            assert_eq!(
+                serde_json::from_value::<Conversation>(json).unwrap(),
+                conversation
+            );
+        }
     }
 
-    /// Unescaped, (`a:b`, `c`) and (`a`, `b:c`) would both be `a:b:c:0`.
     #[test]
-    fn a_colon_moved_between_chat_and_agent_gives_another_id() {
-        assert_ne!(
-            lane("a:b", "c", 0).session_id(),
-            lane("a", "b:c", 0).session_id()
-        );
-    }
-
-    #[test]
-    fn a_chat_id_shaped_like_a_lane_id_gets_lanes_of_its_own() {
-        let shaped = conversation("c:math:0", "math");
-        let plain = conversation("c", "math");
+    fn a_chat_id_shaped_like_a_lane_name_gets_lanes_of_its_own() {
+        let shaped = conversation("c:0");
+        let plain = conversation("c");
         let ids: HashSet<SessionId> = shaped
             .lanes()
             .chain(plain.lanes())
             .map(|lane| lane.session_id())
             .collect();
         assert_eq!(ids.len(), 2 * LANES_PER_CONVERSATION);
-        assert!(
-            shaped
-                .lanes()
-                .all(|lane| lane.session_id().as_str() != "c:math:0"),
-            "no lane of the look-alike chat is lane 0 of `c`"
-        );
     }
 
-    /// The chat and agent ids below contain `:`, `%`, or text that looks
-    /// like an escape. No two of their lanes get the same id.
+    /// The chat ids below contain `:` or look like lane names. No two of
+    /// their lanes get the same id.
     #[test]
     fn no_two_lanes_share_an_id() {
-        let chats = ["c", "c:", ":c", "a:b", "a", "c:math:0", "%", "%3A", "a%3Ab"];
-        let agents = [
-            "math", "a:b", "b:c", "b", "%", "%3A", "%25", ":", "", "a%3Ab",
-        ];
+        let chats = ["c", "c:", ":c", "a:b", "a", "c:0", "c:1", "c:0:0", "%", ":"];
         let mut ids = HashSet::new();
         let mut lanes = 0;
         for chat in chats {
-            for agent in agents {
-                for lane in conversation(chat, agent).lanes() {
-                    ids.insert(lane.session_id());
-                    lanes += 1;
-                }
+            for lane in conversation(chat).lanes() {
+                ids.insert(lane.session_id());
+                lanes += 1;
             }
         }
-        assert_eq!(lanes, chats.len() * agents.len() * LANES_PER_CONVERSATION);
+        assert_eq!(lanes, chats.len() * LANES_PER_CONVERSATION);
         assert_eq!(ids.len(), lanes);
     }
 
     /// A reader of an `Accepted` event rebuilds the lane from the event's
-    /// chat id, lane number and agent. The rebuilt lane has the same session
-    /// id as the run's lane.
+    /// chat id and lane number. The rebuilt lane has the same session id as
+    /// the run's lane, whatever agent the run is of.
     #[test]
     fn an_accepted_event_names_a_lane_by_its_chat_and_number() {
         let liveness = Liveness {
             policy: aura_events::run::LivenessPolicy::Continue,
             grace: std::time::Duration::from_secs(30),
         };
-        let lane_session = RunSession::Lane(lane("chat-1", "a:b", 2));
-        let LifecycleEvent::Accepted {
-            agent,
-            liveness: event_liveness,
-            lane: Some(chat_lane),
-        } = lane_session.accepted_event("a:b", liveness).unwrap()
-        else {
-            panic!("expected an `Accepted` that names a lane");
-        };
-        assert_eq!(agent, "a:b");
-        assert_eq!(event_liveness, liveness);
-        let lane_from_event = Lane::new(
-            Conversation::new(chat_lane.chat, agent).unwrap(),
-            LaneNumber::new(chat_lane.number).unwrap(),
-        );
-        assert_eq!(lane_from_event.session_id(), lane_session.id());
+        let lane_session = RunSession::Lane(lane("chat-1", 2));
+        for run_agent in ["math", "sre"] {
+            let LifecycleEvent::Accepted {
+                agent,
+                liveness: event_liveness,
+                lane: Some(chat_lane),
+            } = lane_session.accepted_event(run_agent, liveness)
+            else {
+                panic!("expected an `Accepted` that names a lane");
+            };
+            assert_eq!(agent, run_agent);
+            assert_eq!(event_liveness, liveness);
+            let lane_from_event = Lane::new(
+                Conversation::new(chat_lane.chat),
+                LaneNumber::new(chat_lane.number).unwrap(),
+            );
+            assert_eq!(lane_from_event.session_id(), lane_session.id());
+        }
 
         let plain_session = RunSession::Plain(SessionId::new("sess-1").unwrap());
-        let LifecycleEvent::Accepted { agent, lane, .. } = plain_session
-            .accepted_event("math", Liveness::default())
-            .unwrap()
+        let LifecycleEvent::Accepted { agent, lane, .. } =
+            plain_session.accepted_event("math", Liveness::default())
         else {
             panic!("expected an `Accepted`");
         };
         assert_eq!(agent, "math");
         assert_eq!(lane, None);
-
-        assert_eq!(
-            lane_session
-                .accepted_event("sre", Liveness::default())
-                .unwrap_err(),
-            LaneAgentMismatch {
-                lane: lane_session.id(),
-                lane_agent: "a:b".to_owned(),
-                run_agent: "sre".to_owned(),
-            },
-            "a lane is run by its conversation's agent only"
-        );
     }
 
     #[test]
