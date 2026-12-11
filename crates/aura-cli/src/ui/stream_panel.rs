@@ -921,7 +921,7 @@ mod tests {
 
     #[test]
     fn last_sse_event_returns_the_newest_payload_for_the_name() {
-        // A name no other test pushes, so the shared panel state is not a race.
+        let _guard = crate::ui::state::lock_ui_state_for_tests();
         let name = "test.last_sse_event";
         assert_eq!(last_sse_event(name), None);
         push_sse_event(name, r#"{"seq":1}"#);

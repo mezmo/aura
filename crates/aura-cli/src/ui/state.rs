@@ -353,6 +353,17 @@ pub fn extend_display_events(events: Vec<DisplayEvent>) {
     EVENT_LOG.lock().unwrap().extend(events);
 }
 
+/// Makes tests that write the screen's and status line's process globals
+/// take turns, so one test's reset does not land inside another's
+/// readings.
+#[cfg(test)]
+pub(crate) fn lock_ui_state_for_tests() -> std::sync::MutexGuard<'static, ()> {
+    static UI_STATE: Mutex<()> = Mutex::new(());
+    UI_STATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 pub fn clear_display_events() {
     EVENT_LOG.lock().unwrap().clear();
 }
