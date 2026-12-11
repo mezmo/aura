@@ -254,12 +254,24 @@ pub(super) fn opened_with_gap(
 /// not known, the message gives [`UNKNOWN_MODEL`] as the model. Every other
 /// item is returned unchanged. The journal keeps the run's own error.
 pub(super) async fn item_for_clients(state: &AppState, item: JournalItem) -> JournalItem {
-    let JournalItem::Recorded(event) = &item else {
-        return item;
-    };
+    match item {
+        JournalItem::Recorded(event) => {
+            JournalItem::Recorded(event_for_clients(state, event).await)
+        }
+        other => other,
+    }
+}
+
+/// The given event as the runtime's routes send it: a run's `failed` event
+/// with its error replaced, as [`item_for_clients`] describes, and any other
+/// event unchanged.
+pub(super) async fn event_for_clients(
+    state: &AppState,
+    event: Arc<SessionEvent>,
+) -> Arc<SessionEvent> {
     let SessionEventPayload::Lifecycle(LifecycleEvent::Failed { error, usage }) = &event.payload
     else {
-        return item;
+        return event;
     };
     let model = match event.run_id {
         Some(run) => model_of_run(state, run).await,
@@ -270,7 +282,7 @@ pub(super) async fn item_for_clients(state: &AppState, item: JournalItem) -> Jou
         error,
         state.debug_provider_errors,
     );
-    JournalItem::Recorded(Arc::new(SessionEvent {
+    Arc::new(SessionEvent {
         session_id: event.session_id.clone(),
         run_id: event.run_id,
         id: event.id,
@@ -280,7 +292,7 @@ pub(super) async fn item_for_clients(state: &AppState, item: JournalItem) -> Jou
             error,
             usage: *usage,
         }),
-    }))
+    })
 }
 
 /// The model of the given run's agent, as chat completions name it:
@@ -400,7 +412,7 @@ pub(super) fn gap_message(resumed_at: SequenceNumber) -> Bytes {
 /// `data:` lines with a newline, so data that holds line breaks reaches it
 /// whole; a line break left inside one `data:` line would end the field and
 /// leave the rest unread.
-fn message(name: Option<&str>, data: &[u8]) -> Bytes {
+pub(super) fn message(name: Option<&str>, data: &[u8]) -> Bytes {
     let mut frame = Vec::with_capacity(data.len() + 32);
     if let Some(name) = name {
         frame.extend_from_slice(b"event: ");

@@ -2705,6 +2705,40 @@ mod failed_runs {
         assert_eq!(error, ERROR, "the journal keeps the provider's error");
     }
 
+    /// The lifecycle stream of `GET /aura/sessions` sends a failed run's
+    /// ending with the same generic text as the events routes.
+    #[tokio::test]
+    async fn the_lifecycle_stream_sends_the_generic_text() {
+        const ERROR: &str = "upstream returned 502 Bad Gateway";
+        let stores = Stores::new();
+        let state = failing_state(vec![config(AGENT)], &stores, ERROR, false);
+        let mut reader = SseReader::new(
+            send(
+                &state,
+                Request::get("/aura/sessions")
+                    .header("accept", "text/event-stream")
+                    .body(Body::empty())
+                    .expect("a request"),
+            )
+            .await,
+        );
+
+        let run = start(&state, on_chat(CHAT)).await;
+        ended(&state, run).await;
+
+        let failed = loop {
+            let message = reader.next().await.expect("the stream is still open");
+            if message.data.pointer("/event/payload/event/type") == Some(&json!("failed")) {
+                break message;
+            }
+        };
+        assert_eq!(
+            failed.data["event"]["payload"],
+            failed_payload(&generic_error(MODEL))
+        );
+        assert!(!failed.data.to_string().contains("502"), "{failed:?}");
+    }
+
     /// The provider's error is cut to its first 500 characters, as chat
     /// completions cut it.
     #[tokio::test]
@@ -5819,5 +5853,198 @@ mod store_refusals {
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(kind, "internal_error");
         assert_eq!(message, "The session store failed");
+    }
+}
+
+mod lifecycle_stream {
+    use super::*;
+
+    /// `GET` the given URI asking for an SSE stream.
+    async fn get_stream(state: &Arc<AppState>, uri: &str) -> Response {
+        send(
+            state,
+            Request::get(uri)
+                .header("accept", "text/event-stream")
+                .body(Body::empty())
+                .expect("a request"),
+        )
+        .await
+    }
+
+    /// The type of the lifecycle event a `lifecycle` message carries.
+    fn event_type(message: &SseMessage) -> &str {
+        message
+            .data
+            .pointer("/event/payload/event/type")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("a lifecycle message carries an event: {message:?}"))
+    }
+
+    /// `lifecycle` messages read until the given run's ending, which is the
+    /// last one returned. Panics on any other kind of message.
+    async fn messages_until_ending(reader: &mut SseReader, run: RunId) -> Vec<SseMessage> {
+        let mut messages = Vec::new();
+        loop {
+            let message = reader.next().await.expect("the stream is still open");
+            assert_eq!(message.event.as_deref(), Some("lifecycle"), "{message:?}");
+            let ends_run = message.data["event"]["run_id"] == json!(run.to_string())
+                && matches!(event_type(&message), "finished" | "failed" | "cancelled");
+            messages.push(message);
+            if ends_run {
+                return messages;
+            }
+        }
+    }
+
+    /// Each lifecycle event of a run comes as a `lifecycle` message with
+    /// the run and its session as they read after the event. The rows of
+    /// the last one are what the two `GET` routes answer once the run has
+    /// ended.
+    #[tokio::test]
+    async fn each_lifecycle_event_comes_with_its_session_and_run() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let response = get_stream(&state, "/aura/sessions").await;
+        assert_event_stream(&response);
+        let mut reader = SseReader::new(response);
+
+        let run = start(&state, on_session("s1")).await;
+        let messages = messages_until_ending(&mut reader, run).await;
+        ended(&state, run).await;
+
+        let types: Vec<_> = messages.iter().map(event_type).collect();
+        assert_eq!(types, ["accepted", "started", "finished"]);
+        for message in &messages {
+            let seq = &message.data["event"]["seq"];
+            assert_eq!(message.data["event"]["session_id"], "s1", "{message:?}");
+            assert_eq!(message.data["session"]["session_id"], "s1", "{message:?}");
+            assert_eq!(
+                message.data["run"]["run_id"],
+                json!(run.to_string()),
+                "{message:?}"
+            );
+            assert!(
+                message.data["session"]["latest_event"]["seq"].as_u64() >= seq.as_u64(),
+                "the session row already holds the event: {message:?}"
+            );
+            assert!(
+                message.data["run"]["latest_event"]["seq"].as_u64() >= seq.as_u64(),
+                "the run row already holds the event: {message:?}"
+            );
+        }
+        let last = messages.last().expect("the run's ending");
+        assert_eq!(
+            last.data["session"],
+            json_body(get(&state, "/aura/sessions/s1").await).await
+        );
+        assert_eq!(
+            last.data["run"],
+            json_body(get(&state, &format!("/aura/runs/{run}")).await).await
+        );
+    }
+
+    /// Runs on two sessions come through one stream, and nothing but
+    /// lifecycle events does.
+    #[tokio::test]
+    async fn every_sessions_runs_come_through_one_stream() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let mut reader = SseReader::new(get_stream(&state, "/aura/sessions").await);
+
+        let first = start(&state, on_session("s1")).await;
+        ended(&state, first).await;
+        let second = start(&state, on_chat(CHAT)).await;
+        ended(&state, second).await;
+
+        let first_messages = messages_until_ending(&mut reader, first).await;
+        let second_messages = messages_until_ending(&mut reader, second).await;
+        assert!(
+            first_messages
+                .iter()
+                .all(|message| message.data["session"]["session_id"] == "s1")
+        );
+        assert!(
+            second_messages
+                .iter()
+                .all(|message| message.data["session"]["session_id"] == LANE
+                    && message.data["session"]["client_session_id"] == CHAT)
+        );
+    }
+
+    /// An observer attaching to a session between runs writes an event with
+    /// no run id. Its message has the session and no run.
+    #[tokio::test]
+    async fn an_attach_between_runs_comes_with_its_session_and_no_run() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let run = start(&state, on_session("s1")).await;
+        ended(&state, run).await;
+        let mut reader = SseReader::new(get_stream(&state, "/aura/sessions").await);
+
+        let subscription = state
+            .runtime
+            .attach(&session_id("s1"), Attach::collecting())
+            .await
+            .expect("the attach is written");
+
+        let message = reader.next().await.expect("the stream is still open");
+        assert_eq!(event_type(&message), "observer_attached");
+        assert_eq!(message.data["session"]["observers"]["collecting"], 1);
+        assert_eq!(message.data.get("run"), None, "{message:?}");
+        drop(subscription);
+    }
+
+    /// The stream takes no query, so a filter is refused rather than
+    /// ignored.
+    #[tokio::test]
+    async fn a_stream_request_with_a_query_is_refused() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        for uri in ["/aura/sessions?agent=solo", "/aura/sessions?limit=2"] {
+            let (status, message, kind) = refusal(get_stream(&state, uri).await).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+            assert_eq!(
+                message, "the session lifecycle stream takes no query parameters",
+                "{uri}"
+            );
+            assert_eq!(kind, "invalid_request_error", "{uri}");
+        }
+    }
+
+    /// A request that does not ask for a stream gets the JSON listing,
+    /// query and all.
+    #[tokio::test]
+    async fn without_the_accept_header_the_listing_is_json() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let run = start(&state, on_session("s1")).await;
+        ended(&state, run).await;
+
+        let response = send(
+            &state,
+            Request::get("/aura/sessions?limit=1")
+                .header("accept", "application/json")
+                .body(Body::empty())
+                .expect("a request"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(session_ids_of(&json_body(response).await), ["s1"]);
+    }
+
+    /// With no run going, the stream ends once the server is shutting down,
+    /// with one `stream_closing` message.
+    #[tokio::test]
+    async fn shutdown_ends_the_stream_once_the_runtime_is_idle() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let mut reader = SseReader::new(get_stream(&state, "/aura/sessions").await);
+        reader.is_quiet_for(Duration::from_millis(100)).await;
+
+        state.shutdown_token.cancel();
+        assert_eq!(
+            reader.rest().await,
+            [stream_closing("server_shutting_down", None)]
+        );
     }
 }
