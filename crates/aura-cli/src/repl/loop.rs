@@ -4712,7 +4712,6 @@ impl ReplStreamHandler {
                 *guard = Some((wave_anim, wave_stop));
             }
             prepare_input_line(&self.input_buf, Some(&self.cancel));
-            self.anim_cleared.store(false, Ordering::Relaxed);
             if let Ok(mut guard) = self.live_worker_reasoning.lock() {
                 guard.insert(task_id.clone(), new_state);
             }
@@ -5027,12 +5026,6 @@ impl StreamHandler for ReplStreamHandler {
                 *guard = Some((wave_anim, wave_stop));
             }
             prepare_input_line(&self.input_buf, Some(&self.cancel));
-            // Animation is live again — the orch
-            // handler's "stop if not cleared"
-            // check needs to fire on the next
-            // event to finish this wave.
-            self.anim_cleared
-                .store(false, std::sync::atomic::Ordering::Relaxed);
             if let Ok(mut guard) = self.live_reasoning.lock() {
                 *guard = Some(new_state);
             }
@@ -5094,8 +5087,6 @@ impl StreamHandler for ReplStreamHandler {
                 *guard = Some((wave_anim, wave_stop));
             }
             prepare_input_line(&self.input_buf, Some(&self.cancel));
-            self.anim_cleared
-                .store(false, std::sync::atomic::Ordering::Relaxed);
             return;
         }
 
