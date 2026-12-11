@@ -13,6 +13,7 @@
 //! [`AgentRuntime`]: aura::runtime::AgentRuntime
 
 mod events;
+mod lifecycle;
 mod wire;
 
 #[cfg(test)]
@@ -34,7 +35,7 @@ use aura_events::run::{CancelCause, Liveness, LivenessPolicy, SessionEvent, Sess
 use aura_events::{RunId, SequenceNumber, SessionId};
 use axum::body::{Body, HttpBody as _};
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
-use axum::extract::{FromRequest, Path, Query, Request, State};
+use axum::extract::{FromRequest, Path, Query, RawQuery, Request, State};
 use axum::http::{HeaderMap, HeaderName, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -105,11 +106,17 @@ pub fn routes() -> Router<Arc<AppState>> {
 }
 
 /// `GET /aura/sessions`: one page of the sessions the query selects, as a
-/// [`ListSessionsResponse`].
+/// [`ListSessionsResponse`]. A request whose `Accept` header lists
+/// `text/event-stream` gets [`session_lifecycle_events`] instead.
 async fn list_sessions(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    RawQuery(raw_query): RawQuery,
     query: Result<Query<ListSessionsQuery>, QueryRejection>,
 ) -> Response {
+    if lifecycle::accepts_event_stream(&headers) {
+        return session_lifecycle_events(&state, raw_query.as_deref());
+    }
     let Query(query) = match query {
         Ok(query) => query,
         Err(rejection) => return refused_query(&rejection),
@@ -118,6 +125,31 @@ async fn list_sessions(
         Ok(page) => Json(ListSessionsResponse::from(&page)).into_response(),
         Err(error) => store_fault(&error),
     }
+}
+
+/// `GET /aura/sessions` as an SSE stream: from the moment it opens, every
+/// lifecycle event of every session this process holds, each with its
+/// session and its run as they read after it (see
+/// [`lifecycle::lifecycle_body`]). Reading it attaches no observer and
+/// writes nothing to any session's journal.
+///
+/// The stream has no filters. A request with a query is a 400, so a client
+/// never thinks a filter it sent was applied.
+fn session_lifecycle_events(state: &Arc<AppState>, raw_query: Option<&str>) -> Response {
+    if raw_query.is_some_and(|query| !query.is_empty()) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "the session lifecycle stream takes no query parameters".to_owned(),
+            "invalid_request_error",
+        );
+    }
+    let body = lifecycle::lifecycle_body(
+        Arc::clone(state),
+        state.runtime.lifecycle_events(),
+        shutdown_with_no_run_going(state),
+        Some(HEARTBEAT_INTERVAL),
+    );
+    sse_response(Body::from_stream(body))
 }
 
 /// `GET /aura/sessions/{id}`: the session's [`SessionSummary`], or 404 when

@@ -11,7 +11,7 @@ use aura::runtime::{
     SessionPage, SessionQuery, SessionSnapshot,
 };
 use aura::session_store::{RunDetails, RunStatus};
-use aura_events::run::{CheckpointRef, Liveness, LivenessPolicy, SessionEventRef};
+use aura_events::run::{CheckpointRef, Liveness, LivenessPolicy, SessionEvent, SessionEventRef};
 use aura_events::{RunId, SequenceNumber, SessionEventId, SessionId, Timestamp, TokenUsage};
 use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
@@ -147,6 +147,31 @@ impl<'a> From<&'a RunPage> for ListRunsResponse<'a> {
         Self {
             runs: page.runs().iter().map(RunSummary::from).collect(),
             next_cursor: page.next(),
+        }
+    }
+}
+
+/// The data of a `lifecycle` message on the stream of `GET /aura/sessions`:
+/// a lifecycle event, its session, and its run.
+#[derive(Debug, Serialize)]
+pub struct LifecycleMessage<'a> {
+    event: &'a SessionEvent,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session: Option<SessionSummary<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run: Option<RunSummary<'a>>,
+}
+
+impl<'a> LifecycleMessage<'a> {
+    pub fn new(
+        event: &'a SessionEvent,
+        session: Option<&'a SessionSnapshot>,
+        run: Option<&'a RunSnapshot>,
+    ) -> Self {
+        Self {
+            event,
+            session: session.map(SessionSummary::from),
+            run: run.map(RunSummary::from),
         }
     }
 }
