@@ -86,26 +86,37 @@ pub const KEEP_GEN_AI_ATTRIBUTES_ENV: &str = "OTEL_KEEP_GEN_AI_ATTRIBUTES";
 impl GenAiKeys {
     /// Read [`KEEP_GEN_AI_ATTRIBUTES_ENV`] with the canonical boolean
     /// vocabulary (`crate::env_flags`). Unset, empty, false or an
-    /// unrecognised value (which logs a warning) strips.
+    /// unrecognised value strips; an unrecognised value also warns on
+    /// stderr, since this runs before any tracing subscriber is installed.
     pub fn from_env() -> Self {
-        Self::from_env_value(std::env::var(KEEP_GEN_AI_ATTRIBUTES_ENV).ok().as_deref())
+        let (keys, warning) =
+            Self::parse_env_value(std::env::var(KEEP_GEN_AI_ATTRIBUTES_ENV).ok().as_deref());
+        if let Some(warning) = warning {
+            eprintln!("{warning}");
+        }
+        keys
     }
 
+    #[cfg(test)]
     fn from_env_value(value: Option<&str>) -> Self {
+        Self::parse_env_value(value).0
+    }
+
+    /// Parse a value, with the warning to print when it is unrecognised.
+    fn parse_env_value(value: Option<&str>) -> (Self, Option<String>) {
         let Some(raw) = value.filter(|v| !v.is_empty()) else {
-            return Self::Strip;
+            return (Self::Strip, None);
         };
         match crate::env_flags::parse_bool(raw) {
-            Some(true) => Self::Keep,
-            Some(false) => Self::Strip,
-            None => {
-                tracing::warn!(
-                    var = KEEP_GEN_AI_ATTRIBUTES_ENV,
-                    value = %raw,
-                    "Unrecognized boolean env var; stripping gen_ai.* attributes"
-                );
-                Self::Strip
-            }
+            Some(true) => (Self::Keep, None),
+            Some(false) => (Self::Strip, None),
+            None => (
+                Self::Strip,
+                Some(format!(
+                    "WARNING: unrecognized {KEEP_GEN_AI_ATTRIBUTES_ENV} value '{raw}' \u{2014} \
+                     stripping gen_ai.* attributes. Use true or false."
+                )),
+            ),
         }
     }
 }
@@ -1150,6 +1161,20 @@ mod tests {
         assert_eq!(GenAiKeys::from_env_value(Some(" ON ")), GenAiKeys::Keep);
         assert_eq!(GenAiKeys::from_env_value(Some("0")), GenAiKeys::Strip);
         assert_eq!(GenAiKeys::from_env_value(Some("keep")), GenAiKeys::Strip);
+    }
+
+    /// An unrecognised value yields a stderr warning naming the variable: the
+    /// value is read before any tracing subscriber exists, so a `tracing`
+    /// warning would be dropped.
+    #[test]
+    fn test_gen_ai_keys_unrecognised_value_warns_on_stderr() {
+        let (keys, warning) = GenAiKeys::parse_env_value(Some("enabled"));
+        assert_eq!(keys, GenAiKeys::Strip);
+        let warning = warning.expect("an unrecognised value must warn");
+        assert!(warning.contains(KEEP_GEN_AI_ATTRIBUTES_ENV), "{warning}");
+        assert!(warning.contains("'enabled'"), "{warning}");
+        assert_eq!(GenAiKeys::parse_env_value(Some("true")).1, None);
+        assert_eq!(GenAiKeys::parse_env_value(None).1, None);
     }
 
     /// Build a GenAI system-instructions parts array from the given texts.
