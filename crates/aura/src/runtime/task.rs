@@ -258,14 +258,7 @@ async fn execute(
     );
 
     let ready: Result<_, Outcome> = async {
-        let accepted = match run_session.accepted_event(&agent_id, liveness) {
-            Ok(accepted) => accepted,
-            Err(mismatch) => {
-                return Err(Outcome::failed(format!(
-                    "the run cannot be accepted on its session: {mismatch}"
-                )));
-            }
-        };
+        let accepted = run_session.accepted_event(&agent_id, liveness);
         if let Err(refused) = session
             .journal
             .append_returning_refused_write(Some(record.id), SessionEventPayload::Lifecycle(accepted))

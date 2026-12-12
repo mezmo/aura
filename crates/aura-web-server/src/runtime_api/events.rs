@@ -462,10 +462,11 @@ mod tests {
         SequenceNumber::try_from(n).expect("a sequence number")
     }
 
-    /// An event of the session `c-42:sre:0`, numbered `number`.
+    /// An event of lane 0 of chat `c-42`, numbered `number`.
     fn event(run_id: Option<RunId>, number: u64, payload: SessionEventPayload) -> JournalItem {
         JournalItem::Recorded(Arc::new(SessionEvent {
-            session_id: SessionId::new("c-42:sre:0").expect("a session id"),
+            session_id: SessionId::new("cl_d6fc53d8b30f50b4842783ded56e9a16")
+                .expect("a session id"),
             run_id,
             id: EVENT_ID
                 .parse::<SessionEventId>()
@@ -520,7 +521,7 @@ mod tests {
             (
                 None,
                 json!({
-                    "session_id": "c-42:sre:0",
+                    "session_id": "cl_d6fc53d8b30f50b4842783ded56e9a16",
                     "run_id": run.to_string(),
                     "id": EVENT_ID,
                     "seq": 17,
@@ -545,8 +546,7 @@ mod tests {
     /// one unnamed message.
     #[test]
     fn an_entry_this_binary_cannot_decode_is_sent_as_the_bytes_the_store_holds() {
-        const RAW: &str =
-            r#"{"session_id":"c-42:sre:0","seq":5,"at":1,"payload":{"kind":"later","event":{}}}"#;
+        const RAW: &str = r#"{"session_id":"cl_d6fc53d8b30f50b4842783ded56e9a16","seq":5,"at":1,"payload":{"kind":"later","event":{}}}"#;
         let frame = envelope_frame(&JournalItem::Unknown {
             seq: seq(5),
             raw: Bytes::from_static(RAW.as_bytes()),
@@ -588,7 +588,7 @@ mod tests {
             (
                 Some("unknown".to_owned()),
                 json!({
-                    "session_id": "c-42:sre:0",
+                    "session_id": "cl_d6fc53d8b30f50b4842783ded56e9a16",
                     "run_id": run.to_string(),
                     "id": EVENT_ID,
                     "seq": 17,
@@ -611,7 +611,7 @@ mod tests {
             message_of(&frame),
             (
                 Some("unknown".to_owned()),
-                json!({ "session_id": "c-42:sre:0", "id": EVENT_ID, "seq": 18, "at": AT })
+                json!({ "session_id": "cl_d6fc53d8b30f50b4842783ded56e9a16", "id": EVENT_ID, "seq": 18, "at": AT })
             )
         );
     }

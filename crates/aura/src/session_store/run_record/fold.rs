@@ -8,9 +8,7 @@ use aura_events::agent::AgentEventPayload;
 use aura_events::run::{
     ChatLane, LifecycleEvent, SessionEvent, SessionEventPayload, SessionEventRef,
 };
-use aura_events::{
-    ApprovalCompleted, ApprovalRequested, InvalidSessionId, RunId, Timestamp, TokenUsage,
-};
+use aura_events::{ApprovalCompleted, ApprovalRequested, RunId, Timestamp, TokenUsage};
 
 use crate::config::SessionId;
 use crate::conversation::{Conversation, Lane, LaneNumber, LaneOutOfRange, RunSession};
@@ -24,16 +22,15 @@ impl RunFacts {
     /// with the agent and liveness the event gives, and has no usage,
     /// pending approval, checkpoint or ending. The event is both
     /// the run's first and its newest event, and the event's time is when
-    /// the run started. A run on a lane is on the lane of the conversation
-    /// between the lane's chat id and the run's agent.
+    /// the run started. A run on a lane is on the lane the event's chat id
+    /// and lane number name.
     ///
     /// Logs and returns an error, leaving the run without facts, when the
     /// event:
     ///
     /// - is not an `Accepted`,
     /// - has no run id,
-    /// - gives a lane number past a conversation's last lane,
-    /// - gives a lane whose session id is not valid, or
+    /// - gives a lane number past a conversation's last lane, or
     /// - gives a lane whose session id is not the event's.
     pub(crate) fn from_accepted_event(event: &SessionEvent) -> Result<Self, InvalidAcceptedEvent> {
         let refuse = |refusal: InvalidAcceptedEvent| {
@@ -58,11 +55,7 @@ impl RunFacts {
                     Ok(number) => number,
                     Err(out_of_range) => return refuse(out_of_range.into()),
                 };
-                let conversation = match Conversation::new(chat.clone(), agent.clone()) {
-                    Ok(conversation) => conversation,
-                    Err(invalid) => return refuse(invalid.into()),
-                };
-                let lane = Lane::new(conversation, number);
+                let lane = Lane::new(Conversation::new(chat.clone()), number);
                 let lane_session = lane.session_id();
                 if lane_session != event.session_id {
                     return refuse(InvalidAcceptedEvent::LaneSessionMismatch {
@@ -281,9 +274,6 @@ pub(crate) enum InvalidAcceptedEvent {
     /// The `Accepted` gives a lane number past a conversation's last lane.
     #[error(transparent)]
     LaneOutOfRange(#[from] LaneOutOfRange),
-    /// The lane in the `Accepted` has a session id that is not valid.
-    #[error("the `Accepted` names a lane whose session id is not valid: {0}")]
-    InvalidLaneSession(#[from] InvalidSessionId),
     /// The lane in the `Accepted` has a session id other than the event's.
     #[error(
         "the `Accepted` names lane `{lane_session}`, but the event is on session `{event_session}`"

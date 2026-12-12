@@ -567,14 +567,14 @@ mod tests {
     fn a_session_listing_query_moves_into_the_runtimes_query() {
         assert_eq!(
             session_query(
-                "state=blocked&agent=sre&client_session_id=c1&limit=5&cursor=c1%3Asre%3A0"
+                "state=blocked&agent=sre&client_session_id=c1&limit=5&cursor=cs_8ddf74a55f0e5b3a9774bbf3fcabbcca"
             ),
             SessionQuery {
                 state: Some(AgentStateKind::Blocked),
                 agent: Some("sre".to_owned()),
                 chat: Some(session_id("c1")),
                 limit: PageLimit::from(5),
-                after: Some(session_id("c1:sre:0")),
+                after: Some(session_id("cs_8ddf74a55f0e5b3a9774bbf3fcabbcca")),
             }
         );
     }
@@ -612,9 +612,9 @@ mod tests {
         assert!(parsed::<ListRunsQuery>("limit=4294967296").is_err());
     }
 
-    /// A lane's session id has `:` in it, and `%3A` where its agent's id
-    /// has a `:`. In a query each is percent-encoded once more, and the
-    /// query decodes it once.
+    /// A cursor is a session id, which may hold `:` or `%` when a client
+    /// sends one the server did not make. In a query each is percent-encoded
+    /// once more, and the query decodes it once.
     #[test]
     fn a_cursor_is_decoded_once() {
         assert_eq!(

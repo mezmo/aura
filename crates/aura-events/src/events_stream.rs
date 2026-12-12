@@ -113,7 +113,7 @@ mod tests {
     #[test]
     fn an_unknown_event_is_the_envelope_without_its_payload() {
         let event: SessionEvent = serde_json::from_value(json!({
-            "session_id": "c-42:sre:0",
+            "session_id": "cs_bf6259d36b5a513f9dc8742be1dae27a",
             "run_id": RUN_ID,
             "id": EVENT_ID,
             "seq": 17,
@@ -126,7 +126,7 @@ mod tests {
         assert_eq!(
             written,
             json!({
-                "session_id": "c-42:sre:0",
+                "session_id": "cs_bf6259d36b5a513f9dc8742be1dae27a",
                 "run_id": RUN_ID,
                 "id": EVENT_ID,
                 "seq": 17,
