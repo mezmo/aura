@@ -14,7 +14,8 @@
 //! **translates** `gen_ai.*` → OpenInference equivalents (`llm.*`, `tool.*`,
 //! `agent.*`, `turn.*`, `input.*`, `output.*`) and then **strips** the
 //! original `gen_ai.*` attributes so only the canonical OpenInference names
-//! appear in exported spans. The shared attribute key constants live in
+//! appear in exported spans, unless `OTEL_KEEP_GEN_AI_ATTRIBUTES` asks to
+//! keep them beside those names (see [`GenAiKeys::from_env`]). The shared attribute key constants live in
 //! [`crate::logging`] to keep the two paths in sync.
 //!
 //! [OpenInference]: https://github.com/Arize-ai/openinference/tree/main/spec
@@ -69,23 +70,91 @@ fn truncate_string(s: &str, limit: usize) -> String {
     )
 }
 
+/// What the exporter does with Rig's raw `gen_ai.*` span attributes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GenAiKeys {
+    /// Export only the OpenInference names.
+    #[default]
+    Strip,
+    /// Export the raw `gen_ai.*` keys beside the OpenInference names.
+    Keep,
+}
+
+/// Env var that opts in to [`GenAiKeys::Keep`].
+pub const KEEP_GEN_AI_ATTRIBUTES_ENV: &str = "OTEL_KEEP_GEN_AI_ATTRIBUTES";
+
+impl GenAiKeys {
+    /// Read [`KEEP_GEN_AI_ATTRIBUTES_ENV`] with the canonical boolean
+    /// vocabulary (`crate::env_flags`). Unset, empty, false or an
+    /// unrecognised value strips; an unrecognised value also warns on
+    /// stderr, since this runs before any tracing subscriber is installed.
+    pub fn from_env() -> Self {
+        let (keys, warning) =
+            Self::parse_env_value(std::env::var(KEEP_GEN_AI_ATTRIBUTES_ENV).ok().as_deref());
+        if let Some(warning) = warning {
+            eprintln!("{warning}");
+        }
+        keys
+    }
+
+    #[cfg(test)]
+    fn from_env_value(value: Option<&str>) -> Self {
+        Self::parse_env_value(value).0
+    }
+
+    /// Parse a value, with the warning to print when it is unrecognised.
+    fn parse_env_value(value: Option<&str>) -> (Self, Option<String>) {
+        let Some(raw) = value.filter(|v| !v.is_empty()) else {
+            return (Self::Strip, None);
+        };
+        match crate::env_flags::parse_bool(raw) {
+            Some(true) => (Self::Keep, None),
+            Some(false) => (Self::Strip, None),
+            None => (
+                Self::Strip,
+                Some(format!(
+                    "WARNING: unrecognized {KEEP_GEN_AI_ATTRIBUTES_ENV} value '{raw}' \u{2014} \
+                     stripping gen_ai.* attributes. Use true or false."
+                )),
+            ),
+        }
+    }
+}
+
 /// A span exporter that adds OpenInference semantic convention attributes
 /// to every span before delegating to an inner exporter.
 #[derive(Debug)]
 pub struct OpenInferenceExporter<E> {
     inner: E,
+    gen_ai_keys: GenAiKeys,
 }
 
 impl<E: SpanExporter> OpenInferenceExporter<E> {
     /// Create a new `OpenInferenceExporter` wrapping the given exporter.
+    /// It strips the raw `gen_ai.*` keys; see [`Self::with_gen_ai_keys`].
     pub fn new(inner: E) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            gen_ai_keys: GenAiKeys::Strip,
+        }
+    }
+
+    /// Set what the exporter does with the raw `gen_ai.*` keys.
+    pub fn with_gen_ai_keys(self, gen_ai_keys: GenAiKeys) -> Self {
+        Self {
+            gen_ai_keys,
+            ..self
+        }
     }
 }
 
 impl<E: SpanExporter + Send + Sync + 'static> SpanExporter for OpenInferenceExporter<E> {
     fn export(&mut self, batch: Vec<SpanData>) -> BoxFuture<'static, ExportResult> {
-        let transformed: Vec<SpanData> = batch.into_iter().map(transform_span).collect();
+        let keys = self.gen_ai_keys;
+        let transformed: Vec<SpanData> = batch
+            .into_iter()
+            .map(|span| transform_span_with(span, keys))
+            .collect();
         self.inner.export(transformed)
     }
 
@@ -148,8 +217,15 @@ fn infer_span_kind(name: &str) -> &'static str {
 // Span transformation
 // ---------------------------------------------------------------------------
 
-/// Transform a single `SpanData`, adding OpenInference attributes.
-fn transform_span(mut span: SpanData) -> SpanData {
+/// Transform a single `SpanData` as the default exporter does.
+#[cfg(test)]
+fn transform_span(span: SpanData) -> SpanData {
+    transform_span_with(span, GenAiKeys::Strip)
+}
+
+/// Transform a single `SpanData`, adding OpenInference attributes and
+/// stripping or keeping the raw `gen_ai.*` keys as `gen_ai_keys` says.
+fn transform_span_with(mut span: SpanData, gen_ai_keys: GenAiKeys) -> SpanData {
     let kind = infer_span_kind(&span.name);
 
     // 1. Add openinference.span.kind
@@ -318,9 +394,12 @@ fn transform_span(mut span: SpanData) -> SpanData {
 
     span.attributes.extend(extra_attrs);
 
-    // Remove original gen_ai.* attributes now that they've been translated
-    span.attributes
-        .retain(|kv| !kv.key.as_str().starts_with("gen_ai."));
+    // Remove original gen_ai.* attributes now that they've been translated,
+    // unless the operator opted in to keep them beside the translations
+    if gen_ai_keys == GenAiKeys::Strip {
+        span.attributes
+            .retain(|kv| !kv.key.as_str().starts_with("gen_ai."));
+    }
 
     // Truncate oversized string values in attributes, events, and event names
     let limit = attribute_value_length_limit();
@@ -1011,6 +1090,93 @@ mod tests {
         );
     }
 
+    /// With `GenAiKeys::Keep`, every raw `gen_ai.*` key stays beside its
+    /// OpenInference translation, including keys with no translation.
+    #[test]
+    fn test_keeps_gen_ai_attributes_when_opted_in() {
+        let span = make_span(
+            "execute_tool",
+            vec![
+                KeyValue::new("gen_ai.operation.name", "execute_tool"),
+                KeyValue::new("gen_ai.tool.name", "web_search"),
+                KeyValue::new("gen_ai.tool.call.arguments", r#"{"q":"ünïcode\n<b>"}"#),
+            ],
+        );
+        let result = transform_span_with(span, GenAiKeys::Keep);
+        assert_eq!(
+            find_attr(&result, "gen_ai.operation.name")
+                .unwrap()
+                .to_string(),
+            "execute_tool"
+        );
+        assert_eq!(
+            find_attr(&result, "gen_ai.tool.name").unwrap().to_string(),
+            "web_search"
+        );
+        assert_eq!(
+            find_attr(&result, "tool.name").unwrap().to_string(),
+            "web_search"
+        );
+        assert_eq!(
+            find_attr(&result, "gen_ai.tool.call.arguments")
+                .unwrap()
+                .to_string(),
+            find_attr(&result, "tool.parameters").unwrap().to_string()
+        );
+        let kept = result
+            .attributes
+            .iter()
+            .filter(|kv| kv.key.as_str() == "gen_ai.tool.name")
+            .count();
+        assert_eq!(kept, 1, "a kept key appears once");
+    }
+
+    /// Kept `gen_ai.*` values obey the same length limit as the rest.
+    #[test]
+    fn test_kept_gen_ai_attributes_are_truncated() {
+        let limit = attribute_value_length_limit();
+        let long = "x".repeat(limit + 10);
+        let span = make_span(
+            "execute_tool",
+            vec![KeyValue::new("gen_ai.tool.call.result", long)],
+        );
+        let result = transform_span_with(span, GenAiKeys::Keep);
+        let kept = find_attr(&result, "gen_ai.tool.call.result")
+            .unwrap()
+            .to_string();
+        assert!(
+            kept.contains("[truncated, original"),
+            "got {} bytes",
+            kept.len()
+        );
+    }
+
+    /// `OTEL_KEEP_GEN_AI_ATTRIBUTES` parses with the canonical boolean
+    /// vocabulary; unset, empty or unrecognised strips.
+    #[test]
+    fn test_gen_ai_keys_from_env_value() {
+        assert_eq!(GenAiKeys::from_env_value(None), GenAiKeys::Strip);
+        assert_eq!(GenAiKeys::from_env_value(Some("")), GenAiKeys::Strip);
+        assert_eq!(GenAiKeys::from_env_value(Some("true")), GenAiKeys::Keep);
+        assert_eq!(GenAiKeys::from_env_value(Some(" ON ")), GenAiKeys::Keep);
+        assert_eq!(GenAiKeys::from_env_value(Some("0")), GenAiKeys::Strip);
+        assert_eq!(GenAiKeys::from_env_value(Some("keep")), GenAiKeys::Strip);
+    }
+
+    /// An unrecognised value yields a stderr warning naming the variable: the
+    /// value is read before any tracing subscriber exists, so a `tracing`
+    /// warning would be dropped.
+    #[test]
+    fn test_gen_ai_keys_unrecognised_value_warns_on_stderr() {
+        let (keys, warning) = GenAiKeys::parse_env_value(Some("enabled"));
+        assert_eq!(keys, GenAiKeys::Strip);
+        let warning = warning.expect("an unrecognised value must warn");
+        assert!(warning.contains(KEEP_GEN_AI_ATTRIBUTES_ENV), "{warning}");
+        assert!(warning.contains("'enabled'"), "{warning}");
+        assert_eq!(GenAiKeys::parse_env_value(Some("true")).1, None);
+        assert_eq!(GenAiKeys::parse_env_value(None).1, None);
+    }
+
     /// Build a GenAI system-instructions parts array from the given texts.
     fn system_instructions(parts: &[&str]) -> String {
         let parts: Vec<_> = parts
@@ -1643,6 +1809,43 @@ mod pipeline_tests {
                 .iter()
                 .all(|kv| !kv.key.as_str().starts_with("gen_ai.")),
             "gen_ai.* attributes should be stripped"
+        );
+    }
+
+    /// Through the real exporter: an opted-in exporter keeps `gen_ai.*`.
+    #[test]
+    fn test_pipeline_execute_tool_span_keeps_gen_ai() {
+        use opentelemetry::trace::TracerProvider as _;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let memory = InMemoryExporter::new();
+        let exporter = OpenInferenceExporter::new(memory.clone()).with_gen_ai_keys(GenAiKeys::Keep);
+        let provider = TracerProvider::builder()
+            .with_span_processor(SimpleSpanProcessor::new(Box::new(exporter)))
+            .build();
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test")));
+
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!(
+                "execute_tool",
+                "gen_ai.operation.name" = "execute_tool",
+                "gen_ai.tool.name" = "web_search",
+            );
+            let _guard = span.enter();
+        });
+
+        let spans = collect_spans(&memory);
+        let tool = find_span_by_name(&spans, "execute_tool");
+        assert_eq!(
+            find_attr(tool, "gen_ai.operation.name")
+                .unwrap()
+                .to_string(),
+            "execute_tool"
+        );
+        assert_eq!(
+            find_attr(tool, "tool.name").unwrap().to_string(),
+            "web_search"
         );
     }
 

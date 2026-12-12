@@ -440,7 +440,8 @@ pub fn init_otel_provider() -> Option<&'static TracerProvider> {
             return None;
         }
     };
-    let exporter = crate::openinference_exporter::OpenInferenceExporter::new(otlp_exporter);
+    let exporter = crate::openinference_exporter::OpenInferenceExporter::new(otlp_exporter)
+        .with_gen_ai_keys(crate::openinference_exporter::GenAiKeys::from_env());
 
     let resource = trace_resource(
         crate::metrics::service_resource(),
