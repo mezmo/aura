@@ -2,7 +2,7 @@
 //! a copy taken when it is asked for. It is never stored, and it does not
 //! change afterwards.
 
-use aura_events::run::SessionEventRef;
+use aura_events::run::{RunMetadata, SessionEventRef};
 use aura_events::{RunId, SequenceNumber, SessionId};
 use serde::Deserialize;
 
@@ -261,6 +261,8 @@ pub struct RunQuery {
     pub status: Option<RunStatus>,
     /// Whether the run is waiting on an approval.
     pub pending_approval: Option<bool>,
+    /// Pairs the run's metadata holds every one of.
+    pub metadata: RunMetadata,
     pub limit: PageLimit,
     /// The last run id of the previous page.
     pub after: Option<RunId>,
@@ -385,6 +387,7 @@ mod tests {
             latest_event: event(1),
             pending_approvals: Vec::new(),
             checkpoint: None,
+            metadata: RunMetadata::default(),
         }
     }
 

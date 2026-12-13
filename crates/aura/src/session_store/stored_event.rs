@@ -123,7 +123,7 @@ fn add_id_made_from_session_and_number(fields: &mut Map<String, Value>) {
 
 #[cfg(test)]
 mod tests {
-    use aura_events::run::{LifecycleEvent, SessionEventPayload};
+    use aura_events::run::{LifecycleEvent, Liveness, RunMetadata, SessionEventPayload};
     use aura_events::{RunId, SessionEventId, SessionId, Timestamp};
 
     use super::*;
@@ -246,6 +246,49 @@ mod tests {
                 "version {version} was read"
             );
         }
+    }
+
+    fn accepted_event(metadata: RunMetadata) -> SessionEvent {
+        SessionEvent {
+            payload: SessionEventPayload::Lifecycle(LifecycleEvent::Accepted {
+                agent: "sre".to_owned(),
+                liveness: Liveness::default(),
+                lane: None,
+                metadata,
+            }),
+            ..fixture_event("s1", 1)
+        }
+    }
+
+    fn metadata_of(event: &SessionEvent) -> &RunMetadata {
+        match &event.payload {
+            SessionEventPayload::Lifecycle(LifecycleEvent::Accepted { metadata, .. }) => metadata,
+            other => panic!("not Accepted: {other:?}"),
+        }
+    }
+
+    /// An `Accepted` stored at the current version without a `metadata`
+    /// field, as one with no metadata is written, reads back with no
+    /// metadata. One stored with metadata reads it back.
+    #[test]
+    fn an_accepted_stored_without_metadata_reads_with_none() {
+        let thread = RunMetadata::from_iter([("thread".to_owned(), "t1".to_owned())]);
+        let mut stored = stored_json_from_event(&accepted_event(thread.clone()))
+            .expect("the event's stored form");
+        assert_eq!(metadata_of(&read_event(&stored, 1)), &thread);
+
+        stored["payload"]["event"]
+            .as_object_mut()
+            .expect("a lifecycle event is a JSON object")
+            .remove("metadata")
+            .expect("the stored `Accepted` has metadata");
+        assert_eq!(
+            stored["payload"],
+            stored_json_from_event(&accepted_event(RunMetadata::default()))
+                .expect("the event's stored form")["payload"],
+            "an `Accepted` with no metadata is stored without the field"
+        );
+        assert!(metadata_of(&read_event(&stored, 1)).is_empty());
     }
 
     #[test]

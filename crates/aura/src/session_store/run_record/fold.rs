@@ -19,7 +19,7 @@ use super::{RunDetails, RunFacts, RunStatus};
 impl RunFacts {
     /// The facts of the given `Accepted` event's run, as they stand at that
     /// event. The run is preparing. It is on the session the event is on,
-    /// with the agent and liveness the event gives, and has no usage,
+    /// with the agent, liveness and metadata the event gives, and has no usage,
     /// pending approval, checkpoint or ending. The event is both
     /// the run's first and its newest event, and the event's time is when
     /// the run started. A run on a lane is on the lane the event's chat id
@@ -41,6 +41,7 @@ impl RunFacts {
             agent,
             liveness,
             lane,
+            metadata,
         }) = &event.payload
         else {
             return refuse(InvalidAcceptedEvent::NotAccepted);
@@ -81,6 +82,7 @@ impl RunFacts {
                 latest_event: accepted,
                 pending_approvals: Vec::new(),
                 checkpoint: None,
+                metadata: metadata.clone(),
             },
         })
     }

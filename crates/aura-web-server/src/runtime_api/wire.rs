@@ -1,6 +1,5 @@
 //! The queries and bodies of the runtime's routes.
 
-use std::collections::HashMap;
 use std::time::Duration;
 
 use aura::RunSession;
@@ -11,7 +10,10 @@ use aura::runtime::{
     SessionPage, SessionQuery, SessionSnapshot,
 };
 use aura::session_store::{RunDetails, RunStatus};
-use aura_events::run::{CheckpointRef, Liveness, LivenessPolicy, SessionEvent, SessionEventRef};
+use aura_events::run::{
+    CheckpointRef, Liveness, LivenessPolicy, MetadataPairsError, RunMetadata, SessionEvent,
+    SessionEventRef,
+};
 use aura_events::{RunId, SequenceNumber, SessionEventId, SessionId, Timestamp, TokenUsage};
 use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
@@ -19,11 +21,9 @@ use serde::{Deserialize, Serialize};
 use crate::types::ChatMessage;
 
 /// The request header that carries a run's metadata as `key:value` pairs.
+/// The runtime keeps a run's metadata and shows it, values included, to
+/// every reader of the runtime API, so it is no place for a secret.
 pub const METADATA_HEADER: &str = "x-aura-metadata";
-
-/// The maximum number of metadata pairs on one start. Matches the limit on
-/// OpenAI's `metadata` field.
-pub const MAX_METADATA_PAIRS: usize = 16;
 
 /// The id the client knows a run's session by: the chat id of the
 /// conversation the run is on, or `None` for a run on a session that is not
@@ -109,17 +109,106 @@ impl<'a> From<&'a SessionSnapshot> for SessionSummary<'a> {
 }
 
 /// The query of `GET /aura/runs`.
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Default)]
 pub struct ListRunsQuery {
     pub session_id: Option<SessionId>,
     /// The id the client knows the run's session by.
     pub client_session_id: Option<SessionId>,
     pub status: Option<RunStatus>,
     pub pending_approval: Option<bool>,
+    /// Pairs the run's metadata holds every one of.
+    pub metadata: RunMetadata,
     pub limit: Option<PageLimit>,
     /// The `next_cursor` of the page before.
     pub cursor: Option<RunId>,
+}
+
+/// A parameter of the query of `GET /aura/runs`, by its name.
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+enum ListRunsQueryParameter {
+    SessionId,
+    ClientSessionId,
+    Status,
+    PendingApproval,
+    Metadata,
+    Limit,
+    Cursor,
+}
+
+impl<'de> Deserialize<'de> for ListRunsQuery {
+    /// Reads the query's parameters in turn. `metadata` may be given more
+    /// than once, and every other parameter at most once. The `metadata`
+    /// values are read together by [`metadata_from_lists`], so they follow
+    /// the rules of `x-aura-metadata` headers. An unknown parameter is an
+    /// error.
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(ListRunsQueryVisitor)
+    }
+}
+
+struct ListRunsQueryVisitor;
+
+impl<'de> serde::de::Visitor<'de> for ListRunsQueryVisitor {
+    type Value = ListRunsQuery;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the query of a run listing")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> Result<ListRunsQuery, A::Error> {
+        /// Puts the given parameter's value in its place, or fails when the
+        /// parameter was given before.
+        fn set_once<T, E: serde::de::Error>(
+            place: &mut Option<T>,
+            value: T,
+            name: &'static str,
+        ) -> Result<(), E> {
+            match place.replace(value) {
+                None => Ok(()),
+                Some(_) => Err(E::duplicate_field(name)),
+            }
+        }
+
+        let mut query = ListRunsQuery::default();
+        let mut metadata_lists: Vec<String> = Vec::new();
+        while let Some(parameter) = map.next_key()? {
+            match parameter {
+                ListRunsQueryParameter::SessionId => {
+                    set_once(&mut query.session_id, map.next_value()?, "session_id")?;
+                }
+                ListRunsQueryParameter::ClientSessionId => set_once(
+                    &mut query.client_session_id,
+                    map.next_value()?,
+                    "client_session_id",
+                )?,
+                ListRunsQueryParameter::Status => {
+                    set_once(&mut query.status, map.next_value()?, "status")?;
+                }
+                ListRunsQueryParameter::PendingApproval => set_once(
+                    &mut query.pending_approval,
+                    map.next_value()?,
+                    "pending_approval",
+                )?,
+                ListRunsQueryParameter::Metadata => metadata_lists.push(map.next_value()?),
+                ListRunsQueryParameter::Limit => {
+                    set_once(&mut query.limit, map.next_value()?, "limit")?;
+                }
+                ListRunsQueryParameter::Cursor => {
+                    set_once(&mut query.cursor, map.next_value()?, "cursor")?;
+                }
+            }
+        }
+        query.metadata = metadata_from_lists(
+            metadata_lists.iter().map(String::as_str),
+            MetadataInput::Query,
+        )
+        .map_err(serde::de::Error::custom)?;
+        Ok(query)
+    }
 }
 
 impl From<ListRunsQuery> for RunQuery {
@@ -129,6 +218,7 @@ impl From<ListRunsQuery> for RunQuery {
             chat: query.client_session_id,
             status: query.status,
             pending_approval: query.pending_approval,
+            metadata: query.metadata,
             limit: query.limit.unwrap_or_default(),
             after: query.cursor,
         }
@@ -216,6 +306,8 @@ pub struct RunSummary<'a> {
     client_session_id: Option<&'a SessionId>,
     /// The observers of the run's session.
     observers: ObserverCounts,
+    /// The metadata the run's caller gave its start.
+    metadata: &'a RunMetadata,
 }
 
 impl<'a> From<&'a RunSnapshot> for RunSummary<'a> {
@@ -235,6 +327,7 @@ impl<'a> From<&'a RunSnapshot> for RunSummary<'a> {
             latest_event,
             pending_approvals,
             checkpoint,
+            metadata,
         } = run.facts().run();
         let session = run.facts().session();
         Self {
@@ -252,6 +345,7 @@ impl<'a> From<&'a RunSnapshot> for RunSummary<'a> {
             session_id: session.id(),
             client_session_id: client_session_id(session),
             observers: run.observers(),
+            metadata,
         }
     }
 }
@@ -464,88 +558,56 @@ impl From<RunTimeout> for Duration {
     }
 }
 
-/// A run's metadata, as key-value pairs, taken from `x-aura-metadata`
-/// headers.
-#[derive(Clone, PartialEq, Eq)]
-pub struct RunMetadata(HashMap<String, String>);
+/// Where a request gives a run's metadata pairs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetadataInput {
+    /// The `x-aura-metadata` headers of a start.
+    Header,
+    /// The `metadata` parameters of a run listing's query.
+    Query,
+}
 
-impl std::fmt::Debug for RunMetadata {
-    /// Prints only the keys. The values come straight from the caller and
-    /// could hold anything, so they stay out of logs.
+impl std::fmt::Display for MetadataInput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_set().entries(self.0.keys()).finish()
+        match self {
+            Self::Header => write!(f, "`{METADATA_HEADER}`"),
+            Self::Query => f.write_str("`metadata`"),
+        }
     }
 }
 
-/// Why an `x-aura-metadata` header is invalid. Messages may name a key but
+/// Why a request's metadata pairs are invalid. Messages may name a key but
 /// never a value.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RunMetadataError {
     #[error("`{header}` must be visible ASCII text", header = METADATA_HEADER)]
     NotText,
-    #[error("`{header}` takes `key:value` pairs, and one has no `:`", header = METADATA_HEADER)]
-    PairWithoutColon,
-    #[error("`{header}` has a pair with an empty key", header = METADATA_HEADER)]
-    EmptyKey,
-    #[error("`{header}` gives the key `{0}` more than once", header = METADATA_HEADER)]
-    RepeatedKey(String),
-    #[error(
-        "`{header}` gives more than {max} pairs",
-        header = METADATA_HEADER,
-        max = MAX_METADATA_PAIRS
-    )]
-    TooManyPairs,
+    #[error("{input} {pairs}")]
+    Pairs {
+        input: MetadataInput,
+        pairs: MetadataPairsError,
+    },
 }
 
-impl RunMetadata {
-    /// Reads every `x-aura-metadata` header into one set of pairs. Returns
-    /// `None` if there are no pairs.
-    ///
-    /// Parsing rules:
-    ///
-    /// - Pairs are separated by commas, because a proxy may join repeated
-    ///   headers into one comma-separated line. So a value can't contain a
-    ///   comma.
-    /// - Each pair splits at its first colon, so a value can contain colons.
-    ///   Keys and values are trimmed, and an empty value is allowed.
-    /// - Empty entries (like `a:1,,b:2`) are skipped, per RFC 9110 section
-    ///   5.6.1.
-    ///
-    /// Errors: a header that isn't visible ASCII, a pair with no colon, an
-    /// empty key, the same key twice (across all headers), or more than
-    /// [`MAX_METADATA_PAIRS`] pairs.
-    pub fn from_headers(headers: &HeaderMap) -> Result<Option<Self>, RunMetadataError> {
-        let mut metadata = HashMap::new();
-        for header in headers.get_all(METADATA_HEADER) {
-            let list = header.to_str().map_err(|_| RunMetadataError::NotText)?;
-            for element in list.split(',').map(str::trim) {
-                if element.is_empty() {
-                    continue;
-                }
-                let (key, value) = element
-                    .split_once(':')
-                    .ok_or(RunMetadataError::PairWithoutColon)?;
-                let key = key.trim();
-                if key.is_empty() {
-                    return Err(RunMetadataError::EmptyKey);
-                }
-                if metadata.contains_key(key) {
-                    return Err(RunMetadataError::RepeatedKey(key.to_owned()));
-                }
-                if metadata.len() == MAX_METADATA_PAIRS {
-                    return Err(RunMetadataError::TooManyPairs);
-                }
-                metadata.insert(key.to_owned(), value.trim().to_owned());
-            }
-        }
-        Ok((!metadata.is_empty()).then_some(Self(metadata)))
-    }
+/// Reads every `x-aura-metadata` header into one set of pairs, by the rules
+/// of [`RunMetadata::from_pair_lists`]. No header gives no pairs. A header
+/// that isn't visible ASCII is an error.
+pub fn metadata_from_headers(headers: &HeaderMap) -> Result<RunMetadata, RunMetadataError> {
+    let lists = headers
+        .get_all(METADATA_HEADER)
+        .iter()
+        .map(|header| header.to_str().map_err(|_| RunMetadataError::NotText))
+        .collect::<Result<Vec<_>, _>>()?;
+    metadata_from_lists(lists, MetadataInput::Header)
 }
 
-impl From<RunMetadata> for HashMap<String, String> {
-    fn from(metadata: RunMetadata) -> Self {
-        metadata.0
-    }
+/// Reads the given lists of pairs from the given input, naming the input
+/// in an error.
+fn metadata_from_lists<'a>(
+    lists: impl IntoIterator<Item = &'a str>,
+    input: MetadataInput,
+) -> Result<RunMetadata, RunMetadataError> {
+    RunMetadata::from_pair_lists(lists).map_err(|pairs| RunMetadataError::Pairs { input, pairs })
 }
 
 #[cfg(test)]
@@ -566,8 +628,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        CancelRunRequest, ListRunsQuery, ListSessionsQuery, RunEventsQuery, RunTimeout,
-        RunTimeoutOutOfRange, SessionEventsQuery, StartLivenessPolicy, StartRunRequest,
+        CancelRunRequest, ListRunsQuery, ListSessionsQuery, RunEventsQuery, RunMetadata,
+        RunTimeout, RunTimeoutOutOfRange, SessionEventsQuery, StartLivenessPolicy, StartRunRequest,
     };
 
     fn session_id(id: &str) -> SessionId {
@@ -685,18 +747,85 @@ mod tests {
         let cursor = RunId::mint();
         assert_eq!(
             run_query(&format!(
-                "session_id=s1&client_session_id=c1&status=running&pending_approval=true&limit=7&cursor={cursor}"
+                "session_id=s1&client_session_id=c1&status=running&pending_approval=true&metadata=team%3Asre&limit=7&cursor={cursor}"
             )),
             RunQuery {
                 session: Some(session_id("s1")),
                 chat: Some(session_id("c1")),
                 status: Some(RunStatus::Running),
                 pending_approval: Some(true),
+                metadata: metadata(&[("team", "sre")]),
                 limit: PageLimit::from(7),
                 after: Some(cursor),
             }
         );
         assert_eq!(run_query(""), RunQuery::default());
+    }
+
+    fn metadata(pairs: &[(&str, &str)]) -> RunMetadata {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    /// `metadata` may be given more than once, and each value may hold
+    /// several pairs joined by commas, as an `x-aura-metadata` header may.
+    /// A value may hold a colon, and keys and values are trimmed.
+    #[test]
+    fn a_run_listing_query_reads_every_metadata_pair() {
+        assert_eq!(
+            run_query("metadata=team:sre&metadata=url:https://example.com:8443/a").metadata,
+            metadata(&[("team", "sre"), ("url", "https://example.com:8443/a")])
+        );
+        assert_eq!(
+            run_query("metadata=team%3Asre%2C%20ticket%3AINC-1").metadata,
+            metadata(&[("team", "sre"), ("ticket", "INC-1")])
+        );
+        assert_eq!(
+            run_query("metadata=+team+:+sre+&metadata=note:").metadata,
+            metadata(&[("team", "sre"), ("note", "")])
+        );
+        assert_eq!(run_query("metadata=").metadata, RunMetadata::default());
+    }
+
+    /// A `metadata` value that an `x-aura-metadata` header could not carry
+    /// is refused, with an error that names `metadata` and never a value.
+    #[test]
+    fn a_run_listing_query_refuses_metadata_that_is_not_pairs() {
+        let seventeen: Vec<String> = (1..=17).map(|n| format!("key{n}:s3cret")).collect();
+        for (query, words) in [
+            ("metadata=s3cret".to_owned(), "no `:`"),
+            ("metadata=team:sre&metadata=s3cret".to_owned(), "no `:`"),
+            ("metadata=:s3cret".to_owned(), "empty key"),
+            (
+                "metadata=team:sre&metadata=team:s3cret".to_owned(),
+                "`team` more than once",
+            ),
+            (format!("metadata={}", seventeen.join(",")), "more than 16"),
+        ] {
+            let error = parsed::<ListRunsQuery>(&query)
+                .expect_err("the query is refused")
+                .body_text();
+            assert!(error.contains("`metadata`"), "{query}: {error}");
+            assert!(error.contains(words), "{query}: {error}");
+            assert!(!error.contains("s3cret"), "{query}: {error}");
+        }
+    }
+
+    /// Every parameter but `metadata` may be given once.
+    #[test]
+    fn a_run_listing_query_refuses_a_parameter_given_twice() {
+        for query in [
+            "session_id=s1&session_id=s2",
+            "status=running&status=finished",
+            "limit=1&limit=2",
+        ] {
+            assert!(
+                parsed::<ListRunsQuery>(query).is_err(),
+                "`{query}` is refused"
+            );
+        }
     }
 
     #[test]

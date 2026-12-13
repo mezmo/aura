@@ -1523,6 +1523,7 @@ mod tests {
                 latest_event: accepted,
                 pending_approvals,
                 checkpoint: None,
+                metadata: aura_events::run::RunMetadata::default(),
             },
         )
     }

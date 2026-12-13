@@ -73,6 +73,7 @@
 //! [`LifecycleEvent::Started`] carries the prompt, not the history. History
 //! is the run's input, too large to replay to every late observer.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -167,6 +168,131 @@ impl Default for Liveness {
     }
 }
 
+/// A run's metadata: key-value pairs its caller gave the start, in key
+/// order.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RunMetadata(BTreeMap<String, String>);
+
+impl RunMetadata {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The number of pairs.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// The value of the given key.
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.0.get(key).map(String::as_str)
+    }
+
+    /// The pairs, in key order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+    }
+
+    /// Whether this metadata holds every pair of the given metadata, each
+    /// with the same key and the same value. Any metadata holds every pair
+    /// of empty metadata.
+    pub fn holds_all_pairs(&self, pairs: &RunMetadata) -> bool {
+        pairs
+            .iter()
+            .all(|(key, value)| self.get(key) == Some(value))
+    }
+}
+
+impl std::fmt::Debug for RunMetadata {
+    /// Prints only the keys. The values come straight from the caller and
+    /// could hold anything, so they stay out of logs.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_set().entries(self.0.keys()).finish()
+    }
+}
+
+impl FromIterator<(String, String)> for RunMetadata {
+    /// A key given more than once keeps its last value.
+    fn from_iter<I: IntoIterator<Item = (String, String)>>(pairs: I) -> Self {
+        Self(pairs.into_iter().collect())
+    }
+}
+
+/// The most pairs a run's metadata read from lists of pairs may hold.
+/// Matches the limit on OpenAI's `metadata` field.
+pub const MAX_METADATA_PAIRS: usize = 16;
+
+/// Why lists of `key:value` pairs are not a run's metadata. Each message
+/// reads after the name of where the pairs came from, and may name a key
+/// but never a value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MetadataPairsError {
+    PairWithoutColon,
+    EmptyKey,
+    RepeatedKey(String),
+    TooManyPairs,
+}
+
+impl std::fmt::Display for MetadataPairsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PairWithoutColon => f.write_str("takes `key:value` pairs, and one has no `:`"),
+            Self::EmptyKey => f.write_str("has a pair with an empty key"),
+            Self::RepeatedKey(key) => write!(f, "gives the key `{key}` more than once"),
+            Self::TooManyPairs => write!(f, "gives more than {MAX_METADATA_PAIRS} pairs"),
+        }
+    }
+}
+
+impl std::error::Error for MetadataPairsError {}
+
+impl RunMetadata {
+    /// Reads the given lists of `key:value` pairs into one set of pairs.
+    ///
+    /// Parsing rules:
+    ///
+    /// - Pairs are separated by commas, because a proxy may join repeated
+    ///   headers into one comma-separated line. So a value can't contain a
+    ///   comma.
+    /// - Each pair splits at its first colon, so a value can contain colons.
+    ///   Keys and values are trimmed, and an empty value is allowed.
+    /// - Empty entries (like `a:1,,b:2`) are skipped, per RFC 9110 section
+    ///   5.6.1.
+    ///
+    /// Errors: a pair with no colon, an empty key, the same key twice (across
+    /// all lists), or more than [`MAX_METADATA_PAIRS`] pairs.
+    pub fn from_pair_lists<'a>(
+        lists: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Self, MetadataPairsError> {
+        let mut metadata = BTreeMap::new();
+        for list in lists {
+            for element in list.split(',').map(str::trim) {
+                if element.is_empty() {
+                    continue;
+                }
+                let (key, value) = element
+                    .split_once(':')
+                    .ok_or(MetadataPairsError::PairWithoutColon)?;
+                let key = key.trim();
+                if key.is_empty() {
+                    return Err(MetadataPairsError::EmptyKey);
+                }
+                if metadata.contains_key(key) {
+                    return Err(MetadataPairsError::RepeatedKey(key.to_owned()));
+                }
+                if metadata.len() == MAX_METADATA_PAIRS {
+                    return Err(MetadataPairsError::TooManyPairs);
+                }
+                metadata.insert(key.to_owned(), value.trim().to_owned());
+            }
+        }
+        Ok(Self(metadata))
+    }
+}
+
 /// Why a run was ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cause", rename_all = "snake_case")]
@@ -231,6 +357,9 @@ pub enum LifecycleEvent {
         /// Which lane of a conversation the run's session is.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lane: Option<ChatLane>,
+        /// The metadata the run's caller gave the start.
+        #[serde(default, skip_serializing_if = "RunMetadata::is_empty")]
+        metadata: RunMetadata,
     },
 
     Started {
@@ -579,6 +708,7 @@ mod tests {
                 agent: "sre".to_string(),
                 liveness: Liveness::default(),
                 lane: None,
+                metadata: RunMetadata::default(),
             },
             LifecycleEvent::Accepted {
                 agent: "math".to_string(),
@@ -590,6 +720,10 @@ mod tests {
                     chat: SessionId::new("chat-1").unwrap(),
                     number: 2,
                 }),
+                metadata: RunMetadata::from_iter([
+                    ("thread".to_owned(), "C1:1700000000.0001".to_owned()),
+                    ("team".to_owned(), String::new()),
+                ]),
             },
             LifecycleEvent::Started {
                 agent: "sre".to_string(),
@@ -884,6 +1018,108 @@ mod tests {
             panic!("expected a start");
         };
         assert_eq!((agent.as_str(), prompt.as_str()), ("sre", "hi"));
+    }
+
+    /// An `accepted` with no metadata writes no `metadata` field, and one
+    /// stored without the field reads back with no metadata.
+    #[test]
+    fn an_accepted_without_metadata_has_no_metadata_field() {
+        let accepted = LifecycleEvent::Accepted {
+            agent: "sre".to_string(),
+            liveness: Liveness::default(),
+            lane: None,
+            metadata: RunMetadata::default(),
+        };
+        let json = serde_json::to_value(&accepted).unwrap();
+        assert!(json.get("metadata").is_none(), "{json}");
+
+        let read: LifecycleEvent = serde_json::from_value(json!({
+            "type": "accepted",
+            "agent": "sre",
+            "liveness": { "policy": "cancel", "grace_ms": 0 }
+        }))
+        .unwrap();
+        let LifecycleEvent::Accepted { metadata, .. } = read else {
+            panic!("expected an accept");
+        };
+        assert!(metadata.is_empty());
+    }
+
+    /// Metadata is a JSON object of its pairs, written in key order.
+    #[test]
+    fn an_accepteds_metadata_is_an_object_in_key_order() {
+        let accepted = LifecycleEvent::Accepted {
+            agent: "sre".to_string(),
+            liveness: Liveness::default(),
+            lane: None,
+            metadata: RunMetadata::from_iter([
+                ("b".to_owned(), "2".to_owned()),
+                ("a".to_owned(), "1".to_owned()),
+            ]),
+        };
+        let json = serde_json::to_string(&accepted).unwrap();
+        assert!(json.contains(r#""metadata":{"a":"1","b":"2"}"#), "{json}");
+    }
+
+    #[test]
+    fn metadata_holds_all_pairs_only_with_the_same_keys_and_values() {
+        let pairs = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect::<RunMetadata>()
+        };
+        let run = pairs(&[("team", "sre"), ("thread", "t1")]);
+
+        assert!(run.holds_all_pairs(&RunMetadata::default()));
+        assert!(run.holds_all_pairs(&pairs(&[("team", "sre")])));
+        assert!(run.holds_all_pairs(&run));
+        assert!(!run.holds_all_pairs(&pairs(&[("team", "SRE")])));
+        assert!(!run.holds_all_pairs(&pairs(&[("team", "sre"), ("thread", "t2")])));
+        assert!(!run.holds_all_pairs(&pairs(&[("owner", "sre")])));
+        assert!(!RunMetadata::default().holds_all_pairs(&run));
+    }
+
+    /// Lists of pairs join into one metadata: commas split pairs, the first
+    /// colon splits a pair, keys and values are trimmed and empty entries
+    /// skipped. A pair with no colon, an empty key, a repeated key and a
+    /// seventeenth pair are refused, each message free of any value.
+    #[test]
+    fn metadata_reads_from_lists_of_pairs() {
+        let read =
+            RunMetadata::from_pair_lists([" team : sre ,, url:http://h:1", "note:"]).unwrap();
+        assert_eq!(
+            read.iter().collect::<Vec<_>>(),
+            [("note", ""), ("team", "sre"), ("url", "http://h:1")]
+        );
+        assert!(RunMetadata::from_pair_lists([]).unwrap().is_empty());
+
+        let seventeen: Vec<String> = (1..=17).map(|n| format!("key{n}:s3cret")).collect();
+        for (lists, refused) in [
+            (
+                vec!["s3cret".to_owned()],
+                MetadataPairsError::PairWithoutColon,
+            ),
+            (vec![":s3cret".to_owned()], MetadataPairsError::EmptyKey),
+            (
+                vec!["team:sre".to_owned(), "team:s3cret".to_owned()],
+                MetadataPairsError::RepeatedKey("team".to_owned()),
+            ),
+            (vec![seventeen.join(",")], MetadataPairsError::TooManyPairs),
+        ] {
+            let error = RunMetadata::from_pair_lists(lists.iter().map(String::as_str)).unwrap_err();
+            assert_eq!(error, refused);
+            assert!(!error.to_string().contains("s3cret"), "{error}");
+        }
+    }
+
+    /// Debug output names the keys and never the values.
+    #[test]
+    fn metadata_debug_prints_keys_only() {
+        let metadata = RunMetadata::from_iter([("thread".to_owned(), "secret-value".to_owned())]);
+        let printed = format!("{metadata:?}");
+        assert!(printed.contains("thread"), "{printed}");
+        assert!(!printed.contains("secret-value"), "{printed}");
     }
 
     /// Every terminal event carries the run's cumulative usage at the top
@@ -1189,6 +1425,7 @@ mod tests {
                 agent: "sre".to_string(),
                 liveness: Liveness::default(),
                 lane: None,
+                metadata: RunMetadata::default(),
             },
             LifecycleEvent::StopRequested {
                 cause: CancelCause::External,
@@ -1248,6 +1485,7 @@ mod tests {
                 agent: "sre".to_string(),
                 liveness: Liveness::default(),
                 lane: None,
+                metadata: RunMetadata::default(),
             },
             LifecycleEvent::StopRequested {
                 cause: CancelCause::External,

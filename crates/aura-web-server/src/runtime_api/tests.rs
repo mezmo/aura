@@ -18,7 +18,8 @@ use aura::session_store::{
 };
 use aura_events::agent::AgentEventPayload;
 use aura_events::run::{
-    CancelCause, LifecycleEvent, Liveness, LivenessPolicy, SessionEventPayload, SessionEventRef,
+    CancelCause, LifecycleEvent, Liveness, LivenessPolicy, RunMetadata, SessionEventPayload,
+    SessionEventRef,
 };
 use aura_events::{
     EmittingAgent, RunId, SequenceNumber, SessionEventId, SessionId, Timestamp, TokenUsage,
@@ -491,6 +492,7 @@ fn finished_run_summary(facts: &RunFacts, session: &str, client_session: Option<
         "session_id": session,
         "client_session_id": client_session,
         "observers": { "collecting": 0, "claiming": 0, "present": 0 },
+        "metadata": {},
     })
 }
 
@@ -936,8 +938,8 @@ fn metadata_headers(values: &[&str]) -> HeaderMap {
     headers
 }
 
-/// The given pairs as a map from key to value.
-fn pairs(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+/// The given pairs as a run's metadata.
+fn pairs(pairs: &[(&str, &str)]) -> RunMetadata {
     pairs
         .iter()
         .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
@@ -1069,6 +1071,7 @@ mod summaries {
                 "session_id": LANE,
                 "client_session_id": "cs_runtime_api",
                 "observers": { "collecting": 0, "claiming": 0, "present": 0 },
+                "metadata": {},
             })
         );
     }
@@ -4064,27 +4067,28 @@ mod starts {
         ended(&state, run_in(&summary)).await;
     }
 
-    /// The caller metadata on the start built from the given headers, or
-    /// `None` if the start has no caller.
-    fn metadata_of_start(headers: &HeaderMap) -> Option<HashMap<String, String>> {
+    /// The caller metadata on the start built from the given headers, empty
+    /// when the start has no caller.
+    fn metadata_of_start(headers: &HeaderMap) -> RunMetadata {
         let state = AppState::for_tests(vec![config(AGENT)]);
         let request =
             serde_json::from_value(json!({ "messages": prompt() })).expect("a start request");
         let start = super::super::start_for_request(&state, headers, request)
             .expect("the request is a start");
-        start.caller.map(|caller| {
-            assert_eq!(caller.user, None, "a start has no user");
-            caller
-                .metadata
-                .expect("the caller of a start carries metadata")
-        })
+        start
+            .caller
+            .map(|caller| {
+                assert_eq!(caller.user, None, "a start has no user");
+                caller.metadata
+            })
+            .unwrap_or_default()
     }
 
     #[tokio::test]
     async fn repeated_metadata_headers_give_the_runs_caller_each_pair() {
         assert_eq!(
             metadata_of_start(&metadata_headers(&["team:sre", "ticket:INC-1"])),
-            Some(pairs(&[("team", "sre"), ("ticket", "INC-1")]))
+            pairs(&[("team", "sre"), ("ticket", "INC-1")])
         );
     }
 
@@ -4094,18 +4098,14 @@ mod starts {
     async fn one_metadata_header_of_pairs_joined_by_commas_gives_each_pair() {
         assert_eq!(
             metadata_of_start(&metadata_headers(&["team:sre,ticket:INC-1"])),
-            Some(pairs(&[("team", "sre"), ("ticket", "INC-1")]))
+            pairs(&[("team", "sre"), ("ticket", "INC-1")])
         );
         assert_eq!(
             metadata_of_start(&metadata_headers(&[
                 "team:sre",
                 "ticket:INC-1, source:cron"
             ])),
-            Some(pairs(&[
-                ("team", "sre"),
-                ("ticket", "INC-1"),
-                ("source", "cron")
-            ]))
+            pairs(&[("team", "sre"), ("ticket", "INC-1"), ("source", "cron")])
         );
     }
 
@@ -4113,7 +4113,7 @@ mod starts {
     async fn a_metadata_pair_splits_at_its_first_colon() {
         assert_eq!(
             metadata_of_start(&metadata_headers(&["url:https://example.com:8443/a"])),
-            Some(pairs(&[("url", "https://example.com:8443/a")]))
+            pairs(&[("url", "https://example.com:8443/a")])
         );
     }
 
@@ -4121,7 +4121,7 @@ mod starts {
     async fn a_metadata_key_and_value_are_trimmed_and_a_value_may_be_empty() {
         assert_eq!(
             metadata_of_start(&metadata_headers(&["  team :  sre on call  ", "note:"])),
-            Some(pairs(&[("team", "sre on call"), ("note", "")]))
+            pairs(&[("team", "sre on call"), ("note", "")])
         );
     }
 
@@ -4131,19 +4131,21 @@ mod starts {
     async fn an_empty_metadata_element_is_ignored() {
         assert_eq!(
             metadata_of_start(&metadata_headers(&[",team:sre,, ,ticket:INC-1,", " "])),
-            Some(pairs(&[("team", "sre"), ("ticket", "INC-1")]))
+            pairs(&[("team", "sre"), ("ticket", "INC-1")])
         );
-        assert_eq!(metadata_of_start(&metadata_headers(&[",", " , "])), None);
-        assert_eq!(metadata_of_start(&HeaderMap::new()), None);
+        assert_eq!(
+            metadata_of_start(&metadata_headers(&[",", " , "])),
+            RunMetadata::default()
+        );
+        assert_eq!(metadata_of_start(&HeaderMap::new()), RunMetadata::default());
     }
 
     #[tokio::test]
     async fn sixteen_metadata_pairs_are_the_most_a_start_takes() {
         let sixteen: Vec<String> = (1..=16).map(|n| format!("key{n}:{n}")).collect();
-        let metadata = metadata_of_start(&metadata_headers(&[&sixteen.join(",")]))
-            .expect("sixteen pairs are metadata");
+        let metadata = metadata_of_start(&metadata_headers(&[&sixteen.join(",")]));
         assert_eq!(metadata.len(), 16);
-        assert_eq!(metadata.get("key16").map(String::as_str), Some("16"));
+        assert_eq!(metadata.get("key16"), Some("16"));
     }
 
     /// Each row is a set of bad headers and a word the error must contain.
@@ -5884,7 +5886,7 @@ mod lifecycle_stream {
     use super::*;
 
     /// `GET` the given URI asking for an SSE stream.
-    async fn get_stream(state: &Arc<AppState>, uri: &str) -> Response {
+    pub(super) async fn get_stream(state: &Arc<AppState>, uri: &str) -> Response {
         send(
             state,
             Request::get(uri)
@@ -5904,7 +5906,7 @@ mod lifecycle_stream {
 
     /// Opens the stream and reads its first message, which is the
     /// `sessions` message. Returns the reader and that message's data.
-    async fn opened_stream(state: &Arc<AppState>) -> (SseReader, Value) {
+    pub(super) async fn opened_stream(state: &Arc<AppState>) -> (SseReader, Value) {
         let response = get_stream(state, "/aura/sessions").await;
         assert_event_stream(&response);
         let mut reader = SseReader::new(response);
@@ -5943,7 +5945,10 @@ mod lifecycle_stream {
 
     /// `lifecycle` messages read until the given run's ending, which is the
     /// last one returned. Panics on any other kind of message.
-    async fn messages_until_ending(reader: &mut SseReader, run: RunId) -> Vec<SseMessage> {
+    pub(super) async fn messages_until_ending(
+        reader: &mut SseReader,
+        run: RunId,
+    ) -> Vec<SseMessage> {
         let mut messages = Vec::new();
         loop {
             let message = reader.next().await.expect("the stream is still open");
@@ -6451,5 +6456,229 @@ mod lifecycle_stream {
             reader.rest().await,
             [stream_closing("server_shutting_down", None)]
         );
+    }
+}
+
+/// A run's metadata: kept from its start, shown on its summaries, and
+/// selected on by the run listing.
+mod run_metadata {
+    use super::lifecycle_stream::{messages_until_ending, opened_stream};
+    use super::*;
+
+    /// Starts a run with the given `x-aura-metadata` header values and
+    /// returns its summary from the 202.
+    async fn start_with_metadata(state: &Arc<AppState>, values: &[&str]) -> Value {
+        accepted_summary(
+            post_start_with_headers(
+                state,
+                &json!({ "messages": prompt() }),
+                metadata_headers(values),
+            )
+            .await,
+        )
+        .await
+    }
+
+    /// The listed runs' ids for the given query of `GET /aura/runs`.
+    async fn runs_listed_for(state: &Arc<AppState>, query: &str) -> Vec<String> {
+        let response = get(state, &format!("/aura/runs?{query}")).await;
+        assert_eq!(response.status(), StatusCode::OK, "{query}");
+        run_ids_of(&json_body(response).await)
+    }
+
+    /// A start's `x-aura-metadata` pairs show on its run's summary from
+    /// the 202, from `GET /aura/runs/{id}`, from `GET /aura/runs` and on
+    /// every message of the lifecycle stream. A run started without them
+    /// shows empty metadata.
+    #[tokio::test]
+    async fn a_starts_metadata_shows_on_every_summary_of_its_run() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let (mut reader, _) = opened_stream(&state).await;
+        let expected = json!({ "team": "sre", "thread": "C1:1700000000.0001" });
+
+        let summary = start_with_metadata(&state, &["team:sre", "thread:C1:1700000000.0001"]).await;
+        assert_eq!(summary["metadata"], expected, "{summary}");
+        let run = run_in(&summary);
+        let messages = messages_until_ending(&mut reader, run).await;
+        assert!(!messages.is_empty());
+        for message in &messages {
+            assert_eq!(message.data["run"]["metadata"], expected, "{message:?}");
+        }
+        assert_eq!(
+            messages[0].data["event"]["payload"]["event"]["metadata"], expected,
+            "the run's `Accepted` carries its metadata"
+        );
+        ended(&state, run).await;
+
+        let bare_summary = start_with_metadata(&state, &[]).await;
+        assert_eq!(bare_summary["metadata"], json!({}), "{bare_summary}");
+        let bare_run = run_in(&bare_summary);
+        let bare_messages = messages_until_ending(&mut reader, bare_run).await;
+        for message in &bare_messages {
+            assert_eq!(message.data["run"]["metadata"], json!({}), "{message:?}");
+        }
+        assert!(
+            bare_messages[0].data["event"]["payload"]["event"]
+                .get("metadata")
+                .is_none(),
+            "an `Accepted` with no metadata writes no field: {:?}",
+            bare_messages[0]
+        );
+        ended(&state, bare_run).await;
+
+        let read = json_body(get(&state, &format!("/aura/runs/{run}")).await).await;
+        assert_eq!(read["metadata"], expected, "{read}");
+        let bare_read = json_body(get(&state, &format!("/aura/runs/{bare_run}")).await).await;
+        assert_eq!(bare_read["metadata"], json!({}), "{bare_read}");
+
+        let listing = json_body(get(&state, "/aura/runs").await).await;
+        let listed_metadata: Vec<(String, Value)> = listing["runs"]
+            .as_array()
+            .unwrap_or_else(|| panic!("a run listing has runs: {listing}"))
+            .iter()
+            .map(|run| {
+                (
+                    run["run_id"].as_str().expect("a run id").to_owned(),
+                    run["metadata"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            listed_metadata,
+            [
+                (run.to_string(), expected),
+                (bare_run.to_string(), json!({}))
+            ]
+        );
+    }
+
+    /// `metadata` selects the runs whose metadata holds every pair given,
+    /// whether the pairs come in one `metadata` or in several.
+    #[tokio::test]
+    async fn the_run_listing_selects_the_runs_holding_every_metadata_pair() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let mut runs = Vec::new();
+        for values in [
+            &["team:sre", "thread:t1"][..],
+            &["team:sre", "thread:t2"][..],
+            &["team:ops"][..],
+            &[][..],
+        ] {
+            let run = run_in(&start_with_metadata(&state, values).await);
+            ended(&state, run).await;
+            runs.push(run.to_string());
+        }
+        let [sre_t1, sre_t2, ops, bare] =
+            [&runs[0], &runs[1], &runs[2], &runs[3]].map(String::as_str);
+
+        for (query, expected) in [
+            ("", vec![sre_t1, sre_t2, ops, bare]),
+            ("metadata=team:sre", vec![sre_t1, sre_t2]),
+            ("metadata=team:sre&metadata=thread:t1", vec![sre_t1]),
+            ("metadata=team%3Asre%2Cthread%3At2", vec![sre_t2]),
+            ("metadata=thread:t2&status=finished", vec![sre_t2]),
+            ("metadata=team:SRE", vec![]),
+            ("metadata=team:sre&metadata=thread:t3", vec![]),
+            ("metadata=owner:sre", vec![]),
+        ] {
+            assert_eq!(runs_listed_for(&state, query).await, expected, "{query}");
+        }
+    }
+
+    /// A `metadata` pair the `x-aura-metadata` rules refuse is a 400 in
+    /// the error envelope, and the message never shows a value.
+    #[tokio::test]
+    async fn a_malformed_metadata_pair_in_the_run_listing_is_400() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+
+        for query in [
+            "metadata=s3cret",
+            "metadata=:s3cret",
+            "metadata=team:sre&metadata=team:s3cret",
+        ] {
+            let (status, message, kind) =
+                refusal(get(&state, &format!("/aura/runs?{query}")).await).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {message}");
+            assert_eq!(kind, "invalid_request_error", "{query}");
+            assert!(message.contains("`metadata`"), "{query}: {message}");
+            assert!(!message.contains("s3cret"), "{query}: {message}");
+        }
+    }
+
+    /// A chat completion's `metadata` is not its run's: OpenAI lets it hold
+    /// text an `x-aura-metadata` pair cannot. Its run's `Accepted` has none
+    /// and its summary shows `{}`.
+    #[tokio::test]
+    async fn a_chat_completions_metadata_stays_off_its_run() {
+        let stores = Stores::new();
+        let mut state = AppState::for_tests(vec![config(AGENT)]);
+        state.runtime = Arc::new(AgentRuntime::over_agents(
+            Arc::clone(&state.configs),
+            state.default_agent.clone(),
+            stores.for_runtime(),
+            |_, run| answering(run, "answer"),
+        ));
+        state.runtime_chat_completions = true;
+        let state = Arc::new(state);
+        let chat = "chat-with-metadata";
+
+        let response = super::super::routes()
+            .route(
+                "/v1/chat/completions",
+                axum::routing::post(crate::handlers::chat_completions),
+            )
+            .with_state(Arc::clone(&state))
+            .oneshot(
+                Request::post("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "model": AGENT,
+                            "stream": false,
+                            "messages": [{ "role": "user", "content": "hello" }],
+                            "metadata": { "chat_session_id": chat, "note": "a, b " },
+                        })
+                        .to_string(),
+                    ))
+                    .expect("a request"),
+            )
+            .await
+            .expect("the router answers");
+        assert_eq!(response.status(), StatusCode::OK);
+        body_text(response).await;
+
+        let expected = json!({});
+        let listing =
+            json_body(get(&state, &format!("/aura/runs?client_session_id={chat}")).await).await;
+        let [summary] = listing["runs"]
+            .as_array()
+            .unwrap_or_else(|| panic!("a run listing has runs: {listing}"))
+            .as_slice()
+        else {
+            panic!("the chat has one run: {listing}");
+        };
+        assert_eq!(summary["metadata"], expected, "{summary}");
+        let run = run_in(summary);
+        ended(&state, run).await;
+        let read = json_body(get(&state, &format!("/aura/runs/{run}")).await).await;
+        assert_eq!(read["metadata"], expected, "{read}");
+
+        let first = stores
+            .journals
+            .read(&session_id(&session_in(summary)), seq(1), seq(1), 1)
+            .await
+            .expect("the journal store answers");
+        let [JournalEntry::Event(accepted)] = first.as_slice() else {
+            panic!("the lane's first entry is an event: {first:?}");
+        };
+        let SessionEventPayload::Lifecycle(LifecycleEvent::Accepted { metadata, .. }) =
+            &accepted.payload
+        else {
+            panic!("the lane's first event is the run's `Accepted`: {accepted:?}");
+        };
+        assert!(metadata.is_empty(), "{metadata:?}");
     }
 }

@@ -243,6 +243,7 @@ async fn execute(
         mut history,
         timeout,
         liveness,
+        metadata,
         caller,
         span,
         ..
@@ -257,8 +258,19 @@ async fn execute(
         |lane| lane.conversation().chat().clone(),
     );
 
+    // The span shows the caller's metadata, and the run's `Accepted` the
+    // run's own. Empty metadata is left off the span, as the request-bound
+    // path leaves it off.
+    let Caller {
+        user,
+        metadata: caller_metadata,
+    } = caller.unwrap_or_default();
+    let metadata_json = (!caller_metadata.is_empty())
+        .then(|| serde_json::to_string(&caller_metadata).ok())
+        .flatten();
+
     let ready: Result<_, Outcome> = async {
-        let accepted = run_session.accepted_event(&agent_id, liveness);
+        let accepted = run_session.accepted_event(&agent_id, liveness, metadata);
         if let Err(refused) = session
             .journal
             .append_returning_refused_write(Some(record.id), SessionEventPayload::Lifecycle(accepted))
@@ -362,10 +374,8 @@ async fn execute(
         Err(outcome) => return outcome,
     };
 
-    // An empty `user` or `metadata` is left off the span, as the
-    // request-bound path leaves it off. The span's mode comes from the
-    // config, as it does on that path.
-    let Caller { user, metadata } = caller.unwrap_or_default();
+    // The span's mode comes from the config, as it does on the
+    // request-bound path.
     let (provider, model) = agent.get_provider_info();
     let attributes = RunSpan {
         provider: provider.to_owned(),
@@ -375,9 +385,7 @@ async fn execute(
         lane: run_session.lane().map(|lane| lane.number()),
         prompt: prompt.clone(),
         user: user.filter(|user| !user.is_empty()),
-        metadata_json: metadata
-            .filter(|metadata| !metadata.is_empty())
-            .and_then(|metadata| serde_json::to_string(&metadata).ok()),
+        metadata_json,
         invocation_parameters: crate::logging::llm_invocation_parameters(&config.agent.llm),
         history_len: history.len(),
         system_prompt: agent.system_prompt().map(str::to_owned),

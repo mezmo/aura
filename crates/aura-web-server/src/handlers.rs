@@ -22,7 +22,8 @@ use aura::runtime::{
 };
 use aura::session_store::SessionStoreError;
 use aura_events::run::{
-    CancelCause, LifecycleEvent, Liveness, LivenessPolicy, RunEnding, SessionEventPayload,
+    CancelCause, LifecycleEvent, Liveness, LivenessPolicy, RunEnding, RunMetadata,
+    SessionEventPayload,
 };
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
@@ -55,7 +56,8 @@ pub(crate) struct ChatRequest {
     /// The client-side tools the request defined.
     pub(crate) client_tools: Option<Vec<aura::builder::ClientTool>>,
     pub(crate) user: Option<String>,
-    pub(crate) metadata: Option<HashMap<String, String>>,
+    /// The request's `metadata`.
+    pub(crate) metadata: RunMetadata,
 }
 
 impl ChatRequest {
@@ -337,7 +339,7 @@ pub(crate) fn parse_request(
         history,
         client_tools,
         user: req.user,
-        metadata: req.metadata,
+        metadata: req.metadata.into_iter().flatten().collect(),
     })
 }
 
@@ -396,6 +398,10 @@ pub(crate) async fn start_run(
                 history,
                 timeout: optional_secs(state.streaming_timeout_secs),
                 liveness,
+                // A chat request's `metadata` is the caller's, for the span:
+                // OpenAI lets it hold text that `x-aura-metadata` pairs
+                // cannot, so it is not the run's.
+                metadata: RunMetadata::default(),
                 caller: Some(Caller { user, metadata }),
                 span: span.clone(),
             },

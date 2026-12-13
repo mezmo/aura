@@ -12,7 +12,8 @@ use crate::session_store::{RunDetails, RunFacts, RunStatus};
 use aura_events::agent::{AgentEvent, AgentEventPayload};
 use aura_events::run::{
     CancelCause, ChatLane, CheckpointRef, DetachCause, LifecycleEvent, Liveness, LivenessPolicy,
-    Observer, ObserverId, ObserverKind, SessionEvent, SessionEventPayload, SessionEventRef,
+    Observer, ObserverId, ObserverKind, RunMetadata, SessionEvent, SessionEventPayload,
+    SessionEventRef,
 };
 use aura_events::{
     AgentScopeWire, ApprovalCompleted, ApprovalOriginWire, ApprovalOutcomeWire, ApprovalRequested,
@@ -75,7 +76,13 @@ fn accepted_event() -> LifecycleEvent {
         agent: AGENT.to_owned(),
         liveness: Liveness::default(),
         lane: None,
+        metadata: RunMetadata::default(),
     }
+}
+
+/// Metadata naming the thread a run answers.
+fn thread_metadata() -> RunMetadata {
+    RunMetadata::from_iter([("thread".to_owned(), "C1:1700000000.0001".to_owned())])
 }
 
 fn started_event() -> LifecycleEvent {
@@ -167,6 +174,7 @@ fn details_at_acceptance(run_id: RunId, accepted: &SessionEvent) -> RunDetails {
         latest_event: SessionEventRef::from(accepted),
         pending_approvals: Vec::new(),
         checkpoint: None,
+        metadata: RunMetadata::default(),
     }
 }
 
@@ -650,6 +658,7 @@ fn an_accepted_event_on_a_plain_session_starts_the_run_preparing() {
             agent: "sre".to_owned(),
             liveness,
             lane: None,
+            metadata: thread_metadata(),
         },
     );
 
@@ -669,6 +678,7 @@ fn an_accepted_event_on_a_plain_session_starts_the_run_preparing() {
                 latest_event: SessionEventRef::from(&accepted),
                 pending_approvals: Vec::new(),
                 checkpoint: None,
+                metadata: thread_metadata(),
             }
         )
     );
@@ -686,7 +696,10 @@ fn an_accepted_event_on_a_lane_starts_the_run_on_that_lane() {
         LaneNumber::new(2).unwrap(),
     ));
     let mut events = SessionEvents::on(lane_session.id());
-    let accepted = events.lifecycle(run_id, lane_session.accepted_event("a:b", liveness));
+    let accepted = events.lifecycle(
+        run_id,
+        lane_session.accepted_event("a:b", liveness, RunMetadata::default()),
+    );
 
     assert_eq!(
         RunFacts::from_accepted_event(&accepted).unwrap(),
@@ -747,6 +760,7 @@ fn an_accepted_event_naming_a_lane_past_the_cap_starts_no_facts() {
                 chat: SessionId::new("chat-1").unwrap(),
                 number: cap,
             }),
+            metadata: RunMetadata::default(),
         },
     );
 
@@ -784,6 +798,7 @@ fn an_accepted_event_naming_a_lane_of_another_session_starts_no_facts() {
                 agent: AGENT.to_owned(),
                 liveness: Liveness::default(),
                 lane: Some(lane_two.clone()),
+                metadata: RunMetadata::default(),
             },
         );
 
@@ -875,6 +890,7 @@ fn a_later_accepted_event_changes_nothing() {
                 grace: Duration::from_secs(30),
             },
             lane: None,
+            metadata: thread_metadata(),
         },
     );
 

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use aura_events::run::{Liveness, LivenessPolicy, ObserverId};
+use aura_events::run::{Liveness, LivenessPolicy, ObserverId, RunMetadata};
 use aura_events::{RunId, SessionId};
 use rig::completion::Message;
 
@@ -31,6 +31,8 @@ pub struct StartRun {
     /// The longest the run may take.
     pub timeout: Option<Duration>,
     pub liveness: Liveness,
+    /// The run's metadata, which its `Accepted` records.
+    pub metadata: RunMetadata,
     /// Who asked for the run.
     pub caller: Option<Caller>,
     /// The run's `agent.stream` span, which the caller creates, or
@@ -57,7 +59,7 @@ pub struct Caller {
     /// The OpenAI-compatible `user` field.
     pub user: Option<String>,
     /// The request's `metadata`.
-    pub metadata: Option<HashMap<String, String>>,
+    pub metadata: RunMetadata,
 }
 
 impl std::fmt::Debug for Caller {
@@ -66,10 +68,7 @@ impl std::fmt::Debug for Caller {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Caller")
             .field("user", &self.user.is_some())
-            .field(
-                "metadata_keys",
-                &self.metadata.as_ref().map_or(0, HashMap::len),
-            )
+            .field("metadata_keys", &self.metadata.len())
             .finish()
     }
 }
@@ -90,6 +89,7 @@ impl StartRun {
             history: Vec::new(),
             timeout: None,
             liveness: Liveness::default(),
+            metadata: RunMetadata::default(),
             caller: None,
             span: tracing::Span::none(),
         }

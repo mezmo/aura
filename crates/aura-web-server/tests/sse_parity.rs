@@ -1448,7 +1448,7 @@ async fn start_claimed(runtime: &AgentRuntime) -> (FollowedRun, RunId) {
                 target: RunTarget::Conversation { chat: session() },
                 caller: Some(Caller {
                     user: Some(USER.to_owned()),
-                    metadata: Some(metadata()),
+                    metadata: metadata().into_iter().collect(),
                 }),
                 span,
                 ..StartRun::new(PROMPT)

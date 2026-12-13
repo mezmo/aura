@@ -53,8 +53,8 @@ use events::EventsRoute;
 
 pub use wire::{
     CancelRunRequest, ListRunsQuery, ListRunsResponse, ListSessionsQuery, ListSessionsResponse,
-    RunEventsQuery, RunMetadata, RunMetadataError, RunSummary, RunTimeout, SessionEventsQuery,
-    SessionSummary, StartRunRequest,
+    MetadataInput, RunEventsQuery, RunMetadataError, RunSummary, RunTimeout, SessionEventsQuery,
+    SessionSummary, StartRunRequest, metadata_from_headers,
 };
 
 /// The last event a reader saw on a session's stream, and whether the
@@ -352,10 +352,10 @@ async fn start_run(
 /// - Timeout: `timeout_secs` from the request, or the server's
 ///   streaming timeout through [`optional_secs`] if it isn't set.
 /// - Headers and metadata: the run gets the request's headers.
-///   `x-aura-metadata` headers are parsed by
-///   [`RunMetadata::from_headers`], and a bad one is
-///   [`PrepareError::BadRequest`]. If there's metadata, it goes on the
-///   run's caller, with no `user`.
+///   `x-aura-metadata` headers are parsed by [`metadata_from_headers`],
+///   and a bad one is [`PrepareError::BadRequest`]. The metadata is the
+///   run's, and if there is any it also goes on the run's caller, with no
+///   `user`, for the run's span.
 fn start_for_request(
     state: &AppState,
     headers: &HeaderMap,
@@ -388,7 +388,7 @@ fn start_for_request(
         Some(name) => RunTarget::Session(SessionId::from_name(name)),
         None => RunTarget::Fresh,
     };
-    let metadata = RunMetadata::from_headers(headers)
+    let metadata = metadata_from_headers(headers)
         .map_err(|error| PrepareError::BadRequest(error.to_string()))?;
     Ok(StartRun {
         agent: Some(config.agent_id().to_owned()),
@@ -406,10 +406,12 @@ fn start_for_request(
             policy: liveness_policy.map_or(LivenessPolicy::Continue, LivenessPolicy::from),
             grace: Duration::ZERO,
         },
-        caller: metadata.map(|metadata| Caller {
+        // The run's `Accepted` and its span each keep a copy.
+        caller: (!metadata.is_empty()).then(|| Caller {
             user: None,
-            metadata: Some(metadata.into()),
+            metadata: metadata.clone(),
         }),
+        metadata,
         span: agent_stream_span(),
     })
 }

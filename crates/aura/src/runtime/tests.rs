@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use aura_events::agent::{AgentEvent, AgentEventPayload};
-use aura_events::run::{LifecycleEvent, SessionEvent, SessionEventPayload, SessionEventRef};
+use aura_events::run::{
+    LifecycleEvent, RunMetadata, SessionEvent, SessionEventPayload, SessionEventRef,
+};
 use aura_events::{
     AgentScopeWire, ApprovalCompleted, ApprovalOriginWire, ApprovalOutcomeWire, ApprovalRequested,
     SequenceNumber, SessionEventId, TokenCount, TokenUsage,
@@ -1011,10 +1013,12 @@ async fn a_run_journals_its_lifecycle_around_the_agents_events() {
             agent,
             liveness,
             lane,
+            metadata,
         }) => {
             assert_eq!(agent, "a");
             assert_eq!(*liveness, Liveness::default());
             assert_eq!(*lane, None);
+            assert!(metadata.is_empty());
         }
         other => panic!("not Accepted: {other:?}"),
     }
@@ -3345,6 +3349,57 @@ async fn assert_row_is_the_fold_of_the_journal(h: &Harness, run: RunId) {
     );
 }
 
+/// The metadata a caller gives a start is journaled on the run's
+/// `Accepted`. The facts built from that `Accepted` alone hold the same
+/// metadata as the run store's row, and the whole row is the fold of the
+/// journal.
+#[tokio::test]
+async fn a_runs_metadata_is_the_fold_of_its_accepted_alone() {
+    let h = harness(TestPreparer::new(
+        &["a"],
+        vec![Prepared::Scripted(vec![ScriptedTurn::text("hello")])],
+    ));
+    let metadata = RunMetadata::from_iter([
+        ("team".to_owned(), "sre".to_owned()),
+        ("thread".to_owned(), "C1:1700000000.0001".to_owned()),
+    ]);
+
+    let run = h
+        .runtime
+        .start(StartRun {
+            metadata: metadata.clone(),
+            ..on_session("s1", "q")
+        })
+        .await
+        .unwrap();
+    h.ended(run).await;
+
+    let events = h.journal(&SessionId::new("s1").unwrap()).await;
+    let accepted = events
+        .iter()
+        .find(|event| event.run_id == Some(run) && kind(event) == "accepted")
+        .expect("the session's journal holds the run's `Accepted`");
+    let SessionEventPayload::Lifecycle(LifecycleEvent::Accepted {
+        metadata: journaled,
+        ..
+    }) = &accepted.payload
+    else {
+        panic!("not Accepted: {accepted:?}");
+    };
+    assert_eq!(*journaled, metadata);
+    let facts_at_acceptance =
+        RunFacts::from_accepted_event(accepted).expect("the run's `Accepted` starts its facts");
+    let row = h
+        .runs
+        .get(&run)
+        .await
+        .unwrap()
+        .expect("the run store has the run");
+    assert_eq!(facts_at_acceptance.run().metadata, row.run().metadata);
+    assert_eq!(row.run().metadata, metadata);
+    assert_row_is_the_fold_of_the_journal(&h, run).await;
+}
+
 /// For every way a run goes, the run store's row is the fold of the run's
 /// events in its session's journal: a run that finishes, fails, is
 /// cancelled, parks, fails while its agent is prepared, waits on approvals
@@ -4645,7 +4700,7 @@ mod spans {
             history: vec![Message::user("earlier")],
             caller: Some(Caller {
                 user: Some("u-1".to_owned()),
-                metadata: Some(HashMap::from([("team".to_owned(), "sre".to_owned())])),
+                metadata: RunMetadata::from_iter([("team".to_owned(), "sre".to_owned())]),
             }),
             span: agent_stream(),
             ..on_session("s1", "q")
@@ -4845,7 +4900,7 @@ mod spans {
             .start(StartRun {
                 caller: Some(Caller {
                     user: Some(String::new()),
-                    metadata: Some(HashMap::new()),
+                    metadata: RunMetadata::default(),
                 }),
                 span: agent_stream(),
                 ..on_session("s1", "q")

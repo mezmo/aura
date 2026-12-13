@@ -986,6 +986,7 @@ impl AgentRuntime {
             chat: query.chat.clone(),
             status: query.status,
             pending_approval: query.pending_approval,
+            metadata: query.metadata.clone(),
             limit: query.limit.get() + 1,
             after: query.after,
         };

@@ -9,7 +9,7 @@
 
 mod fold;
 
-use aura_events::run::{CheckpointRef, Liveness, SessionEventRef};
+use aura_events::run::{CheckpointRef, Liveness, RunMetadata, SessionEventRef};
 use aura_events::{RunId, SessionId, Timestamp, TokenUsage};
 use serde::{Deserialize, Serialize};
 
@@ -50,6 +50,8 @@ pub struct RunDetails {
     pub pending_approvals: Vec<DecisionId>,
     /// Where a parked run's checkpoint is.
     pub checkpoint: Option<CheckpointRef>,
+    /// The metadata the run's caller gave its start.
+    pub metadata: RunMetadata,
 }
 
 impl RunFacts {
@@ -117,6 +119,8 @@ pub struct RunFilter {
     pub status: Option<RunStatus>,
     /// Whether the run is waiting on an approval.
     pub pending_approval: Option<bool>,
+    /// Pairs the run's metadata holds every one of.
+    pub metadata: RunMetadata,
     /// The most runs to return.
     pub limit: usize,
     /// The last run id of the previous page.
@@ -130,6 +134,7 @@ impl Default for RunFilter {
             chat: None,
             status: None,
             pending_approval: None,
+            metadata: RunMetadata::default(),
             limit: DEFAULT_RUN_LIST_LIMIT,
             after: None,
         }
@@ -158,6 +163,7 @@ impl RunFilter {
             && self
                 .pending_approval
                 .is_none_or(|pending| pending == waiting)
+            && facts.run().metadata.holds_all_pairs(&self.metadata)
     }
 }
 
@@ -347,6 +353,7 @@ mod tests {
             },
             pending_approvals: vec![DecisionId::generate()],
             checkpoint: Some(CheckpointRef::new("run:abc").unwrap()),
+            metadata: RunMetadata::default(),
         };
         let on_lane = RunFacts::from_parts(
             RunSession::Lane(Lane::new(
@@ -407,6 +414,7 @@ mod tests {
                 latest_event: accepted,
                 pending_approvals: Vec::new(),
                 checkpoint: None,
+                metadata: RunMetadata::default(),
             },
         }
     }
@@ -550,6 +558,39 @@ mod tests {
             !in_c1.matches(&on(RunSession::Plain(lane("c1", 0).id()), 5, Running)),
             "a plain session named for a lane is not a lane"
         );
+    }
+
+    fn metadata(pairs: &[(&str, &str)]) -> RunMetadata {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn a_run_filter_on_metadata_matches_only_runs_holding_every_pair() {
+        let mut run = on(RunSession::Plain(id("s1")), 1, RunStatus::Running);
+        run.run.metadata = metadata(&[("team", "sre"), ("thread", "t1")]);
+        let run_without_metadata = on(RunSession::Plain(id("s2")), 2, RunStatus::Running);
+        let selects = |pairs: &[(&str, &str)], facts: &RunFacts| {
+            RunFilter {
+                metadata: metadata(pairs),
+                ..RunFilter::default()
+            }
+            .matches(facts)
+        };
+
+        assert!(selects(&[], &run));
+        assert!(
+            selects(&[], &run_without_metadata),
+            "no pairs selects every run"
+        );
+        assert!(selects(&[("team", "sre")], &run));
+        assert!(selects(&[("team", "sre"), ("thread", "t1")], &run));
+        assert!(!selects(&[("team", "sre"), ("thread", "t2")], &run));
+        assert!(!selects(&[("team", "SRE")], &run), "values match exactly");
+        assert!(!selects(&[("Team", "sre")], &run), "keys match exactly");
+        assert!(!selects(&[("team", "sre")], &run_without_metadata));
     }
 
     #[test]
