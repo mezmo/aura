@@ -234,7 +234,11 @@ async fn a_lane_with_a_claimant_is_skipped() {
     ));
     let home = lane("c1", 0).session_id();
 
-    let claim = h.runtime.attach(&home, Attach::claiming()).await.unwrap();
+    let claim = h
+        .runtime
+        .attach(&home, Attach::claiming(ClaimToken::mint()))
+        .await
+        .unwrap();
     let run = h.runtime.start(on_chat("c1", "q")).await.unwrap();
     assert_eq!(h.lane_of(run), 1);
     h.ended(run).await;
@@ -248,9 +252,9 @@ async fn a_lane_with_a_claimant_is_skipped() {
 }
 
 /// A claim on a lane that is dropped while its attach event is being
-/// appended comes off the lane at once. So the conversation's next start
-/// takes that lane instead of the one after it. The attach event is
-/// journaled afterwards, followed by its detach.
+/// appended does not hold the lane, since its event is not journaled. So
+/// the conversation's next start takes that lane instead of the one after
+/// it. The attach event is journaled afterwards, followed by its detach.
 #[tokio::test]
 async fn a_lane_whose_claim_was_dropped_mid_append_takes_the_next_start() {
     let gate = Arc::new(Notify::new());
@@ -267,7 +271,8 @@ async fn a_lane_whose_claim_was_dropped_mid_append_takes_the_next_start() {
 
     let dropped = tokio::time::timeout(
         Duration::from_millis(20),
-        h.runtime.attach(&home, Attach::claiming()),
+        h.runtime
+            .attach(&home, Attach::claiming(ClaimToken::mint())),
     )
     .await;
     assert!(dropped.is_err(), "the attach was still appending its event");
@@ -305,12 +310,15 @@ async fn a_start_on_a_conversation_with_every_lane_busy_is_refused() {
 
     let first = h
         .runtime
-        .start_attached(on_chat("c1", "q"), Attach::claiming())
+        .start_attached(on_chat("c1", "q"), Attach::claiming(ClaimToken::mint()))
         .await
         .unwrap();
     let claim = h
         .runtime
-        .attach(&lane("c1", 1).session_id(), Attach::claiming())
+        .attach(
+            &lane("c1", 1).session_id(),
+            Attach::claiming(ClaimToken::mint()),
+        )
         .await
         .unwrap();
     let third = h.runtime.start(on_chat("c1", "q")).await.unwrap();
@@ -359,7 +367,7 @@ async fn a_start_on_a_conversation_with_every_lane_busy_is_refused() {
     }
     match h
         .runtime
-        .start_attached(on_chat("c1", "q"), Attach::claiming())
+        .start_attached(on_chat("c1", "q"), Attach::claiming(ClaimToken::mint()))
         .await
     {
         Err(StartError::ConversationBusy { lanes, .. }) => assert_eq!(*lanes, expected),
@@ -668,7 +676,10 @@ async fn a_claimed_start_attaches_to_its_lane_before_the_run_starts() {
         mut subscription,
     } = h
         .runtime
-        .start_attached(on_chat("c1", "q"), Attach::claiming().present())
+        .start_attached(
+            on_chat("c1", "q"),
+            Attach::claiming(ClaimToken::mint()).present(),
+        )
         .await
         .unwrap();
 
@@ -713,10 +724,14 @@ async fn a_claimed_start_on_a_busy_session_is_refused() {
     ));
     let s = chat("s1");
 
-    let claim = h.runtime.attach(&s, Attach::claiming()).await.unwrap();
+    let claim = h
+        .runtime
+        .attach(&s, Attach::claiming(ClaimToken::mint()))
+        .await
+        .unwrap();
     match h
         .runtime
-        .start_attached(on_session("s1", "q"), Attach::claiming())
+        .start_attached(on_session("s1", "q"), Attach::claiming(ClaimToken::mint()))
         .await
     {
         Err(StartError::AlreadyClaimed { by }) => assert_eq!(by, claim.observer().id),
@@ -728,7 +743,7 @@ async fn a_claimed_start_on_a_busy_session_is_refused() {
     let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
     match h
         .runtime
-        .start_attached(on_session("s1", "q"), Attach::claiming())
+        .start_attached(on_session("s1", "q"), Attach::claiming(ClaimToken::mint()))
         .await
     {
         Err(StartError::RunInProgress(live)) => assert_eq!(live, run),
@@ -740,7 +755,7 @@ async fn a_claimed_start_on_a_busy_session_is_refused() {
 
     let admitted = h
         .runtime
-        .start_attached(on_session("s1", "q"), Attach::claiming())
+        .start_attached(on_session("s1", "q"), Attach::claiming(ClaimToken::mint()))
         .await
         .unwrap();
     assert_eq!(admitted.session, RunSession::Plain(s.clone()));
@@ -750,6 +765,67 @@ async fn a_claimed_start_on_a_busy_session_is_refused() {
     );
     assert_eq!(*h.preparer.prepared.lock().unwrap(), ["a", "a"]);
     admitted.subscription.detach().await;
+}
+
+/// A claiming attach counted on a chat's first lane before a chat start's
+/// `Accepted` lands first. The start took the lane, since the attach had
+/// not landed when the lane was picked, and its claim is checked at its
+/// `Accepted`'s turn: it is refused with the attach's observer, writes
+/// nothing, and tries no other lane.
+#[tokio::test]
+async fn a_claim_landing_before_a_chat_starts_accepted_refuses_the_start() {
+    let gate = Arc::new(Notify::new());
+    let h = harness_gating(
+        TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]),
+        DEFAULT_RETENTION,
+        &gate,
+        observer_attached,
+    );
+    let home = lane("c1", 0).session_id();
+    let mut competing = Box::pin(
+        h.runtime
+            .attach(&home, Attach::claiming(ClaimToken::mint())),
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), competing.as_mut())
+            .await
+            .is_err(),
+        "the competing attach's event is being appended"
+    );
+    let start = tokio::spawn({
+        let runtime = Arc::clone(&h.runtime);
+        async move {
+            runtime
+                .start_attached(on_chat("c1", "q"), Attach::claiming(ClaimToken::mint()))
+                .await
+                .map(|admitted| admitted.run)
+        }
+    });
+    eventually("the start is admitted on the first lane", || {
+        h.runtime.session_state(&home) == Some(AgentState::Preparing)
+    })
+    .await;
+
+    gate.notify_one();
+    let competing = competing.await.expect("the competing claim lands");
+    let started = tokio::time::timeout(PATIENCE, start)
+        .await
+        .expect("the start is answered")
+        .unwrap();
+    match started {
+        Err(StartError::AlreadyClaimed { by }) => assert_eq!(by, competing.observer().id),
+        other => panic!("expected AlreadyClaimed, got {other:?}"),
+    }
+    assert_eq!(kinds(&h.journal(&home).await), ["observer_attached"]);
+    for number in 1..LANES_PER_CONVERSATION {
+        let other_lane = lane("c1", u8::try_from(number).unwrap()).session_id();
+        assert!(
+            h.journal(&other_lane).await.is_empty(),
+            "lane {number} was not tried"
+        );
+    }
+    assert!(h.preparer.prepared.lock().unwrap().is_empty());
+    drop(competing);
 }
 
 /// Dropping the subscription from a claimed start detaches the observer.
@@ -762,7 +838,7 @@ async fn dropping_a_claimed_starts_subscription_stops_its_run() {
 
     let admitted = h
         .runtime
-        .start_attached(on_chat("c1", "q"), Attach::claiming())
+        .start_attached(on_chat("c1", "q"), Attach::claiming(ClaimToken::mint()))
         .await
         .unwrap();
     let run = admitted.run;
@@ -859,7 +935,7 @@ async fn a_claimed_starts_run_is_accepted_before_its_observer_attaches() {
         subscription,
     } = h
         .runtime
-        .start_attached(on_chat("c1", "q"), Attach::claiming())
+        .start_attached(on_chat("c1", "q"), Attach::claiming(ClaimToken::mint()))
         .await
         .unwrap();
     h.ended(run).await;
@@ -954,7 +1030,7 @@ async fn a_claimed_start_whose_accepted_is_refused_fails_and_frees_its_lane() {
 
     let refused = h
         .runtime
-        .start_attached(on_chat("c1", "q"), Attach::claiming())
+        .start_attached(on_chat("c1", "q"), Attach::claiming(ClaimToken::mint()))
         .await;
     assert!(
         matches!(
@@ -991,7 +1067,7 @@ async fn a_claimed_start_whose_accepted_is_refused_fails_and_frees_its_lane() {
         subscription,
     } = h
         .runtime
-        .start_attached(on_chat("c1", "q"), Attach::claiming())
+        .start_attached(on_chat("c1", "q"), Attach::claiming(ClaimToken::mint()))
         .await
         .unwrap();
     assert_eq!(session.id(), home, "the next start takes the freed lane");
@@ -1030,7 +1106,7 @@ async fn a_claimed_start_whose_attach_is_refused_stops_its_run() {
                     },
                     ..on_chat("c1", "q")
                 },
-                Attach::claiming(),
+                Attach::claiming(ClaimToken::mint()),
             )
             .await;
         assert!(
@@ -1073,7 +1149,7 @@ async fn a_claimed_start_dropped_while_attaching_stops_its_run() {
     let dropped = tokio::time::timeout(
         Duration::from_millis(20),
         h.runtime
-            .start_attached(on_chat("c1", "q"), Attach::claiming()),
+            .start_attached(on_chat("c1", "q"), Attach::claiming(ClaimToken::mint())),
     )
     .await;
     assert!(dropped.is_err(), "the attach was still being appended");

@@ -1,5 +1,6 @@
 //! The SSE body of the two events routes.
 
+use std::borrow::Cow;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -247,12 +248,14 @@ pub(super) fn opened_with_gap(
     }
 }
 
-/// The given item as the events routes send it. In a run's `failed` event,
-/// the run's own error is replaced by the [`client_error_message`] that
-/// chat completions send for that error, for the model of the run's agent
-/// and under the server's `debug_provider_errors`. When the run's agent is
-/// not known, the message gives [`UNKNOWN_MODEL`] as the model. Every other
-/// item is returned unchanged. The journal keeps the run's own error.
+/// The given item as the events routes send it. An `observer_attached`
+/// event goes without its claim token hash. In a run's `failed` event, the
+/// run's own error is replaced by the [`client_error_message`] that chat
+/// completions send for that error, for the model of the run's agent and
+/// under the server's `debug_provider_errors`. When the run's agent is not
+/// known, the message gives [`UNKNOWN_MODEL`] as the model. Every other item
+/// is returned unchanged. The journal keeps the hash and the run's own
+/// error.
 pub(super) async fn item_for_clients(state: &AppState, item: JournalItem) -> JournalItem {
     match item {
         JournalItem::Recorded(event) => {
@@ -262,13 +265,19 @@ pub(super) async fn item_for_clients(state: &AppState, item: JournalItem) -> Jou
     }
 }
 
-/// The given event as the runtime's routes send it: a run's `failed` event
-/// with its error replaced, as [`item_for_clients`] describes, and any other
-/// event unchanged.
+/// The given event as the runtime's routes send it: an attach without its
+/// claim token hash ([`SessionEvent::without_claim_token_hash`]), a run's
+/// `failed` event with its error replaced, as [`item_for_clients`]
+/// describes, and any other event unchanged.
 pub(super) async fn event_for_clients(
     state: &AppState,
     event: Arc<SessionEvent>,
 ) -> Arc<SessionEvent> {
+    let without_hash = match event.without_claim_token_hash() {
+        Cow::Owned(without_hash) => Some(without_hash),
+        Cow::Borrowed(_) => None,
+    };
+    let event = without_hash.map_or(event, Arc::new);
     let SessionEventPayload::Lifecycle(LifecycleEvent::Failed { error, usage }) = &event.payload
     else {
         return event;
@@ -394,6 +403,11 @@ pub(super) fn envelope_frame(item: &JournalItem) -> Option<Bytes> {
             }
         },
         JournalItem::Gap { resumed_at } => Some(gap_message(*resumed_at)),
+        // An entry this binary cannot decode goes to the client as the
+        // store holds it, so a claim token hash inside it goes out too. That
+        // is acceptable: the hash is keyed with a key the process that wrote
+        // it kept only in memory, and a hash grants nothing, since the
+        // server only compares the hash of a token a client presents.
         JournalItem::Unknown { raw, .. } => Some(message(None, raw)),
         JournalItem::StoreUnreadable { .. } => None,
     }

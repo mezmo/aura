@@ -5,10 +5,52 @@
 //! connections are opened with them. A prepared agent is therefore bound to
 //! the request that prepared it as far as those headers go, and can only serve
 //! another request that forwards the same values.
+//!
+//! The claim token a request presents is read here too, since it is the
+//! request header no agent may see.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use aura_config::{Config, DecisionRouteConfig, McpServerConfig};
+use aura_events::claim::{ClaimToken, MalformedClaimToken};
+use aura_events::header_names::{CLAIM_TOKEN, NEVER_FORWARDED};
+
+/// The request's headers an agent may see, as the name-to-value map a start
+/// or an agent build takes. A header in [`NEVER_FORWARDED`] is left out, so
+/// no `headers_from_request` mapping can forward it, and so is a header
+/// whose value is not valid text.
+pub fn headers_an_agent_may_see(headers: &http::HeaderMap) -> HashMap<String, String> {
+    headers
+        .iter()
+        .filter(|(name, _)| !NEVER_FORWARDED.contains(&name.as_str()))
+        .filter_map(|(name, value)| {
+            value
+                .to_str()
+                .ok()
+                .map(|value| (name.to_string(), value.to_owned()))
+        })
+        .collect()
+}
+
+/// Reads the `x-aura-claim-token` header into a [`ClaimToken`]. No header
+/// gives none. A header sent more than once, or one that is not a UUID in
+/// its hyphenated form, is an error.
+pub fn claim_token_from_headers(
+    headers: &http::HeaderMap,
+) -> Result<Option<ClaimToken>, MalformedClaimToken> {
+    let mut values = headers.get_all(CLAIM_TOKEN).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(MalformedClaimToken);
+    }
+    value
+        .to_str()
+        .map_err(|_| MalformedClaimToken)?
+        .parse()
+        .map(Some)
+}
 
 /// The inbound request headers `headers_from_request` mappings read, with the
 /// values the preparing request carried.
@@ -231,5 +273,48 @@ api_key = "k"
             Some("x-user-token"),
             "the static fallback the agent connected with is not this request's token",
         );
+    }
+
+    #[test]
+    fn an_agent_sees_every_header_but_the_never_forwarded_ones() {
+        let mut request = http::HeaderMap::new();
+        for name in NEVER_FORWARDED {
+            request.insert(
+                http::HeaderName::from_static(name),
+                http::HeaderValue::from_static("secret"),
+            );
+        }
+        request.insert("x-user-token", http::HeaderValue::from_static("t1"));
+        request.insert(
+            "x-chat-session-id",
+            http::HeaderValue::from_static("chat-1"),
+        );
+        request.insert(
+            "x-not-text",
+            http::HeaderValue::from_bytes(b"\xff").unwrap(),
+        );
+
+        let seen = headers_an_agent_may_see(&request);
+        assert_eq!(
+            seen,
+            headers(&[("x-user-token", "t1"), ("x-chat-session-id", "chat-1")])
+        );
+        assert!(NEVER_FORWARDED.contains(&aura_events::header_names::CLAIM_TOKEN));
+    }
+
+    #[test]
+    fn a_mapping_naming_a_never_forwarded_header_forwards_nothing() {
+        let config = config(
+            &[("x-forward", aura_events::header_names::CLAIM_TOKEN)],
+            &[],
+        );
+        let mut request = http::HeaderMap::new();
+        request.insert(
+            aura_events::header_names::CLAIM_TOKEN,
+            http::HeaderValue::from_static("0191e8c0-1111-7000-8000-00000000abcd"),
+        );
+        let forwarded =
+            ForwardedHeaders::resolve(&config, Some(&headers_an_agent_may_see(&request)));
+        assert!(forwarded.as_request().is_empty());
     }
 }

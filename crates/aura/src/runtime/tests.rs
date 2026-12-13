@@ -772,6 +772,18 @@ impl Harness {
         record.facts()
     }
 
+    /// How many attaches, detaches and stops are counted on the given
+    /// session and not yet finished, or 0 for a session the runtime does not
+    /// hold. An attach is counted from its registration, before its event
+    /// lands and its observer joins the session.
+    fn session_writes_under_way(&self, session: &SessionId) -> usize {
+        self.runtime
+            .shared
+            .lock_sessions()
+            .get(session)
+            .map_or(0, |record| record.session_writes().under_way())
+    }
+
     /// Everything the store holds for `session`.
     async fn journal(&self, session: &SessionId) -> Vec<Arc<SessionEvent>> {
         self.journals
@@ -3494,7 +3506,7 @@ async fn every_kind_of_runs_row_is_the_fold_of_its_journal() {
                 },
                 ..StartRun::new("q")
             },
-            Attach::claiming(),
+            Attach::claiming(ClaimToken::mint()),
         )
         .await
         .unwrap();
@@ -3761,9 +3773,11 @@ async fn a_run_stopped_by_a_refused_event_fails_once_the_store_takes_appends_aga
 }
 
 /// A second writer fences the session's journal while a run's ending is
-/// written. The ending is not tried again: one warning says it cannot be
-/// written, the session is freed at once, and the next start runs on a new
-/// journal whose numbers continue after the second writer's event.
+/// written. The ending is not tried again: one error says it cannot be
+/// written, and the session is freed at once. Since its stream will never
+/// hold the run's ending, the session is closed for the rest of the
+/// process: the next start is refused with the conflict, and the session
+/// is not reopened.
 #[tokio::test(start_paused = true)]
 async fn a_fence_while_the_ending_is_written_frees_the_session_without_trying_again() {
     let log = CapturedLog::start();
@@ -3804,13 +3818,17 @@ async fn a_fence_while_the_ending_is_written_frees_the_session_without_trying_ag
     let second_writers = events.last().expect("the second writer's event");
     assert_eq!(kind(second_writers), "text_delta");
     assert_eq!(second_writers.run_id, None);
-    let next = h.runtime.start(on_session("s1", "q")).await.unwrap();
-    let next = h.ended(next).await;
-    assert_eq!(next.run().status, RunStatus::Finished);
+    assert!(
+        matches!(
+            h.runtime.start(on_session("s1", "q")).await,
+            Err(StartError::Store(SessionStoreError::Conflict { .. }))
+        ),
+        "a closed session takes no start"
+    );
     assert_eq!(
-        next.run().first_event.seq,
-        second_writers.seq.next(),
-        "the next run's journal goes on after the second writer's event"
+        h.journal(&session).await.last().map(|event| event.seq),
+        Some(second_writers.seq),
+        "the refused start wrote nothing"
     );
 }
 
@@ -5072,7 +5090,7 @@ mod spans {
 
         let claim = h
             .runtime
-            .attach(&session, Attach::claiming())
+            .attach(&session, Attach::claiming(ClaimToken::mint()))
             .await
             .unwrap();
         let run = h

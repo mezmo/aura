@@ -867,6 +867,7 @@ fn an_event_naming_another_run_or_no_run_changes_nothing() {
             None,
             SessionEventPayload::Lifecycle(LifecycleEvent::ObserverAttached {
                 observer: observer(),
+                claim_token_hash: None,
             }),
         ),
     ] {
@@ -974,6 +975,7 @@ fn no_event_after_the_ending_changes_the_facts() {
             run_id,
             LifecycleEvent::ObserverAttached {
                 observer: observer(),
+                claim_token_hash: None,
             },
         ),
         events.agent(run_id, text("late")),
@@ -1016,6 +1018,7 @@ fn every_event_of_the_run_becomes_its_newest_event() {
             run_id,
             LifecycleEvent::ObserverAttached {
                 observer: observer(),
+                claim_token_hash: None,
             },
         ),
         events.lifecycle(
@@ -1097,6 +1100,7 @@ fn an_event_older_than_the_runs_newest_changes_nothing() {
         run_id,
         LifecycleEvent::ObserverAttached {
             observer: observer(),
+            claim_token_hash: None,
         },
     );
     let request = events.agent(run_id, requested(&decision.to_string()));

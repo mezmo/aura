@@ -1105,7 +1105,11 @@ async fn a_held_session_reports_its_observers() {
         .attach(&s1, Attach::collecting().present())
         .await
         .unwrap();
-    let _claiming = h.runtime.attach(&s1, Attach::claiming()).await.unwrap();
+    let _claiming = h
+        .runtime
+        .attach(&s1, Attach::claiming(ClaimToken::mint()))
+        .await
+        .unwrap();
 
     let observers = ObserverCounts {
         collecting: 1,

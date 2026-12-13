@@ -17,6 +17,7 @@ use aura::session_store::{
     SessionStoreError, StoreFault,
 };
 use aura_events::agent::AgentEventPayload;
+use aura_events::claim::ClaimToken;
 use aura_events::run::{
     CancelCause, LifecycleEvent, Liveness, LivenessPolicy, RunMetadata, SessionEventPayload,
     SessionEventRef,
@@ -1844,7 +1845,7 @@ mod event_streams {
         ended(&state, run).await;
         let holder = state
             .runtime
-            .attach(&session_id("s1"), Attach::claiming())
+            .attach(&session_id("s1"), Attach::claiming(ClaimToken::mint()))
             .await
             .expect("the holder claims the session");
         let claimant = holder.observer().id.to_string();
@@ -4354,6 +4355,77 @@ url = "{uri}/mcp"
         ended(&state, run_in(&summary)).await;
     }
 
+    /// A `headers_from_request` mapping that names the claim token header
+    /// forwards nothing for it, though the start carries one. The other
+    /// mapping shows the MCP server got the start's forwarded headers.
+    #[tokio::test]
+    async fn a_mapping_naming_the_claim_token_header_forwards_nothing_from_a_start() {
+        let stand_in = wiremock::MockServer::start().await;
+        let forwarding = aura_config::load_config_from_str(&format!(
+            r#"
+[agent]
+name = "{AGENT}"
+system_prompt = "You answer."
+
+[agent.llm]
+provider = "openai"
+api_key = "test-key"
+model = "gpt-4o-mini"
+base_url = "{uri}/v1"
+
+[mcp.servers.stand_in]
+transport = "http_streamable"
+url = "{uri}/mcp"
+
+[mcp.servers.stand_in.headers_from_request]
+"X-Tenant-Token" = "x-tenant"
+"X-Forwarded-Claim" = "{claim_token}"
+"#,
+            uri = stand_in.uri(),
+            claim_token = aura_events::header_names::CLAIM_TOKEN,
+        ))
+        .expect("the config loads");
+        let state = Arc::new(AppState::for_tests(vec![forwarding]));
+        let mut headers = HeaderMap::new();
+        headers.insert("x-tenant", HeaderValue::from_static("acme"));
+        headers.insert(
+            aura_events::header_names::CLAIM_TOKEN,
+            HeaderValue::from_str(&ClaimToken::mint().hyphenated()).unwrap(),
+        );
+
+        let summary = accepted_summary(
+            post_start_with_headers(&state, &json!({ "messages": prompt() }), headers).await,
+        )
+        .await;
+
+        let mcp_request = tokio::time::timeout(PATIENCE, async {
+            loop {
+                let received = stand_in
+                    .received_requests()
+                    .await
+                    .expect("the stand-in records requests");
+                if let Some(request) = received
+                    .into_iter()
+                    .find(|request| request.url.path() == "/mcp")
+                {
+                    return request;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the MCP server gets a request in time");
+        assert_eq!(
+            mcp_request
+                .headers
+                .get("x-tenant-token")
+                .map(|value| value.to_str().expect("a text header")),
+            Some("acme")
+        );
+        assert_eq!(mcp_request.headers.get("x-forwarded-claim"), None);
+        ended(&state, run_in(&summary)).await;
+    }
+
     #[tokio::test]
     async fn a_start_after_a_drain_is_503_as_the_server_answers_while_it_shuts_down() {
         let stores = Stores::new();
@@ -5436,6 +5508,71 @@ mod store_refusals {
 
     fn nothing(_: &SessionEventPayload) -> bool {
         false
+    }
+
+    fn observer_detached(payload: &SessionEventPayload) -> bool {
+        matches!(
+            payload,
+            SessionEventPayload::Lifecycle(LifecycleEvent::ObserverDetached { .. })
+        )
+    }
+
+    /// A start on a session whose claim holder has left, while the store
+    /// refuses the holder's detach, waits its turn behind the detach and is
+    /// a 503 once the store refuses the detach again, with no `Accepted`.
+    #[tokio::test]
+    async fn a_start_behind_a_detach_the_store_refuses_is_503_with_no_accepted() {
+        const SESSION: &str = "cs_0123456789abcdef0123456789abcdef";
+        let gate = Arc::new(Semaphore::new(0));
+        let (state, store) = refusing_state(observer_detached, store_recoverable(), &gate);
+        let session = session_id(SESSION);
+        let holder = state
+            .runtime
+            .attach(&session, Attach::claiming(ClaimToken::mint()))
+            .await
+            .expect("the holder claims the session");
+        drop(holder);
+        eventually("the holder's detach has taken its turn", || {
+            state
+                .runtime
+                .observer_counts(&session)
+                .is_some_and(|counts| counts.claiming == 0)
+        })
+        .await;
+
+        let (status, message, kind) = refusal(
+            post_start(
+                &state,
+                &json!({ "messages": prompt(), "session_id": SESSION }),
+            )
+            .await,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(kind, "service_unavailable");
+        assert!(!message.contains(STORE_TEXT), "{message}");
+        let newest = store
+            .latest(&session)
+            .await
+            .expect("the journal store answers")
+            .expect("the session has events");
+        let entries = store
+            .read(&session, seq(1), newest, 256)
+            .await
+            .expect("the journal store answers");
+        assert!(
+            matches!(
+                &entries[..],
+                [JournalEntry::Event(event)]
+                    if matches!(
+                        event.payload,
+                        SessionEventPayload::Lifecycle(LifecycleEvent::ObserverAttached { .. })
+                    )
+            ),
+            "only the holder's attach is written: {entries:?}"
+        );
+        state.runtime.drain(Duration::ZERO).await;
     }
 
     /// A cancel whose `StopRequested` the store refuses, with a refusal a
@@ -6680,5 +6817,720 @@ mod run_metadata {
             panic!("the lane's first event is the run's `Accepted`: {accepted:?}");
         };
         assert!(metadata.is_empty(), "{metadata:?}");
+    }
+}
+
+mod claim_tokens {
+    use super::lifecycle_stream::get_stream;
+    use super::*;
+
+    /// A session that has had a run, so the events route serves it. Its id
+    /// is a real session id, which a start's `session_id` keeps as it is.
+    const SESSION: &str = "cs_0123456789abcdef0123456789abcdef";
+
+    /// A token a client made: a version 5 UUID from a seed.
+    fn seeded_token() -> String {
+        uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, b"a client's seed")
+            .hyphenated()
+            .to_string()
+    }
+
+    /// A request to the given URI with the given method and, when given,
+    /// the given `x-aura-claim-token` values, one header each.
+    fn request(method: &str, uri: &str, tokens: &[&str]) -> Request<Body> {
+        let mut request = Request::builder().method(method).uri(uri);
+        for token in tokens {
+            request = request.header("x-aura-claim-token", *token);
+        }
+        request.body(Body::empty()).expect("a request")
+    }
+
+    /// `GET /aura/sessions/{SESSION}/events` with the given query and
+    /// tokens.
+    async fn read_session(state: &Arc<AppState>, query: &str, tokens: &[&str]) -> Response {
+        send(
+            state,
+            request(
+                "GET",
+                &format!("/aura/sessions/{SESSION}/events?{query}"),
+                tokens,
+            ),
+        )
+        .await
+    }
+
+    /// The `x-aura-claim-token` a response carries, if any.
+    fn claim_token_of(response: &Response) -> Option<String> {
+        response
+            .headers()
+            .get("x-aura-claim-token")
+            .map(|value| value.to_str().expect("a token is visible ASCII").to_owned())
+    }
+
+    /// A state whose session `SESSION` has had one run, which has ended.
+    async fn state_with_session(stores: &Stores) -> Arc<AppState> {
+        let state = answering_state(stores);
+        let first = start(&state, on_session(SESSION)).await;
+        ended(&state, first).await;
+        state
+    }
+
+    async fn claiming_count(state: &Arc<AppState>) -> u64 {
+        let session = json_body(get(state, &format!("/aura/sessions/{SESSION}")).await).await;
+        session["observers"]["claiming"]
+            .as_u64()
+            .expect("a count of claiming observers")
+    }
+
+    /// A claiming reader that sends no token is told a new version 4 one,
+    /// one that sends its own is told that one back, and a collecting
+    /// reader is told none.
+    #[tokio::test]
+    async fn a_claiming_reader_gets_its_token_and_a_collecting_one_none() {
+        let stores = Stores::new();
+        let state = state_with_session(&stores).await;
+
+        let collector = read_session(&state, "", &[]).await;
+        assert_event_stream(&collector);
+        assert_eq!(claim_token_of(&collector), None);
+
+        let minted = read_session(&state, "claim=true", &[]).await;
+        assert_event_stream(&minted);
+        let token = claim_token_of(&minted).expect("a granted claim is told its token");
+        let parsed = uuid::Uuid::try_parse(&token).expect("a UUID");
+        assert_eq!(parsed.hyphenated().to_string(), token);
+        assert_eq!(parsed.get_version_num(), 4);
+        drop(minted);
+        eventually("the claim has ended", || {
+            state.runtime.claimant(&session_id(SESSION)).is_none()
+        })
+        .await;
+
+        let seeded = seeded_token();
+        let own = read_session(&state, "claim=true", &[&seeded]).await;
+        assert_event_stream(&own);
+        assert_eq!(claim_token_of(&own), Some(seeded));
+        drop((collector, own));
+    }
+
+    /// A second claiming reader with the claim's token joins the claim,
+    /// and a third with another token is a 409. A HEAD answers the same
+    /// way and tells no token.
+    #[tokio::test]
+    async fn a_reader_with_the_claims_token_joins_it_and_one_with_another_is_409() {
+        let stores = Stores::new();
+        let state = state_with_session(&stores).await;
+        let token = seeded_token();
+
+        let first = read_session(&state, "claim=true", &[&token]).await;
+        assert_event_stream(&first);
+        let second = read_session(&state, "claim=true&presence=true", &[&token]).await;
+        assert_event_stream(&second);
+        assert_eq!(claim_token_of(&second), Some(token.clone()));
+        assert_eq!(claiming_count(&state).await, 2);
+
+        let other = ClaimToken::mint().hyphenated();
+        let (status, message, kind) =
+            refusal(read_session(&state, "claim=true", &[&other]).await).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(kind, "session_claimed");
+        let oldest = state
+            .runtime
+            .claimant(&session_id(SESSION))
+            .expect("the session is claimed");
+        assert!(message.contains(oldest.as_str()), "{message}");
+        assert_eq!(
+            refusal(read_session(&state, "claim=true", &[]).await)
+                .await
+                .2,
+            "session_claimed"
+        );
+
+        let uri = format!("/aura/sessions/{SESSION}/events?claim=true");
+        let joining = send(&state, request("HEAD", &uri, &[&token])).await;
+        assert_event_stream(&joining);
+        assert_eq!(claim_token_of(&joining), None, "HEAD tells no token");
+        for tokens in [vec![other.as_str()], vec![]] {
+            let refused = send(&state, request("HEAD", &uri, &tokens)).await;
+            assert_eq!(refused.status(), StatusCode::CONFLICT, "HEAD {tokens:?}");
+        }
+        assert_eq!(claiming_count(&state).await, 2, "HEAD attached nothing");
+        drop((first, second));
+    }
+
+    /// Two claiming readers with different tokens at once, on a session
+    /// with no claim: one is granted the claim and the other is a 409, and
+    /// the session's journal holds the one granted reader's attach.
+    #[tokio::test]
+    async fn of_two_readers_claiming_with_different_tokens_at_once_one_is_409() {
+        let stores = Stores::new();
+        let state = state_with_session(&stores).await;
+        let first_token = ClaimToken::mint().hyphenated();
+        let second_token = ClaimToken::mint().hyphenated();
+
+        let first_tokens = [first_token.as_str()];
+        let second_tokens = [second_token.as_str()];
+        let (first, second) = tokio::join!(
+            read_session(&state, "claim=true", &first_tokens),
+            read_session(&state, "claim=true", &second_tokens),
+        );
+        let (granted, refused) = if first.status() == StatusCode::OK {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        assert_event_stream(&granted);
+        let (status, _, kind) = refusal(refused).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(kind, "session_claimed");
+
+        let journal = session_id(SESSION);
+        let newest = stores
+            .journals
+            .latest(&journal)
+            .await
+            .expect("the journal store answers")
+            .expect("the session has events");
+        let attaches = stores
+            .journals
+            .read(&journal, seq(1), newest, 256)
+            .await
+            .expect("the journal store answers")
+            .into_iter()
+            .filter(|entry| {
+                matches!(
+                    entry,
+                    JournalEntry::Event(event)
+                        if matches!(
+                            event.payload,
+                            SessionEventPayload::Lifecycle(LifecycleEvent::ObserverAttached { .. })
+                        )
+                )
+            })
+            .count();
+        assert_eq!(attaches, 1);
+        assert_eq!(claiming_count(&state).await, 1);
+        drop(granted);
+    }
+
+    /// A journal store that holds every observer attach until its gate is
+    /// notified.
+    struct AttachHoldingJournalStore {
+        inner: InMemoryJournalStore,
+        gate: Arc<tokio::sync::Notify>,
+        /// How many attaches have reached the store.
+        attaches_held: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl JournalStore for AttachHoldingJournalStore {
+        async fn append(
+            &self,
+            session: &SessionId,
+            expected: Option<SequenceNumber>,
+            id: SessionEventId,
+            run_id: Option<RunId>,
+            at: Timestamp,
+            payload: SessionEventPayload,
+        ) -> Result<Arc<aura_events::run::SessionEvent>, SessionStoreError> {
+            if matches!(
+                payload,
+                SessionEventPayload::Lifecycle(LifecycleEvent::ObserverAttached { .. })
+            ) {
+                self.attaches_held.fetch_add(1, Ordering::SeqCst);
+                self.gate.notified().await;
+            }
+            self.inner
+                .append(session, expected, id, run_id, at, payload)
+                .await
+        }
+
+        async fn read(
+            &self,
+            session: &SessionId,
+            from: SequenceNumber,
+            to: SequenceNumber,
+            limit: usize,
+        ) -> Result<Vec<JournalEntry>, SessionStoreError> {
+            self.inner.read(session, from, to, limit).await
+        }
+
+        async fn latest(
+            &self,
+            session: &SessionId,
+        ) -> Result<Option<SequenceNumber>, SessionStoreError> {
+            self.inner.latest(session).await
+        }
+    }
+
+    /// A claiming reader whose attach lands while a start without the
+    /// claim's token is admitted and waits to append its run's `Accepted`:
+    /// the start is a 409 `session_claimed`, and no second `Accepted` is
+    /// written.
+    #[tokio::test]
+    async fn a_start_whose_session_is_claimed_before_its_accepted_is_409() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let store = Arc::new(AttachHoldingJournalStore {
+            inner: InMemoryJournalStore::new(),
+            gate: Arc::clone(&gate),
+            attaches_held: AtomicUsize::new(0),
+        });
+        let count_of_runs = AtomicUsize::new(0);
+        let state = state_over_runtime_stores(
+            vec![config(AGENT)],
+            RuntimeStores {
+                runs: Arc::new(InMemoryRunStore::new()),
+                journals: Arc::clone(&store) as Arc<dyn JournalStore>,
+                skills: Arc::new(InMemorySkillInvocationStore::new()),
+            },
+            move |_, run| {
+                let n = count_of_runs.fetch_add(1, Ordering::SeqCst) + 1;
+                answering(run, &format!("answer {n}"))
+            },
+        );
+        let first = start(&state, on_session(SESSION)).await;
+        ended(&state, first).await;
+
+        let token = seeded_token();
+        let reader = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move { read_session(&state, "claim=true", &[&token]).await }
+        });
+        eventually("the claiming reader's attach is in the store", || {
+            store.attaches_held.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        let start = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move {
+                post_start(
+                    &state,
+                    &json!({ "messages": prompt(), "session_id": SESSION }),
+                )
+                .await
+            }
+        });
+        eventually("the start is admitted", || {
+            state.runtime.session_state(&session_id(SESSION)) == Some(AgentState::Preparing)
+        })
+        .await;
+
+        gate.notify_one();
+        let reader = tokio::time::timeout(PATIENCE, reader)
+            .await
+            .expect("the reader is answered")
+            .unwrap();
+        assert_event_stream(&reader);
+        let (status, _, kind) = refusal(
+            tokio::time::timeout(PATIENCE, start)
+                .await
+                .expect("the start is answered")
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(kind, "session_claimed");
+
+        let journal = session_id(SESSION);
+        let newest = store
+            .latest(&journal)
+            .await
+            .expect("the journal store answers")
+            .expect("the session has events");
+        let accepted = store
+            .read(&journal, seq(1), newest, 256)
+            .await
+            .expect("the journal store answers")
+            .into_iter()
+            .filter(|entry| {
+                matches!(
+                    entry,
+                    JournalEntry::Event(event)
+                        if matches!(
+                            event.payload,
+                            SessionEventPayload::Lifecycle(LifecycleEvent::Accepted { .. })
+                        )
+                )
+            })
+            .count();
+        assert_eq!(accepted, 1, "only the first run was accepted");
+        drop(reader);
+    }
+
+    /// Two readers hold one claim on a session whose run is under
+    /// `cancel`. The first leaving writes its detach and nothing more, and
+    /// the run goes on. The second leaving writes `ClaimsExhausted`, and
+    /// the run is stopped as `Unclaimed`.
+    #[tokio::test]
+    async fn claims_exhausted_waits_for_the_last_reader_with_the_token() {
+        let stores = Stores::new();
+        let gate = Arc::new(Semaphore::new(0));
+        let state = gated_state(&stores, &gate);
+        let summary = accepted_summary(
+            post_start(
+                &state,
+                &json!({
+                    "messages": prompt(),
+                    "session_id": SESSION,
+                    "liveness_policy": "cancel",
+                }),
+            )
+            .await,
+        )
+        .await;
+        let run = run_in(&summary);
+        running(&state, run).await;
+        let token = seeded_token();
+        let mut first = SseReader::new(read_session(&state, "claim=true", &[&token]).await);
+        first.take(1).await;
+        let mut second = SseReader::new(read_session(&state, "claim=true", &[&token]).await);
+        second.take(1).await;
+
+        let lifecycle_kinds = || async {
+            let journal = session_id(SESSION);
+            let newest = stores
+                .journals
+                .latest(&journal)
+                .await
+                .expect("the journal store answers")
+                .expect("the session has events");
+            stores
+                .journals
+                .read(&journal, seq(1), newest, 256)
+                .await
+                .expect("the journal store answers")
+                .into_iter()
+                .filter_map(|entry| match entry {
+                    JournalEntry::Event(event) => match &event.payload {
+                        SessionEventPayload::Lifecycle(LifecycleEvent::ObserverDetached {
+                            ..
+                        }) => Some("observer_detached"),
+                        SessionEventPayload::Lifecycle(LifecycleEvent::ClaimsExhausted) => {
+                            Some("claims_exhausted")
+                        }
+                        _ => None,
+                    },
+                    JournalEntry::Undecodable { .. } => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        drop(first);
+        tokio::time::timeout(PATIENCE, async {
+            while lifecycle_kinds().await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the first reader's detach is written in time");
+        assert_eq!(lifecycle_kinds().await, ["observer_detached"]);
+        assert_eq!(
+            running(&state, run).await.run().status,
+            RunStatus::Running,
+            "the claim holds while the second reader stays"
+        );
+
+        drop(second);
+        assert_eq!(ended(&state, run).await.run().status, RunStatus::Cancelled);
+        assert_eq!(
+            lifecycle_kinds().await,
+            ["observer_detached", "observer_detached", "claims_exhausted"]
+        );
+        let ending = ending_of(&state, SESSION, run).await;
+        assert!(
+            matches!(
+                ending,
+                LifecycleEvent::Cancelled {
+                    cause: CancelCause::Unclaimed,
+                    ..
+                }
+            ),
+            "{ending:?}"
+        );
+    }
+
+    /// A start on a claimed session is a 202 with the claim's token, and a
+    /// 409 without it or with another. A start that sends a token on a
+    /// session nobody claims runs, and takes no claim.
+    #[tokio::test]
+    async fn a_start_with_the_claims_token_runs_and_one_without_it_is_409() {
+        let stores = Stores::new();
+        let state = state_with_session(&stores).await;
+        let body = json!({ "messages": prompt(), "session_id": SESSION });
+        let token = seeded_token();
+        let claim = read_session(&state, "claim=true", &[&token]).await;
+        assert_event_stream(&claim);
+
+        let token_headers = |token: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "x-aura-claim-token",
+                HeaderValue::from_str(token).expect("a header value"),
+            );
+            headers
+        };
+        for headers in [
+            HeaderMap::new(),
+            token_headers(&ClaimToken::mint().hyphenated()),
+        ] {
+            let (status, _, kind) =
+                refusal(post_start_with_headers(&state, &body, headers).await).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(kind, "session_claimed");
+        }
+
+        let summary =
+            accepted_summary(post_start_with_headers(&state, &body, token_headers(&token)).await)
+                .await;
+        assert_eq!(session_in(&summary), SESSION);
+        assert_eq!(
+            ended(&state, run_in(&summary)).await.run().status,
+            RunStatus::Finished
+        );
+        assert_eq!(claiming_count(&state).await, 1, "the start took no claim");
+        drop(claim);
+        eventually("the claim has ended", || {
+            state.runtime.claimant(&session_id(SESSION)).is_none()
+        })
+        .await;
+
+        let unclaimed = accepted_summary(
+            post_start_with_headers(
+                &state,
+                &json!({ "messages": prompt(), "session_id": "unclaimed" }),
+                token_headers(&token),
+            )
+            .await,
+        )
+        .await;
+        ended(&state, run_in(&unclaimed)).await;
+        let session = json_body(
+            get(
+                &state,
+                &format!("/aura/sessions/{}", session_in(&unclaimed)),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            session["observers"],
+            json!({ "collecting": 0, "claiming": 0, "present": 0 }),
+            "a start takes no claim, with a token or without"
+        );
+    }
+
+    /// A malformed token is a 400 on every route that reads it, before
+    /// anything else is looked at: a start with a body that is not JSON
+    /// gets the token's 400, as does an events request for a session that
+    /// does not exist. A well-formed token where it means nothing, on the
+    /// run events route or on a session's events without `claim=true`, is a
+    /// 400 too. None of these writes anything.
+    #[tokio::test]
+    async fn a_malformed_token_or_one_that_means_nothing_is_400() {
+        let stores = Stores::new();
+        let state = state_with_session(&stores).await;
+        let run = state
+            .runtime
+            .runs(&aura::runtime::RunQuery::default())
+            .await
+            .expect("the run store answers")
+            .runs()[0]
+            .facts()
+            .run()
+            .run_id;
+        let before = stores
+            .journals
+            .latest(&session_id(SESSION))
+            .await
+            .expect("the journal store answers");
+        let valid = seeded_token();
+        let malformed: [&[&str]; 6] = [
+            &["0191e8c011117000800000000000abcd"],
+            &["{0191e8c0-1111-7000-8000-00000000abcd}"],
+            &["urn:uuid:0191e8c0-1111-7000-8000-00000000abcd"],
+            &["not a token"],
+            &[""],
+            &[valid.as_str(), valid.as_str()],
+        ];
+        for tokens in malformed {
+            for (method, uri) in [
+                ("GET", format!("/aura/sessions/{SESSION}/events?claim=true")),
+                (
+                    "HEAD",
+                    format!("/aura/sessions/{SESSION}/events?claim=true"),
+                ),
+                ("GET", "/aura/sessions/nope/events?claim=true".to_owned()),
+                ("GET", format!("/aura/runs/{run}/events")),
+                ("HEAD", format!("/aura/runs/{run}/events")),
+            ] {
+                let response = send(&state, request(method, &uri, tokens)).await;
+                assert_eq!(
+                    response.status(),
+                    StatusCode::BAD_REQUEST,
+                    "{method} {uri} {tokens:?}"
+                );
+                if method == "GET" {
+                    let (_, message, kind) = refusal(response).await;
+                    assert_eq!(kind, "invalid_request_error");
+                    assert!(message.contains("x-aura-claim-token"), "{message}");
+                    assert!(message.contains("hyphenated"), "{message}");
+                }
+            }
+            let mut start = Request::post("/aura/runs").header("content-type", "application/json");
+            for token in tokens {
+                start = start.header("x-aura-claim-token", *token);
+            }
+            let (status, message, _) = refusal(
+                send(
+                    &state,
+                    start.body(Body::from("{not json")).expect("a request"),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "start {tokens:?}");
+            assert!(message.contains("hyphenated"), "{message}");
+        }
+
+        for (method, uri) in [
+            ("GET", format!("/aura/runs/{run}/events")),
+            ("HEAD", format!("/aura/runs/{run}/events")),
+            ("GET", format!("/aura/sessions/{SESSION}/events")),
+            (
+                "HEAD",
+                format!("/aura/sessions/{SESSION}/events?presence=true"),
+            ),
+        ] {
+            let response = send(&state, request(method, &uri, &[&valid])).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "{method} {uri} with a token"
+            );
+            if method == "GET" {
+                let (_, message, _) = refusal(response).await;
+                assert!(message.contains("x-aura-claim-token"), "{message}");
+            }
+        }
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            stores
+                .journals
+                .latest(&session_id(SESSION))
+                .await
+                .expect("the journal store answers"),
+            before,
+            "nothing was written to the session"
+        );
+        assert_eq!(
+            state
+                .runtime
+                .observer_counts(&session_id(SESSION))
+                .unwrap_or_default(),
+            ObserverCounts::default(),
+            "nothing attached"
+        );
+    }
+
+    /// The hash the journal store holds on the session's claiming attach.
+    async fn stored_claim_token_hash(stores: &Stores) -> String {
+        let journal = session_id(SESSION);
+        let newest = stores
+            .journals
+            .latest(&journal)
+            .await
+            .expect("the journal store answers")
+            .expect("the session has events");
+        stores
+            .journals
+            .read(&journal, seq(1), newest, 256)
+            .await
+            .expect("the journal store answers")
+            .into_iter()
+            .find_map(|entry| match entry {
+                JournalEntry::Event(event) => match &event.payload {
+                    SessionEventPayload::Lifecycle(LifecycleEvent::ObserverAttached {
+                        claim_token_hash: Some(hash),
+                        ..
+                    }) => Some(hash.to_hex()),
+                    _ => None,
+                },
+                JournalEntry::Undecodable { .. } => None,
+            })
+            .expect("the claiming attach is journaled with its hash")
+    }
+
+    /// Neither the token nor its hash, which the journal store keeps, goes
+    /// out on the session's events, the run's events or the lifecycle
+    /// stream, though each carries the claiming attach.
+    #[tokio::test]
+    async fn no_stream_sends_the_claim_token_or_its_hash() {
+        let stores = Stores::new();
+        let gate = Arc::new(Semaphore::new(0));
+        let state = gated_state(&stores, &gate);
+        let mut lifecycle = SseReader::new(get_stream(&state, "/aura/sessions").await);
+        let run = start(&state, on_session(SESSION)).await;
+        running(&state, run).await;
+        let token = seeded_token();
+        let claim = read_session(&state, "claim=true", &[&token]).await;
+        assert_event_stream(&claim);
+        let hash = stored_claim_token_hash(&stores).await;
+        gate.add_permits(1);
+        ended(&state, run).await;
+
+        let secrets = [
+            token.clone(),
+            token.replace('-', ""),
+            hash.clone(),
+            "claim_token".to_owned(),
+        ];
+        let assert_no_secret = |surface: &str, messages: &[SseMessage]| {
+            let attaches = messages
+                .iter()
+                .filter(|message| message.data.to_string().contains("observer_attached"))
+                .count();
+            assert!(attaches > 0, "{surface} carries the claiming attach");
+            for message in messages {
+                let text = message.data.to_string();
+                for secret in &secrets {
+                    assert!(!text.contains(secret.as_str()), "{surface}: {text}");
+                }
+            }
+        };
+
+        let mut lifecycle_messages = Vec::new();
+        loop {
+            let message = lifecycle.next().await.expect("the stream is still open");
+            let ends_run = message.data["event"]["run_id"] == json!(run.to_string())
+                && message.data["event"]["payload"]["event"]["type"] == "finished";
+            lifecycle_messages.push(message);
+            if ends_run {
+                break;
+            }
+        }
+        assert_no_secret("the lifecycle stream", &lifecycle_messages);
+
+        let run_events = SseReader::new(get(&state, &format!("/aura/runs/{run}/events")).await)
+            .rest()
+            .await;
+        assert_no_secret("the run's events", &run_events);
+
+        let mut session_events = SseReader::new(read_session(&state, "", &[]).await);
+        let mut messages = Vec::new();
+        loop {
+            let message = session_events
+                .next()
+                .await
+                .expect("the stream is still open");
+            let ends_run = message.data["run_id"] == json!(run.to_string())
+                && message.data["payload"]["event"]["type"] == "finished";
+            messages.push(message);
+            if ends_run {
+                break;
+            }
+        }
+        assert_no_secret("the session's events", &messages);
+        drop(claim);
     }
 }

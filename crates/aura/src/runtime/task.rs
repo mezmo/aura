@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use aura_config::Config;
 use aura_events::agent::{AgentEvent, AgentEventPayload};
+use aura_events::claim::ClaimTokenHash;
 use aura_events::run::{
     CancelCause, CheckpointRef, LifecycleEvent, SessionEvent, SessionEventPayload,
 };
@@ -20,7 +21,7 @@ use tokio::time::Instant;
 use tracing::Instrument;
 
 use crate::hitl::DecisionId;
-use crate::journal::{RefusedWrite, SessionJournal, SessionRefusals};
+use crate::journal::{JournalEventKind, RefusedWrite, SessionJournal, SessionRefusals};
 use crate::passthrough_tool::PASSTHROUGH_MARKER;
 use crate::provider_agent::{FinalResponseInfo, StreamError, StreamItem, StreamedUserContent};
 use crate::session_store::{SessionStoreError, SkillLogKey, decision_id_from_event_text};
@@ -30,7 +31,7 @@ use crate::streaming_request_hook::{BilledUsage, UsageState, resolve_billed_usag
 
 use super::otel::{RunMode, RunSpan};
 use super::prepare::{PrepareRequest, PreparedForRun};
-use super::record::{EmittedEnding, RefusalThatStoppedRun, RunRecord, SessionRecord};
+use super::record::{EmittedEnding, RefusalThatStoppedRun, RunRecord, SessionRecord, SessionWrite};
 use super::{Caller, Shared, StartRun};
 
 /// How long a stopped run's stream is given to end on its own.
@@ -76,6 +77,10 @@ impl Outcome {
 /// After the run's span closes, the tracer is flushed, and only then is the
 /// run held for the retention window.
 ///
+/// A run the session's claim refused at its `Accepted` has nothing to end
+/// and nothing to keep: [`drop_run_refused_by_claim`] lets it go at once,
+/// and the task ends there.
+///
 /// If executing the run panics, [`end`] ends it as it ends any other failed
 /// run, and frees the session. If writing the ending panics before the
 /// session is freed, [`fail_after_ending_panicked`] journals a `Failed`
@@ -87,6 +92,7 @@ pub(super) async fn run(
     record: Arc<RunRecord>,
     config: Config,
     start: StartRun,
+    turn_for_accepted: TurnForAccepted,
     preparing: tracing::Span,
 ) {
     let span = start.span.clone();
@@ -97,6 +103,7 @@ pub(super) async fn run(
         &record,
         &config,
         start,
+        turn_for_accepted,
         preparing,
         &mut traced,
     );
@@ -108,6 +115,10 @@ pub(super) async fn run(
             Outcome::failed(error)
         }
     };
+    if record.claimant_that_refused_run().is_some() {
+        drop_run_refused_by_claim(&shared, &session, &record);
+        return;
+    }
     let traced = traced.as_ref().map(|attributes| (attributes, &span));
     let ending = AssertUnwindSafe(end(&shared, &session, &record, outcome, traced)).catch_unwind();
     let ended = match traced {
@@ -186,6 +197,34 @@ async fn fail_after_ending_panicked(
     }
 }
 
+/// Lets go of a run the session's claim refused at its `Accepted`. The run
+/// wrote nothing and was never prepared, so there is no ending to write, no
+/// approval to cancel and nothing to read back. The runtime lets go of its
+/// record and frees the session's live slot before the run settles, so a
+/// caller woken by the settling finds no run held and no run live. The run
+/// is not held for a retention window, and the session is let go if that
+/// leaves it holding nothing.
+///
+/// A drain that abandoned the run first writes its ending itself, and then
+/// nothing is done here.
+fn drop_run_refused_by_claim(shared: &Shared, session: &SessionRecord, record: &RunRecord) {
+    if !record.begin_ending() {
+        return;
+    }
+    record.close_to_stops();
+    {
+        let _admitted = shared.lock_admission();
+        shared
+            .runs
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&record.id);
+        free(shared, &mut session.lock(), record);
+    }
+    record.settle();
+    shared.let_go_if_idle(&session.id);
+}
+
 /// If `record` is the session's live run, clears it from the session and
 /// takes one off the runtime's count of live runs. Returns whether `record`
 /// was the live run.
@@ -198,6 +237,15 @@ fn free(shared: &Shared, state: &mut super::record::SessionState, record: &RunRe
         .live_runs
         .send_modify(|live| *live = live.saturating_sub(1));
     true
+}
+
+/// What a run's `Accepted` is checked against before it is appended.
+pub(super) enum AcceptedClaimCheck {
+    /// Nothing: the run is accepted whatever the session's claim.
+    Skipped,
+    /// The session's claim, against the hash of the token the start
+    /// presented, or no token.
+    AgainstToken(Option<ClaimTokenHash>),
 }
 
 /// When the run's timeout expires, and the timeout itself.
@@ -214,11 +262,31 @@ struct Deadline {
 /// which copies the agent's content and tool results onto the run's event
 /// channel. Returns how the run came out. [`end`] writes the ending.
 ///
-/// The `Accepted` is the run's first event. The task appends it without
-/// waiting for any observer write, so an attach, detach or stop that is
-/// waiting for the `Accepted` never holds it up. If the journal refuses the
-/// `Accepted`, or the event cannot be built because the lane's conversation
-/// runs another agent, the run fails without preparing its agent.
+/// The `Accepted` is the run's first event. It waits its turn in the
+/// session's line of writes, behind every attach, detach and stop counted
+/// before the run was admitted. An attach, detach or stop counted after
+/// that names the run and waits for its `Accepted`, so it is behind the run
+/// in the line and never holds the `Accepted` up. A refused write that
+/// holds up the line while the run waits ends the run with no `Accepted`,
+/// as does a refused `Accepted` or an event that cannot be built because
+/// the lane's conversation runs another agent. In each case the run fails
+/// without preparing its agent. A run stopped while it waits is accepted
+/// at its turn and then ends as its stop says; a drain that gives up on it
+/// aborts its task.
+///
+/// At its turn the run takes the journal's append lock, and the checks below
+/// and the `Accepted`'s append are made under that one hold:
+///
+/// - A session closed for the rest of the process (see
+///   `Shared::close_session`) refuses the run with the refusal that closed
+///   it, which goes on the run's record as the refusal that stopped the run.
+/// - With [`AcceptedClaimCheck::AgainstToken`], the session's claim is
+///   checked. The claim is the one the session's landed attach and detach
+///   events give, so the check is made in the journal's order. A claim held
+///   with another token refuses the run: nothing is written, and the claim's
+///   oldest holder goes on the run's record. `run` then lets the run go.
+///
+/// Either refusal ends the run without preparing its agent.
 ///
 /// Preparing the agent runs inside the `preparing` span, so what it logs
 /// belongs to the caller's trace. Once the agent is prepared, the run's span
@@ -226,12 +294,14 @@ struct Deadline {
 /// run. The caller has to declare the `run.id` field when it creates the
 /// span, because a span records only the fields it declares. `traced` is
 /// set to the attributes the span records.
+#[allow(clippy::too_many_arguments)]
 async fn execute(
     shared: &Shared,
     session: &SessionRecord,
     record: &Arc<RunRecord>,
     config: &Config,
     start: StartRun,
+    turn_for_accepted: TurnForAccepted,
     preparing: tracing::Span,
     traced: &mut Option<RunSpan>,
 ) -> Outcome {
@@ -271,11 +341,54 @@ async fn execute(
 
     let ready: Result<_, Outcome> = async {
         let accepted = run_session.accepted_event(&agent_id, liveness, metadata);
-        if let Err(refused) = session
-            .journal
+        let TurnForAccepted {
+            write,
+            mut refusals,
+            claim_check,
+        } = turn_for_accepted;
+        tokio::select! {
+            biased;
+            Some(refused) = refusals.next_holding_up_the_line() => {
+                tracing::warn!(run_id = %record.id, journal_error = %refused.error, "the session journal refused a write ahead of the run's Accepted; the run is not accepted");
+                return Err(Outcome {
+                    journal_error: Some(keep_refusal_that_stopped_run(record, refused)),
+                    ..Outcome::default()
+                });
+            }
+            () = write.turn() => {}
+        }
+        let permit = session.journal.append_permit().await;
+        if let Some(refusal) = shared.refusal_of_closed_session(&session.id) {
+            drop(permit);
+            tracing::warn!(run_id = %record.id, journal_error = %refusal, "the session is closed for the rest of the process; the run is not accepted");
+            record.set_refusal_that_stopped_run(RefusalThatStoppedRun {
+                refusal: refusal.clone(),
+                newest_recorded_number: session.journal.latest(),
+                kind: JournalEventKind::Accepted,
+            });
+            return Err(Outcome {
+                journal_error: Some(refusal),
+                ..Outcome::default()
+            });
+        }
+        if let AcceptedClaimCheck::AgainstToken(presented) = claim_check {
+            let refusing_claimant = session
+                .lock()
+                .observers
+                .claimant_refusing(presented.as_ref())
+                .cloned();
+            if let Some(claimant) = refusing_claimant {
+                drop(permit);
+                let refusal = format!("the session's claim, held by observer `{claimant}`, refuses the run");
+                record.set_claimant_that_refused_run(claimant);
+                return Err(Outcome::failed(refusal));
+            }
+        }
+        let appended = permit
             .append_returning_refused_write(Some(record.id), SessionEventPayload::Lifecycle(accepted))
-            .await
-        {
+            .await;
+        drop(write);
+        if let Err(refused) = appended {
             tracing::warn!(run_id = %record.id, journal_error = %refused.error, "the session journal refused the run's Accepted event");
             return Err(Outcome {
                 journal_error: Some(keep_refusal_that_stopped_run(record, refused)),
@@ -553,6 +666,15 @@ async fn session_writes_done_unless_refused(
     }
 }
 
+/// What a run's `Accepted` waits for and is checked against: the run's
+/// place in its session's line of writes, counted when the run is admitted,
+/// the session's refusals, followed from then, and the claim check.
+pub(super) struct TurnForAccepted {
+    pub(super) write: SessionWrite,
+    pub(super) refusals: SessionRefusals,
+    pub(super) claim_check: AcceptedClaimCheck,
+}
+
 /// How the given run ends before its `Started`, after a wait for its
 /// session's writes, or `None` when it goes on to start. A stopped run ends
 /// as its stop says. Otherwise a refusal during the wait keeps the run from
@@ -588,11 +710,13 @@ fn keep_refusal_that_stopped_run(record: &RunRecord, refused: RefusedWrite) -> S
     let RefusedWrite {
         error,
         newest_recorded_number,
+        kind,
         ..
     } = refused;
     record.set_refusal_that_stopped_run(RefusalThatStoppedRun {
         refusal: error.clone(),
         newest_recorded_number,
+        kind,
     });
     error
 }

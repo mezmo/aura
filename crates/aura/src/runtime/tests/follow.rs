@@ -1063,20 +1063,15 @@ async fn a_refused_attach_does_not_arm_the_fallback() {
 }
 
 /// A run whose ending is given up because a second writer fenced its
-/// journal (two writers detected) is followed after the session is
-/// reopened on a new journal, on a subscription that moved to it. The
-/// follower gets the run's recorded items in order, from the subscription's
-/// first, and ends with word that the ending was given up.
+/// journal (two writers detected) is followed only after it settled, once
+/// its session is closed and the subscription's last item says the store
+/// cannot be read. A start on the session is refused. The follower gets
+/// the run's recorded items in order, from the subscription's first, and
+/// ends with word that the ending was given up.
 #[tokio::test(start_paused = true)]
-async fn a_run_followed_across_a_reopen_ends_as_given_up() {
+async fn a_run_followed_after_its_session_closed_ends_as_given_up() {
     let (h, refusing) = harness_refusing(
-        TestPreparer::new(
-            &["a"],
-            vec![
-                Prepared::Fake(vec![says("hello")]),
-                Prepared::Fake(Vec::new()),
-            ],
-        ),
+        TestPreparer::new(&["a"], vec![Prepared::Fake(vec![says("hello")])]),
         run_ending,
         Refusal::Conflict,
     );
@@ -1085,9 +1080,13 @@ async fn a_run_followed_across_a_reopen_ends_as_given_up() {
     refusing.arm(1);
     let fenced = h.runtime.start(on_session("s1", "q")).await.unwrap();
     h.settled(fenced).await;
-    // The start reopens the session on a new journal.
-    let next = h.runtime.start(on_session("s1", "q")).await.unwrap();
-    h.ended(next).await;
+    assert!(
+        matches!(
+            h.runtime.start(on_session("s1", "q")).await,
+            Err(StartError::Store(SessionStoreError::Conflict { .. }))
+        ),
+        "the session is closed"
+    );
 
     let items = read_to_end(h.runtime.follow_run(&fenced, watching)).await;
 

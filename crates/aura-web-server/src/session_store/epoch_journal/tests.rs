@@ -289,6 +289,7 @@ fn observer_attached() -> SessionEventPayload {
             kind: ObserverKind::Collecting,
             presence: true,
         },
+        claim_token_hash: None,
     })
 }
 

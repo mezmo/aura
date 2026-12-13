@@ -489,7 +489,7 @@ impl SessionEventStream {
     /// the first attach of the stream's kind after the event the attach is
     /// known to come after, if one was given.
     fn note_attach_of_this_stream(&mut self, event: &SessionEvent) {
-        if let SessionEventPayload::Lifecycle(LifecycleEvent::ObserverAttached { observer }) =
+        if let SessionEventPayload::Lifecycle(LifecycleEvent::ObserverAttached { observer, .. }) =
             &event.payload
             && self.unread_attach_of_this_stream == Some(observer.kind)
             && self

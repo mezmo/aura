@@ -10,6 +10,7 @@ use aura::runtime::{
     SessionPage, SessionQuery, SessionSnapshot,
 };
 use aura::session_store::{RunDetails, RunStatus};
+use aura_events::claim::ClaimToken;
 use aura_events::run::{
     CheckpointRef, Liveness, LivenessPolicy, MetadataPairsError, RunMetadata, SessionEvent,
     SessionEventRef,
@@ -434,11 +435,11 @@ fn event_from_after_pair(
 
 impl SessionEventsQuery {
     /// The observer the query asks for, reading from the given cursor. It
-    /// claims the session when `claim=true` and only collects otherwise. It
-    /// has presence when `presence=true`.
-    pub fn attach(&self, from: Cursor) -> Attach {
+    /// claims the session with the given token when `claim=true`, and only
+    /// collects otherwise. It has presence when `presence=true`.
+    pub fn attach(&self, from: Cursor, claim_token: ClaimToken) -> Attach {
         let observer = if self.claim {
-            Attach::claiming()
+            Attach::claiming(claim_token)
         } else {
             Attach::collecting()
         };
@@ -615,6 +616,7 @@ mod tests {
     use aura::journal::Cursor;
     use aura::runtime::{AgentStateKind, Attach, PageLimit, RunQuery, SessionQuery};
     use aura::session_store::RunStatus;
+    use aura_events::claim::ClaimToken;
     use aura_events::run::SessionEventRef;
     use aura_events::{RunId, SequenceNumber, SessionEventId, SessionId};
     use axum::extract::Query;
@@ -918,14 +920,20 @@ mod tests {
         for (query, expected) in [
             ("", Attach::collecting().from(from)),
             ("presence=true", Attach::collecting().present().from(from)),
-            ("claim=true", Attach::claiming().from(from)),
+            (
+                "claim=true",
+                Attach::claiming(ClaimToken::mint()).from(from),
+            ),
             (
                 "claim=true&presence=true",
-                Attach::claiming().present().from(from),
+                Attach::claiming(ClaimToken::mint()).present().from(from),
             ),
         ] {
             assert_eq!(
-                format!("{:?}", session_events_query(query).attach(from)),
+                format!(
+                    "{:?}",
+                    session_events_query(query).attach(from, ClaimToken::mint())
+                ),
                 format!("{expected:?}"),
                 "`{query}`"
             );

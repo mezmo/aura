@@ -1663,6 +1663,7 @@ mod tests {
                 },
                 LifecycleEvent::ObserverAttached {
                     observer: observer.clone(),
+                    claim_token_hash: Some(aura_events::claim::ClaimTokenHash::from_bytes([1; 32])),
                 },
                 LifecycleEvent::ObserverDetached {
                     observer,

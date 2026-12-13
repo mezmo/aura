@@ -7,14 +7,14 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
-use aura_events::run::{CancelCause, LifecycleEvent, Liveness, SessionEventPayload};
+use aura_events::run::{CancelCause, LifecycleEvent, Liveness, ObserverId, SessionEventPayload};
 use aura_events::{RunId, SequenceNumber, SessionId, TokenCount, TokenUsage};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::conversation::RunSession;
-use crate::journal::{EmittedEvent, SessionJournal, SessionRefusals};
+use crate::journal::{EmittedEvent, JournalEventKind, SessionJournal, SessionRefusals};
 use crate::run_context::{Attendance, RunContext};
 use crate::session_store::{RunFacts, RunStatus, SessionStoreError};
 use crate::streaming_request_hook::UsageState;
@@ -35,8 +35,8 @@ pub(crate) struct SessionRecord {
     session_writes: Arc<SessionWrites>,
 }
 
-/// Observer attaches and detaches, and runs' `StopRequested` events, under
-/// way on a session, not yet on its stream.
+/// Runs' `Accepted` events, observer attaches and detaches, and runs'
+/// `StopRequested` events, under way on a session, not yet on its stream.
 #[derive(Default)]
 pub(super) struct SessionWrites {
     queue: Mutex<WriteQueue>,
@@ -72,9 +72,16 @@ impl SessionWrites {
             finished: false,
         }
     }
+
+    /// How many writes are counted and not yet finished.
+    #[cfg(test)]
+    pub(super) fn under_way(&self) -> usize {
+        self.queue().unfinished.len()
+    }
 }
 
-/// One attach, detach or stop counted among a session's writes.
+/// One run's `Accepted`, attach, detach or stop counted among a session's
+/// writes.
 pub(super) struct SessionWrite {
     writes: Arc<SessionWrites>,
     /// The write's place in the session's order.
@@ -84,8 +91,8 @@ pub(super) struct SessionWrite {
 
 impl SessionWrite {
     /// Waits until every write counted before this one is finished, so the
-    /// session's attaches, detaches and stops reach its stream in the order
-    /// they were counted.
+    /// session's `Accepted` events, attaches, detaches and stops reach its
+    /// stream in the order they were counted.
     pub(super) async fn turn(&self) {
         loop {
             let notified = self.writes.ended.notified();
@@ -183,9 +190,9 @@ impl SessionRecord {
             && self.session_writes.queue().unfinished.is_empty()
     }
 
-    /// Counts one more attach or detach as being written, and returns it
-    /// numbered after every write counted before it. Called with the
-    /// session's state locked, alongside the change it records.
+    /// Counts one more write as under way, and returns it numbered after
+    /// every write counted before it. Called with the session's state
+    /// locked, alongside the change it records.
     pub(super) fn begin_session_write(&self) -> SessionWrite {
         self.session_writes.begin()
     }
@@ -248,6 +255,9 @@ pub(crate) struct RunRecord {
     emitted_ending: watch::Sender<Option<Arc<EmittedEnding>>>,
     /// The journal store's refusal that stopped the run.
     refusal_that_stopped_run: watch::Sender<Option<Arc<RefusalThatStoppedRun>>>,
+    /// The oldest holder of the session's claim that refused the run's
+    /// `Accepted`.
+    claimant_that_refused_run: OnceLock<ObserverId>,
     /// The refused tries of the journal the run was admitted on.
     journal_refusals: SessionRefusals,
     /// The run's context.
@@ -269,6 +279,8 @@ pub(crate) struct RefusalThatStoppedRun {
     pub(crate) refusal: SessionStoreError,
     /// The newest number the session's journal had given.
     pub(crate) newest_recorded_number: Option<SequenceNumber>,
+    /// What the refused write was.
+    pub(crate) kind: JournalEventKind,
 }
 
 /// Follows one run's activity.
@@ -309,9 +321,14 @@ impl StopRequestedWrite {
     /// it to the session's journal, once every write counted before this
     /// one is finished, until the journal store takes it (see
     /// [`SessionJournal::append_until_recorded`]). A run never accepted gets
-    /// no `StopRequested`.
+    /// no `StopRequested`: its counted write is finished, and the session is
+    /// let go if it then holds nothing, since a run never accepted can be
+    /// let go before this stop is done.
     pub(super) async fn journal(self, shared: &Shared) {
         let Acceptance::Accepted = self.record.wait_for_acceptance().await else {
+            let session_id = self.record.session().id();
+            drop(self);
+            shared.let_go_if_idle(&session_id);
             return;
         };
         // The run's ending waits for this write, so its session is still
@@ -405,6 +422,7 @@ impl RunRecord {
             ending: watch::Sender::new(Ending::Unclaimed),
             emitted_ending: watch::Sender::new(None),
             refusal_that_stopped_run: watch::Sender::new(None),
+            claimant_that_refused_run: OnceLock::new(),
             journal_refusals,
             context: Mutex::new(None),
             activity: watch::Sender::new(0),
@@ -698,6 +716,18 @@ impl RunRecord {
             .borrow()
             .as_ref()
             .map(Arc::clone)
+    }
+
+    /// Keeps the given observer as the oldest holder of the session's claim
+    /// that refused the run's `Accepted`. Set once, before the run settles.
+    pub(super) fn set_claimant_that_refused_run(&self, claimant: ObserverId) {
+        let _ = self.claimant_that_refused_run.set(claimant);
+    }
+
+    /// The oldest holder of the session's claim that refused the run's
+    /// `Accepted`, or `None` when no claim refused it.
+    pub(super) fn claimant_that_refused_run(&self) -> Option<&ObserverId> {
+        self.claimant_that_refused_run.get()
     }
 
     /// A receiver that sees every change to the refusal that stopped the

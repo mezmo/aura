@@ -1,4 +1,5 @@
-//! Names of the HTTP response headers the server sets for its clients.
+//! Names of the HTTP headers the server sets for its clients, or reads
+//! from them.
 
 /// The run that answers a chat completion served from the runtime.
 pub const RUN_ID: &str = "x-aura-run-id";
@@ -6,3 +7,11 @@ pub const RUN_ID: &str = "x-aura-run-id";
 /// The runtime session the run is on. It is one of the chat's lanes, named
 /// the way the runtime API names sessions.
 pub const SESSION_ID: &str = "x-aura-session-id";
+
+/// The token a session's claim is held with, in its hyphenated form.
+pub const CLAIM_TOKEN: &str = "x-aura-claim-token";
+
+/// The request headers AURA never forwards to another connection, such as
+/// an MCP server or a HITL webhook, whatever a `headers_from_request`
+/// mapping names.
+pub const NEVER_FORWARDED: &[&str] = &[CLAIM_TOKEN];

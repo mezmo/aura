@@ -6,6 +6,8 @@
 //! - the append of an attach event to settle, by a dropped attach whose
 //!   event was being appended
 //! - a run's `StopRequested` to write, by the run's first stop
+//! - a closed session's subscriptions to end once a run settles, by the
+//!   give-up of part of that run's ending (see `Shared::close_session`)
 //!
 //! Each chore runs on a task of its own, so a write that stalls on one
 //! session holds up no other.
@@ -18,14 +20,14 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinSet};
 
 use super::Shared;
-use super::observe::{Detached, DroppedAttach};
-use super::record::StopRequestedWrite;
+use super::observe::{DroppedAttach, PendingDetach};
+use super::record::{RunRecord, StopRequestedWrite};
 
 /// Work handed to the recorder.
 pub(super) enum Chore {
     /// An observer's detach, to write to its session's stream.
     Detach {
-        detached: Detached,
+        pending: PendingDetach,
         recorded: oneshot::Sender<()>,
     },
     /// A session to let go if it holds nothing.
@@ -35,18 +37,25 @@ pub(super) enum Chore {
     DroppedAttach(DroppedAttach),
     /// A run's first stop, to write to its session's stream.
     StopRequested(StopRequestedWrite),
+    /// A run whose session is closed, whose session's subscriptions end once
+    /// it settles.
+    CloseSubscriptionsOnceSettled(Arc<RunRecord>),
 }
 
 impl Chore {
-    async fn run(self, shared: Arc<Shared>) {
+    pub(super) async fn run(self, shared: Arc<Shared>) {
         match self {
-            Self::Detach { detached, recorded } => {
-                shared.record_detach(detached, DetachCause::Released).await;
+            Self::Detach { pending, recorded } => {
+                shared.record_detach(pending, DetachCause::Released).await;
                 let _ = recorded.send(());
             }
             Self::LetGo(id) => shared.let_go_if_idle(&id),
             Self::DroppedAttach(dropped) => shared.settle_dropped_attach(dropped).await,
             Self::StopRequested(stop) => stop.journal(&shared).await,
+            Self::CloseSubscriptionsOnceSettled(record) => {
+                record.settled().await;
+                shared.close_subscriptions(&record.session().id());
+            }
         }
     }
 }
@@ -106,5 +115,18 @@ impl Shared {
         if let Some(recorder) = self.recorder.get() {
             recorder.task.abort();
         }
+    }
+
+    /// Takes the recorder's place before it starts, and returns the queue
+    /// of chores handed to it, for a test to run each when it chooses.
+    #[cfg(test)]
+    pub(super) fn hold_chores(&self) -> mpsc::UnboundedReceiver<Chore> {
+        let (chores, queue) = mpsc::unbounded_channel();
+        let task = tokio::spawn(std::future::pending::<()>()).abort_handle();
+        assert!(
+            self.recorder.set(Recorder { chores, task }).is_ok(),
+            "the recorder has not started"
+        );
+        queue
     }
 }

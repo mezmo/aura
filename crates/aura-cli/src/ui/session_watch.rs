@@ -322,7 +322,7 @@ impl SessionRuns {
             return;
         };
         let observer = match lifecycle {
-            LifecycleEvent::ObserverAttached { observer }
+            LifecycleEvent::ObserverAttached { observer, .. }
             | LifecycleEvent::ObserverDetached { observer, .. } => Some(observer.id.clone()),
             LifecycleEvent::ClaimsExhausted | LifecycleEvent::LivenessDecided { .. } => None,
             _ => return,
@@ -848,7 +848,7 @@ fn ask_for_handoff_when_idle(last_ask: &mut Option<(Option<RunId>, Instant)>) {
 /// `None` when the event does not change a claim.
 fn claimants_after(event: &SessionEvent, claimants: usize) -> Option<usize> {
     match &event.payload {
-        SessionEventPayload::Lifecycle(LifecycleEvent::ObserverAttached { observer })
+        SessionEventPayload::Lifecycle(LifecycleEvent::ObserverAttached { observer, .. })
             if observer.kind == ObserverKind::Claiming =>
         {
             Some(claimants + 1)

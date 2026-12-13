@@ -52,7 +52,11 @@ async fn a_refused_claims_exhausted_is_written_until_it_lands_in_order() {
         Refusal::Recoverable,
     );
     let s = session("s1");
-    let claimant = h.runtime.attach(&s, Attach::claiming()).await.unwrap();
+    let claimant = h
+        .runtime
+        .attach(&s, Attach::claiming(ClaimToken::mint()))
+        .await
+        .unwrap();
     let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
     eventually("the run is running", || {
         h.runtime
@@ -443,7 +447,8 @@ async fn an_attach_while_a_live_runs_ending_is_refused_is_not_refused() {
 /// is reopened after a fence (two writers detected) still reads them, then
 /// the other writer's event and the next run's events from the new journal:
 /// every number from its own attach to the next run's ending, in order,
-/// with no gap.
+/// with no gap. The fence comes from a refused attach, which the journal
+/// tries once, so nothing is given up and the session is not closed.
 #[tokio::test(start_paused = true)]
 async fn a_reopened_session_hands_on_the_old_journals_unread_items() {
     let (h, refusing) = harness_refusing(
@@ -451,14 +456,18 @@ async fn a_reopened_session_hands_on_the_old_journals_unread_items() {
             &["a"],
             vec![Prepared::Fake(Vec::new()), Prepared::Fake(Vec::new())],
         ),
-        run_ending,
+        super::observe::observer_attached,
         Refusal::Conflict,
     );
     let s = session("s1");
     let mut watching = h.runtime.attach(&s, Attach::collecting()).await.unwrap();
-    refusing.arm(1);
     let fenced = h.runtime.start(on_session("s1", "q")).await.unwrap();
-    h.settled(fenced).await;
+    h.ended(fenced).await;
+    refusing.arm(1);
+    assert!(
+        h.runtime.attach(&s, Attach::collecting()).await.is_err(),
+        "a second writer fences the journal under the attach"
+    );
     let next = h.runtime.start(on_session("s1", "q")).await.unwrap();
     h.ended(next).await;
 
@@ -498,4 +507,170 @@ async fn a_reopened_session_hands_on_the_old_journals_unread_items() {
         "the other writer's event comes between: {:?}",
         kinds(&read)
     );
+}
+
+/// Every item of the given subscription until it ends.
+async fn read_until_the_end(mut subscription: Subscription) -> Vec<JournalItem> {
+    tokio::time::timeout(PATIENCE, async {
+        let mut read = Vec::new();
+        while let Some(item) = subscription.next().await {
+            read.push(item);
+        }
+        read
+    })
+    .await
+    .expect("the subscription ends")
+}
+
+/// The kind of each recorded item, and `store_unreadable` for word that the
+/// store cannot be read.
+fn item_kinds(items: &[JournalItem]) -> Vec<&'static str> {
+    items
+        .iter()
+        .map(|item| match item {
+            JournalItem::Recorded(event) => kind(event),
+            JournalItem::StoreUnreadable { .. } => "store_unreadable",
+            JournalItem::Gap { .. } => "gap",
+            JournalItem::Unknown { .. } => "unknown",
+        })
+        .collect()
+}
+
+/// Checks that the given session takes no attach of either kind and no
+/// start, each refused with a store request failure.
+async fn assert_closed(h: &Harness, s: &SessionId) {
+    for how in [Attach::claiming(ClaimToken::mint()), Attach::collecting()] {
+        match h.runtime.attach(s, how).await {
+            Err(AttachError::Store(SessionStoreError::Request { .. })) => {}
+            other => panic!("the attach was not refused by the store: {:?}", other.err()),
+        }
+    }
+    match h.runtime.start(on_session(s.as_ref(), "q")).await {
+        Err(StartError::Store(SessionStoreError::Request { .. })) => {}
+        other => panic!("the start was not refused by the store: {other:?}"),
+    }
+}
+
+/// A claim holder's detach is given up, so the session's stream will never
+/// hold it. The session is closed for the rest of the process: a later
+/// attach, claiming or not, and a start are refused with the store's
+/// refusal, and an open subscription ends with word that the store cannot
+/// be read, after the events recorded before the close.
+#[tokio::test(start_paused = true)]
+async fn a_given_up_detach_closes_the_session() {
+    let (h, refusing) = harness_refusing(
+        TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]),
+        observer_detached,
+        Refusal::FailedRequest,
+    );
+    let s = session("s1");
+    let watching = h.runtime.attach(&s, Attach::collecting()).await.unwrap();
+    let holder = h
+        .runtime
+        .attach(&s, Attach::claiming(ClaimToken::mint()))
+        .await
+        .unwrap();
+    refusing.arm(1);
+
+    holder.detach().await;
+
+    assert_eq!(refusing.refusals_made(), 1);
+    assert_eq!(
+        item_kinds(&read_until_the_end(watching).await),
+        ["observer_attached", "observer_attached", "store_unreadable"]
+    );
+    assert_closed(&h, &s).await;
+    assert_eq!(
+        kinds(&h.journal(&s).await),
+        ["observer_attached", "observer_attached"],
+        "nothing is written after the close"
+    );
+}
+
+/// A run's ending is given up, so the session is closed as for a given-up
+/// detach. An open subscription ends once the run settles, after the run's
+/// recorded events.
+#[tokio::test(start_paused = true)]
+async fn a_given_up_run_ending_closes_the_session() {
+    let (h, refusing) = harness_refusing(
+        TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]),
+        run_ending,
+        Refusal::FailedRequest,
+    );
+    let s = session("s1");
+    let watching = h.runtime.attach(&s, Attach::collecting()).await.unwrap();
+    refusing.arm(1);
+    let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    h.settled(run).await;
+
+    let read = item_kinds(&read_until_the_end(watching).await);
+    assert_eq!(read.first(), Some(&"observer_attached"), "{read:?}");
+    assert_eq!(read.last(), Some(&"store_unreadable"), "{read:?}");
+    assert!(read.contains(&"started"), "{read:?}");
+    assert!(!read.contains(&"finished"), "{read:?}");
+    assert_closed(&h, &s).await;
+}
+
+/// An attach the store refuses is tried once and has not happened, so
+/// nothing is given up: the session stays open, and the next attach and
+/// start go ahead.
+#[tokio::test(start_paused = true)]
+async fn a_refused_attach_leaves_the_session_open() {
+    let (h, refusing) = harness_refusing(
+        TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]),
+        super::observe::observer_attached,
+        Refusal::FailedRequest,
+    );
+    let s = session("s1");
+    refusing.arm(1);
+    match h
+        .runtime
+        .attach(&s, Attach::claiming(ClaimToken::mint()))
+        .await
+    {
+        Err(AttachError::Store(SessionStoreError::Request { .. })) => {}
+        other => panic!("the attach was not refused by the store: {:?}", other.err()),
+    }
+
+    let claimant = h
+        .runtime
+        .attach(&s, Attach::claiming(ClaimToken::mint()))
+        .await
+        .expect("the session is open");
+    claimant.detach().await;
+    let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    assert_eq!(h.ended(run).await.run().status, RunStatus::Finished);
+}
+
+/// A detach refused by a journal fenced (two writers detected) is given
+/// up, so the fenced session is closed and not reopened: a start is
+/// refused with the conflict, and the session keeps its fenced journal.
+#[tokio::test(start_paused = true)]
+async fn a_fenced_session_with_a_given_up_detach_is_not_reopened() {
+    let (h, refusing) = harness_refusing(
+        TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]),
+        observer_detached,
+        Refusal::Conflict,
+    );
+    let s = session("s1");
+    let watching = h.runtime.attach(&s, Attach::collecting()).await.unwrap();
+    let holder = h.runtime.attach(&s, Attach::collecting()).await.unwrap();
+    refusing.arm(1);
+    holder.detach().await;
+    assert_eq!(refusing.refusals_made(), 1);
+
+    match h.runtime.start(on_session("s1", "q")).await {
+        Err(StartError::Store(SessionStoreError::Conflict { .. })) => {}
+        other => panic!("the start was not refused with the conflict: {other:?}"),
+    }
+    let record = h
+        .runtime
+        .shared
+        .lock_sessions()
+        .get(&s)
+        .cloned()
+        .expect("the watcher keeps the session held");
+    assert!(record.journal.is_fenced(), "the session was not reopened");
+    let read = item_kinds(&read_until_the_end(watching).await);
+    assert_eq!(read.last(), Some(&"store_unreadable"), "{read:?}");
 }

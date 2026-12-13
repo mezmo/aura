@@ -53,7 +53,7 @@ pub fn lifecycle_note(event: &SessionEvent, scope: NoteScope) -> Option<String> 
         LifecycleEvent::Failed { error, .. } if scope == NoteScope::Watch => {
             format!("run failed: {error}")
         }
-        LifecycleEvent::ObserverAttached { observer } if scope == NoteScope::Watch => {
+        LifecycleEvent::ObserverAttached { observer, .. } if scope == NoteScope::Watch => {
             format!(
                 "{} attached{}",
                 observer_kind(observer.kind),

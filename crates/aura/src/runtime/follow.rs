@@ -96,8 +96,9 @@ enum FollowerWake {
 /// to the emitted ending. Once a refusal has stopped the run, no entry
 /// numbered after that refusal's number is given.
 ///
-/// Each time it is about to wait, and after every item, it reads the run's
-/// record for the other ways it ends (see [`final_items`]). Each of those
+/// Each time it is about to wait, after every item, and before an item that
+/// says the store cannot be read, it reads the run's record for the other
+/// ways it ends (see [`final_items`]). Each of those
 /// waits until the subscription has passed the numbers the record holds for
 /// it, so no recorded event up to them is left out. It waits on the
 /// subscription's next item, a change to the refusal that stopped the run,
@@ -175,6 +176,22 @@ fn follow_run_record(
             match wake {
                 FollowerWake::Item(None) => break,
                 FollowerWake::Item(Some(item)) => {
+                    // The select prefers an item to the record's wake, and a
+                    // closed session's subscription gives this word as the
+                    // run settles, so the record is read again first.
+                    if matches!(item, JournalItem::StoreUnreadable { .. })
+                        && let Some(items) = final_items(
+                            &record,
+                            &subscription,
+                            fallback,
+                            &ending_events_given_as_recorded,
+                        )
+                    {
+                        for item in items {
+                            yield item;
+                        }
+                        break;
+                    }
                     // A refusal set while the follower waited comes before
                     // any entry past its number, so it answers whichever
                     // wake came first.

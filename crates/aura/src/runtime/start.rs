@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use aura_events::claim::ClaimToken;
 use aura_events::run::{Liveness, LivenessPolicy, ObserverId, RunMetadata};
 use aura_events::{RunId, SessionId};
 use rig::completion::Message;
@@ -35,6 +36,8 @@ pub struct StartRun {
     pub metadata: RunMetadata,
     /// Who asked for the run.
     pub caller: Option<Caller>,
+    /// The token the caller presents to show it holds the session's claim.
+    pub claim_token: Option<ClaimToken>,
     /// The run's `agent.stream` span, which the caller creates, or
     /// `Span::none()` for an untraced run.
     pub span: tracing::Span,
@@ -76,7 +79,7 @@ impl std::fmt::Debug for Caller {
 impl StartRun {
     /// A run of `prompt` on a new session with the default agent, no
     /// history, no extra tools, no timeout, the default liveness, and
-    /// `fail_on_agent_mismatch` off.
+    /// `fail_on_agent_mismatch` off, and no claim token.
     pub fn new(prompt: impl Into<String>) -> Self {
         Self {
             agent: None,
@@ -91,6 +94,7 @@ impl StartRun {
             liveness: Liveness::default(),
             metadata: RunMetadata::default(),
             caller: None,
+            claim_token: None,
             span: tracing::Span::none(),
         }
     }
@@ -119,10 +123,11 @@ pub enum StartError {
     /// The session's live run.
     #[error("the session is already running `{0}`; it runs one run at a time")]
     RunInProgress(RunId),
-    /// The session already has a claimant.
+    /// The session's claim is held with another token than the start
+    /// presents.
     #[error("observer `{by}` holds the session's claim")]
     AlreadyClaimed {
-        /// The current claimant.
+        /// The oldest observer holding the claim.
         by: ObserverId,
     },
     /// Every lane of the conversation is busy.

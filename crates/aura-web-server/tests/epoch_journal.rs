@@ -272,7 +272,7 @@ async fn configured_factory_runtime_replays_after_reopen() {
     );
     assert_eq!(attached.run_id, None, "the attach belongs to no run");
     let observer = match &attached.payload {
-        SessionEventPayload::Lifecycle(LifecycleEvent::ObserverAttached { observer }) => {
+        SessionEventPayload::Lifecycle(LifecycleEvent::ObserverAttached { observer, .. }) => {
             observer.clone()
         }
         other => panic!("expected the observer's attach at seq 4, got {other:?}"),

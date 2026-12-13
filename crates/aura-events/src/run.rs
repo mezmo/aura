@@ -73,12 +73,14 @@
 //! [`LifecycleEvent::Started`] carries the prompt, not the history. History
 //! is the run's input, too large to replay to every late observer.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::agent::AgentEvent;
+use crate::claim::ClaimTokenHash;
 use crate::{
     nonempty_string_newtype, RunId, SequenceNumber, SessionEventId, SessionId, Timestamp,
     TokenUsage,
@@ -380,6 +382,10 @@ pub enum LifecycleEvent {
 
     ObserverAttached {
         observer: Observer,
+        /// The hash of the token the observer holds the session's claim
+        /// with.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        claim_token_hash: Option<ClaimTokenHash>,
     },
 
     ObserverDetached {
@@ -525,6 +531,29 @@ pub struct SessionEvent {
 }
 
 impl SessionEvent {
+    /// The event as a client may read it: an `ObserverAttached` without its
+    /// claim token hash, and any other event as it is.
+    pub fn without_claim_token_hash(&self) -> Cow<'_, SessionEvent> {
+        let SessionEventPayload::Lifecycle(LifecycleEvent::ObserverAttached {
+            observer,
+            claim_token_hash: Some(_),
+        }) = &self.payload
+        else {
+            return Cow::Borrowed(self);
+        };
+        Cow::Owned(SessionEvent {
+            session_id: self.session_id.clone(),
+            run_id: self.run_id,
+            id: self.id,
+            seq: self.seq,
+            at: self.at,
+            payload: SessionEventPayload::Lifecycle(LifecycleEvent::ObserverAttached {
+                observer: observer.clone(),
+                claim_token_hash: None,
+            }),
+        })
+    }
+
     /// See [`LifecycleEvent::ends_run`].
     pub fn ends_run(&self) -> bool {
         match &self.payload {
@@ -688,6 +717,7 @@ mod tests {
             None,
             SessionEventPayload::Lifecycle(LifecycleEvent::ObserverAttached {
                 observer: observer(ObserverKind::Collecting, true),
+                claim_token_hash: None,
             }),
         );
 
@@ -695,6 +725,78 @@ mod tests {
         assert!(json.get("run_id").is_none());
         assert_eq!(json["session_id"], "sess_1");
         assert_eq!(roundtrip(&event).run_id, None);
+    }
+
+    /// An `ObserverAttached` stored before it carried a claim token hash
+    /// reads back with none.
+    #[test]
+    fn an_observer_attached_without_a_claim_token_hash_reads_with_none() {
+        let json = json!({
+            "session_id": "sess_1",
+            "id": EVENT,
+            "seq": 1,
+            "at": 1_700_000_000_000_u64,
+            "payload": {
+                "kind": "lifecycle",
+                "event": {
+                    "type": "observer_attached",
+                    "observer": { "id": "obs_1", "kind": "claiming", "presence": false }
+                }
+            }
+        });
+        let event: SessionEvent = serde_json::from_value(json).unwrap();
+        let SessionEventPayload::Lifecycle(LifecycleEvent::ObserverAttached {
+            observer,
+            claim_token_hash,
+        }) = event.payload
+        else {
+            panic!("expected an attach");
+        };
+        assert_eq!(observer.kind, ObserverKind::Claiming);
+        assert_eq!(claim_token_hash, None);
+    }
+
+    /// The stored form keeps a claim's hash, and the form a client reads
+    /// has none. Every other event reads the same in both.
+    #[test]
+    fn the_form_a_client_reads_has_no_claim_token_hash() {
+        let hash = ClaimTokenHash::from_bytes([9; 32]);
+        let claimed = lifecycle(
+            1,
+            LifecycleEvent::ObserverAttached {
+                observer: observer(ObserverKind::Claiming, true),
+                claim_token_hash: Some(hash),
+            },
+        );
+        let stored = serde_json::to_string(&claimed).unwrap();
+        assert!(stored.contains(&hash.to_hex()), "{stored}");
+
+        let for_client = claimed.without_claim_token_hash();
+        assert!(matches!(for_client, Cow::Owned(_)));
+        let sent = serde_json::to_value(&*for_client).unwrap();
+        assert_eq!(
+            sent["payload"]["event"],
+            json!({
+                "type": "observer_attached",
+                "observer": { "id": "obs_1", "kind": "claiming", "presence": true }
+            })
+        );
+        assert_eq!(sent["seq"], 1);
+        assert_eq!(sent["run_id"], RUN);
+
+        let started = lifecycle(
+            2,
+            LifecycleEvent::Started {
+                agent: "sre".to_string(),
+                prompt: "hi".to_string(),
+                timeout: None,
+                liveness: Liveness::default(),
+            },
+        );
+        assert!(matches!(
+            started.without_claim_token_hash(),
+            Cow::Borrowed(_)
+        ));
     }
 
     /// Every lifecycle variant, every cancel cause and every detach cause
@@ -733,6 +835,7 @@ mod tests {
             },
             LifecycleEvent::ObserverAttached {
                 observer: observer(ObserverKind::Claiming, true),
+                claim_token_hash: Some(ClaimTokenHash::from_bytes([7; 32])),
             },
             LifecycleEvent::ObserverDetached {
                 observer: observer(ObserverKind::Collecting, false),
@@ -1439,6 +1542,7 @@ mod tests {
             },
             LifecycleEvent::ObserverAttached {
                 observer: observer(ObserverKind::Collecting, false),
+                claim_token_hash: None,
             },
             LifecycleEvent::ObserverDetached {
                 observer: observer(ObserverKind::Collecting, false),
@@ -1499,6 +1603,7 @@ mod tests {
             },
             LifecycleEvent::ObserverAttached {
                 observer: observer(ObserverKind::Collecting, false),
+                claim_token_hash: None,
             },
             LifecycleEvent::ObserverDetached {
                 observer: observer(ObserverKind::Collecting, false),

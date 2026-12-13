@@ -7,15 +7,19 @@
 //! record to one broadcast that any number of readers can follow.
 
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 
 use aura_events::run::{SessionEvent, SessionEventPayload};
 use futures::Stream;
 use tokio::sync::broadcast;
 
-use crate::journal::JournalProjection;
+use crate::journal::{EmittedEvent, JournalProjection};
+use crate::session_store::SessionStoreError;
 
+use super::Shared;
+
+use super::observe::ObserverProjection;
 use super::projection::RunProjection;
 
 /// Lifecycle events buffered for each reader of
@@ -65,33 +69,55 @@ impl Stream for LifecycleEvents {
     }
 }
 
-/// The [`RunProjection`] followed by the runtime's lifecycle broadcast.
+/// The [`ObserverProjection`] and the [`RunProjection`], followed by the
+/// runtime's lifecycle broadcast, and the runtime that closes a session
+/// whose journal gives up an event.
 pub(super) struct RuntimeProjection {
+    observers: ObserverProjection,
     runs: RunProjection,
     lifecycle: broadcast::Sender<Arc<SessionEvent>>,
+    shared: Weak<Shared>,
 }
 
 impl RuntimeProjection {
     pub(super) fn new(
+        shared: &Arc<Shared>,
+        observers: ObserverProjection,
         runs: RunProjection,
         lifecycle: broadcast::Sender<Arc<SessionEvent>>,
     ) -> Self {
-        Self { runs, lifecycle }
+        Self {
+            observers,
+            runs,
+            lifecycle,
+            shared: Arc::downgrade(shared),
+        }
     }
 }
 
 #[async_trait::async_trait]
 impl JournalProjection for RuntimeProjection {
-    /// Applies the given event to the run projection first, so the run's
+    /// Applies the given event to the session's observers first, so an
+    /// observer is in its session's set once its attach has landed, before
+    /// the journal appends another event. Then applies it to the run
+    /// projection, so the run's
     /// facts, in its record and in the run store, already hold the event
     /// when a reader of the broadcast gets it. A reader that reads the run
     /// or its session after the event then sees the event or something
     /// newer. A lifecycle event then goes to the broadcast, with or without
     /// a run id. Having no reader is not an error.
     async fn apply(&self, event: &SessionEvent) {
+        self.observers.apply(event);
         self.runs.apply(event).await;
         if matches!(event.payload, SessionEventPayload::Lifecycle(_)) {
             let _ = self.lifecycle.send(Arc::new(event.clone()));
+        }
+    }
+
+    /// Closes the event's session (see `Shared::close_session`).
+    fn given_up(&self, event: &EmittedEvent, refusal: &SessionStoreError) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.close_session(event, refusal);
         }
     }
 }

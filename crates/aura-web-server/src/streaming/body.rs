@@ -69,8 +69,8 @@ enum Wake {
 /// as activity.
 ///
 /// The body drops the followed run, and the subscription it holds, before
-/// it yields the last frames, so the session's claim is released while a
-/// slow client is still reading them. If the followed run ends before the
+/// it yields the last frames, so the session's claim is released at its
+/// detach's turn while a slow client is still reading them. If the followed run ends before the
 /// run's ending arrives, the body ends without sending anything more.
 pub fn sse_body(
     runtime: Arc<AgentRuntime>,
@@ -227,7 +227,8 @@ pub struct CollectedRun {
 /// non-streaming completion, and the usage its terminal event carries. No
 /// first-chunk or inactivity window applies. Only the run's own deadline
 /// limits how long this waits. The followed run, and the subscription it
-/// holds, are dropped as soon as the run's ending has been read.
+/// holds, are dropped as soon as the run's ending has been read, and the
+/// claim goes at the detach's turn.
 ///
 /// The run's ending is read whether the store recorded it or the followed
 /// run gives it as emitted, and the usage it carries is what the run billed
@@ -384,6 +385,7 @@ pub(crate) async fn tick(heartbeat: &mut Option<Interval>) {
 
 #[cfg(test)]
 mod tests {
+    use aura_events::claim::ClaimToken;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -562,6 +564,19 @@ mod tests {
         ))
     }
 
+    /// Waits until the given count of the session's claimants is zero: the
+    /// claim goes at the detach's turn, after the body drops its
+    /// subscription.
+    async fn claim_given_up(claimants: &impl Fn() -> usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while claimants() > 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the claim is given up");
+    }
+
     fn session() -> SessionId {
         SessionId::new(SESSION).expect("a session id")
     }
@@ -683,7 +698,12 @@ mod tests {
 
     async fn serve_with(steps: Vec<Step>, custom_events: bool, timeouts: Timeouts) -> Served {
         let runtime = runtime_over(steps, RuntimeStores::in_memory());
-        let running = start(&runtime, Attach::claiming().present(), None).await;
+        let running = start(
+            &runtime,
+            Attach::claiming(ClaimToken::mint()).present(),
+            None,
+        )
+        .await;
         read(&runtime, running, custom_events, timeouts).await
     }
 
@@ -841,7 +861,12 @@ mod tests {
             // The run's own deadline ends the test if the window never runs
             // out.
             let deadline = Some(Duration::from_secs(300));
-            let running = start(&runtime, Attach::claiming().present(), deadline).await;
+            let running = start(
+                &runtime,
+                Attach::claiming(ClaimToken::mint()).present(),
+                deadline,
+            )
+            .await;
             let served = read(
                 &runtime,
                 running,
@@ -870,7 +895,12 @@ mod tests {
                 RuntimeStores::in_memory(),
             );
             let deadline = Some(Duration::from_secs(300));
-            let running = start(&runtime, Attach::claiming().present(), deadline).await;
+            let running = start(
+                &runtime,
+                Attach::claiming(ClaimToken::mint()).present(),
+                deadline,
+            )
+            .await;
             tokio::time::sleep(Duration::from_secs(1)).await;
             let served = read(
                 &runtime,
@@ -1150,7 +1180,12 @@ mod tests {
         #[tokio::test(start_paused = true)]
         async fn a_deadline_ends_with_the_final_chunk() {
             let runtime = runtime_over(vec![text("hi"), Step::Hang], RuntimeStores::in_memory());
-            let running = start(&runtime, Attach::claiming().present(), Some(WINDOW)).await;
+            let running = start(
+                &runtime,
+                Attach::claiming(ClaimToken::mint()).present(),
+                Some(WINDOW),
+            )
+            .await;
             let served = read(&runtime, running, true, Timeouts::default()).await;
 
             assert_eq!(served.elapsed, 30);
@@ -1171,7 +1206,12 @@ mod tests {
         #[tokio::test(start_paused = true)]
         async fn an_external_cancel_ends_with_the_final_chunk() {
             let runtime = runtime_over(vec![text("hi"), Step::Hang], RuntimeStores::in_memory());
-            let running = start(&runtime, Attach::claiming().present(), None).await;
+            let running = start(
+                &runtime,
+                Attach::claiming(ClaimToken::mint()).present(),
+                None,
+            )
+            .await;
             let canceller = Arc::clone(&runtime);
             let run = running.run;
             tokio::spawn(async move {
@@ -1199,7 +1239,12 @@ mod tests {
         #[tokio::test(start_paused = true)]
         async fn a_shutdown_ends_with_the_final_chunk() {
             let runtime = runtime_over(vec![text("hi"), Step::Hang], RuntimeStores::in_memory());
-            let running = start(&runtime, Attach::claiming().present(), None).await;
+            let running = start(
+                &runtime,
+                Attach::claiming(ClaimToken::mint()).present(),
+                None,
+            )
+            .await;
             let draining = Arc::clone(&runtime);
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(10)).await;
@@ -1228,7 +1273,7 @@ mod tests {
         async fn an_unclaimed_run_ends_the_body_with_nothing_more() {
             let runtime = runtime_over(vec![text("hi"), Step::Hang], RuntimeStores::in_memory());
             let claimant = runtime
-                .attach(&session(), Attach::claiming().present())
+                .attach(&session(), Attach::claiming(ClaimToken::mint()).present())
                 .await
                 .expect("the claimant attaches");
             let running = start(&runtime, Attach::collecting(), None).await;
@@ -1279,7 +1324,12 @@ mod tests {
                 run,
                 followed_run,
                 ending,
-            } = start(&runtime, Attach::claiming().present(), None).await;
+            } = start(
+                &runtime,
+                Attach::claiming(ClaimToken::mint()).present(),
+                None,
+            )
+            .await;
 
             // The run floods and ends while nothing reads the body's
             // subscription.
@@ -1308,7 +1358,12 @@ mod tests {
         #[tokio::test(start_paused = true)]
         async fn the_claim_is_let_go_before_the_last_frames() {
             let runtime = runtime_over(vec![text("hi")], RuntimeStores::in_memory());
-            let running = start(&runtime, Attach::claiming().present(), None).await;
+            let running = start(
+                &runtime,
+                Attach::claiming(ClaimToken::mint()).present(),
+                None,
+            )
+            .await;
             let claimants = || {
                 runtime
                     .observer_counts(&session())
@@ -1336,7 +1391,10 @@ mod tests {
                     .expect("UTF-8")
                     .contains("finish_reason")
             );
-            assert_eq!(claimants(), 0, "the claim is free before the final chunk");
+            // The body is not polled again, so a claim that goes now was
+            // given up before the final chunk was yielded.
+            claim_given_up(&claimants).await;
+            drop(body);
         }
     }
 
@@ -1358,7 +1416,12 @@ mod tests {
                 vec![text("Hel"), text("lo"), completed],
                 RuntimeStores::in_memory(),
             );
-            let running = start(&runtime, Attach::claiming().present(), None).await;
+            let running = start(
+                &runtime,
+                Attach::claiming(ClaimToken::mint()).present(),
+                None,
+            )
+            .await;
 
             let collected = collect_body(running.followed_run, projector(running.run, false))
                 .await
@@ -1375,14 +1438,13 @@ mod tests {
                 ),
                 (12, 7, 19)
             );
-            assert_eq!(
+            claim_given_up(&|| {
                 runtime
                     .observer_counts(&session())
                     .expect("the session is held")
-                    .claiming,
-                0,
-                "the claim is let go once the ending is read"
-            );
+                    .claiming
+            })
+            .await;
         }
 
         #[tokio::test(start_paused = true)]
@@ -1391,7 +1453,12 @@ mod tests {
                 vec![Step::Fail("upstream exploded")],
                 RuntimeStores::in_memory(),
             );
-            let running = start(&runtime, Attach::claiming().present(), None).await;
+            let running = start(
+                &runtime,
+                Attach::claiming(ClaimToken::mint()).present(),
+                None,
+            )
+            .await;
 
             let outcome = collect_body(running.followed_run, projector(running.run, false))
                 .await
@@ -1588,7 +1655,7 @@ mod tests {
         async fn a_collected_run_whose_ending_is_refused_answers_from_the_emitted_ending() {
             let (runtime, store) = refusing_runtime(answered(), run_ending);
             store.armed.store(true, Ordering::SeqCst);
-            let running = start(&runtime, Attach::claiming(), None).await;
+            let running = start(&runtime, Attach::claiming(ClaimToken::mint()), None).await;
 
             let collected = collect_body(running.followed_run, projector(running.run, false))
                 .await
@@ -1625,7 +1692,7 @@ mod tests {
                 let (runtime, store) =
                     refusing_runtime_with(answered(), run_ending, refusal.clone());
                 store.armed.store(true, Ordering::SeqCst);
-                let running = start(&runtime, Attach::claiming(), None).await;
+                let running = start(&runtime, Attach::claiming(ClaimToken::mint()), None).await;
                 match collect_body(running.followed_run, projector(running.run, false)).await {
                     Err(StoreRefusedRun::EndingGivenUp) => {}
                     Err(other) => panic!("{refusal}: not the ending given up: {other:?}"),
@@ -1634,7 +1701,12 @@ mod tests {
 
                 let (runtime, store) = refusing_runtime_with(answered(), run_ending, refusal);
                 store.armed.store(true, Ordering::SeqCst);
-                let running = start(&runtime, Attach::claiming().present(), None).await;
+                let running = start(
+                    &runtime,
+                    Attach::claiming(ClaimToken::mint()).present(),
+                    None,
+                )
+                .await;
                 let body = streamed(&runtime, running).await;
                 assert!(content(&body).contains(STORE_MESSAGE), "{body}");
                 assert!(!body.contains("disk on fire"), "{body}");
@@ -1642,9 +1714,11 @@ mod tests {
             }
         }
 
-        /// A body that comes to a run after its ending was given up still
-        /// answers: with the given-up ending when it collects, and with the
-        /// store message when it streams.
+        /// A body that starts reading a run only after its ending was given
+        /// up, when the session is closed, still answers: with the given-up
+        /// ending when it collects, and with the store message when it
+        /// streams. Its reader attached before the run, since a closed
+        /// session takes no attach.
         #[tokio::test(start_paused = true)]
         async fn a_body_that_comes_after_a_given_up_ending_answers_that_it_is_given_up() {
             let request_failed = || SessionStoreError::Request {
@@ -1653,13 +1727,13 @@ mod tests {
             for streaming in [false, true] {
                 let (runtime, store) =
                     refusing_runtime_with(answered(), run_ending, request_failed());
-                store.armed.store(true, Ordering::SeqCst);
-                let running = start(&runtime, Attach::collecting(), None).await;
-                runtime.idle().await;
                 let late = runtime
                     .attach(&session(), Attach::collecting())
                     .await
                     .expect("the late reader attaches");
+                store.armed.store(true, Ordering::SeqCst);
+                let running = start(&runtime, Attach::collecting(), None).await;
+                runtime.idle().await;
                 let late = runtime.follow_run(&running.run, late);
 
                 if streaming {
@@ -1698,7 +1772,7 @@ mod tests {
                 let (runtime, store) =
                     refusing_runtime_with(answered(), second_text, refusal.clone());
                 store.armed.store(true, Ordering::SeqCst);
-                let running = start(&runtime, Attach::claiming(), None).await;
+                let running = start(&runtime, Attach::claiming(ClaimToken::mint()), None).await;
 
                 match collect_body(running.followed_run, projector(running.run, false)).await {
                     Err(StoreRefusedRun::StoppedByRefusal(refused)) => {
@@ -1721,7 +1795,7 @@ mod tests {
             let (runtime, store) =
                 refusing_runtime_with(answered(), usage_reading, request_failed());
             store.armed.store(true, Ordering::SeqCst);
-            let running = start(&runtime, Attach::claiming(), None).await;
+            let running = start(&runtime, Attach::claiming(ClaimToken::mint()), None).await;
             let collected = collect_body(running.followed_run, projector(running.run, false))
                 .await
                 .expect("the body answers from the run");
@@ -1734,7 +1808,12 @@ mod tests {
             let (runtime, store) =
                 refusing_runtime_with(answered(), usage_reading, request_failed());
             store.armed.store(true, Ordering::SeqCst);
-            let running = start(&runtime, Attach::claiming().present(), None).await;
+            let running = start(
+                &runtime,
+                Attach::claiming(ClaimToken::mint()).present(),
+                None,
+            )
+            .await;
             let body = streamed(&runtime, running).await;
             assert_eq!(content(&body), "Hello");
             assert!(!body.contains(STORE_MESSAGE), "{body}");
@@ -1747,7 +1826,12 @@ mod tests {
         async fn a_streamed_run_whose_ending_is_refused_ends_from_the_emitted_ending() {
             let (runtime, store) = refusing_runtime(answered(), run_ending);
             store.armed.store(true, Ordering::SeqCst);
-            let running = start(&runtime, Attach::claiming().present(), None).await;
+            let running = start(
+                &runtime,
+                Attach::claiming(ClaimToken::mint()).present(),
+                None,
+            )
+            .await;
 
             let body = streamed(&runtime, running).await;
 
@@ -1774,7 +1858,12 @@ mod tests {
             for refusal in refusals {
                 let (runtime, store) = refusing_runtime_with(answered(), second_text, refusal);
                 store.armed.store(true, Ordering::SeqCst);
-                let running = start(&runtime, Attach::claiming().present(), None).await;
+                let running = start(
+                    &runtime,
+                    Attach::claiming(ClaimToken::mint()).present(),
+                    None,
+                )
+                .await;
 
                 let body = streamed(&runtime, running).await;
 
@@ -1800,7 +1889,12 @@ mod tests {
                 .attach(&session(), Attach::collecting())
                 .await
                 .expect("the other client attaches");
-            let running = start(&runtime, Attach::claiming().present(), None).await;
+            let running = start(
+                &runtime,
+                Attach::claiming(ClaimToken::mint()).present(),
+                None,
+            )
+            .await;
             store.armed.store(true, Ordering::SeqCst);
 
             let mut body = sse_body(

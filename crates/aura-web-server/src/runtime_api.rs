@@ -24,19 +24,22 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Duration;
 
+use aura::claim_token_from_headers;
 use aura::journal::{Cursor, JournalItem, JournalSubscription};
 use aura::runtime::{
     AttachError, Caller, RunQuery, RunSnapshot, RunTarget, SessionQuery, StartError, StartRun,
     StopOutcome,
 };
 use aura::session_store::SessionStoreError;
+use aura_events::claim::{ClaimToken, MalformedClaimToken};
 use aura_events::events_stream::StreamClosingReason;
+use aura_events::header_names::CLAIM_TOKEN;
 use aura_events::run::{CancelCause, Liveness, LivenessPolicy, SessionEvent, SessionEventRef};
 use aura_events::{RunId, SequenceNumber, SessionId};
 use axum::body::{Body, HttpBody as _};
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{FromRequest, Path, Query, RawQuery, Request, State};
-use axum::http::{HeaderMap, HeaderName, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -45,7 +48,7 @@ use futures_util::{Stream, StreamExt};
 
 use crate::handlers::{
     PrepareError, agent_stream_span, convert_chat_messages, error_response, optional_secs,
-    record_refused_start, shutting_down_response, store_refused_write_response, text_headers,
+    record_refused_start, shutting_down_response, store_refused_write_response,
 };
 use crate::streaming::HEARTBEAT_INTERVAL;
 use crate::types::AppState;
@@ -179,15 +182,27 @@ async fn get_session(
 ///
 /// When the run store has no run on the session, the answer is a 404, as on
 /// [`get_session`]. Attaching opens a session and writes to its journal, so
-/// the route refuses an id nobody has run on before it attaches. A claim on
-/// a session that already has a claimant is a 409 whose message names the
-/// claimant.
+/// the route refuses an id nobody has run on before it attaches.
+///
+/// A claim (`claim=true`) is made with the token the request sends in
+/// `x-aura-claim-token`, or with a new one when it sends none. It takes a
+/// session nobody claims, and joins a claim held with the same token. A
+/// claim held with another token is a 409 whose message names its oldest
+/// holder. A granted claim answers with its token in `x-aura-claim-token`.
+/// A request that does not claim gets no token and may send none (see
+/// [`parse_session_events_request`]).
 async fn session_events(
     State(state): State<Arc<AppState>>,
     id: Result<Path<SessionId>, PathRejection>,
+    headers: HeaderMap,
     query: Result<Query<SessionEventsQuery>, QueryRejection>,
 ) -> Response {
-    let (id, query, last_seen) = match parse_session_events_request(&state, id, query).await {
+    let SessionEventsRequest {
+        id,
+        query,
+        last_seen,
+        sent_token,
+    } = match parse_session_events_request(&state, id, &headers, query).await {
         Ok(request) => request,
         Err(refusal) => return refusal,
     };
@@ -195,8 +210,20 @@ async fn session_events(
         Some(seen) => Cursor::After(seen),
         None => Cursor::Start,
     };
-    match state.runtime.attach(&id, query.attach(from)).await {
-        Ok(subscription) => event_stream(&state, subscription, last_seen, EventsRoute::Session),
+    let claim_token = sent_token.unwrap_or_else(ClaimToken::mint);
+    let attach = query.attach(from, claim_token.clone());
+    match state.runtime.attach(&id, attach).await {
+        Ok(subscription) => {
+            let mut response = event_stream(&state, subscription, last_seen, EventsRoute::Session);
+            if query.claim {
+                let token = HeaderValue::from_str(&claim_token.hyphenated())
+                    .expect("a hyphenated UUID is a header value");
+                response
+                    .headers_mut()
+                    .insert(HeaderName::from_static(CLAIM_TOKEN), token);
+            }
+            response
+        }
         Err(error) => refused_attach(&error),
     }
 }
@@ -205,41 +232,75 @@ async fn session_events(
 /// no body. Without this handler, axum would send a `HEAD` to the `GET`
 /// handler, which attaches an observer, and drop its body. This handler
 /// attaches nothing, so it writes nothing to the session's journal. For a
-/// claim, it checks whether the session already has a claimant instead.
+/// claim, it checks instead whether the session's claim is held with a
+/// token other than the one the request sends, which a request that sends
+/// none never matches. It answers with no token.
 async fn head_session_events(
     State(state): State<Arc<AppState>>,
     id: Result<Path<SessionId>, PathRejection>,
+    headers: HeaderMap,
     query: Result<Query<SessionEventsQuery>, QueryRejection>,
 ) -> Response {
-    let (id, query, _) = match parse_session_events_request(&state, id, query).await {
+    let SessionEventsRequest {
+        id,
+        query,
+        sent_token,
+        ..
+    } = match parse_session_events_request(&state, id, &headers, query).await {
         Ok(request) => request,
         Err(refusal) => return refusal,
     };
     if query.claim
-        && let Some(by) = state.runtime.claimant(&id)
+        && let Some(by) = state.runtime.claimant_refusing(&id, sent_token.as_ref())
     {
         return refused_attach(&AttachError::AlreadyClaimed { by });
     }
     sse_response(Body::empty())
 }
 
-/// The session, the query and the reader's last event of a session events
-/// request, or the response that refuses it: a path or query that does not
-/// parse, a session with no run, or a store fault.
+/// A session events request, parsed and checked.
+struct SessionEventsRequest {
+    id: SessionId,
+    query: SessionEventsQuery,
+    last_seen: LastSeenEvent,
+    /// The token sent in `x-aura-claim-token`.
+    sent_token: Option<ClaimToken>,
+}
+
+/// The given session events request, parsed and checked, or the response
+/// that refuses it, checked in this order:
+///
+/// - a claim token that is malformed ([`refused_claim_token`]),
+/// - a path or query that does not parse,
+/// - a claim token sent without `claim=true`, which has nothing to claim,
+/// - a session with no run,
+/// - a store fault.
 async fn parse_session_events_request(
     state: &AppState,
     id: Result<Path<SessionId>, PathRejection>,
+    headers: &HeaderMap,
     query: Result<Query<SessionEventsQuery>, QueryRejection>,
-) -> Result<(SessionId, SessionEventsQuery, LastSeenEvent), Response> {
+) -> Result<SessionEventsRequest, Response> {
+    let sent_token = claim_token_from_headers(headers).map_err(refused_claim_token)?;
     let Path(id) = id.map_err(|rejection| refused_path(&rejection))?;
     let Query(query) = query.map_err(|rejection| refused_query(&rejection))?;
+    if sent_token.is_some() && !query.claim {
+        return Err(claim_token_not_taken(
+            "a session's events take a claim token only with `claim=true`",
+        ));
+    }
     match state.runtime.session(&id).await {
         Ok(Some(_)) => {}
         Ok(None) => return Err(no_session(&id)),
         Err(error) => return Err(store_fault(&error)),
     }
     let last_seen = last_seen_event(state, &id, query.after).await?;
-    Ok((id, query, last_seen))
+    Ok(SessionEventsRequest {
+        id,
+        query,
+        last_seen,
+        sent_token,
+    })
 }
 
 /// Looks up the last event the reader saw in the session's journal. Returns
@@ -282,6 +343,10 @@ async fn list_runs(
 /// `POST /aura/runs`: starts a run with no client attached and responds as
 /// soon as the run is accepted.
 ///
+/// - A malformed `x-aura-claim-token` gets [`refused_claim_token`]'s 400,
+///   before anything else is read. A token sent goes on the start that
+///   [`start_for_request`] makes, which lets the run start on a session
+///   whose claim it holds.
 /// - A bad body gets the error [`refused_body`] gives.
 /// - [`start_for_request`] turns the body into a start. An unknown agent
 ///   gets [`no_agent`]'s 400, and any other problem gets
@@ -302,12 +367,19 @@ async fn start_run(
     headers: HeaderMap,
     request: Result<Json<StartRunRequest>, JsonRejection>,
 ) -> Response {
+    let claim_token = match claim_token_from_headers(&headers) {
+        Ok(token) => token,
+        Err(malformed) => return refused_claim_token(malformed),
+    };
     let Json(request) = match request {
         Ok(request) => request,
         Err(rejection) => return refused_body(&rejection),
     };
     let start = match start_for_request(&state, &headers, request) {
-        Ok(start) => start,
+        Ok(start) => StartRun {
+            claim_token,
+            ..start
+        },
         Err(PrepareError::NotFound(name)) => return no_agent(&name),
         Err(refusal) => return refusal.into_http_response(),
     };
@@ -393,7 +465,7 @@ fn start_for_request(
     Ok(StartRun {
         agent: Some(config.agent_id().to_owned()),
         fail_on_agent_mismatch,
-        req_headers: Some(text_headers(headers)),
+        req_headers: Some(aura::headers_an_agent_may_see(headers)),
         client_tools: None,
         run_tools: state.run_tools(&config),
         target,
@@ -412,6 +484,7 @@ fn start_for_request(
             metadata: metadata.clone(),
         }),
         metadata,
+        claim_token: None,
         span: agent_stream_span(),
     })
 }
@@ -449,9 +522,10 @@ async fn get_run(
 async fn run_events(
     State(state): State<Arc<AppState>>,
     id: Result<Path<RunId>, PathRejection>,
+    headers: HeaderMap,
     query: Result<Query<RunEventsQuery>, QueryRejection>,
 ) -> Response {
-    match run_events_for_request(&state, id, query).await {
+    match run_events_for_request(&state, id, &headers, query).await {
         ControlFlow::Continue((last_seen, route, items)) => {
             event_stream(&state, items, last_seen, route)
         }
@@ -463,9 +537,10 @@ async fn run_events(
 async fn head_run_events(
     State(state): State<Arc<AppState>>,
     id: Result<Path<RunId>, PathRejection>,
+    headers: HeaderMap,
     query: Result<Query<RunEventsQuery>, QueryRejection>,
 ) -> Response {
-    match run_events_for_request(&state, id, query).await {
+    match run_events_for_request(&state, id, &headers, query).await {
         ControlFlow::Continue(_) => sse_response(Body::empty()),
         ControlFlow::Break(response) => response,
     }
@@ -475,6 +550,8 @@ async fn head_run_events(
 /// Returns `Break` with the response the request gets instead, checked in
 /// this order:
 ///
+/// - any claim token: a malformed one gets [`refused_claim_token`]'s 400,
+///   and a well-formed one a 400 too, since reading a run claims nothing,
 /// - a path or query that does not parse,
 /// - a run neither the runtime nor the run store holds,
 /// - a store fault,
@@ -489,8 +566,16 @@ async fn head_run_events(
 async fn run_events_for_request(
     state: &AppState,
     id: Result<Path<RunId>, PathRejection>,
+    headers: &HeaderMap,
     query: Result<Query<RunEventsQuery>, QueryRejection>,
 ) -> ControlFlow<Response, (LastSeenEvent, EventsRoute, JournalSubscription)> {
+    match claim_token_from_headers(headers) {
+        Ok(None) => {}
+        Ok(Some(_)) => {
+            return ControlFlow::Break(claim_token_not_taken("a run's events take no claim token"));
+        }
+        Err(malformed) => return ControlFlow::Break(refused_claim_token(malformed)),
+    }
     let Path(run) = match id {
         Ok(id) => id,
         Err(rejection) => return ControlFlow::Break(refused_path(&rejection)),
@@ -765,6 +850,26 @@ fn sse_response(body: Body) -> Response {
         .into_response()
 }
 
+/// A 400 for an `x-aura-claim-token` that is not one UUID in its hyphenated
+/// form.
+fn refused_claim_token(malformed: MalformedClaimToken) -> Response {
+    error_response(
+        StatusCode::BAD_REQUEST,
+        format!("`{CLAIM_TOKEN}`: {malformed}"),
+        "invalid_request_error",
+    )
+}
+
+/// A 400 for a well-formed `x-aura-claim-token` sent where it means
+/// nothing, with the given message.
+fn claim_token_not_taken(message: &str) -> Response {
+    error_response(
+        StatusCode::BAD_REQUEST,
+        format!("`{CLAIM_TOKEN}`: {message}"),
+        "invalid_request_error",
+    )
+}
+
 fn refused_query(rejection: &QueryRejection) -> Response {
     error_response(
         StatusCode::BAD_REQUEST,
@@ -820,8 +925,9 @@ fn refused_attach(error: &AttachError) -> Response {
 ///
 /// - The session already has a run going: 409 `session_busy`, naming that
 ///   run.
-/// - The session has a claimant: 409 `session_claimed`, the same as a
-///   refused claim gets from [`refused_attach`].
+/// - The session's claim is held with a token the start did not send: 409
+///   `session_claimed`, the same as a refused claim gets from
+///   [`refused_attach`].
 /// - `fail_on_agent_mismatch` was set and the session's last run used a
 ///   different agent: 400 `invalid_request_error`, naming both agents.
 /// - The server is shutting down: [`shutting_down_response`].

@@ -1,6 +1,7 @@
 use a2a::VERSION;
 use aura::RigBuilder;
 use aura::{ResponseContent, StreamingAgent, UsageState};
+use aura_events::claim::ClaimToken;
 use aura_events::{AgentInfo, NativeToolOverview, ServerInfo};
 use axum::Json;
 use axum::body::Body;
@@ -403,6 +404,7 @@ pub(crate) async fn start_run(
                 // cannot, so it is not the run's.
                 metadata: RunMetadata::default(),
                 caller: Some(Caller { user, metadata }),
+                claim_token: None,
                 span: span.clone(),
             },
             attach,
@@ -639,7 +641,9 @@ pub async fn stream_chat(
     } = start_run(
         state,
         request,
-        Attach::claiming().present(),
+        // A chat request sends no claim token and is told none, so its lane
+        // is claimed with a token nobody else holds.
+        Attach::claiming(ClaimToken::mint()).present(),
         // Nobody else reads this run, so it stops once its client stops
         // reading.
         Liveness::default(),
@@ -688,7 +692,8 @@ pub async fn complete_chat(
     } = start_run(
         state,
         request,
-        Attach::claiming(),
+        // Claimed with a token nobody else holds, as `stream_chat` claims.
+        Attach::claiming(ClaimToken::mint()),
         // Nothing is sent until the run ends, so a proxy's idle timeout can
         // drop the connection partway through a long run. Stopping the run
         // then could leave a tool call with side effects half done.
@@ -1259,7 +1264,7 @@ pub async fn chat_completions(
         }
     };
 
-    let req_headers_map = text_headers(&headers);
+    let req_headers_map = aura::headers_an_agent_may_see(&headers);
 
     if state.runtime_chat_completions {
         return serve_from_runtime(&state, req, chat_session_id, req_headers_map).await;
@@ -1275,15 +1280,6 @@ pub async fn chat_completions(
     } else {
         handle_non_streaming_completion(&state, setup, req.max_tokens).await
     }
-}
-
-/// The request's headers as a plain name-to-value map, for code outside
-/// axum. Headers whose value is not valid text are skipped.
-pub(crate) fn text_headers(headers: &HeaderMap) -> HashMap<String, String> {
-    headers
-        .iter()
-        .filter_map(|(k, v)| v.to_str().ok().map(|val| (k.to_string(), val.to_string())))
-        .collect()
 }
 
 /// A timeout flag as the window it configures, where zero means no window.
@@ -2120,7 +2116,7 @@ pub async fn info(
     let agents: Vec<AgentInfo> = if detail == ToolDetail::None {
         visible.map(aura::agent_info).collect()
     } else {
-        let req_headers = text_headers(&headers);
+        let req_headers = aura::headers_an_agent_may_see(&headers);
 
         let req_headers = &req_headers;
         let state = &state;
@@ -4229,6 +4225,22 @@ source = '{}'
             .expect("the runs are running");
         }
 
+        /// Waits until the given session has no claimant: a body that
+        /// dropped its subscription gives its claim up at its detach's turn.
+        async fn claim_gone(state: &AppState, session: &SessionId) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while state
+                    .runtime
+                    .observer_counts(session)
+                    .is_some_and(|counts| counts.claiming > 0)
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the claim is given up");
+        }
+
         /// An agent for `run` that waits for a permit from `gate`, then
         /// answers `answer`.
         fn gated(
@@ -4442,7 +4454,10 @@ source = '{}'
             for n in 0..LANES_PER_CONVERSATION {
                 let holder = state
                     .runtime
-                    .attach(&lane(n).session_id(), Attach::claiming())
+                    .attach(
+                        &lane(n).session_id(),
+                        Attach::claiming(aura_events::claim::ClaimToken::mint()),
+                    )
                     .await
                     .expect("the holder claims the lane");
                 holders.push(holder);
@@ -4484,6 +4499,146 @@ source = '{}'
                 run.session().id().as_str()
             );
             state.runtime.drain(Duration::ZERO).await;
+        }
+
+        /// A `headers_from_request` mapping that names the claim token header
+        /// forwards nothing for it from a chat completion, on either chat
+        /// path, though the request carries one. The other mapping shows the
+        /// MCP server got the request's forwarded headers. The stand-in
+        /// answers 404 to everything, so the agent build fails, and the test
+        /// only checks the request the MCP server received.
+        #[tokio::test]
+        async fn a_mapping_naming_the_claim_token_header_forwards_nothing_from_a_chat() {
+            for runtime_chat_completions in [false, true] {
+                let stand_in = wiremock::MockServer::start().await;
+                let forwarding = aura_config::load_config_from_str(&format!(
+                    r#"
+[agent]
+name = "solo"
+system_prompt = "You answer."
+
+[agent.llm]
+provider = "openai"
+api_key = "test-key"
+model = "gpt-4o-mini"
+base_url = "{uri}/v1"
+
+[mcp.servers.stand_in]
+transport = "http_streamable"
+url = "{uri}/mcp"
+
+[mcp.servers.stand_in.headers_from_request]
+"X-Tenant-Token" = "x-tenant"
+"X-Forwarded-Claim" = "{claim_token}"
+"#,
+                    uri = stand_in.uri(),
+                    claim_token = aura_events::header_names::CLAIM_TOKEN,
+                ))
+                .expect("the config loads");
+                let mut state = AppState::for_tests(vec![forwarding]);
+                state.runtime_chat_completions = runtime_chat_completions;
+                let state = Arc::new(state);
+
+                let response = Router::new()
+                    .route("/v1/chat/completions", post(super::super::chat_completions))
+                    .with_state(Arc::clone(&state))
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method("POST")
+                            .uri("/v1/chat/completions")
+                            .header("content-type", "application/json")
+                            .header("x-tenant", "acme")
+                            .header(
+                                aura_events::header_names::CLAIM_TOKEN,
+                                aura_events::claim::ClaimToken::mint().hyphenated(),
+                            )
+                            .body(axum::body::Body::from(chat(None, false).to_string()))
+                            .expect("a request"),
+                    )
+                    .await
+                    .expect("the router answers");
+                drop(in_time(body_text(response)).await);
+
+                let mcp_request = stand_in
+                    .received_requests()
+                    .await
+                    .expect("the stand-in records requests")
+                    .into_iter()
+                    .find(|request| request.url.path() == "/mcp")
+                    .unwrap_or_else(|| {
+                        panic!("the MCP server got no request (runtime path {runtime_chat_completions})")
+                    });
+                assert_eq!(
+                    mcp_request
+                        .headers
+                        .get("x-tenant-token")
+                        .map(|value| value.to_str().expect("a text header")),
+                    Some("acme"),
+                    "runtime path {runtime_chat_completions}"
+                );
+                assert_eq!(
+                    mcp_request.headers.get("x-forwarded-claim"),
+                    None,
+                    "runtime path {runtime_chat_completions}"
+                );
+            }
+        }
+
+        /// A chat request claims its lane with a token it is never told.
+        /// The lane's journal keeps the claim's hash, and neither a token
+        /// nor that hash reaches the response, streamed or not.
+        #[tokio::test]
+        async fn a_chat_response_carries_neither_a_claim_token_nor_its_hash() {
+            use futures::StreamExt as _;
+
+            for stream in [true, false] {
+                let mut state = runtime_state(vec![config("solo")], |_, run| saying_hello(run));
+                state.aura_custom_events = true;
+                let state = Arc::new(state);
+                let response = send(&state, chat(None, stream)).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let headers = response.headers().clone();
+                let body = body_text(response).await;
+
+                let runs = runs_on_the_chat(&state).await;
+                let [run] = runs.as_slice() else {
+                    panic!("one run: {runs:?}");
+                };
+                let mut lane_events = state
+                    .runtime
+                    .attach(
+                        &run.session().id(),
+                        Attach::collecting().from(aura::journal::Cursor::Start),
+                    )
+                    .await
+                    .expect("a reader attaches to the lane");
+                let hash = tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let item = lane_events.next().await.expect("the lane's stream is open");
+                        if let aura::journal::JournalItem::Recorded(event) = item
+                            && let SessionEventPayload::Lifecycle(
+                                LifecycleEvent::ObserverAttached {
+                                    claim_token_hash: Some(hash),
+                                    ..
+                                },
+                            ) = &event.payload
+                        {
+                            return *hash;
+                        }
+                    }
+                })
+                .await
+                .expect("the lane's claim is journaled with its hash");
+
+                assert!(
+                    !headers.contains_key(aura_events::header_names::CLAIM_TOKEN),
+                    "stream: {stream}"
+                );
+                assert!(!body.contains(&hash.to_hex()), "stream: {stream}: {body}");
+                assert!(!body.contains("claim_token"), "stream: {stream}: {body}");
+                drop(lane_events);
+                state.runtime.drain(Duration::ZERO).await;
+            }
         }
 
         /// While a request on a chat id is still running, a second streaming
@@ -4985,14 +5140,21 @@ source = '{}'
             }
         }
 
-        /// A start that comes to a run after its ending was given up, before
-        /// `Started`, is refused by the store, with no refusal to name.
+        /// A start that reads its run only after the run's ending was given
+        /// up, before `Started`, when the session is closed, is refused by
+        /// the store, with no refusal to name. Its reader attached before
+        /// the run, since a closed session takes no attach.
         #[tokio::test]
         async fn a_start_that_comes_after_a_given_up_ending_is_refused_by_the_store() {
             let state = state_refusing_with_agents(run_failed, request_failed(), |_, run| {
                 failing_to_prepare(run)
             });
             let s1 = SessionId::new("s1").unwrap();
+            let late = state
+                .runtime
+                .attach(&s1, Attach::collecting())
+                .await
+                .expect("the late reader attaches");
             let run = state
                 .runtime
                 .start(StartRun {
@@ -5002,11 +5164,6 @@ source = '{}'
                 .await
                 .expect("the run starts");
             state.runtime.idle().await;
-            let late = state
-                .runtime
-                .attach(&s1, Attach::collecting())
-                .await
-                .expect("the late reader attaches");
             let mut followed_run = state.runtime.follow_run(&run, late);
 
             let answer = tokio::time::timeout(
@@ -5394,8 +5551,9 @@ source = '{}'
         }
 
         /// Each turn's stream carries only its own run, and the second turn
-        /// does not replay the first. Once the first turn's run has ended,
-        /// its claim is gone too, so the second turn takes the same lane.
+        /// does not replay the first. Once the first turn's run has ended
+        /// and its claim has gone at its detach's turn, the second turn
+        /// takes the same lane.
         #[tokio::test]
         async fn a_second_turn_on_a_session_streams_only_its_own_run() {
             let state = answering();
@@ -5406,6 +5564,7 @@ source = '{}'
             assert_eq!(first.headers()["content-type"], "text/event-stream");
             let first = body_text(first).await;
             running(&state, 0).await;
+            claim_gone(&state, &lane(0).session_id()).await;
 
             let second = send(&state, chat(None, true)).await;
             assert_eq!(second.status(), StatusCode::OK);

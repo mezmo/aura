@@ -2,6 +2,7 @@
 //! and one that waits until its run is accepted (`start_accepted`).
 
 use super::*;
+use crate::runtime::recorder::Chore;
 
 fn session(name: &str) -> SessionId {
     SessionId::new(name).unwrap()
@@ -620,8 +621,8 @@ async fn a_run_never_accepted_leaves_the_sessions_agent() {
 
 /// A run that was accepted but whose ending was fenced (two writers
 /// detected) doesn't become the session's last run, but its agent still
-/// becomes the session's agent. Reopening the session on a new journal
-/// keeps that agent.
+/// becomes the session's agent. The session is then closed, so an attach
+/// is refused with the conflict and the session keeps that agent.
 #[tokio::test]
 async fn a_run_whose_ending_is_fenced_leaves_its_agent_as_the_sessions() {
     let (h, refusing) = harness_refusing(
@@ -654,20 +655,14 @@ async fn a_run_whose_ending_is_fenced_leaves_its_agent_as_the_sessions() {
     assert_eq!(last_run(&h, &s), Some((finished, RunStatus::Finished)));
     assert_eq!(session_agent(&h, &s).as_deref(), Some("b"));
 
-    let reopened = h.runtime.attach(&s, Attach::collecting()).await.unwrap();
-    let reopened_record = h
-        .runtime
-        .shared
-        .lock_sessions()
-        .get(&s)
-        .cloned()
-        .expect("the runtime holds the session");
     assert!(
-        !reopened_record.journal.is_fenced(),
-        "the attach reopened the session over a new journal"
+        matches!(
+            h.runtime.attach(&s, Attach::collecting()).await,
+            Err(AttachError::Store(SessionStoreError::Conflict { .. }))
+        ),
+        "the closed session is not reopened"
     );
     assert_eq!(session_agent(&h, &s).as_deref(), Some("b"));
-    drop(reopened);
 }
 
 // ---------------------------------------------------------------------------
@@ -885,7 +880,11 @@ async fn dropping_start_accepted_before_the_run_is_accepted_leaves_the_run_going
 async fn start_accepted_on_a_claimed_session_is_refused_with_the_claimant() {
     let h = harness(TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]));
     let s = session("s1");
-    let claimant = h.runtime.attach(&s, Attach::claiming()).await.unwrap();
+    let claimant = h
+        .runtime
+        .attach(&s, Attach::claiming(ClaimToken::mint()))
+        .await
+        .unwrap();
     let journaled = kinds(&h.journal(&s).await);
     assert_eq!(journaled, ["observer_attached"]);
 
@@ -901,6 +900,443 @@ async fn start_accepted_on_a_claimed_session_is_refused_with_the_claimant() {
     let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
     assert_eq!(h.ended(run).await.run().status, RunStatus::Finished);
     drop(claimant);
+}
+
+/// A claiming attach that lands between a `start_accepted`'s admission and
+/// its run's `Accepted` refuses a start without the claim's token: the
+/// claim is checked under the journal's append lock as the `Accepted` is
+/// appended, so the start is refused with the claim's holder and no
+/// `Accepted` is written. The same race with the claim's token runs.
+#[tokio::test]
+async fn a_claim_landing_before_a_starts_accepted_refuses_it_unless_it_has_the_token() {
+    for start_has_the_token in [false, true] {
+        let gate = Arc::new(Notify::new());
+        let h = observe::harness_gating(
+            TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]),
+            DEFAULT_RETENTION,
+            &gate,
+            observe::observer_attached,
+        );
+        let s = session("s1");
+        let token = ClaimToken::mint();
+
+        // The claim's attach holds the journal's lock while the store holds
+        // its event, so the run's `Accepted` waits behind it.
+        let mut claim = Box::pin(h.runtime.attach(&s, Attach::claiming(token.clone())));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), claim.as_mut())
+                .await
+                .is_err(),
+            "the claim's attach event is being appended"
+        );
+        let start = tokio::spawn({
+            let runtime = Arc::clone(&h.runtime);
+            let claim_token = start_has_the_token.then(|| token.clone());
+            async move {
+                runtime
+                    .start_accepted(StartRun {
+                        claim_token,
+                        ..on_session("s1", "q")
+                    })
+                    .await
+            }
+        });
+        eventually("the start is admitted", || live_run(&h, &s).is_some()).await;
+
+        gate.notify_one();
+        let claim = claim.await.expect("the claim lands");
+        let started = tokio::time::timeout(PATIENCE, start)
+            .await
+            .expect("the start is answered")
+            .unwrap();
+        let (_, holders) = observe::assert_observers_are_the_fold(&h, &s, "the start is answered")
+            .await
+            .expect("the claim is held");
+        assert_eq!(holders, [claim.observer().clone()]);
+        if start_has_the_token {
+            let snapshot = started.expect("a start with the claim's token runs");
+            assert_eq!(
+                h.ended(snapshot.facts().run().run_id).await.run().status,
+                RunStatus::Finished
+            );
+            assert_eq!(
+                kinds(&h.journal(&s).await)[..2],
+                ["observer_attached", "accepted"]
+            );
+        } else {
+            match started {
+                Err(StartError::AlreadyClaimed { by }) => assert_eq!(by, claim.observer().id),
+                other => panic!("expected AlreadyClaimed, got {other:?}"),
+            }
+            assert_eq!(kinds(&h.journal(&s).await), ["observer_attached"]);
+        }
+        drop(claim);
+    }
+}
+
+/// A claim holder's detach is refused, the store recovers, and a start
+/// without the claim's token arrives before the detach is tried again. The
+/// start's `Accepted` waits its turn behind the detach, so the claim it is
+/// checked against is the one the landed events give: the holder is gone,
+/// and the start goes ahead. The session has no live run, so the detach
+/// writes no `ClaimsExhausted`.
+#[tokio::test]
+async fn a_start_waits_behind_a_refused_detach_and_goes_ahead_once_it_lands() {
+    let (h, refusing) = harness_refusing(
+        TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]),
+        observe::observer_detached,
+        Refusal::Recoverable,
+    );
+    let s = session("s1");
+    let holder = h
+        .runtime
+        .attach(&s, Attach::claiming(ClaimToken::mint()))
+        .await
+        .unwrap();
+
+    refusing.arm_for_good();
+    drop(holder);
+    eventually("the store has refused the detach three times", || {
+        refusing.refusals_made() >= 3
+    })
+    .await;
+    refusing.arm(0);
+    let start = tokio::spawn({
+        let runtime = Arc::clone(&h.runtime);
+        async move { runtime.start_accepted(on_session("s1", "q")).await }
+    });
+    eventually("the start is admitted", || {
+        h.runtime.session_state(&s) == Some(AgentState::Preparing)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        kinds(&h.journal(&s).await),
+        ["observer_attached"],
+        "the start waits behind the detach, which has not been tried again"
+    );
+
+    let snapshot = tokio::time::timeout(PATIENCE, start)
+        .await
+        .expect("the start is answered")
+        .unwrap()
+        .expect("the start goes ahead once the holder's detach lands");
+    assert_eq!(
+        h.ended(snapshot.facts().run().run_id).await.run().status,
+        RunStatus::Finished
+    );
+    let events = h.journal(&s).await;
+    assert_eq!(
+        kinds(&events)[..3],
+        ["observer_attached", "observer_detached", "accepted"]
+    );
+    assert!(!kinds(&events).contains(&"claims_exhausted"));
+}
+
+/// A start behind a detach the store goes on refusing is refused as an
+/// attach would be, with the store's refusal, and writes no `Accepted`.
+#[tokio::test]
+async fn a_start_behind_a_write_the_store_refuses_is_refused_with_no_accepted() {
+    let (h, refusing) = harness_refusing(
+        TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]),
+        observe::observer_detached,
+        Refusal::Recoverable,
+    );
+    let s = session("s1");
+    let holder = h
+        .runtime
+        .attach(&s, Attach::claiming(ClaimToken::mint()))
+        .await
+        .unwrap();
+
+    refusing.arm_for_good();
+    drop(holder);
+    eventually("the store has refused the detach", || {
+        refusing.refusals_made() >= 1
+    })
+    .await;
+    let started = tokio::time::timeout(PATIENCE, h.runtime.start_accepted(on_session("s1", "q")))
+        .await
+        .expect("the start is answered");
+    match started {
+        Err(StartError::BehindRefusedWrite {
+            refusal: SessionStoreError::Recoverable(_),
+        }) => {}
+        other => panic!("expected BehindRefusedWrite, got {other:?}"),
+    }
+    assert_eq!(kinds(&h.journal(&s).await), ["observer_attached"]);
+    h.runtime.drain(Duration::ZERO).await;
+}
+
+/// The oldest holder of a session's claim drops, and a start without the
+/// claim's token is admitted while the holder's detach is held in the
+/// store. The start's `Accepted` waits its turn behind the detach, and its
+/// claim is checked only then: the holder is gone, and the start runs.
+#[tokio::test]
+async fn a_start_behind_the_last_holders_held_detach_runs_once_the_detach_lands() {
+    let gate = Arc::new(Notify::new());
+    let h = observe::harness_gating(
+        TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]),
+        DEFAULT_RETENTION,
+        &gate,
+        observe::observer_detached,
+    );
+    let s = session("s1");
+    let holder = h
+        .runtime
+        .attach(&s, Attach::claiming(ClaimToken::mint()))
+        .await
+        .unwrap();
+
+    drop(holder);
+    let start = tokio::spawn({
+        let runtime = Arc::clone(&h.runtime);
+        async move { runtime.start_accepted(on_session("s1", "q")).await }
+    });
+    eventually("the start is admitted", || live_run(&h, &s).is_some()).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!start.is_finished(), "the start waits behind the detach");
+    assert_eq!(kinds(&h.journal(&s).await), ["observer_attached"]);
+
+    gate.notify_one();
+    let snapshot = tokio::time::timeout(PATIENCE, start)
+        .await
+        .expect("the start is answered")
+        .unwrap()
+        .expect("the start runs once the holder's detach lands");
+    assert_eq!(
+        h.ended(snapshot.facts().run().run_id).await.run().status,
+        RunStatus::Finished
+    );
+    let events = h.journal(&s).await;
+    assert_eq!(
+        kinds(&events)[..3],
+        ["observer_attached", "observer_detached", "accepted"]
+    );
+    assert!(!kinds(&events).contains(&"claims_exhausted"));
+}
+
+/// The same as above with two more holders of the claim's token: the
+/// detach of the oldest leaves the claim held, so at its `Accepted`'s turn
+/// the start is refused, naming the oldest holder left. Nothing is written
+/// for the start, and the runtime holds no run for it.
+#[tokio::test]
+async fn a_start_behind_a_held_detach_is_refused_while_another_holder_remains() {
+    let gate = Arc::new(Notify::new());
+    let h = observe::harness_gating(
+        TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]),
+        DEFAULT_RETENTION,
+        &gate,
+        observe::observer_detached,
+    );
+    let s = session("s1");
+    let token = ClaimToken::mint();
+    let mut holders = Vec::new();
+    for _ in 0..3 {
+        holders.push(
+            h.runtime
+                .attach(&s, Attach::claiming(token.clone()))
+                .await
+                .unwrap(),
+        );
+    }
+    let oldest_left = holders[1].observer().id.clone();
+
+    drop(holders.remove(0));
+    let start = tokio::spawn({
+        let runtime = Arc::clone(&h.runtime);
+        async move { runtime.start_accepted(on_session("s1", "q")).await }
+    });
+    eventually("the start is admitted", || live_run(&h, &s).is_some()).await;
+    gate.notify_one();
+
+    let started = tokio::time::timeout(PATIENCE, start)
+        .await
+        .expect("the start is answered")
+        .unwrap();
+    match started {
+        Err(StartError::AlreadyClaimed { by }) => assert_eq!(by, oldest_left),
+        other => panic!("expected AlreadyClaimed, got {other:?}"),
+    }
+    assert_eq!(
+        kinds(&h.journal(&s).await),
+        [
+            "observer_attached",
+            "observer_attached",
+            "observer_attached",
+            "observer_detached"
+        ]
+    );
+    assert_eq!(live_run(&h, &s), None);
+    assert_eq!(held_run_count(&h), 0);
+    drop(holders);
+}
+
+/// The next chore handed to the recorder, which the test holds.
+async fn next_chore(chores: &mut tokio::sync::mpsc::UnboundedReceiver<Chore>) -> Chore {
+    tokio::time::timeout(PATIENCE, chores.recv())
+        .await
+        .expect("a chore is handed to the recorder")
+        .expect("the recorder's queue is open")
+}
+
+/// A run the claim refuses is stopped while it waits for its `Accepted`,
+/// and the stop's chore is the last of the session's writes to finish.
+/// Once it does, no write is counted under way, and with no observer left
+/// the session is let go.
+#[tokio::test]
+async fn a_stop_of_a_run_the_claim_refused_finishing_last_lets_the_session_go() {
+    let h = harness(TestPreparer::new(&["a"], Vec::new()));
+    let mut chores = h.runtime.shared.hold_chores();
+    let s = session("s1");
+    let claimant = h
+        .runtime
+        .attach(&s, Attach::claiming(ClaimToken::mint()))
+        .await
+        .unwrap();
+    let claimant_id = claimant.observer().id.clone();
+    let collector = h.runtime.attach(&s, Attach::collecting()).await.unwrap();
+    let session_record = h
+        .runtime
+        .shared
+        .lock_sessions()
+        .get(&s)
+        .cloned()
+        .expect("the runtime holds the session");
+
+    // The collector's detach is counted first, and its chore held, so the
+    // start's `Accepted` waits behind it.
+    drop(collector);
+    let collector_detach = next_chore(&mut chores).await;
+    assert!(matches!(collector_detach, Chore::Detach { .. }));
+    let start = tokio::spawn({
+        let runtime = Arc::clone(&h.runtime);
+        async move { runtime.start_accepted(on_session("s1", "q")).await }
+    });
+    eventually("the start is admitted", || live_run(&h, &s).is_some()).await;
+    let run = live_run(&h, &s).unwrap();
+    drop(claimant);
+    let claimant_detach = next_chore(&mut chores).await;
+    assert!(matches!(claimant_detach, Chore::Detach { .. }));
+    assert!(h.runtime.cancel(&run, CancelCause::External, None));
+    let stop = next_chore(&mut chores).await;
+    assert!(matches!(stop, Chore::StopRequested(_)));
+
+    let shared = Arc::clone(&h.runtime.shared);
+    collector_detach.run(Arc::clone(&shared)).await;
+    let started = tokio::time::timeout(PATIENCE, start)
+        .await
+        .expect("the start is answered")
+        .unwrap();
+    match started {
+        Err(StartError::AlreadyClaimed { by }) => assert_eq!(by, claimant_id),
+        other => panic!("expected AlreadyClaimed, got {other:?}"),
+    }
+    assert_eq!(held_run_count(&h), 0);
+    claimant_detach.run(Arc::clone(&shared)).await;
+    assert_eq!(
+        session_record.session_writes().under_way(),
+        1,
+        "the stop is still counted"
+    );
+    assert!(
+        h.runtime.observer_counts(&s).is_some(),
+        "the session is held"
+    );
+
+    stop.run(shared).await;
+
+    assert_eq!(session_record.session_writes().under_way(), 0);
+    assert!(
+        h.runtime.observer_counts(&s).is_none(),
+        "the session is let go"
+    );
+    assert_eq!(
+        kinds(&h.journal(&s).await),
+        [
+            "observer_attached",
+            "observer_attached",
+            "observer_detached",
+            "observer_detached"
+        ]
+    );
+}
+
+/// A drain that finishes after the claim refused a start's run, before the
+/// start reads the refusal, leaves the start's answer as the claim's
+/// refusal rather than a shutdown: for `start_accepted`, and for
+/// `start_attached`, whose wait for its attach's turn races the drain.
+#[tokio::test]
+async fn a_drain_after_the_claim_refused_a_start_still_answers_already_claimed() {
+    for attached in [false, false, true, true, true, true, true, true] {
+        let gate = Arc::new(Notify::new());
+        let h = observe::harness_gating(
+            TestPreparer::new(&["a"], Vec::new()),
+            DEFAULT_RETENTION,
+            &gate,
+            observe::observer_detached,
+        );
+        let s = session("s1");
+        let claimant = h
+            .runtime
+            .attach(&s, Attach::claiming(ClaimToken::mint()))
+            .await
+            .unwrap();
+        let collector = h.runtime.attach(&s, Attach::collecting()).await.unwrap();
+        // The collector's detach is held in the store, so the start's
+        // `Accepted` waits behind it.
+        drop(collector);
+
+        let mut start: std::pin::Pin<Box<dyn Future<Output = Result<RunId, StartError>> + Send>> =
+            if attached {
+                Box::pin({
+                    let runtime = Arc::clone(&h.runtime);
+                    async move {
+                        runtime
+                            .start_attached(
+                                on_session("s1", "q"),
+                                Attach::claiming(ClaimToken::mint()),
+                            )
+                            .await
+                            .map(|admitted| admitted.run)
+                    }
+                })
+            } else {
+                Box::pin({
+                    let runtime = Arc::clone(&h.runtime);
+                    async move {
+                        runtime
+                            .start_accepted(on_session("s1", "q"))
+                            .await
+                            .map(|snapshot| snapshot.facts().run().run_id)
+                    }
+                })
+            };
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), start.as_mut())
+                .await
+                .is_err(),
+            "the start waits behind the detach"
+        );
+        let record = h
+            .runtime
+            .shared
+            .lock_sessions()
+            .get(&s)
+            .and_then(|session| session.lock().live.clone())
+            .expect("the start is admitted");
+        gate.notify_one();
+        tokio::time::timeout(PATIENCE, record.settled())
+            .await
+            .expect("the claim refuses the run");
+        h.runtime.drain(Duration::ZERO).await;
+
+        match start.await {
+            Err(StartError::AlreadyClaimed { by }) => assert_eq!(by, claimant.observer().id),
+            other => panic!("attached={attached}: expected AlreadyClaimed, got {other:?}"),
+        }
+        drop(claimant);
+    }
 }
 
 /// An observer that only collects holds no claim, so the start runs.
@@ -933,7 +1369,11 @@ async fn start_accepted_on_a_claimed_busy_session_gets_the_live_run_or_the_agent
         vec![Prepared::Fake(vec![Step::Wait(Arc::clone(&gate))])],
     ));
     let s = session("s1");
-    let claimant = h.runtime.attach(&s, Attach::claiming()).await.unwrap();
+    let claimant = h
+        .runtime
+        .attach(&s, Attach::claiming(ClaimToken::mint()))
+        .await
+        .unwrap();
     let live = h.runtime.start(on_session("s1", "q")).await.unwrap();
     wait_for_row(&h, live, "is accepted", |_| true).await;
 
@@ -959,7 +1399,11 @@ async fn start_accepted_on_a_claimed_busy_session_gets_the_live_run_or_the_agent
 async fn start_accepted_runs_once_the_claimant_has_detached() {
     let h = harness(TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]));
     let s = session("s1");
-    let claimant = h.runtime.attach(&s, Attach::claiming()).await.unwrap();
+    let claimant = h
+        .runtime
+        .attach(&s, Attach::claiming(ClaimToken::mint()))
+        .await
+        .unwrap();
     let refused = h.runtime.start_accepted(on_session("s1", "q")).await;
     assert!(
         matches!(refused, Err(StartError::AlreadyClaimed { .. })),
@@ -975,5 +1419,71 @@ async fn start_accepted_runs_once_the_claimant_has_detached() {
     assert_eq!(
         h.ended(snapshot.facts().run().run_id).await.run().status,
         RunStatus::Finished
+    );
+}
+
+/// A start that presents the claim's token runs on the claimed session,
+/// with no observer of its own. One with another token is refused, as one
+/// with none is.
+#[tokio::test]
+async fn start_accepted_with_the_claims_token_runs_on_the_claimed_session() {
+    let h = harness(TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]));
+    let s = session("s1");
+    let token = ClaimToken::mint();
+    let claimant = h
+        .runtime
+        .attach(&s, Attach::claiming(token.clone()))
+        .await
+        .unwrap();
+
+    let other_token = h
+        .runtime
+        .start_accepted(StartRun {
+            claim_token: Some(ClaimToken::mint()),
+            ..on_session("s1", "q")
+        })
+        .await;
+    assert!(
+        matches!(&other_token, Err(StartError::AlreadyClaimed { by }) if by == &claimant.observer().id),
+        "{other_token:?}"
+    );
+
+    let snapshot = h
+        .runtime
+        .start_accepted(StartRun {
+            claim_token: Some(token),
+            ..on_session("s1", "q")
+        })
+        .await
+        .unwrap();
+    let run = snapshot.facts().run().run_id;
+    assert_eq!(h.ended(run).await.run().status, RunStatus::Finished);
+    assert_eq!(
+        h.runtime.observer_counts(&s).unwrap().claiming,
+        1,
+        "the start took no claim of its own"
+    );
+    drop(claimant);
+}
+
+/// A token presented on a session nobody claims changes nothing: the start
+/// runs and takes no claim.
+#[tokio::test]
+async fn start_accepted_with_a_token_on_an_unclaimed_session_takes_no_claim() {
+    let h = harness(TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]));
+    let s = session("s1");
+    let snapshot = h
+        .runtime
+        .start_accepted(StartRun {
+            claim_token: Some(ClaimToken::mint()),
+            ..on_session("s1", "q")
+        })
+        .await
+        .unwrap();
+    let run = snapshot.facts().run().run_id;
+    assert_eq!(h.ended(run).await.run().status, RunStatus::Finished);
+    assert!(
+        !kinds(&h.journal(&s).await).contains(&"observer_attached"),
+        "the start attached no observer"
     );
 }

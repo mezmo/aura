@@ -71,7 +71,7 @@ pub use aura_config::{
     TodoToolsConfig, ToolsConfig, VectorStoreConfig, VectorStoreType, lenient_int,
 };
 pub use error::{BuilderError, BuilderResult};
-pub use forwarded_headers::ForwardedHeaders;
+pub use forwarded_headers::{ForwardedHeaders, claim_token_from_headers, headers_an_agent_may_see};
 pub use orchestration::tools::{
     CreatePlanTool, RequestClarificationTool, RespondDirectlyTool, RoutingDecision, RoutingToolSet,
 };

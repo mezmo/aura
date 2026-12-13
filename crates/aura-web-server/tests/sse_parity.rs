@@ -37,6 +37,7 @@ use aura::{
     StreamItem, StreamedAssistantContent, StreamingAgent, ToolCallId, ToolName,
 };
 use aura_events::agent::{AgentEvent, AgentEventPayload, ResultFormat, ToolOutcome};
+use aura_events::claim::ClaimToken;
 use aura_events::run::{LifecycleEvent, SessionEventPayload};
 use aura_test_utils::mock_agent::{MockAgent, Step, items};
 use aura_web_server::handlers::{CompletionConfig, DeliveryMode, RequestSetup, execute_completion};
@@ -1453,7 +1454,7 @@ async fn start_claimed(runtime: &AgentRuntime) -> (FollowedRun, RunId) {
                 span,
                 ..StartRun::new(PROMPT)
             },
-            Attach::claiming().present(),
+            Attach::claiming(ClaimToken::mint()).present(),
         )
         .await
         .expect("the start is admitted");
