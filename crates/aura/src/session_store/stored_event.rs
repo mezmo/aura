@@ -26,8 +26,8 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use aura_events::SequenceNumber;
 use aura_events::run::SessionEvent;
+use aura_events::{SequenceNumber, SessionEventId};
 use bytes::Bytes;
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -101,6 +101,19 @@ pub fn journal_entry_from_stored_json(stored: &Value, seq: SequenceNumber) -> Jo
         |_| entry_left_unread(),
         |event| JournalEntry::Event(Arc::new(event)),
     )
+}
+
+/// The event id the given stored form names, when it reads as one. A stored
+/// form this binary cannot read still names its id, unless it is a version
+/// 1 form, which kept none.
+pub(super) fn event_id_from_stored_json(stored: &[u8]) -> Option<SessionEventId> {
+    #[derive(Deserialize)]
+    struct StoredId {
+        id: SessionEventId,
+    }
+    serde_json::from_slice::<StoredId>(stored)
+        .ok()
+        .map(|stored| stored.id)
 }
 
 /// Version 1 to 2: events gained an id. An event stored without one gets an
@@ -305,5 +318,30 @@ mod tests {
         let froms: Vec<u32> = UPCASTS.iter().map(|(from, _)| *from).collect();
 
         assert_eq!(froms, (1..STORED_EVENT_VERSION).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn an_entry_left_unread_still_names_its_id() {
+        let event = fixture_event("s1", 4);
+        let mut newer = stored_json_from_event(&event).expect("the stored form");
+        newer[VERSION_FIELD] = Value::from(STORED_EVENT_VERSION + 1);
+
+        let entry = journal_entry_from_stored_json(&newer, number(4));
+
+        assert!(
+            matches!(entry, JournalEntry::Undecodable { .. }),
+            "{entry:?}"
+        );
+        assert_eq!(entry.event_id(), Some(event.id));
+    }
+
+    #[test]
+    fn a_stored_form_with_no_id_names_none() {
+        let stored = stored_before_ids(&fixture_event("s1", 4));
+
+        assert_eq!(
+            event_id_from_stored_json(&serde_json::to_vec(&stored).expect("JSON writes")),
+            None
+        );
     }
 }

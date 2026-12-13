@@ -256,6 +256,15 @@ impl JournalEntry {
             Self::Undecodable { seq, .. } => *seq,
         }
     }
+
+    /// The entry's event id. An entry this binary cannot decode has the id
+    /// its stored form names, when that reads as an event id.
+    pub fn event_id(&self) -> Option<SessionEventId> {
+        match self {
+            Self::Event(event) => Some(event.id),
+            Self::Undecodable { raw, .. } => stored_event::event_id_from_stored_json(raw),
+        }
+    }
 }
 
 /// Append-only storage of each session's [`SessionEvent`]s, keyed by session.

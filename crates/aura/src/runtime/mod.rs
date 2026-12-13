@@ -1194,6 +1194,28 @@ impl AgentRuntime {
         Ok(stored.filter(|stored| stored.id == event.id))
     }
 
+    /// The entry at the given event's place on the given session's stream,
+    /// as the journal store holds it, when its id is the given event's id.
+    /// An entry this binary cannot decode is matched by the id its stored
+    /// form names, so a reader that was sent one can open after it.
+    ///
+    /// `None` in the cases [`AgentRuntime::event_in_journal_store`] gives,
+    /// apart from an entry this binary cannot decode that has the given id.
+    pub async fn entry_in_journal_store(
+        &self,
+        id: &SessionId,
+        event: SessionEventRef,
+    ) -> Result<Option<JournalEntry>, SessionStoreError> {
+        let entries = self
+            .shared
+            .journal_store
+            .read(id, event.seq, event.seq, 1)
+            .await?;
+        Ok(entries
+            .into_iter()
+            .find(|entry| entry.seq() == event.seq && entry.event_id() == Some(event.id)))
+    }
+
     /// The run's events that a reader has not seen. They are the given
     /// range of the stream of the run's session, as
     /// [`RunSnapshot::events_after`] works it out for the run, less the
