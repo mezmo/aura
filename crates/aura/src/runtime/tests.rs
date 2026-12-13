@@ -1992,11 +1992,11 @@ async fn a_run_that_yields_to_a_client_tool_takes_no_further_turn() {
     ));
 
     let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
-    let facts = h.ended(run).await;
+    h.ended(run).await;
 
-    assert_eq!(facts.run.status, RunStatus::Finished);
     let journal = h.journal(&SessionId::new("s1").unwrap()).await;
     let kinds = kinds(&journal);
+    assert_eq!(kinds.last(), Some(&"finished"), "{kinds:?}");
     assert!(!kinds.contains(&"text_delta"), "{kinds:?}");
 }
 
