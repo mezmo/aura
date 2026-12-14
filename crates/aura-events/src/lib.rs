@@ -26,6 +26,7 @@ pub mod event_types;
 pub mod events_stream;
 pub mod header_names;
 pub mod idempotency;
+pub mod instructions;
 pub mod orchestration;
 pub mod run;
 pub mod run_turns;

@@ -40,10 +40,10 @@ use crate::skill_tool::SkillInvocationRecorder;
 use crate::streaming::{RunOptions, StreamingAgent, tee_run_events};
 use crate::streaming_request_hook::{BilledUsage, UsageState, resolve_billed_usage};
 
-use super::history::{QueuedInputPlace, history_from_message, queued_run_input};
+use super::history::{QueuedInputPlace, QueuedRunInput, history_from_message, queued_run_input};
 use super::idempotency::IdempotencyKeyReservation;
 use super::otel::{RunMode, RunSpan};
-use super::prepare::{PrepareRequest, PreparedForRun};
+use super::prepare::{PrepareRequest, PreparedForRun, config_with_instructions};
 use super::record::{
     AcceptedOutcome, EmittedEnding, RefusalOfEnding, RefusalThatStoppedRun, RunRecord,
     SessionRecord,
@@ -147,6 +147,7 @@ pub(super) async fn run(
                 start: StartRun {
                     prompt: String::new(),
                     history: Vec::new(),
+                    instructions: None,
                     webhooks: Vec::new(),
                     ..start
                 },
@@ -172,7 +173,7 @@ pub(super) async fn run(
 }
 
 /// Runs a queued run whose turn has come, on the task the runtime gave it:
-/// reads its prompt and history from the session's journal (see
+/// reads its prompt, history and instructions from the session's journal (see
 /// [`queued_run_input`]), then prepares the agent and streams the run as
 /// [`execute_accepted`] does, and records how it ended as [`run`] does. A
 /// run stopped while it waited ends here without reading anything, and so
@@ -203,9 +204,14 @@ pub(super) async fn run_queued(
         return;
     }
     match queued_run_input(&shared.journal_store, &session.id, record.id, place).await {
-        Ok((prompt, history)) => {
+        Ok(QueuedRunInput {
+            prompt,
+            history,
+            instructions,
+        }) => {
             start.prompt = prompt;
             start.history = history;
+            start.instructions = instructions;
             execute_to_end(shared, session, record, config, start, preparing).await;
         }
         Err(error) => {
@@ -466,8 +472,8 @@ pub(super) fn hand_session_to_holder(
 pub(crate) struct QueuedStart {
     pub(super) record: Arc<RunRecord>,
     pub(super) config: Config,
-    /// The start, without its prompt and history, which the run's
-    /// `Accepted` holds.
+    /// The start, without its prompt, history and instructions, which the
+    /// run's `Accepted` holds.
     pub(super) start: StartRun,
     /// The span the run's agent is prepared under.
     pub(super) preparing: tracing::Span,
@@ -554,8 +560,8 @@ enum Accepted {
 /// run that holds the session, and returns how the run was accepted, or the
 /// outcome of a run that was not.
 ///
-/// The `Accepted` is the run's first event. It holds the run's prompt and
-/// the history its start gave. It waits its turn in the session's line of
+/// The `Accepted` is the run's first event. It holds the run's prompt, and
+/// the history and instructions its start gave. It waits its turn in the session's line of
 /// writes, behind every attach, detach and stop counted before the run was
 /// admitted. An attach, detach or stop counted after that names the run and
 /// waits for its `Accepted`, so it is behind the run in the line and never
@@ -618,6 +624,7 @@ async fn accept(
         start.prompt.clone(),
         history,
         idempotency_key,
+        start.instructions.clone(),
         start.webhooks.clone(),
     );
     // The reservation is let go when this returns: by then the run store's
@@ -753,12 +760,15 @@ async fn execute_accepted(
         run_tools,
         prompt,
         mut history,
+        instructions,
         timeout,
         liveness,
         caller,
         span,
         ..
     } = start;
+    let config = config_with_instructions(config, instructions.as_ref());
+    let config = config.as_ref();
     let agent_id = config.agent_id().to_owned();
     // The agent, the skill log and the span see the chat id, not the lane's
     // session id, so all lanes of a conversation share them. The journal,

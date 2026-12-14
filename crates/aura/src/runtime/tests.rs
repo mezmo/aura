@@ -48,6 +48,7 @@ mod completion;
 mod events_of_every_run;
 mod follow;
 mod idempotency;
+mod instructions;
 mod introspect;
 mod lanes;
 mod lifecycle;
@@ -323,6 +324,8 @@ struct TestPreparer {
     gate: Option<Arc<Notify>>,
     /// The agent ids prepared, in order.
     prepared: Mutex<Vec<String>>,
+    /// The config each `prepare` was given, in order.
+    configs_given_to_prepare: Mutex<Vec<Config>>,
     /// The session and skill log each `prepare` was handed, in order.
     requests: Mutex<Vec<(SessionId, Option<SkillLogKey>)>>,
     /// What every fake agent's `cancel_and_close_mcp` was called with.
@@ -342,6 +345,7 @@ impl TestPreparer {
             queued: Mutex::new(queued.into()),
             gate: None,
             prepared: Mutex::new(Vec::new()),
+            configs_given_to_prepare: Mutex::new(Vec::new()),
             requests: Mutex::new(Vec::new()),
             closed: Arc::default(),
             attended: Arc::default(),
@@ -427,6 +431,10 @@ impl AgentPreparer for TestPreparer {
             .lock()
             .unwrap()
             .push(config.agent_id().to_owned());
+        self.configs_given_to_prepare
+            .lock()
+            .unwrap()
+            .push(config.clone());
         self.requests.lock().unwrap().push((
             request.session.clone(),
             request
@@ -1104,9 +1112,11 @@ async fn a_run_journals_its_lifecycle_around_the_agents_events() {
             prompt,
             history,
             idempotency_key,
+            instructions,
             webhooks,
         }) => {
             assert_eq!(*idempotency_key, None);
+            assert_eq!(*instructions, None);
             assert!(webhooks.is_empty());
             assert_eq!(agent, "a");
             assert_eq!(*liveness, Liveness::default());

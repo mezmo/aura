@@ -16,6 +16,7 @@ use aura_events::claim::ClaimToken;
 use aura_events::event_types::{EventTypeFilter, InvalidEventTypes};
 use aura_events::header_names::IDEMPOTENCY_KEY;
 use aura_events::idempotency::{IdempotencyKey, MalformedIdempotencyKey};
+use aura_events::instructions::RunInstructions;
 use aura_events::run::{
     CheckpointRef, Liveness, LivenessPolicy, MetadataPairsError, RunMetadata, SessionEvent,
     SessionEventRef,
@@ -643,6 +644,8 @@ pub struct StartRunRequest {
     pub fail_on_agent_mismatch: bool,
     /// The run's liveness policy.
     pub liveness_policy: Option<StartLivenessPolicy>,
+    /// Instructions for this run, beside its agent's own system prompt.
+    pub instructions: Option<RunInstructions>,
     /// The conversation so far, ending with the prompt.
     pub messages: Vec<ChatMessage>,
     /// The session to run on, by id or by any name.

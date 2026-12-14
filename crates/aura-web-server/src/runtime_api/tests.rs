@@ -8401,6 +8401,179 @@ mod idempotency_keys {
     }
 }
 
+mod run_instructions {
+    use super::*;
+
+    /// The config of an agent whose model is the given stand-in, at
+    /// `{uri}/v1`, with no MCP servers.
+    fn config_against(stand_in: &wiremock::MockServer) -> aura_config::Config {
+        aura_config::load_config_from_str(&format!(
+            r#"
+[agent]
+name = "{AGENT}"
+system_prompt = "You answer."
+
+[agent.llm]
+provider = "openai"
+api_key = "test-key"
+model = "gpt-4o-mini"
+base_url = "{uri}/v1"
+"#,
+            uri = stand_in.uri()
+        ))
+        .expect("the config loads")
+    }
+
+    /// The body of the first request the model stand-in gets for a start
+    /// with the given body, as the bytes it was sent. The stand-in answers
+    /// 404 to everything, so the run fails once its model is asked.
+    async fn model_request_for(body: &Value) -> String {
+        let stand_in = wiremock::MockServer::start().await;
+        let state = Arc::new(AppState::for_tests(vec![config_against(&stand_in)]));
+        let summary = accepted_summary(post_start(&state, body).await).await;
+        let request = tokio::time::timeout(PATIENCE, async {
+            loop {
+                let received = stand_in
+                    .received_requests()
+                    .await
+                    .expect("the stand-in records requests");
+                if let Some(request) = received.into_iter().next() {
+                    return request;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the model gets a request in time");
+        ended(&state, run_in(&summary)).await;
+        String::from_utf8(request.body).expect("the request body is text")
+    }
+
+    /// A start's instructions end the system prompt the model is sent, after
+    /// a blank line, and the rest of the request is as it is without them.
+    #[tokio::test]
+    async fn a_starts_instructions_end_the_system_prompt_the_model_is_sent() {
+        let sent = model_request_for(&json!({
+            "messages": prompt(),
+            "instructions": "Answer in French.",
+        }))
+        .await;
+        assert_eq!(
+            sent,
+            r#"{"messages":[{"content":[{"text":"You answer.\n\nAnswer in French.","type":"text"}],"role":"system"},{"content":[{"text":"q","type":"text"}],"role":"user"}],"model":"gpt-4o-mini","stream":true,"stream_options":{"include_usage":true}}"#
+        );
+    }
+
+    /// Instructions that are blank, past 32 KiB, or not text are a 400 that
+    /// starts nothing.
+    #[tokio::test]
+    async fn instructions_that_are_blank_or_too_long_are_400_and_start_nothing() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let too_long = "x".repeat(32 * 1024 + 1);
+        for (instructions, why) in [
+            (json!(""), "`instructions` is blank"),
+            (json!(" \n\t "), "`instructions` is blank"),
+            (json!(too_long), "more than the 32768 allowed"),
+            (json!(5), "instructions: invalid type"),
+        ] {
+            let response = post_start(
+                &state,
+                &json!({ "messages": prompt(), "instructions": instructions }),
+            )
+            .await;
+            let (status, message, kind) = refusal(response).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{message}");
+            assert_eq!(kind, "invalid_request_error", "{message}");
+            assert!(message.contains(why), "{message}");
+        }
+        assert!(
+            state
+                .runtime
+                .list(&RunFilter::default())
+                .await
+                .expect("the run store lists runs")
+                .is_empty()
+        );
+    }
+
+    /// The run's `Accepted` in the journal store holds its instructions, and
+    /// the events routes send them, as they send its prompt. The run's
+    /// summary does not carry them.
+    #[tokio::test]
+    async fn the_instructions_are_journaled_on_the_accepted_and_sent_with_it() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let summary = accepted_summary(
+            post_start(
+                &state,
+                &json!({ "messages": prompt(), "instructions": "Answer in French." }),
+            )
+            .await,
+        )
+        .await;
+        let run = run_in(&summary);
+        ended(&state, run).await;
+
+        let journal = stores
+            .journals
+            .read(
+                &session_id(&session_in(&summary)),
+                seq(1),
+                seq(u64::MAX),
+                usize::MAX,
+            )
+            .await
+            .expect("the journal store reads");
+        let journaled = journal.iter().find_map(|entry| match entry {
+            JournalEntry::Event(event) => match &event.payload {
+                SessionEventPayload::Lifecycle(LifecycleEvent::Accepted {
+                    instructions, ..
+                }) => Some(instructions.clone()),
+                _ => None,
+            },
+            JournalEntry::Undecodable { .. } => None,
+        });
+        assert_eq!(
+            journaled
+                .flatten()
+                .as_ref()
+                .map(aura_events::instructions::RunInstructions::as_str),
+            Some("Answer in French.")
+        );
+
+        let events = SseReader::new(get(&state, &format!("/aura/runs/{run}/events")).await)
+            .rest()
+            .await;
+        let accepted = events
+            .iter()
+            .find(|message| message.data["payload"]["event"]["type"] == "accepted")
+            .expect("the run's events hold its accepted");
+        assert_eq!(
+            accepted.data["payload"]["event"]["instructions"],
+            "Answer in French."
+        );
+        let read = json_body(get(&state, &format!("/aura/runs/{run}")).await).await;
+        assert!(
+            !summary.to_string().contains("Answer in French."),
+            "{summary}"
+        );
+        assert!(!read.to_string().contains("Answer in French."), "{read}");
+    }
+
+    /// A start with no instructions asks the model exactly what it asked
+    /// before instructions existed. The expected body was captured from the
+    /// code before them.
+    #[tokio::test]
+    async fn a_start_without_instructions_sends_the_same_model_request() {
+        let sent = model_request_for(&json!({ "messages": prompt() })).await;
+        assert_eq!(
+            sent,
+            r#"{"messages":[{"content":[{"text":"You answer.","type":"text"}],"role":"system"},{"content":[{"text":"q","type":"text"}],"role":"user"}],"model":"gpt-4o-mini","stream":true,"stream_options":{"include_usage":true}}"#
+        );
+    }
+}
+
 /// `types` and `skip_types` on the two events routes.
 mod event_type_filters {
     use aura_events::agent::AgentEvent;

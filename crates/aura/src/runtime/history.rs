@@ -1,9 +1,10 @@
 //! What a queued run starts with, read from its session's journal: the
-//! prompt and history its `Accepted` holds, and the turns of the runs that
-//! ended while it waited.
+//! prompt, history and instructions its `Accepted` holds, and the turns of
+//! the runs that ended while it waited.
 
 use std::sync::Arc;
 
+use aura_events::instructions::RunInstructions;
 use aura_events::run::{
     HistoryMessage, LifecycleEvent, SessionEvent, SessionEventPayload, SessionEventRef,
 };
@@ -25,6 +26,14 @@ pub(crate) struct QueuedInputPlace {
     pub(crate) holder_accepted_seq: SequenceNumber,
 }
 
+/// What a queued run starts with.
+#[derive(Debug)]
+pub(crate) struct QueuedRunInput {
+    pub(crate) prompt: String,
+    pub(crate) history: Vec<Message>,
+    pub(crate) instructions: Option<RunInstructions>,
+}
+
 /// Why a queued run's input could not be read.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum QueuedInputError {
@@ -36,8 +45,9 @@ pub(crate) enum QueuedInputError {
     UnreadableMessage(serde_json::Error),
 }
 
-/// The given queued run's prompt, and the history it starts with: the
-/// history its `Accepted` holds, then, for each run that ended after the
+/// The given queued run's prompt and instructions, as its `Accepted` holds
+/// them, and the history it starts with: the history its `Accepted` holds,
+/// then, for each run that ended after the
 /// run was queued, that run's prompt as the user's message and its answer as
 /// the assistant's, in the order those runs ended (see [`ended_run_turns`]
 /// for how a run that did not finish is answered).
@@ -51,7 +61,7 @@ pub(crate) async fn queued_run_input(
     session: &SessionId,
     run_id: RunId,
     place: QueuedInputPlace,
-) -> Result<(String, Vec<Message>), QueuedInputError> {
+) -> Result<QueuedRunInput, QueuedInputError> {
     let to = SequenceNumber::try_from(u64::MAX).expect("u64::MAX is not zero");
     let events: Vec<Arc<SessionEvent>> = journal_store
         .read(session, place.holder_accepted_seq, to, usize::MAX)
@@ -62,13 +72,16 @@ pub(crate) async fn queued_run_input(
             JournalEntry::Undecodable { .. } => None,
         })
         .collect();
-    let (prompt, journaled_history) = events
+    let (prompt, journaled_history, instructions) = events
         .iter()
         .find(|event| event.seq == place.accepted.seq && event.id == place.accepted.id)
         .and_then(|event| match &event.payload {
             SessionEventPayload::Lifecycle(LifecycleEvent::Accepted {
-                prompt, history, ..
-            }) => Some((prompt.clone(), history.clone())),
+                prompt,
+                history,
+                instructions,
+                ..
+            }) => Some((prompt.clone(), history.clone(), instructions.clone())),
             _ => None,
         })
         .ok_or(QueuedInputError::AcceptedNotInJournal)?;
@@ -83,7 +96,11 @@ pub(crate) async fn queued_run_input(
         history.push(Message::user(turn.prompt));
         history.push(Message::assistant(turn.answer));
     }
-    Ok((prompt, history))
+    Ok(QueuedRunInput {
+        prompt,
+        history,
+        instructions,
+    })
 }
 
 /// The given message of a start's history, as its `Accepted` keeps it.

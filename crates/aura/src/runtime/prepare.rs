@@ -1,10 +1,12 @@
 //! How the runtime turns a configured agent into one that can run.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use aura_config::Config;
+use aura_events::instructions::RunInstructions;
 use aura_events::{EmittingAgent, RunId, SessionId};
 
 use crate::builder::{ClientTool, PreparedAgent, RunToolFactory};
@@ -47,6 +49,33 @@ pub(super) fn resolve_config(
         .find(|config| config.agent_id() == name)
         .cloned()
         .ok_or_else(|| StartError::NoSuchAgent(name.to_owned()))
+}
+
+/// The config a run's agent is prepared from: the given config, with the
+/// given instructions added after a blank line to the end of its agent's
+/// system prompt and, under orchestration, of every worker's preamble and of
+/// the worker system prompt, since a worker's preamble takes the place of the
+/// system prompt. With no instructions, the config as it is.
+pub(super) fn config_with_instructions<'a>(
+    config: &'a Config,
+    instructions: Option<&RunInstructions>,
+) -> Cow<'a, Config> {
+    let Some(instructions) = instructions else {
+        return Cow::Borrowed(config);
+    };
+    let addition = format!("\n\n{}", instructions.as_str());
+    let mut config = config.clone();
+    config.agent.system_prompt.push_str(&addition);
+    if let Some(orchestration) = config.orchestration.as_mut() {
+        for worker in orchestration.workers.values_mut() {
+            worker.preamble.push_str(&addition);
+        }
+        orchestration
+            .worker_system_prompt
+            .get_or_insert_with(String::new)
+            .push_str(&addition);
+    }
+    Cow::Owned(config)
 }
 
 /// What the preparer needs from a start to prepare its agent.

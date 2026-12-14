@@ -197,6 +197,7 @@ mod tests {
                     idempotency_key: None,
                     prompt: "q".to_owned(),
                     history: Vec::new(),
+                    instructions: None,
                     webhooks: Vec::new(),
                 },
             )

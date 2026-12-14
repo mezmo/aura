@@ -571,6 +571,9 @@ async fn start_run(
 /// - Messages: the last message is the prompt and the rest is history,
 ///   parsed the same way as chat completions ([`convert_chat_messages`]).
 ///   Client tools are off, since no client is there to run them.
+/// - Instructions: `instructions` from the request, already parsed into
+///   [`RunInstructions`](aura_events::instructions::RunInstructions) as the
+///   body was read, or none.
 /// - Session: a `session_id` goes through [`SessionId::from_name`].
 ///   With none, the run gets a new session.
 /// - Liveness: `liveness_policy` from the request, or `Continue` if it
@@ -591,6 +594,7 @@ fn start_for_request(
     let StartRunRequest {
         agent,
         fail_on_agent_mismatch,
+        instructions,
         liveness_policy,
         messages,
         session_id,
@@ -627,6 +631,7 @@ fn start_for_request(
         target,
         prompt,
         history,
+        instructions,
         webhooks: Vec::new(),
         timeout: timeout_secs
             .map(Duration::from)

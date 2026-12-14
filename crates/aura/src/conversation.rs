@@ -8,6 +8,7 @@ use std::fmt;
 
 use aura_events::SessionId;
 use aura_events::idempotency::IdempotencyKey;
+use aura_events::instructions::RunInstructions;
 use aura_events::run::{ChatLane, HistoryMessage, LifecycleEvent, Liveness, RunMetadata};
 use aura_events::webhooks::Webhook;
 use serde::{Deserialize, Serialize};
@@ -113,8 +114,9 @@ impl RunSession {
 
     /// The `Accepted` event that opens a run on this session, for a run of
     /// the given agent with the given liveness, the metadata, idempotency
-    /// key and webhooks its caller gave, and the prompt and history it
-    /// answers. On a lane, the event records the lane's chat id and number.
+    /// key, instructions and webhooks its caller gave, and the prompt and
+    /// history it answers. On a lane, the event records the lane's chat id
+    /// and number.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn accepted_event(
         &self,
@@ -124,6 +126,7 @@ impl RunSession {
         prompt: String,
         history: Vec<HistoryMessage>,
         idempotency_key: Option<IdempotencyKey>,
+        instructions: Option<RunInstructions>,
         webhooks: Vec<Webhook>,
     ) -> LifecycleEvent {
         LifecycleEvent::Accepted {
@@ -137,6 +140,7 @@ impl RunSession {
             prompt,
             history,
             idempotency_key,
+            instructions,
             webhooks,
         }
     }
@@ -328,6 +332,7 @@ mod tests {
                 "q".to_owned(),
                 Vec::new(),
                 None,
+                None,
                 Vec::new(),
             )
             else {
@@ -351,6 +356,7 @@ mod tests {
             RunMetadata::default(),
             String::new(),
             Vec::new(),
+            None,
             None,
             Vec::new(),
         ) else {

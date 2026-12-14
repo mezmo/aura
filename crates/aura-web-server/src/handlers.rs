@@ -468,6 +468,8 @@ pub(crate) async fn start_run(
                 target: RunTarget::Conversation { chat: chat.clone() },
                 prompt,
                 history,
+                // A chat request's system messages are its instructions.
+                instructions: None,
                 // A chat request's events go back on its own response.
                 webhooks: Vec::new(),
                 timeout: optional_secs(state.streaming_timeout_secs),

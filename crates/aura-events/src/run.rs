@@ -82,6 +82,7 @@ use serde::{Deserialize, Serialize};
 use crate::agent::AgentEvent;
 use crate::claim::ClaimTokenHash;
 use crate::idempotency::IdempotencyKey;
+use crate::instructions::RunInstructions;
 use crate::webhooks::Webhook;
 use crate::{
     nonempty_string_newtype, RunId, SequenceNumber, SessionEventId, SessionId, Timestamp,
@@ -373,6 +374,10 @@ pub enum LifecycleEvent {
         /// The key the run's caller gave its start.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         idempotency_key: Option<IdempotencyKey>,
+        /// The instructions the start gave this run, beside its agent's own
+        /// system prompt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instructions: Option<RunInstructions>,
         /// The URLs the start asked AURA to post the run's events to.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         webhooks: Vec<Webhook>,
@@ -873,6 +878,7 @@ mod tests {
                     prompt: "hi".to_string(),
                     history: Vec::new(),
                     idempotency_key,
+                    instructions: None,
                     webhooks: Vec::new(),
                 },
             )
@@ -911,6 +917,7 @@ mod tests {
                 prompt: String::new(),
                 history: Vec::new(),
                 idempotency_key: None,
+                instructions: None,
                 webhooks: Vec::new(),
             },
             LifecycleEvent::Accepted {
@@ -933,6 +940,7 @@ mod tests {
                     HistoryMessage::from_json(json!({"role": "assistant", "content": "hello"})),
                 ],
                 idempotency_key: Some("retry-1".parse().unwrap()),
+                instructions: Some("Answer in French.".parse().unwrap()),
                 webhooks: vec![crate::webhooks::Webhook {
                     url: "https://hooks.example.com/aura".to_owned(),
                     events: ["finished", "failed"]
@@ -1277,6 +1285,7 @@ mod tests {
             prompt: String::new(),
             history: Vec::new(),
             idempotency_key: None,
+            instructions: None,
             webhooks: Vec::new(),
         };
         let json = serde_json::to_value(&accepted).unwrap();
@@ -1292,6 +1301,50 @@ mod tests {
             panic!("expected an accept");
         };
         assert!(metadata.is_empty());
+    }
+
+    /// An `accepted` with no instructions writes no `instructions` field,
+    /// one stored before the field existed reads back with none, and one
+    /// with instructions keeps them as their text.
+    #[test]
+    fn an_accepted_carries_instructions_only_when_the_start_gave_some() {
+        let accepted = |instructions| LifecycleEvent::Accepted {
+            agent: "sre".to_string(),
+            liveness: Liveness::default(),
+            lane: None,
+            metadata: RunMetadata::default(),
+            prompt: "hi".to_string(),
+            history: Vec::new(),
+            idempotency_key: None,
+            instructions,
+            webhooks: Vec::new(),
+        };
+        let without = serde_json::to_value(accepted(None)).unwrap();
+        assert!(without.get("instructions").is_none(), "{without}");
+
+        let read: LifecycleEvent = serde_json::from_value(json!({
+            "type": "accepted",
+            "agent": "sre",
+            "liveness": { "policy": "cancel", "grace_ms": 0 },
+            "prompt": "hi"
+        }))
+        .unwrap();
+        let LifecycleEvent::Accepted { instructions, .. } = read else {
+            panic!("expected an accept");
+        };
+        assert_eq!(instructions, None);
+
+        let with =
+            serde_json::to_value(accepted(Some("Answer in French.".parse().unwrap()))).unwrap();
+        assert_eq!(with["instructions"], "Answer in French.");
+        let read: LifecycleEvent = serde_json::from_value(with).unwrap();
+        let LifecycleEvent::Accepted { instructions, .. } = read else {
+            panic!("expected an accept");
+        };
+        assert_eq!(
+            instructions.as_ref().map(RunInstructions::as_str),
+            Some("Answer in French.")
+        );
     }
 
     /// An `accepted` with no webhooks writes no `webhooks` field, one stored
@@ -1310,6 +1363,7 @@ mod tests {
             prompt: "hi".to_string(),
             history: Vec::new(),
             idempotency_key: None,
+            instructions: None,
             webhooks,
         };
         let without = serde_json::to_value(accepted(Vec::new())).unwrap();
@@ -1363,6 +1417,7 @@ mod tests {
             prompt: String::new(),
             history: Vec::new(),
             idempotency_key: None,
+            instructions: None,
             webhooks: Vec::new(),
         };
         let json = serde_json::to_string(&accepted).unwrap();
@@ -1737,6 +1792,7 @@ mod tests {
                 prompt: String::new(),
                 history: Vec::new(),
                 idempotency_key: None,
+                instructions: None,
                 webhooks: Vec::new(),
             },
             LifecycleEvent::StopRequested {
@@ -1803,6 +1859,7 @@ mod tests {
                 prompt: String::new(),
                 history: Vec::new(),
                 idempotency_key: None,
+                instructions: None,
                 webhooks: Vec::new(),
             },
             LifecycleEvent::StopRequested {
