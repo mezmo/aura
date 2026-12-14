@@ -9,13 +9,18 @@ function isObject(value: Json | undefined): value is JsonObject {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-/** Whether every printed form holds each `contains` text and no `lacks` text. */
+/**
+ * Whether something was printed, and every printed form holds each
+ * `contains` text and no `lacks` text.
+ */
 function printedAsExpected(expected: JsonObject, printed: Json[]): boolean {
   const texts = (key: string): string[] =>
     Array.isArray(expected[key]) ? (expected[key] as Json[]).filter((text): text is string => typeof text === "string") : [];
-  return printed
-    .filter((form): form is string => typeof form === "string")
-    .every((form) => texts("contains").every((text) => form.includes(text)) && !texts("lacks").some((text) => form.includes(text)));
+  const forms = printed.filter((form): form is string => typeof form === "string");
+  return (
+    forms.length > 0 &&
+    forms.every((form) => texts("contains").every((text) => form.includes(text)) && !texts("lacks").some((text) => form.includes(text)))
+  );
 }
 
 /**
