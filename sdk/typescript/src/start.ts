@@ -5,6 +5,7 @@ import {
   ChatMessageSchema,
   ChatRole,
   type ChatMessage,
+  HistorySource,
   McpServerSchema,
   StartLivenessPolicy,
   StartRunRequestSchema,
@@ -12,7 +13,13 @@ import {
   StartWhenBusy,
 } from "./gen/aura/runtime/v1/runtime_pb.js";
 import { chatMessages, type ClientToolResult, ClientTools } from "./client-tools.js";
-import { InstructionsError, MessageAuthorError, TextError, TimeoutError } from "./errors.js";
+import {
+  HistoryFromSessionError,
+  InstructionsError,
+  MessageAuthorError,
+  TextError,
+  TimeoutError,
+} from "./errors.js";
 import { IdempotencyKey } from "./idempotency.js";
 import { CLAIM_TOKEN_HEADER, type ClaimToken } from "./claim.js";
 import { type AgentName, isBlank, SessionId, type SessionName } from "./ids.js";
@@ -208,12 +215,17 @@ export class Conversation {
    * (B7.1), then the results of each run's client tool calls (B32.7).
    */
   messages(): Message[] {
-    const prompt =
-      this.#promptAuthor === undefined
-        ? Message.user(this.prompt.text)
-        : Message.userWithAuthor(this.#promptAuthor, this.prompt.text);
-    return [...this.earlier.messages(), prompt, ...this.#clientToolResults.map(Message.clientToolResults)];
+    return [
+      ...this.earlier.messages(),
+      promptMessage(this.prompt, this.#promptAuthor),
+      ...this.#clientToolResults.map(Message.clientToolResults),
+    ];
   }
+}
+
+/** The prompt as the user's message, with its author when it has one. */
+function promptMessage(prompt: Prompt, author: MessageAuthor | undefined): Message {
+  return author === undefined ? Message.user(prompt.text) : Message.userWithAuthor(author, prompt.text);
 }
 
 /** A cancelled run's partial answer, trimmed and marked as cancelled (B16.2). */
@@ -292,8 +304,15 @@ export interface StartRequest {
 
 let requestOfStart: (start: StartRun, tokenTheClientKeeps: ClaimToken | undefined) => StartRequest;
 
+/** The prompt a start from the session sends alone, and who wrote it. */
+interface PromptFromSession {
+  readonly prompt: Prompt;
+  readonly author: MessageAuthor | undefined;
+}
+
 /** A run to start: its conversation and settings. */
 export class StartRun {
+  #promptFromSession: PromptFromSession | undefined;
   #session: SessionTarget = SessionTarget.fresh();
   #agent: AgentName | undefined;
   #liveness: LivenessPolicy | undefined;
@@ -312,6 +331,29 @@ export class StartRun {
   }
 
   constructor(readonly conversation: Conversation) {}
+
+  /**
+   * Sends the conversation's prompt alone, by its author, and has AURA read
+   * the run's history from the session's journal: each earlier run's prompt
+   * and answer (B34.1). The prompt and its author are taken now, so a change
+   * to the conversation after the call is not sent. Throws
+   * `HistoryFromSessionError` for a conversation with messages before its
+   * prompt, checked first, or with client tool results, since AURA takes one
+   * user message and nothing else from such a start (B34.2).
+   */
+  historyFromSession(): this {
+    if (this.#promptFromSession !== undefined) {
+      return this;
+    }
+    if (this.conversation.earlier.messages().length > 0) {
+      throw HistoryFromSessionError.earlierMessages();
+    }
+    if (this.conversation.clientToolResults.length > 0) {
+      throw HistoryFromSessionError.clientToolResults();
+    }
+    this.#promptFromSession = { prompt: this.conversation.prompt, author: this.conversation.promptAuthor };
+    return this;
+  }
 
   session(session: SessionTarget): this {
     this.#session = session;
@@ -385,12 +427,19 @@ export class StartRun {
   /**
    * The request and headers a start sends (B7.1 to B7.4): labels and
    * webhooks in headers, everything else in the body, and an idempotency key
-   * on every start (B28.1).
+   * on every start (B28.1). A start whose history comes from the session
+   * sends its prompt as its one message, with `history`
+   * `HISTORY_SOURCE_SESSION` (B34.1).
    */
   #request(tokenTheClientKeeps: ClaimToken | undefined): StartRequest {
     const session = this.#session;
+    const fromSession = this.#promptFromSession;
     const request = create(StartRunRequestSchema, {
-      messages: this.conversation.messages().flatMap(chatMessagesOf),
+      messages:
+        fromSession === undefined
+          ? this.conversation.messages().flatMap(chatMessagesOf)
+          : chatMessagesOf(promptMessage(fromSession.prompt, fromSession.author)),
+      history: fromSession === undefined ? HistorySource.UNSPECIFIED : HistorySource.SESSION,
       failOnAgentMismatch: session.kind === "namedForAgent",
       livenessPolicy:
         this.#liveness === undefined

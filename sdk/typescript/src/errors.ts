@@ -350,6 +350,31 @@ export class McpServersError extends AuraError<"DuplicateName" | "TooMany"> {
   }
 }
 
+/**
+ * A conversation AURA would refuse to start a run on whose history comes from
+ * its session, which takes the prompt alone (B34.2).
+ */
+export class HistoryFromSessionError extends AuraError<"EarlierMessages" | "ClientToolResults"> {
+  readonly case: "EarlierMessages" | "ClientToolResults";
+  private constructor(which: "EarlierMessages" | "ClientToolResults", message: string) {
+    super(message);
+    this.case = which;
+    define(this, "HistoryFromSessionError");
+  }
+  static earlierMessages(): HistoryFromSessionError {
+    return new HistoryFromSessionError(
+      "EarlierMessages",
+      "the conversation holds messages before its prompt, and the session holds the history",
+    );
+  }
+  static clientToolResults(): HistoryFromSessionError {
+    return new HistoryFromSessionError(
+      "ClientToolResults",
+      "the conversation holds client tool results, which a start from the session cannot send",
+    );
+  }
+}
+
 /** Client tools one start cannot offer together (B32.2). */
 export class ClientToolsError extends AuraError<"DuplicateName"> {
   readonly case = "DuplicateName";

@@ -22,6 +22,7 @@ import {
   type AgentEvent,
   type AgentEventSchema,
   ApprovalCancelled_Reason,
+  HistorySource,
   type LifecycleEvent,
   type LifecycleEventSchema,
   LivenessPolicy,
@@ -691,10 +692,10 @@ type LifecycleKindWriter = (event: JsonFields, notWritten: KindNotWritten) => Li
  * An `accepted` carries the run's prompt and its author, the history its
  * start gave, as `historyObject` writes each message, the run's
  * instructions, its own MCP servers without their headers, the client tools
- * its start offered, and the webhooks its start named. A history message, or
- * a client tool's parameters, that is not a JSON object cannot be held, and
- * the kind goes out as unknown. The idempotency key an `accepted` keeps is
- * never written.
+ * its start offered, the webhooks its start named, and where its history
+ * comes from (`writtenHistorySource`). A history message, or a client tool's
+ * parameters, that is not a JSON object cannot be held, and the kind goes out
+ * as unknown. The idempotency key an `accepted` keeps is never written.
  */
 const LIFECYCLE_KINDS = new Map<string, LifecycleKindWriter>([
   [
@@ -712,6 +713,12 @@ const LIFECYCLE_KINDS = new Map<string, LifecycleKindWriter>([
         mcpServers: orDefault(event, "mcp_servers", arrayItems(mcpServerOfRun), []),
         clientTools: orDefault(event, "client_tools", arrayItems((tool) => clientTool(tool, notWritten)), []),
         webhooks: orDefault(event, "webhooks", arrayItems(webhook), []),
+        historySource: orDefault(
+          event,
+          "history_source",
+          (value) => writtenHistorySource(value, notWritten),
+          HistorySource.UNSPECIFIED,
+        ),
       };
       optional(event, "idempotency_key", idempotencyKey);
       return { case: "accepted", value: accepted };
@@ -818,6 +825,22 @@ function historyObject(value: Json, notWritten: KindNotWritten): JsonObject {
     return { author, message: structValue(message) };
   }
   return jsonObject(value, notWritten);
+}
+
+/**
+ * Where a run's history comes from, as an `accepted` writes it: unset for a
+ * history the start supplied, as the HTTP events routes leave the field out,
+ * and `SESSION` for one the session's journal holds.
+ */
+function writtenHistorySource(value: Json, notWritten: KindNotWritten): HistorySource {
+  switch (text(value)) {
+    case "supplied":
+      return HistorySource.UNSPECIFIED;
+    case "session":
+      return HistorySource.SESSION;
+    default:
+      return unknownValue(notWritten, HistorySource.UNSPECIFIED);
+  }
 }
 
 /** A URL a start asked AURA to post its run's events to, and the known event types to post there, in byte order. */

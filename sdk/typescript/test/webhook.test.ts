@@ -1,7 +1,9 @@
 // Reading a webhook's body as the events route writes it (B6.4, B6.5), past
 // what the recorded case covers.
 
+import { toJson } from "@bufbuild/protobuf";
 import { describe, expect, test } from "vitest";
+import { SessionEventSchema } from "../src/gen/aura/runtime/v1/runtime_pb.js";
 import { DeliveryError, webhook } from "../src/index.js";
 
 const ENVELOPE =
@@ -66,6 +68,28 @@ describe("webhook parse", () => {
       );
     expect(webhook.parse(accepted('["finished","failed"]')).event.kind).toBe("other");
     expect(() => webhook.parse(accepted('["finished","no_such_type"]'))).toThrow(DeliveryError);
+  });
+
+  test("an accepted names its history source only when it is the session", () => {
+    const accepted = (historySource: string | undefined) => {
+      const source = historySource === undefined ? "" : `,"history_source":"${historySource}"`;
+      const event = webhook.parse(
+        lifecycleBody(
+          `{"type":"accepted","agent":"sre","liveness":{"policy":"cancel","grace_ms":0},"prompt":"and then?"${source}}`,
+        ),
+      ).event;
+      if (event.kind !== "other") {
+        throw new Error(`an accepted reads as another event: ${event.kind}`);
+      }
+      const written = toJson(SessionEventSchema, event.event) as {
+        lifecycle: { accepted: { [field: string]: unknown } };
+      };
+      return written.lifecycle.accepted;
+    };
+    expect(accepted("session")["historySource"]).toBe("HISTORY_SOURCE_SESSION");
+    for (const supplied of [undefined, "supplied"]) {
+      expect(accepted(supplied)).not.toHaveProperty("historySource");
+    }
   });
 
   test("a run id in another UUID form is the run's hyphenated id", () => {

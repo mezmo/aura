@@ -260,8 +260,15 @@ function conversation(spec: JsonObject, earlierKey: string): Conversation {
   return made;
 }
 
+/**
+ * The start the spec gives. Throws the SDK's refusal of a start from the
+ * session, which the operation renders as its result.
+ */
 function start(spec: JsonObject): StartRun {
   const made = new StartRun(conversation(spec, "messages"));
+  if (spec["history_from_session"] === true) {
+    made.historyFromSession();
+  }
   const session = spec["session"] as JsonObject | undefined;
   if (session !== undefined) {
     if (typeof session["named"] === "string") {
@@ -619,8 +626,15 @@ export class Program {
     switch (name) {
       case "start_run":
         return resultOf(() => aura.startRun(start(op["start"] as JsonObject)), render.startOutcome);
-      case "start_and_reply":
-        return render.replyOutcome(await aura.startAndReply(start(op["start"] as JsonObject)));
+      case "start_and_reply": {
+        let made: StartRun;
+        try {
+          made = start(op["start"] as JsonObject);
+        } catch (thrown) {
+          return render.error(thrown);
+        }
+        return render.replyOutcome(await aura.startAndReply(made));
+      }
       case "runs_with_labels": {
         let pairs: Labels;
         try {
