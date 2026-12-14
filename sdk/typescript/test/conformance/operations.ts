@@ -1,0 +1,409 @@
+// The case's operations, made on the TypeScript SDK.
+
+import {
+  AgentId,
+  AgentName,
+  Aura,
+  BaseUrl,
+  BearerToken,
+  CancelReason,
+  CheckpointRef,
+  Conversation,
+  DecisionId,
+  EventId,
+  EventType,
+  EventTypes,
+  ExtraHeader,
+  History,
+  IdempotencyKey,
+  Instructions,
+  LabelKey,
+  Labels,
+  LabelValue,
+  McpServer,
+  McpServerName,
+  McpServers,
+  McpServerUrl,
+  McpToolName,
+  Message,
+  MessageAuthor,
+  type Position,
+  Prompt,
+  type Protocol,
+  RunEvents,
+  RunId,
+  RunTimeout,
+  SessionId,
+  SessionName,
+  SessionTarget,
+  StartRun,
+  ToolCallId,
+  ToolName,
+  Webhook,
+  WebhookUrl,
+  webhook,
+} from "../../src/index.js";
+import type { Case, Json, JsonObject } from "./case.js";
+import * as render from "./render.js";
+
+/** Runs a check that may refuse, and renders what it gives or the refusal. */
+function result<T>(make: () => T, show: (value: T) => Json): Json {
+  let value: T;
+  try {
+    value = make();
+  } catch (thrown) {
+    return render.error(thrown);
+  }
+  return render.ok(show(value));
+}
+
+async function resultOf<T>(make: () => Promise<T>, show: (value: T) => Json): Promise<Json> {
+  let value: T;
+  try {
+    value = await make();
+  } catch (thrown) {
+    return render.error(thrown);
+  }
+  return render.ok(show(value));
+}
+
+function text(op: JsonObject, key: string): string {
+  const value = op[key];
+  if (typeof value !== "string") {
+    throw new Error(`the operation needs \`${key}\` as text: ${JSON.stringify(op)}`);
+  }
+  return value;
+}
+
+function texts(value: Json | undefined): string[] {
+  if (!Array.isArray(value)) {
+    throw new Error(`not a list of text: ${JSON.stringify(value)}`);
+  }
+  return value.map((item) => {
+    if (typeof item !== "string") {
+      throw new Error(`not text: ${JSON.stringify(item)}`);
+    }
+    return item;
+  });
+}
+
+/** A value the case gives, which the case means to be valid. */
+function given<T>(make: () => T, what: string): T {
+  try {
+    return make();
+  } catch (error) {
+    throw new Error(`the case gives an invalid ${what}: ${String(error)}`);
+  }
+}
+
+function eventTypes(value: Json | undefined): EventTypes {
+  const [first, ...rest] = texts(value).map((name) => EventType.parse(name));
+  if (first === undefined) {
+    throw new Error("at least one event type");
+  }
+  return new EventTypes(first, ...rest);
+}
+
+function position(value: Json | undefined): Position {
+  const spec = value as JsonObject;
+  return {
+    event: given(() => EventId.parse(text(spec, "id")), "event id"),
+    sequence: BigInt(spec["seq"] as number),
+  };
+}
+
+function labels(pairs: Json | undefined): Labels {
+  const set = new Labels();
+  for (const pair of pairs as [string, string][]) {
+    set.insert(LabelKey.parse(pair[0]), LabelValue.parse(pair[1]));
+  }
+  return set;
+}
+
+function mcpServer(spec: JsonObject): McpServer {
+  const server = new McpServer(McpServerName.parse(text(spec, "name")), McpServerUrl.parse(text(spec, "url")));
+  for (const [name, value] of (spec["headers"] as [string, string][] | undefined) ?? []) {
+    server.header(name, value);
+  }
+  if (spec["tools"] !== undefined) {
+    const [first, ...rest] = texts(spec["tools"]).map((tool) => given(() => McpToolName.parse(tool), "MCP tool name"));
+    if (first === undefined) {
+      throw new Error("at least one tool");
+    }
+    server.tools(first, ...rest);
+  }
+  return server;
+}
+
+function messages(value: Json | undefined): History {
+  const history = new History();
+  for (const message of (value as JsonObject[] | undefined) ?? []) {
+    if (typeof message["user"] === "string") {
+      const author = message["author"];
+      history.push(
+        typeof author === "string"
+          ? Message.userWithAuthor(given(() => MessageAuthor.parse(author), "message author"), message["user"])
+          : Message.user(message["user"]),
+      );
+    } else if (typeof message["assistant"] === "string") {
+      history.push(Message.assistant(message["assistant"]));
+    } else {
+      throw new Error(`not a message this port reads yet: ${JSON.stringify(message)}`);
+    }
+  }
+  return history;
+}
+
+function conversation(spec: JsonObject, earlierKey: string): Conversation {
+  const prompt = given(() => Prompt.parse(text(spec, "prompt")), "prompt");
+  const made = messages(spec[earlierKey]).prompt(prompt);
+  if (typeof spec["prompt_author"] === "string") {
+    const author = spec["prompt_author"];
+    made.withPromptAuthor(given(() => MessageAuthor.parse(author), "prompt author"));
+  }
+  return made;
+}
+
+function start(spec: JsonObject): StartRun {
+  const made = new StartRun(conversation(spec, "messages"));
+  const session = spec["session"] as JsonObject | undefined;
+  if (session !== undefined) {
+    if (typeof session["named"] === "string") {
+      const name = session["named"];
+      made.session(SessionTarget.named(given(() => SessionName.parse(name), "session name")));
+    } else {
+      const name = text(session, "named_for_agent");
+      made.session(SessionTarget.namedForAgent(given(() => SessionName.parse(name), "session name")));
+    }
+  }
+  if (typeof spec["agent"] === "string") {
+    const agent = spec["agent"];
+    made.agent(given(() => AgentName.parse(agent), "agent name"));
+  }
+  if (spec["liveness"] === "cancel" || spec["liveness"] === "continue") {
+    made.liveness(spec["liveness"]);
+  }
+  if (typeof spec["timeout_secs"] === "number") {
+    const seconds = spec["timeout_secs"];
+    made.timeout(given(() => RunTimeout.fromSecs(seconds), "timeout"));
+  }
+  if (spec["labels"] !== undefined) {
+    made.labels(given(() => labels(spec["labels"]), "set of labels"));
+  }
+  if (spec["when_busy"] === "refuse" || spec["when_busy"] === "queue") {
+    made.whenBusy(spec["when_busy"]);
+  }
+  if (typeof spec["idempotency_key"] === "string") {
+    const key = spec["idempotency_key"];
+    made.idempotencyKey(given(() => IdempotencyKey.parse(key), "idempotency key"));
+  }
+  if (typeof spec["instructions"] === "string") {
+    const instructions = spec["instructions"];
+    made.instructions(given(() => Instructions.parse(instructions), "instructions"));
+  }
+  for (const hook of (spec["webhooks"] as JsonObject[] | undefined) ?? []) {
+    made.webhook(
+      new Webhook(
+        given(() => WebhookUrl.parse(text(hook, "url")), "webhook URL"),
+        given(() => eventTypes(hook["events"]), "event types"),
+      ),
+    );
+  }
+  for (const server of (spec["mcp_servers"] as JsonObject[] | undefined) ?? []) {
+    given(() => made.mcpServer(given(() => mcpServer(server), "MCP server")), "MCP servers");
+  }
+  for (const field of ["claim_token", "client_tools", "client_tool_results"]) {
+    if (spec[field] !== undefined) {
+      throw new Error(`a start's \`${field}\` is not ported yet`);
+    }
+  }
+  return made;
+}
+
+/** Reads a stream's items until it ends or `take` are read. */
+async function read<T>(stream: AsyncIterator<T>, take: number | undefined, show: (item: T) => Json) {
+  const items: Json[] = [];
+  for (;;) {
+    if (take !== undefined && items.length >= take) {
+      return { items, end: "taken" };
+    }
+    try {
+      const next = await stream.next();
+      if (next.done) {
+        return { items, end: "ended" };
+      }
+      items.push(show(next.value));
+    } catch (thrown) {
+      items.push(render.error(thrown));
+    }
+  }
+}
+
+/** What `parse` makes of each type of value, and how a made value renders. */
+const PARSERS: { [type: string]: (text: string) => { text: string } | object } = {
+  RunId: RunId.parse,
+  SessionId: SessionId.parse,
+  EventId: EventId.parse,
+  AgentId: AgentId.parse,
+  AgentName: AgentName.parse,
+  SessionName: SessionName.parse,
+  ToolCallId: ToolCallId.parse,
+  ToolName: ToolName.parse,
+  CheckpointRef: CheckpointRef.parse,
+  McpToolName: McpToolName.parse,
+  McpServerName: McpServerName.parse,
+  Prompt: Prompt.parse,
+  Instructions: Instructions.parse,
+  MessageAuthor: MessageAuthor.parse,
+  CancelReason: CancelReason.parse,
+  DecisionId: DecisionId.parse,
+  EventType: EventType.parse,
+  LabelKey: LabelKey.parse,
+  LabelValue: LabelValue.parse,
+  IdempotencyKey: IdempotencyKey.parse,
+  SessionNameFromSessionId: (given) => SessionName.fromSessionId(SessionId.parse(given)),
+};
+
+/** Values whose print is B19's, which render as `made`. */
+const MADE_ONLY: { [type: string]: (text: string) => unknown } = {
+  McpServerUrl: McpServerUrl.parse,
+  BaseUrl: BaseUrl.parse,
+  WebhookUrl: WebhookUrl.parse,
+  BearerToken: BearerToken.parse,
+};
+
+function parse(op: JsonObject): Json {
+  const type = text(op, "type");
+  if (type === "RunTimeout") {
+    return result(
+      () => RunTimeout.fromSecs(op["seconds"] as number),
+      (timeout) => timeout.seconds,
+    );
+  }
+  const repeat = op["repeat"];
+  const givenText = typeof repeat === "number" ? text(op, "text").repeat(repeat) : text(op, "text");
+  const madeOnly = MADE_ONLY[type];
+  if (madeOnly !== undefined) {
+    return result(() => madeOnly(givenText), () => "made");
+  }
+  const parser = PARSERS[type];
+  if (parser === undefined) {
+    throw new Error(`not a type the parse operation knows yet: ${type}`);
+  }
+  return result(
+    () => parser(givenText) as { text: string },
+    (value) => (repeat === undefined ? value.text : "made"),
+  );
+}
+
+/** The program a case runs: its client, made at its first call. */
+export class Program {
+  #client: { aura: Aura } | { refused: Json } | undefined;
+
+  constructor(
+    private readonly spec: Case["client"],
+    private readonly serverUrl: string,
+  ) {}
+
+  #makeClient(): { aura: Aura } | { refused: Json } {
+    try {
+      const env = this.spec?.env;
+      if (env !== undefined) {
+        const variables: { [name: string]: string | undefined } = {};
+        const url = "AURA_URL" in env ? env["AURA_URL"] : this.serverUrl;
+        if (url !== null && url !== undefined) {
+          variables["AURA_URL"] = url;
+        }
+        const token = env["AURA_TOKEN"];
+        if (token !== null && token !== undefined) {
+          variables["AURA_TOKEN"] = token;
+        }
+        return { aura: Aura.fromEnv(variables) };
+      }
+      const builder = this.spec?.builder ?? {};
+      const serverAddress = this.serverUrl.slice(this.serverUrl.indexOf("://") + 3);
+      const url = typeof builder["url"] === "string" ? builder["url"].replace("{server}", serverAddress) : this.serverUrl;
+      const made = Aura.builder(given(() => BaseUrl.parse(url), "base URL"));
+      if (typeof builder["token"] === "string") {
+        const token = builder["token"];
+        made.bearerToken(given(() => BearerToken.parse(token), "bearer token"));
+      }
+      for (const [name, value] of (builder["headers"] as [string, string][] | undefined) ?? []) {
+        made.header(given(() => ExtraHeader.of(name, value), "extra header"));
+      }
+      made.protocol(((builder["protocol"] as string | undefined) ?? "connect") as Protocol);
+      if (typeof builder["unreachable_limit_ms"] === "number") {
+        made.unreachableLimit(builder["unreachable_limit_ms"]);
+      }
+      return { aura: made.build() };
+    } catch (thrown) {
+      return { refused: render.error(thrown) };
+    }
+  }
+
+  async run(op: JsonObject): Promise<Json> {
+    const name = text(op, "op");
+    switch (name) {
+      case "parse":
+        return parse(op);
+      case "extra_header":
+        return result(
+          () => ExtraHeader.of(text(op, "name"), text(op, "value")),
+          () => "made",
+        );
+      case "labels":
+        return result(() => labels(op["pairs"]), render.labels);
+      case "mcp_servers":
+        return result(
+          () => {
+            const servers = new McpServers();
+            for (const spec of op["servers"] as JsonObject[]) {
+              servers.insert(mcpServer(spec));
+            }
+            return servers;
+          },
+          () => "made",
+        );
+      case "webhook_parse":
+        return result(() => webhook.parse(text(op, "body")), render.delivery);
+      default:
+        return this.#call(name, op);
+    }
+  }
+
+  async #call(name: string, op: JsonObject): Promise<Json> {
+    this.#client ??= this.#makeClient();
+    if ("refused" in this.#client) {
+      return this.#client.refused;
+    }
+    const aura = this.#client.aura;
+    const take = typeof op["take"] === "number" ? op["take"] : undefined;
+    switch (name) {
+      case "start_run":
+        return resultOf(() => aura.startRun(start(op["start"] as JsonObject)), render.startOutcome);
+      case "follow":
+      case "resume": {
+        const run = given(() => RunId.parse(text(op, "run")), "run id");
+        const after = op["after"] === undefined ? undefined : position(op["after"]);
+        let events: RunEvents;
+        if (name === "resume") {
+          events = aura.resume({ run, after }).events();
+        } else {
+          const follow = aura.followRun(run);
+          if (after !== undefined) {
+            follow.after(after);
+          }
+          if (op["include"] !== undefined) {
+            follow.include(given(() => eventTypes(op["include"]), "event types"));
+          }
+          events = follow.events();
+        }
+        const { items, end } = await read(events, take, render.runEvent);
+        await events.return();
+        return { items, end, resume_point: render.resumePoint(events.resumePoint()) };
+      }
+      default:
+        throw new Error(`an operation this port does not run yet: ${name}`);
+    }
+  }
+}

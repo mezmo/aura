@@ -1,0 +1,27 @@
+# @mezmo/aura-sdk
+
+The TypeScript port of the AURA SDK. It is the client generated from the contract, `crates/aura-runtime-proto/proto/aura/runtime/v1/runtime.proto`, plus the behaviour layer written again from `crates/aura-sdk/BEHAVIOUR.md`. The Rust SDK in `crates/aura-sdk` is the reference.
+
+The library uses only `fetch` and other web APIs at runtime, so it runs in Node 24 and in edge runtimes. `npm run build` compiles it without Node's types to keep it that way.
+
+## Layout
+
+- `src/gen/`: generated, never edited. `runtime_pb.ts` holds the messages and the service, and `contract_version.ts` the contract version, read from `crates/aura-runtime-proto/src/lib.rs`.
+- `src/`: the behaviour layer, written by hand.
+- `test/conformance/`: the runner for the language-neutral cases in `sdk/conformance/`.
+
+## Generate, build and test
+
+```bash
+npm install
+npm run generate   # src/gen/ from the proto, with buf and protoc-gen-es from node_modules
+npm run build      # dist/
+npm run typecheck  # the library and the tests
+npm test           # the conformance cases
+```
+
+## The conformance cases
+
+`npm test` reads every case in `sdk/conformance/cases/` from the repo, so the cases are never copied. Each case runs against a stub Connect server in the test process, and the runner compares the results and the calls the server got as the Rust runner does (`crates/aura-sdk/tests/conformance/`).
+
+The test list `npm test` prints is the case list: each case passes, fails, or is skipped with its reason in its name. A case is skipped as `not ported yet` while any rule it names is not ported, with the claims that are not.

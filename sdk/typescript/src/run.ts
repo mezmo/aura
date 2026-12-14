@@ -1,0 +1,123 @@
+// A run as AURA summarises it (B17), and what a start hands back (B7.5).
+
+import { type Run as RunMessage, RunStatus as RunStatusMessage } from "./gen/aura/runtime/v1/runtime_pb.js";
+import { LabelsError, TextError, TransportError } from "./errors.js";
+import { type Usage, usageFromProto } from "./events.js";
+import { AgentName, isBlank, RunId, SessionId } from "./ids.js";
+import { LabelKey, Labels, LabelValue } from "./labels.js";
+
+/** A run's status, by its wire name. */
+export type RunStatus =
+  | "queued"
+  | "preparing"
+  | "running"
+  | "stopping"
+  | "finished"
+  | "cancelled"
+  | "failed"
+  | "parked";
+
+const STATUS_NAMES: Partial<Record<RunStatusMessage, RunStatus>> = {
+  [RunStatusMessage.QUEUED]: "queued",
+  [RunStatusMessage.PREPARING]: "preparing",
+  [RunStatusMessage.RUNNING]: "running",
+  [RunStatusMessage.STOPPING]: "stopping",
+  [RunStatusMessage.FINISHED]: "finished",
+  [RunStatusMessage.CANCELLED]: "cancelled",
+  [RunStatusMessage.FAILED]: "failed",
+  [RunStatusMessage.PARKED]: "parked",
+};
+
+export function isEnded(status: RunStatus): boolean {
+  return status === "finished" || status === "cancelled" || status === "failed" || status === "parked";
+}
+
+/** What AURA says of a run. */
+export interface RunSummary {
+  readonly id: RunId;
+  readonly session: SessionId;
+  readonly agent: AgentName;
+  readonly status: RunStatus;
+  readonly labels: Labels;
+  readonly usage: Usage;
+}
+
+function unexpected<T>(read: () => T, diagnostic: string): T {
+  try {
+    return read();
+  } catch {
+    throw TransportError.unexpectedResponse(diagnostic);
+  }
+}
+
+/**
+ * Reads a run summary. One that does not hold what the contract says it
+ * holds is an unexpected response, not a guess (B17.1).
+ */
+export function runSummaryFromProto(run: RunMessage): RunSummary {
+  const status = STATUS_NAMES[run.status];
+  if (status === undefined) {
+    throw TransportError.unexpectedResponse("a run summary's status is not a run status");
+  }
+  return {
+    id: unexpected(() => RunId.parse(run.runId), "a run summary's run id is not a run id"),
+    session: unexpected(() => SessionId.parse(run.sessionId), "a run summary's session id is not a session id"),
+    agent: unexpected(() => AgentName.parse(run.agent), "a run summary's agent is not an agent name"),
+    status,
+    labels: labelsFromMetadata(run.metadata),
+    usage: usageFromProto(run.usage),
+  };
+}
+
+/** A run's labels, read from its `metadata` by the rules of B5 (B17.2), by key. */
+export function labelsFromMetadata(metadata: { [key: string]: string }): Labels {
+  const labels = new Labels();
+  const keys = Object.keys(metadata).sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
+  for (const key of keys) {
+    const labelKey = unexpected(() => LabelKey.parse(key), "a run summary's label key is not a label key");
+    const labelValue = unexpected(
+      () => LabelValue.parse(metadata[key] ?? ""),
+      "a run summary's label value is not a label value",
+    );
+    try {
+      labels.insert(labelKey, labelValue);
+    } catch (error) {
+      throw TransportError.unexpectedResponse(
+        error instanceof LabelsError && error.case === "TooMany"
+          ? "a run summary holds more labels than a run takes"
+          : "a run summary's labels give a key twice",
+      );
+    }
+  }
+  return labels;
+}
+
+/** A run the program holds. */
+export class Run {
+  constructor(readonly summary: RunSummary) {}
+
+  get id(): RunId {
+    return this.summary.id;
+  }
+}
+
+/** What a start did (B7.5, B28.4). */
+export type StartOutcome =
+  | { readonly kind: "started"; readonly run: Run }
+  | { readonly kind: "foundByKey"; readonly run: Run };
+
+/** Why a program cancels a run, in words for people: not blank (B4.5, B15.1). */
+export class CancelReason {
+  private constructor(readonly text: string) {}
+
+  static parse(text: string): CancelReason {
+    if (isBlank(text)) {
+      throw new TextError("CancelReason");
+    }
+    return new CancelReason(text);
+  }
+
+  toString(): string {
+    return this.text;
+  }
+}
