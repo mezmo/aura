@@ -77,6 +77,8 @@ fn accepted_event() -> LifecycleEvent {
         liveness: Liveness::default(),
         lane: None,
         metadata: RunMetadata::default(),
+        prompt: String::new(),
+        history: Vec::new(),
     }
 }
 
@@ -659,6 +661,8 @@ fn an_accepted_event_on_a_plain_session_starts_the_run_preparing() {
             liveness,
             lane: None,
             metadata: thread_metadata(),
+            prompt: String::new(),
+            history: Vec::new(),
         },
     );
 
@@ -698,7 +702,13 @@ fn an_accepted_event_on_a_lane_starts_the_run_on_that_lane() {
     let mut events = SessionEvents::on(lane_session.id());
     let accepted = events.lifecycle(
         run_id,
-        lane_session.accepted_event("a:b", liveness, RunMetadata::default()),
+        lane_session.accepted_event(
+            "a:b",
+            liveness,
+            RunMetadata::default(),
+            String::new(),
+            Vec::new(),
+        ),
     );
 
     assert_eq!(
@@ -761,6 +771,8 @@ fn an_accepted_event_naming_a_lane_past_the_cap_starts_no_facts() {
                 number: cap,
             }),
             metadata: RunMetadata::default(),
+            prompt: String::new(),
+            history: Vec::new(),
         },
     );
 
@@ -799,6 +811,8 @@ fn an_accepted_event_naming_a_lane_of_another_session_starts_no_facts() {
                 liveness: Liveness::default(),
                 lane: Some(lane_two.clone()),
                 metadata: RunMetadata::default(),
+                prompt: String::new(),
+                history: Vec::new(),
             },
         );
 
@@ -892,6 +906,8 @@ fn a_later_accepted_event_changes_nothing() {
             },
             lane: None,
             metadata: thread_metadata(),
+            prompt: String::new(),
+            history: Vec::new(),
         },
     );
 

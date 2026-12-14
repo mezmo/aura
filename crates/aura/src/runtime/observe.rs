@@ -686,7 +686,9 @@ impl Shared {
     /// 2. decides what that did to the claim, against the set as the landed
     ///    events have made it;
     /// 3. writes the set's attendance onto the live run;
-    /// 4. under `cancel`, stops the run as `Unclaimed` when the claim ended;
+    /// 4. under `cancel`, stops the run as `Unclaimed` when the claim ended,
+    ///    and so the run holding the session and each run queued behind it,
+    ///    as the session's line reads at this turn;
     /// 5. makes the first try of `ObserverDetached`.
     ///
     /// A detach records something that has happened, so nothing refuses it:
@@ -753,6 +755,23 @@ impl Shared {
             }
         };
         stop_if_unclaimed(live.as_ref(), claim);
+        // The session's line is read under the journal's lock, so the run
+        // holding the session and the runs queued behind it are the ones the
+        // landed events give at the detach's turn, a run that took the
+        // session while the detach waited included.
+        let runs_in_line: Vec<RunId> = {
+            let state = record.lock();
+            state
+                .queue
+                .holder()
+                .map(|holder| holder.run_id)
+                .into_iter()
+                .chain(state.queue.queued().map(|queued| queued.run.run_id))
+                .collect()
+        };
+        for run in runs_in_line {
+            stop_if_unclaimed(self.run(&run).as_ref(), claim);
+        }
         let claims_exhausted = live
             .as_ref()
             .filter(|_| claim == ClaimAfterDetach::Ended)

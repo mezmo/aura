@@ -7,7 +7,7 @@ use aura::hitl::DecisionId;
 use aura::journal::Cursor;
 use aura::runtime::{
     AgentState, AgentStateKind, Attach, ObserverCounts, PageLimit, RunPage, RunQuery, RunSnapshot,
-    SessionPage, SessionQuery, SessionSnapshot,
+    SessionPage, SessionQuery, SessionSnapshot, WhenBusy,
 };
 use aura::session_store::{RunDetails, RunStatus};
 use aura_events::claim::ClaimToken;
@@ -477,6 +477,50 @@ pub struct StartRunRequest {
     pub session_id: Option<SessionId>,
     /// How long the run may take.
     pub timeout_secs: Option<RunTimeout>,
+    /// What the start does on a session with a run going.
+    pub when_busy: Option<StartWhenBusy>,
+}
+
+/// What a start over HTTP can do on a busy session: be refused, or queue
+/// behind the session's runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "serde_json::Value")]
+pub enum StartWhenBusy {
+    Refuse,
+    Queue,
+}
+
+/// A `when_busy` value that isn't `refuse` or `queue`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("`when_busy` takes `refuse` or `queue`")]
+pub struct UnknownWhenBusy;
+
+impl TryFrom<serde_json::Value> for StartWhenBusy {
+    type Error = UnknownWhenBusy;
+
+    /// Accepts `refuse` or `queue` in any case. Anything else, including a
+    /// value that isn't a string, gets the same error listing the two valid
+    /// words.
+    fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
+        let word = value
+            .as_str()
+            .map(str::to_ascii_lowercase)
+            .ok_or(UnknownWhenBusy)?;
+        match word.as_str() {
+            "refuse" => Ok(Self::Refuse),
+            "queue" => Ok(Self::Queue),
+            _ => Err(UnknownWhenBusy),
+        }
+    }
+}
+
+impl From<StartWhenBusy> for WhenBusy {
+    fn from(when_busy: StartWhenBusy) -> Self {
+        match when_busy {
+            StartWhenBusy::Refuse => Self::Refuse,
+            StartWhenBusy::Queue => Self::Queue,
+        }
+    }
 }
 
 /// The liveness policies a start over HTTP can ask for.

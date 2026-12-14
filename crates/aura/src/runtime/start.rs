@@ -32,6 +32,8 @@ pub struct StartRun {
     /// The longest the run may take.
     pub timeout: Option<Duration>,
     pub liveness: Liveness,
+    /// What the start does on a session that has a run going.
+    pub when_busy: WhenBusy,
     /// The run's metadata, which its `Accepted` records.
     pub metadata: RunMetadata,
     /// Who asked for the run.
@@ -41,6 +43,16 @@ pub struct StartRun {
     /// The run's `agent.stream` span, which the caller creates, or
     /// `Span::none()` for an untraced run.
     pub span: tracing::Span,
+}
+
+/// What a start does on a session that has a run going.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WhenBusy {
+    /// The start is refused.
+    #[default]
+    Refuse,
+    /// The run waits its turn after the session's runs ahead of it.
+    Queue,
 }
 
 /// The session a start asks for.
@@ -78,8 +90,9 @@ impl std::fmt::Debug for Caller {
 
 impl StartRun {
     /// A run of `prompt` on a new session with the default agent, no
-    /// history, no extra tools, no timeout, the default liveness, and
-    /// `fail_on_agent_mismatch` off, and no claim token.
+    /// history, no extra tools, no timeout, the default liveness, refused on
+    /// a busy session, with `fail_on_agent_mismatch` off, and no claim
+    /// token.
     pub fn new(prompt: impl Into<String>) -> Self {
         Self {
             agent: None,
@@ -92,6 +105,7 @@ impl StartRun {
             history: Vec::new(),
             timeout: None,
             liveness: Liveness::default(),
+            when_busy: WhenBusy::Refuse,
             metadata: RunMetadata::default(),
             caller: None,
             claim_token: None,
@@ -108,6 +122,7 @@ impl std::fmt::Debug for StartRun {
             .field("history", &self.history.len())
             .field("timeout", &self.timeout)
             .field("liveness", &self.liveness)
+            .field("when_busy", &self.when_busy)
             .finish_non_exhaustive()
     }
 }
@@ -123,6 +138,9 @@ pub enum StartError {
     /// The session's live run.
     #[error("the session is already running `{0}`; it runs one run at a time")]
     RunInProgress(RunId),
+    /// A start on a conversation's lane asked to queue.
+    #[error("a start on a conversation's lane cannot queue; it takes a lane that is free")]
+    QueueOnLane,
     /// The session's claim is held with another token than the start
     /// presents.
     #[error("observer `{by}` holds the session's claim")]

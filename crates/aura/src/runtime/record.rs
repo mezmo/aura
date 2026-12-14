@@ -4,7 +4,8 @@
 //! its facts as the runtime's journal projection last set them, and nothing
 //! else writes them.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use aura_events::run::{CancelCause, LifecycleEvent, Liveness, ObserverId, SessionEventPayload};
@@ -21,7 +22,9 @@ use crate::streaming_request_hook::UsageState;
 
 use super::Shared;
 use super::observe::ObserverSet;
+use super::queue::RunQueue;
 use super::recorder::Chore;
+use super::task::QueuedStart;
 
 /// One session the runtime holds.
 pub(crate) struct SessionRecord {
@@ -128,12 +131,32 @@ pub(crate) struct SessionState {
     pub(super) live: Option<Arc<RunRecord>>,
     /// The id and final status of the session's most recent ended run.
     pub(super) last_run: Option<(RunId, RunStatus)>,
-    /// The agent (`Config::agent_id`) of the session's last accepted run.
-    pub(super) agent_of_newest_accepted_run: Option<String>,
     /// Ended runs of the session still within the retention window.
     pub(super) retained: usize,
     /// The observers attached to the session.
     pub(super) observers: ObserverSet,
+    /// The session's line of runs, as its journal folds to it.
+    pub(crate) queue: RunQueue,
+    /// Runs admitted to queue on the session that have not yet taken their
+    /// place in its line.
+    pub(super) admitted_to_queue: Vec<Arc<RunRecord>>,
+    /// Queued runs with no task, by id.
+    pub(super) queued_starts: HashMap<RunId, QueuedStart>,
+}
+
+impl SessionState {
+    /// A run the session holds that a start refused on a busy session
+    /// names: the live run, or else the oldest run admitted to queue, or
+    /// else the run holding the session in its journaled line, or else the
+    /// oldest queued run.
+    pub(super) fn run_making_it_busy(&self) -> Option<RunId> {
+        self.live
+            .as_ref()
+            .map(|live| live.id)
+            .or_else(|| self.admitted_to_queue.first().map(|run| run.id))
+            .or_else(|| self.queue.holder().map(|holder| holder.run_id))
+            .or_else(|| self.queue.queued().next().map(|queued| queued.run.run_id))
+    }
 }
 
 impl SessionRecord {
@@ -144,9 +167,11 @@ impl SessionRecord {
             state: Mutex::new(SessionState {
                 live: None,
                 last_run: None,
-                agent_of_newest_accepted_run: None,
                 retained: 0,
                 observers: ObserverSet::default(),
+                queue: RunQueue::default(),
+                admitted_to_queue: Vec::new(),
+                queued_starts: HashMap::new(),
             }),
             superseded: CancellationToken::new(),
             session_writes: Arc::default(),
@@ -167,9 +192,11 @@ impl SessionRecord {
             state: Mutex::new(SessionState {
                 live: None,
                 last_run: from.last_run,
-                agent_of_newest_accepted_run: from.agent_of_newest_accepted_run.take(),
                 retained: 0,
                 observers: std::mem::take(&mut from.observers),
+                queue: from.queue.keeping_only_the_agent_of_newest_accepted_run(),
+                admitted_to_queue: Vec::new(),
+                queued_starts: HashMap::new(),
             }),
             superseded: CancellationToken::new(),
             session_writes: Arc::clone(&fenced.session_writes),
@@ -180,11 +207,14 @@ impl SessionRecord {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether the session holds nothing: no live run, no retained run, no
-    /// observers, and no attach, detach or stop still being written.
+    /// Whether the session holds nothing: no live run, no queued run, no
+    /// retained run, no observers, and no attach, detach or stop still being
+    /// written.
     pub(super) fn is_idle(&self) -> bool {
         let state = self.lock();
         state.live.is_none()
+            && state.admitted_to_queue.is_empty()
+            && state.queued_starts.is_empty()
             && state.retained == 0
             && state.observers.is_empty()
             && self.session_writes.queue().unfinished.is_empty()
@@ -264,6 +294,8 @@ pub(crate) struct RunRecord {
     context: Mutex<Option<Arc<RunContext>>>,
     /// How many of the run's stream items have shown activity.
     activity: watch::Sender<u64>,
+    /// Whether the run has left its session's runs.
+    released: AtomicBool,
 }
 
 /// A run's ending as the run decided it.
@@ -426,7 +458,19 @@ impl RunRecord {
             journal_refusals,
             context: Mutex::new(None),
             activity: watch::Sender::new(0),
+            released: AtomicBool::new(false),
         }
+    }
+
+    /// Marks the run as having left its session's runs, and returns whether
+    /// this call did. Only the first call does.
+    pub(super) fn mark_released(&self) -> bool {
+        !self.released.swap(true, Ordering::AcqRel)
+    }
+
+    /// Whether the run has left its session's runs.
+    pub(super) fn is_released(&self) -> bool {
+        self.released.load(Ordering::Acquire)
     }
 
     /// A follower of the refused tries of the journal the run was admitted
@@ -579,8 +623,9 @@ impl RunRecord {
     /// first stop is journaled. The first stop is counted among the
     /// session's writes while the run can still be stopped, so the run's
     /// ending waits for it. The runtime's recorder writes it as the run's
-    /// `StopRequested`. A later stop stops the run too, and changes nothing
-    /// else.
+    /// `StopRequested`, and gives a queued run with no task the task that
+    /// writes its ending (see `Shared::end_queued_run`). A later stop stops
+    /// the run too, and changes nothing else.
     pub(super) fn stop(self: &Arc<Self>, cause: CancelCause, reason: Option<String>) -> bool {
         let first_stop = {
             let mut stops = self.stops();
@@ -606,6 +651,7 @@ impl RunRecord {
             && let Some(shared) = self.runtime.upgrade()
         {
             shared.hand_off(Chore::StopRequested(first_stop));
+            shared.hand_off(Chore::EndQueuedRun(Arc::clone(self)));
         }
         true
     }

@@ -255,6 +255,8 @@ mod tests {
                 liveness: Liveness::default(),
                 lane: None,
                 metadata,
+                prompt: String::new(),
+                history: Vec::new(),
             }),
             ..fixture_event("s1", 1)
         }

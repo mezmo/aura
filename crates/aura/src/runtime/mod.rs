@@ -6,8 +6,10 @@
 //! and streams the run on a task of its own. Everything the run emits goes to
 //! the session's journal, between the run's `Accepted` event and its ending,
 //! and the run's facts are the fold of those events.
-//! A session runs one run at a time. A conversation, which is a chat id, has
-//! up to [`LANES_PER_CONVERSATION`](crate::conversation::LANES_PER_CONVERSATION)
+//! A session runs one run at a time; a start that asks to queue waits
+//! behind the session's runs, in the line its journal folds to (see
+//! `queue`). A conversation, which is a chat id, has up to
+//! [`LANES_PER_CONVERSATION`](crate::conversation::LANES_PER_CONVERSATION)
 //! sessions called lanes, so it can run several at once, of any agent.
 //!
 //! Callers get snapshots: a run's [`RunFacts`], a session's [`AgentState`],
@@ -18,12 +20,14 @@
 
 mod claim_key;
 mod follow;
+mod history;
 mod lanes;
 mod lifecycle;
 mod observe;
 mod otel;
 mod prepare;
 mod projection;
+mod queue;
 mod record;
 mod recorder;
 mod snapshot;
@@ -79,7 +83,7 @@ pub use snapshot::{
     EventRange, PageLimit, RunPage, RunQuery, RunSnapshot, SessionPage, SessionQuery,
     SessionSnapshot, StopOutcome,
 };
-pub use start::{Admitted, BusyLane, Caller, RunTarget, StartError, StartRun};
+pub use start::{Admitted, BusyLane, Caller, RunTarget, StartError, StartRun, WhenBusy};
 pub use state::{AgentState, AgentStateKind, BlockReason};
 use task::{AcceptedClaimCheck, TurnForAccepted};
 
@@ -121,7 +125,7 @@ struct Shared {
     pending_approvals: PendingApprovals,
     sessions: Mutex<HashMap<SessionId, Arc<SessionRecord>>>,
     runs: RwLock<HashMap<RunId, Arc<RunRecord>>>,
-    /// How many sessions have a live run.
+    /// How many runs are going: live, admitted to queue, or queued.
     live_runs: tokio::sync::watch::Sender<usize>,
     /// Guards finding or adding a session and claiming it for a run.
     admission: Mutex<()>,
@@ -226,8 +230,15 @@ impl AgentRuntime {
     ///
     /// A start that names no agent runs the default agent. A fresh start
     /// gets a new session. A session runs one run at a time, so a start on a
-    /// named session with a live run is refused with that run's id. The
-    /// agent may change from one run to the next.
+    /// named session with a run going or waiting is refused with that run's
+    /// id, unless it asks to queue ([`StartRun::when_busy`]). Then it is
+    /// queued behind the session's runs once its `Accepted` lands, and its
+    /// facts read [`RunStatus::Queued`] until its turn comes. A queued run
+    /// starts with the history its start gave, then the prompt and answer of
+    /// each run that ended while it waited (see `history::queued_run_input`).
+    /// A start on a conversation's lane cannot queue
+    /// ([`StartError::QueueOnLane`]). The agent may change from one run to
+    /// the next.
     ///
     /// With [`StartRun::fail_on_agent_mismatch`] set, a start on a named
     /// session is refused with [`StartError::SessionAgentMismatch`] if the
@@ -263,7 +274,7 @@ impl AgentRuntime {
     /// observer, so on a claimed session it would otherwise run under
     /// someone else's claim. A token presented on a session with no claim
     /// changes nothing, and the start takes no claim. The claim is checked
-    /// only at the run's `Accepted` (see `task::execute`), so a start
+    /// only at the run's `Accepted` (see `task::accept`), so a start
     /// admitted on a claimed session makes the session busy until its turn
     /// in the session's line comes.
     ///
@@ -274,7 +285,9 @@ impl AgentRuntime {
             .claim_token
             .as_ref()
             .map(|token| self.shared.claim_key.hash(token));
-        let Launched { record, .. } = self
+        let Launched {
+            record, session, ..
+        } = self
             .launch(
                 start,
                 AcceptedClaimCheck::AgainstToken(presented),
@@ -282,10 +295,16 @@ impl AgentRuntime {
             )
             .await?;
         // A drain can let the run go before it is accepted or settled, and
-        // then neither ever happens. So stop waiting at shutdown too.
+        // then neither ever happens. So stop waiting at shutdown too. A
+        // queued run's `Queued` is appended under the same hold of the
+        // journal's lock as its `Accepted`, so once the earlier appends are
+        // done the snapshot shows it queued.
         tokio::select! {
             biased;
-            _ = record.wait_for_acceptance() => {}
+            () = async {
+                let _ = record.wait_for_acceptance().await;
+                session.journal.wait_for_earlier_appends().await;
+            } => {}
             () = self.shared.shut_down.cancelled() => {}
         }
         if let Some(snapshot) = self.snapshot_from_record(&record) {
@@ -305,7 +324,7 @@ impl AgentRuntime {
     ///
     /// A claiming observer's token is checked twice, each time at its
     /// write's turn: the run's `Accepted` is checked against it (see
-    /// `task::execute`), and the attach event is checked as any attach is.
+    /// `task::accept`), and the attach event is checked as any attach is.
     /// A claim held with another token refuses the start with the id of
     /// that claim's oldest holder. A collecting observer's start is not
     /// checked against the claim. A refused start does not try another
@@ -374,6 +393,11 @@ impl AgentRuntime {
         join: impl FnOnce(&mut SessionState, &SessionRecord) -> Result<T, StartError>,
     ) -> Result<Launched<T>, StartError> {
         self.shared.start_recorder();
+        if start.when_busy == WhenBusy::Queue
+            && matches!(start.target, RunTarget::Conversation { .. })
+        {
+            return Err(StartError::QueueOnLane);
+        }
         let config = self.shared.preparer.config(start.agent.as_deref())?;
         if !honours(&config, start.liveness) {
             return Err(StartError::PolicyUnsupported {
@@ -462,9 +486,17 @@ impl AgentRuntime {
                 };
                 match_session_agent(id, session_agent.as_deref(), config.agent_id())?;
             }
-            if let Some(live) = &state.live {
-                return Err(StartError::RunInProgress(live.id));
-            }
+            // A busy session refuses the start, unless the start asked to
+            // queue. A run admitted to queue is not the live run: its task
+            // decides at its `Accepted` whether it waits (see
+            // `task::accept`).
+            let admitted_to_queue = match (state.run_making_it_busy(), start.when_busy) {
+                (None, _) => false,
+                (Some(busy_with), WhenBusy::Refuse) => {
+                    return Err(StartError::RunInProgress(busy_with));
+                }
+                (Some(_), WhenBusy::Queue) => true,
+            };
             // The run's place in the session's line comes before anything
             // `join` counts, so a claimed start's attach waits behind the
             // run's `Accepted` and not the other way round.
@@ -482,7 +514,11 @@ impl AgentRuntime {
                 Arc::downgrade(&self.shared),
                 session.journal.refusals(),
             ));
-            state.live = Some(Arc::clone(&record));
+            if admitted_to_queue {
+                state.admitted_to_queue.push(Arc::clone(&record));
+            } else {
+                state.live = Some(Arc::clone(&record));
+            }
             self.shared.live_runs.send_modify(|live| *live += 1);
             (record, joined, turn_for_accepted)
         };
@@ -801,9 +837,10 @@ impl AgentRuntime {
             Some(AgentStateKind::Preparing) => {
                 (Some(RunStatuses::just(RunStatus::Preparing)), None)
             }
-            Some(AgentStateKind::Running) => {
-                (Some(RunStatuses::just(RunStatus::Running)), Some(false))
-            }
+            Some(AgentStateKind::Running) => (
+                Some(RunStatuses::just(RunStatus::Running).and(RunStatus::Queued)),
+                Some(false),
+            ),
             Some(AgentStateKind::Blocked) => {
                 (Some(RunStatuses::just(RunStatus::Running)), Some(true))
             }
@@ -1387,6 +1424,36 @@ impl Shared {
             .cloned()
     }
 
+    /// Gives a queued run with no task its task (see `task::run_queued`),
+    /// unless the runtime has shut down, which has let every run go.
+    fn spawn_queued(self: &Arc<Self>, session: &Arc<SessionRecord>, queued: task::QueuedStart) {
+        if self.shut_down.is_cancelled() {
+            return;
+        }
+        let record = Arc::clone(&queued.record);
+        let task = tokio::spawn(task::run_queued(
+            Arc::clone(self),
+            Arc::clone(session),
+            queued,
+        ));
+        record.hold_task(task);
+    }
+
+    /// Gives a stopped queued run that waits with no task its task, which
+    /// ends it without `Started`. A run that is not waiting so changes
+    /// nothing: its own task sees the stop.
+    fn end_queued_run(self: &Arc<Self>, record: &RunRecord) {
+        let session_id = record.session().id();
+        let session = self.lock_sessions().get(&session_id).cloned();
+        let Some(session) = session else {
+            return;
+        };
+        let queued = session.lock().queued_starts.remove(&record.id);
+        if let Some(queued) = queued {
+            self.spawn_queued(&session, queued);
+        }
+    }
+
     /// Waits out the retention window, then lets the ended run go, and the
     /// session too if it is then idle.
     async fn retire(&self, session: &Arc<SessionRecord>, record: &RunRecord) {
@@ -1543,7 +1610,7 @@ impl Shared {
     ///   record, so neither letting the session go nor a fence opens it
     ///   again. Every later start and attach on it is refused with the
     ///   refusal: at admission (`admit`), and at its write's turn
-    ///   (`Registered::write_attach`, `task::execute`) for one already
+    ///   (`Registered::write_attach`, `task::accept`) for one already
     ///   waiting in the session's line.
     /// - Its subscriptions end with a `JournalItem::StoreUnreadable` once
     ///   they have given the events recorded before the close (see
@@ -1956,7 +2023,8 @@ fn honours(config: &Config, liveness: Liveness) -> bool {
 
 /// A session's agent, as the session held in memory knows it.
 enum SessionAgentInMemory {
-    /// The live run, which isn't accepted yet, so its agent isn't known.
+    /// A run the session holds, live or admitted to queue, which isn't
+    /// accepted yet, so its agent isn't known.
     LiveRunNotAccepted(RunId),
     /// The agent (`Config::agent_id`) of the session's newest accepted run.
     Agent(String),
@@ -1964,19 +2032,24 @@ enum SessionAgentInMemory {
 }
 
 impl SessionAgentInMemory {
-    /// The live run's agent once it has facts, else the agent of the
-    /// session's last accepted run.
+    /// The agent of the session's newest accepted run, queued runs
+    /// included, as the session's line of runs folds it from the landed
+    /// `Accepted` events (see `RunQueue::apply`), whichever runs have ended
+    /// since. A run the session holds whose `Accepted` has not landed may be
+    /// newer, so then the agent isn't known.
     fn of(state: &SessionState) -> Self {
-        match &state.live {
-            Some(live) => match live.facts() {
-                Some(facts) => Self::Agent(facts.run().agent.clone()),
-                None => Self::LiveRunNotAccepted(live.id),
-            },
-            None => state
-                .agent_of_newest_accepted_run
-                .clone()
-                .map_or(Self::Unknown, Self::Agent),
+        let not_accepted = state
+            .live
+            .iter()
+            .chain(&state.admitted_to_queue)
+            .find(|run| run.facts().is_none());
+        if let Some(run) = not_accepted {
+            return Self::LiveRunNotAccepted(run.id);
         }
+        state
+            .queue
+            .agent_of_newest_accepted_run()
+            .map_or(Self::Unknown, |agent| Self::Agent(agent.to_owned()))
     }
 }
 

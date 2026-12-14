@@ -20,6 +20,7 @@ use uuid::Uuid;
 use aura::journal::JournalItem;
 use aura::runtime::{
     Admitted, Attach, Caller, FollowedRun, FollowedRunItem, RunTarget, StartError, StartRun,
+    WhenBusy,
 };
 use aura::session_store::SessionStoreError;
 use aura_events::run::{
@@ -405,6 +406,7 @@ pub(crate) async fn start_run(
                 metadata: RunMetadata::default(),
                 caller: Some(Caller { user, metadata }),
                 claim_token: None,
+                when_busy: WhenBusy::Refuse,
                 span: span.clone(),
             },
             attach,

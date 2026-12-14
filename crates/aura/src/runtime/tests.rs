@@ -49,12 +49,20 @@ mod introspect;
 mod lanes;
 mod lifecycle;
 mod observe;
+mod queue;
 mod refusals;
 mod starts;
 
 // ---------------------------------------------------------------------------
 // Test agents
 // ---------------------------------------------------------------------------
+
+/// The prompt and history a [`FakeAgent`]'s `stream` was given.
+#[derive(Clone, Debug)]
+struct StreamedInput {
+    prompt: String,
+    history: Vec<Message>,
+}
 
 /// One step of a [`FakeAgent`]'s run.
 #[derive(Clone)]
@@ -98,6 +106,8 @@ struct FakeAgent {
     attended: Arc<Mutex<Vec<Attendance>>>,
     /// A gate `stream` waits on before it returns.
     opening: Option<Arc<Notify>>,
+    /// The prompt and history each `stream` call was given.
+    streamed: Arc<Mutex<Vec<StreamedInput>>>,
 }
 
 #[async_trait]
@@ -112,11 +122,15 @@ impl StreamingAgent for FakeAgent {
 
     async fn stream(
         &self,
-        _query: &str,
-        _chat_history: Vec<Message>,
+        query: &str,
+        chat_history: Vec<Message>,
         options: RunOptions,
         _request_id: &str,
     ) -> AgentRun {
+        self.streamed.lock().unwrap().push(StreamedInput {
+            prompt: query.to_owned(),
+            history: chat_history,
+        });
         let attendance = options.attendance();
         let (_, cancel) = options.into_parts();
         let cancel = cancel.unwrap_or_default();
@@ -297,6 +311,8 @@ struct TestPreparer {
     attended: Arc<Mutex<Vec<Attendance>>>,
     /// A gate every fake agent's `stream` waits on before it returns.
     opening: Option<Arc<Notify>>,
+    /// The prompt and history every fake agent's `stream` was given.
+    streamed: Arc<Mutex<Vec<StreamedInput>>>,
 }
 
 impl TestPreparer {
@@ -310,6 +326,7 @@ impl TestPreparer {
             closed: Arc::default(),
             attended: Arc::default(),
             opening: None,
+            streamed: Arc::default(),
         }
     }
 
@@ -343,6 +360,7 @@ impl TestPreparer {
                 mcp_cancelled: Arc::default(),
                 attended: Arc::clone(&self.attended),
                 opening: self.opening.clone(),
+                streamed: Arc::clone(&self.streamed),
             }),
             attribution,
         }
@@ -825,6 +843,7 @@ fn payload_kind(payload: &SessionEventPayload) -> &'static str {
     match payload {
         SessionEventPayload::Lifecycle(lifecycle) => match lifecycle {
             LifecycleEvent::Accepted { .. } => "accepted",
+            LifecycleEvent::Queued => "queued",
             LifecycleEvent::Started { .. } => "started",
             LifecycleEvent::Finished { .. } => "finished",
             LifecycleEvent::Failed { .. } => "failed",
@@ -1026,11 +1045,15 @@ async fn a_run_journals_its_lifecycle_around_the_agents_events() {
             liveness,
             lane,
             metadata,
+            prompt,
+            history,
         }) => {
             assert_eq!(agent, "a");
             assert_eq!(*liveness, Liveness::default());
             assert_eq!(*lane, None);
             assert!(metadata.is_empty());
+            assert_eq!(prompt, "q", "the run's prompt is on its Accepted");
+            assert!(history.is_empty());
         }
         other => panic!("not Accepted: {other:?}"),
     }

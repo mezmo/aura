@@ -28,7 +28,7 @@ use aura::claim_token_from_headers;
 use aura::journal::{Cursor, JournalItem, JournalSubscription};
 use aura::runtime::{
     AttachError, Caller, RunQuery, RunSnapshot, RunTarget, SessionQuery, StartError, StartRun,
-    StopOutcome,
+    StopOutcome, WhenBusy,
 };
 use aura::session_store::SessionStoreError;
 use aura_events::claim::{ClaimToken, MalformedClaimToken};
@@ -423,6 +423,7 @@ async fn start_run(
 ///   isn't set, with no grace period.
 /// - Timeout: `timeout_secs` from the request, or the server's
 ///   streaming timeout through [`optional_secs`] if it isn't set.
+/// - When busy: `when_busy` from the request, or `Refuse` if it isn't set.
 /// - Headers and metadata: the run gets the request's headers.
 ///   `x-aura-metadata` headers are parsed by [`metadata_from_headers`],
 ///   and a bad one is [`PrepareError::BadRequest`]. The metadata is the
@@ -440,6 +441,7 @@ fn start_for_request(
         messages,
         session_id,
         timeout_secs,
+        when_busy,
     } = request;
     let config = match agent {
         Some(name) => state
@@ -485,6 +487,7 @@ fn start_for_request(
         }),
         metadata,
         claim_token: None,
+        when_busy: when_busy.map_or(WhenBusy::Refuse, WhenBusy::from),
         span: agent_stream_span(),
     })
 }
@@ -930,6 +933,8 @@ fn refused_attach(error: &AttachError) -> Response {
 ///   [`refused_attach`].
 /// - `fail_on_agent_mismatch` was set and the session's last run used a
 ///   different agent: 400 `invalid_request_error`, naming both agents.
+/// - A start on a conversation's lane asked to queue: 400
+///   `invalid_request_error`.
 /// - The server is shutting down: [`shutting_down_response`].
 /// - The session store failed, either on this start or on an earlier
 ///   write the start was waiting behind: [`store_refused_write_response`].
@@ -944,7 +949,7 @@ fn refused_start(error: &StartError) -> Response {
         StartError::AlreadyClaimed { .. } => {
             error_response(StatusCode::CONFLICT, error.to_string(), "session_claimed")
         }
-        StartError::SessionAgentMismatch { .. } => error_response(
+        StartError::SessionAgentMismatch { .. } | StartError::QueueOnLane => error_response(
             StatusCode::BAD_REQUEST,
             error.to_string(),
             "invalid_request_error",

@@ -99,8 +99,10 @@ impl RuntimeProjection {
 impl JournalProjection for RuntimeProjection {
     /// Applies the given event to the session's observers first, so an
     /// observer is in its session's set once its attach has landed, before
-    /// the journal appends another event. Then applies it to the run
-    /// projection, so the run's
+    /// the journal appends another event. Then applies it to the session's
+    /// line of runs (see `RunQueue::apply`), so a run accepted next is
+    /// queued or not as the journal's order decides. Then applies it to the
+    /// run projection, so the run's
     /// facts, in its record and in the run store, already hold the event
     /// when a reader of the broadcast gets it. A reader that reads the run
     /// or its session after the event then sees the event or something
@@ -108,6 +110,9 @@ impl JournalProjection for RuntimeProjection {
     /// a run id. Having no reader is not an error.
     async fn apply(&self, event: &SessionEvent) {
         self.observers.apply(event);
+        if let Some(shared) = self.shared.upgrade() {
+            shared.apply_to_run_queue(event);
+        }
         self.runs.apply(event).await;
         if matches!(event.payload, SessionEventPayload::Lifecycle(_)) {
             let _ = self.lifecycle.send(Arc::new(event.clone()));

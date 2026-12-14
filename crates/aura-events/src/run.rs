@@ -362,7 +362,16 @@ pub enum LifecycleEvent {
         /// The metadata the run's caller gave the start.
         #[serde(default, skip_serializing_if = "RunMetadata::is_empty")]
         metadata: RunMetadata,
+        /// The prompt the run answers.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        prompt: String,
+        /// The conversation before the prompt, as the start gave it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        history: Vec<HistoryMessage>,
     },
+
+    /// The run waits for the session's runs ahead of it to end.
+    Queued,
 
     Started {
         /// The configured agent running, matching
@@ -452,6 +461,22 @@ pub enum LifecycleEvent {
     Unknown,
 }
 
+/// One message of the conversation a run was started with, as JSON in the
+/// shape the runtime's model client reads and writes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct HistoryMessage(serde_json::Value);
+
+impl HistoryMessage {
+    pub fn from_json(message: serde_json::Value) -> Self {
+        Self(message)
+    }
+
+    pub fn as_json(&self) -> &serde_json::Value {
+        &self.0
+    }
+}
+
 /// Reads `null` as the field's default, as a missing field already is.
 fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
@@ -504,12 +529,6 @@ impl LifecycleEvent {
 }
 
 /// Either half of what a session's stream carries.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "agent events are nearly every event on a session's stream; \
-              boxing them would add an allocation to each to save memory \
-              only on the rare lifecycle ones"
-)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "event", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -811,6 +830,8 @@ mod tests {
                 liveness: Liveness::default(),
                 lane: None,
                 metadata: RunMetadata::default(),
+                prompt: String::new(),
+                history: Vec::new(),
             },
             LifecycleEvent::Accepted {
                 agent: "math".to_string(),
@@ -826,6 +847,11 @@ mod tests {
                     ("thread".to_owned(), "C1:1700000000.0001".to_owned()),
                     ("team".to_owned(), String::new()),
                 ]),
+                prompt: "and then?".to_string(),
+                history: vec![
+                    HistoryMessage::from_json(json!({"role": "user", "content": "hi"})),
+                    HistoryMessage::from_json(json!({"role": "assistant", "content": "hello"})),
+                ],
             },
             LifecycleEvent::Started {
                 agent: "sre".to_string(),
@@ -850,6 +876,7 @@ mod tests {
                 because: DetachCause::Displaced,
             },
             LifecycleEvent::ClaimsExhausted,
+            LifecycleEvent::Queued,
             LifecycleEvent::LivenessDecided {
                 policy: LivenessPolicy::Park,
             },
@@ -1132,6 +1159,8 @@ mod tests {
             liveness: Liveness::default(),
             lane: None,
             metadata: RunMetadata::default(),
+            prompt: String::new(),
+            history: Vec::new(),
         };
         let json = serde_json::to_value(&accepted).unwrap();
         assert!(json.get("metadata").is_none(), "{json}");
@@ -1159,6 +1188,8 @@ mod tests {
                 ("b".to_owned(), "2".to_owned()),
                 ("a".to_owned(), "1".to_owned()),
             ]),
+            prompt: String::new(),
+            history: Vec::new(),
         };
         let json = serde_json::to_string(&accepted).unwrap();
         assert!(json.contains(r#""metadata":{"a":"1","b":"2"}"#), "{json}");
@@ -1529,6 +1560,8 @@ mod tests {
                 liveness: Liveness::default(),
                 lane: None,
                 metadata: RunMetadata::default(),
+                prompt: String::new(),
+                history: Vec::new(),
             },
             LifecycleEvent::StopRequested {
                 cause: CancelCause::External,
@@ -1590,6 +1623,8 @@ mod tests {
                 liveness: Liveness::default(),
                 lane: None,
                 metadata: RunMetadata::default(),
+                prompt: String::new(),
+                history: Vec::new(),
             },
             LifecycleEvent::StopRequested {
                 cause: CancelCause::External,
@@ -1610,6 +1645,7 @@ mod tests {
                 because: DetachCause::Released,
             },
             LifecycleEvent::ClaimsExhausted,
+            LifecycleEvent::Queued,
             LifecycleEvent::LivenessDecided {
                 policy: LivenessPolicy::Continue,
             },

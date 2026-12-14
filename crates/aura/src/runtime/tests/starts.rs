@@ -38,8 +38,9 @@ fn session_agent(h: &Harness, session: &SessionId) -> Option<String> {
         .get(session)
         .expect("the runtime holds the session")
         .lock()
-        .agent_of_newest_accepted_run
-        .clone()
+        .queue
+        .agent_of_newest_accepted_run()
+        .map(str::to_owned)
 }
 
 /// How many runs the runtime holds.
