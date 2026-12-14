@@ -1,11 +1,13 @@
 //! The SSE body of `GET /aura/sessions` when the client asks for a stream:
-//! every session's lifecycle events, each with its session and its run.
+//! every session, then every session's lifecycle events, each with its
+//! session and its run.
 
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use aura::runtime::{LifecycleEvents, LifecycleItem};
+use aura::runtime::{LifecycleEvents, LifecycleItem, PageLimit, SessionPage, SessionQuery};
 use aura::session_store::SessionStoreError;
 use aura_events::events_stream::{Resync, StreamClosingReason, message_names};
 use aura_events::run::SessionEvent;
@@ -15,7 +17,7 @@ use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 
 use super::events::{event_for_clients, message, stream_closing_message};
-use super::wire::LifecycleMessage;
+use super::wire::{LifecycleMessage, SessionsMessage};
 use crate::streaming::{HEARTBEAT_FRAME, tick};
 use crate::types::AppState;
 
@@ -59,24 +61,30 @@ enum Wake {
     Heartbeat,
 }
 
-/// The SSE body of the lifecycle stream. It sends a heartbeat comment every
-/// heartbeat period, the first one right away, and for each of the given
-/// items:
+/// The SSE body of the lifecycle stream. The given items hold every event
+/// from when they were joined, which is before the body lists the sessions,
+/// so no event between the listing and the first `lifecycle` message is
+/// lost. The body sends:
 ///
-/// - An event is a `lifecycle` message with the event, the session read
+/// - first, a `sessions` message with every session the run store holds
+///   ([`sessions_message`]);
+/// - a heartbeat comment every heartbeat period, the first one once the
+///   `sessions` message is sent;
+/// - for each event, a `lifecycle` message with the event, the session read
 ///   after it, and the run read after it when the event has a run id. A run
 ///   failure's error is replaced as the events routes replace it
 ///   ([`event_for_clients`]). A session or a run that the read does not find
-///   is left out of the message.
-/// - A reader that fell behind is one `resync` message with how many events
-///   it missed.
+///   is left out of the message;
+/// - for a reader that fell behind, one `resync` message with how many
+///   events it missed, then a new `sessions` message.
 ///
 /// The body ends at the first of these:
 ///
-/// - A read of the session or the run that fails. The body sends
+/// - A read of the sessions, a session or a run that fails. The body sends
 ///   `stream_closing` with `store_unavailable` first.
-/// - The end of the items, or the given shutdown future resolving. The body
-///   sends `stream_closing` with `server_shutting_down` first.
+/// - The end of the items, or the given shutdown future resolving, during a
+///   read of the store too. The body sends `stream_closing` with
+///   `server_shutting_down` first.
 pub(super) fn lifecycle_body(
     state: Arc<AppState>,
     items: LifecycleEvents,
@@ -87,6 +95,18 @@ pub(super) fn lifecycle_body(
     Box::pin(async_stream::stream! {
         let mut items = items;
         let mut shutdown = std::pin::pin!(shutdown);
+        match unless_shutdown(sessions_message(&state), shutdown.as_mut()).await {
+            Some(Ok(frame)) => yield Ok(frame),
+            Some(Err(error)) => {
+                tracing::warn!(%error, "the lifecycle stream could not list the sessions");
+                yield Ok(stream_closing_message(StreamClosingReason::StoreUnavailable, None));
+                return;
+            }
+            None => {
+                yield Ok(stream_closing_message(StreamClosingReason::ServerShuttingDown, None));
+                return;
+            }
+        }
         loop {
             let wake = tokio::select! {
                 biased;
@@ -96,10 +116,17 @@ pub(super) fn lifecycle_body(
             };
             match wake {
                 Wake::Item(Some(LifecycleItem::Event(event))) => {
-                    match lifecycle_message(&state, event).await {
-                        Ok(Some(frame)) => yield Ok(frame),
-                        Ok(None) => {}
-                        Err(error) => {
+                    match unless_shutdown(lifecycle_message(&state, event), shutdown.as_mut()).await {
+                        Some(Ok(Some(frame))) => yield Ok(frame),
+                        Some(Ok(None)) => {}
+                        None => {
+                            yield Ok(stream_closing_message(
+                                StreamClosingReason::ServerShuttingDown,
+                                None,
+                            ));
+                            break;
+                        }
+                        Some(Err(error)) => {
                             tracing::warn!(%error, "the lifecycle stream could not read a session or run");
                             yield Ok(stream_closing_message(
                                 StreamClosingReason::StoreUnavailable,
@@ -111,6 +138,24 @@ pub(super) fn lifecycle_body(
                 }
                 Wake::Item(Some(LifecycleItem::ReaderFellBehind { missed_events })) => {
                     yield Ok(resync_message(missed_events));
+                    match unless_shutdown(sessions_message(&state), shutdown.as_mut()).await {
+                        Some(Ok(frame)) => yield Ok(frame),
+                        None => {
+                            yield Ok(stream_closing_message(
+                                StreamClosingReason::ServerShuttingDown,
+                                None,
+                            ));
+                            break;
+                        }
+                        Some(Err(error)) => {
+                            tracing::warn!(%error, "the lifecycle stream could not list the sessions again");
+                            yield Ok(stream_closing_message(
+                                StreamClosingReason::StoreUnavailable,
+                                None,
+                            ));
+                            break;
+                        }
+                    }
                 }
                 Wake::Item(None) | Wake::Shutdown => {
                     yield Ok(stream_closing_message(
@@ -123,6 +168,20 @@ pub(super) fn lifecycle_body(
             }
         }
     })
+}
+
+/// The answer of the given read of the store, or `None` when the given
+/// shutdown resolves first. An answer that is ready when the shutdown is
+/// ready too is kept.
+async fn unless_shutdown<T>(
+    read: impl Future<Output = T>,
+    shutdown: Pin<&mut impl Future<Output = ()>>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        answer = read => Some(answer),
+        () = shutdown => None,
+    }
 }
 
 /// The `lifecycle` message of the given event: the event as clients get it,
@@ -154,6 +213,28 @@ async fn lifecycle_message(
             Ok(None)
         }
     }
+}
+
+/// The `sessions` message: every session the run store holds, read page by
+/// page until a page has no next one, each as `GET /aura/sessions` lists it.
+async fn sessions_message(state: &AppState) -> Result<Bytes, SessionStoreError> {
+    let mut pages: Vec<SessionPage> = Vec::new();
+    loop {
+        let query = SessionQuery {
+            limit: PageLimit::MAX,
+            after: pages.last().and_then(SessionPage::next).cloned(),
+            ..SessionQuery::default()
+        };
+        let page = state.runtime.sessions(&query).await?;
+        let is_last = page.next().is_none();
+        pages.push(page);
+        if is_last {
+            break;
+        }
+    }
+    let sessions = SessionsMessage::new(pages.iter().flat_map(SessionPage::sessions));
+    let data = serde_json::to_vec(&sessions).expect("a session summary always serializes");
+    Ok(message(Some(message_names::SESSIONS), &data))
 }
 
 /// A `resync` message saying how many lifecycle events the reader missed.

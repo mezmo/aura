@@ -151,6 +151,21 @@ impl<'a> From<&'a RunPage> for ListRunsResponse<'a> {
     }
 }
 
+/// The data of a `sessions` message on the stream of `GET /aura/sessions`:
+/// every session, each as the listing shows it.
+#[derive(Debug, Serialize)]
+pub struct SessionsMessage<'a> {
+    sessions: Vec<SessionSummary<'a>>,
+}
+
+impl<'a> SessionsMessage<'a> {
+    pub fn new(sessions: impl IntoIterator<Item = &'a SessionSnapshot>) -> Self {
+        Self {
+            sessions: sessions.into_iter().map(SessionSummary::from).collect(),
+        }
+    }
+}
+
 /// The data of a `lifecycle` message on the stream of `GET /aura/sessions`:
 /// a lifecycle event, its session, and its run.
 #[derive(Debug, Serialize)]

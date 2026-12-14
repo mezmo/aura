@@ -15,6 +15,8 @@ pub mod message_names {
     pub const UNKNOWN: &str = "unknown";
     /// The stream closes before its end.
     pub const STREAM_CLOSING: &str = "stream_closing";
+    /// Every session, each with its row.
+    pub const SESSIONS: &str = "sessions";
     /// A lifecycle event of any session, with the rows it changed.
     pub const LIFECYCLE: &str = "lifecycle";
     /// The reader missed lifecycle events.

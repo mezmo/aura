@@ -127,11 +127,12 @@ async fn list_sessions(
     }
 }
 
-/// `GET /aura/sessions` as an SSE stream: from the moment it opens, every
-/// lifecycle event of every session this process holds, each with its
-/// session and its run as they read after it (see
-/// [`lifecycle::lifecycle_body`]). Reading it attaches no observer and
-/// writes nothing to any session's journal.
+/// `GET /aura/sessions` as an SSE stream: every session the run store
+/// holds, then, from the moment it opens, every lifecycle event of every
+/// session this process holds, each with its session and its run as they
+/// read after it (see [`lifecycle::lifecycle_body`]). It joins the
+/// lifecycle events before the body lists the sessions. Reading it
+/// attaches no observer and writes nothing to any session's journal.
 ///
 /// The stream has no filters. A request with a query is a 400, so a client
 /// never thinks a filter it sent was applied.

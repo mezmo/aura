@@ -5879,6 +5879,8 @@ mod store_refusals {
 }
 
 mod lifecycle_stream {
+    use aura::runtime::{LIFECYCLE_CAPACITY, PageLimit};
+
     use super::*;
 
     /// `GET` the given URI asking for an SSE stream.
@@ -5891,6 +5893,43 @@ mod lifecycle_stream {
                 .expect("a request"),
         )
         .await
+    }
+
+    /// The data of a `sessions` message. Panics on any other kind of
+    /// message.
+    fn sessions_data(message: SseMessage) -> Value {
+        assert_eq!(message.event.as_deref(), Some("sessions"), "{message:?}");
+        message.data
+    }
+
+    /// Opens the stream and reads its first message, which is the
+    /// `sessions` message. Returns the reader and that message's data.
+    async fn opened_stream(state: &Arc<AppState>) -> (SseReader, Value) {
+        let response = get_stream(state, "/aura/sessions").await;
+        assert_event_stream(&response);
+        let mut reader = SseReader::new(response);
+        let first = reader.next().await.expect("the stream is still open");
+        (reader, sessions_data(first))
+    }
+
+    /// Every session `GET /aura/sessions` lists, read page by page.
+    async fn listed_sessions(state: &Arc<AppState>) -> Vec<Value> {
+        let mut sessions = Vec::new();
+        let mut uri = "/aura/sessions?limit=1000".to_owned();
+        loop {
+            let page = json_body(get(state, &uri).await).await;
+            sessions.extend(
+                page["sessions"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("a session listing has sessions: {page}"))
+                    .iter()
+                    .cloned(),
+            );
+            match page["next_cursor"].as_str() {
+                Some(cursor) => uri = format!("/aura/sessions?limit=1000&cursor={cursor}"),
+                None => return sessions,
+            }
+        }
     }
 
     /// The type of the lifecycle event a `lifecycle` message carries.
@@ -5918,6 +5957,351 @@ mod lifecycle_stream {
         }
     }
 
+    /// A run store that holds each read of every session's newest run, the
+    /// read a listing makes, until its gate gives a permit.
+    struct RunStoreHoldingListings {
+        inner: Arc<InMemoryRunStore>,
+        gate: Semaphore,
+        /// A permit for each listing that has begun.
+        listings_begun: Semaphore,
+    }
+
+    #[async_trait::async_trait]
+    impl RunStore for RunStoreHoldingListings {
+        async fn put(&self, facts: &RunFacts) -> Result<(), SessionStoreError> {
+            self.inner.put(facts).await
+        }
+
+        async fn get(&self, run: &RunId) -> Result<Option<RunFacts>, SessionStoreError> {
+            self.inner.get(run).await
+        }
+
+        async fn list(&self, filter: &RunFilter) -> Result<Vec<RunFacts>, SessionStoreError> {
+            self.inner.list(filter).await
+        }
+
+        async fn newest_per_session(
+            &self,
+            filter: &SessionFilter,
+        ) -> Result<Vec<SessionRuns>, SessionStoreError> {
+            if filter.session.is_none() {
+                self.listings_begun.add_permits(1);
+                self.gate
+                    .acquire()
+                    .await
+                    .expect("the gate stays open")
+                    .forget();
+            }
+            self.inner.newest_per_session(filter).await
+        }
+    }
+
+    /// A run store that refuses each read of every session's newest run,
+    /// the read a listing makes, once it has answered as many as it lets
+    /// through.
+    struct RunStoreRefusingListings {
+        inner: Arc<InMemoryRunStore>,
+        listings_let_through: AtomicUsize,
+    }
+
+    impl RunStoreRefusingListings {
+        fn new(inner: &Arc<InMemoryRunStore>, listings_let_through: usize) -> Self {
+            Self {
+                inner: Arc::clone(inner),
+                listings_let_through: AtomicUsize::new(listings_let_through),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RunStore for RunStoreRefusingListings {
+        async fn put(&self, facts: &RunFacts) -> Result<(), SessionStoreError> {
+            self.inner.put(facts).await
+        }
+
+        async fn get(&self, run: &RunId) -> Result<Option<RunFacts>, SessionStoreError> {
+            self.inner.get(run).await
+        }
+
+        async fn list(&self, filter: &RunFilter) -> Result<Vec<RunFacts>, SessionStoreError> {
+            self.inner.list(filter).await
+        }
+
+        async fn newest_per_session(
+            &self,
+            filter: &SessionFilter,
+        ) -> Result<Vec<SessionRuns>, SessionStoreError> {
+            let refused = filter.session.is_none()
+                && self
+                    .listings_let_through
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                        left.checked_sub(1)
+                    })
+                    .is_err();
+            if refused {
+                return Err(SessionStoreError::Request {
+                    reason: "the listing is refused".to_owned(),
+                });
+            }
+            self.inner.newest_per_session(filter).await
+        }
+    }
+
+    /// A state over the one agent `AGENT`, answering every run, whose
+    /// runtime keeps its runs in the given run store.
+    fn answering_state_over_run_store(stores: &Stores, runs: Arc<dyn RunStore>) -> Arc<AppState> {
+        state_over_runtime_stores(
+            vec![config(AGENT)],
+            RuntimeStores {
+                runs,
+                ..stores.for_runtime()
+            },
+            |_, run| answering(run, "answer"),
+        )
+    }
+
+    /// The sessions held before the stream opens all come in its first
+    /// message, a `sessions` message holding each session as the listing
+    /// shows it. The `lifecycle` messages come after it.
+    #[tokio::test]
+    async fn the_first_message_holds_every_session_held_before_the_stream_opens() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let first = start(&state, on_session("s1")).await;
+        ended(&state, first).await;
+        let second = start(&state, on_chat(CHAT)).await;
+        ended(&state, second).await;
+
+        let (mut reader, sessions) = opened_stream(&state).await;
+
+        assert_eq!(session_ids_of(&sessions), [LANE, "s1"]);
+        assert_eq!(
+            sessions,
+            json!({ "sessions": listed_sessions(&state).await })
+        );
+        let third = start(&state, on_session("s2")).await;
+        let messages = messages_until_ending(&mut reader, third).await;
+        let types: Vec<_> = messages.iter().map(event_type).collect();
+        assert_eq!(types, ["accepted", "started", "finished"]);
+    }
+
+    /// The stream joins the lifecycle events before it reads the sessions,
+    /// so a run that goes while the read is held still comes as `lifecycle`
+    /// messages after the `sessions` message.
+    #[tokio::test]
+    async fn an_event_during_the_sessions_read_is_not_lost() {
+        let stores = Stores::new();
+        let runs = Arc::new(RunStoreHoldingListings {
+            inner: Arc::clone(&stores.runs),
+            gate: Semaphore::new(0),
+            listings_begun: Semaphore::new(0),
+        });
+        let state = answering_state_over_run_store(&stores, Arc::clone(&runs) as Arc<dyn RunStore>);
+        let mut reader = SseReader::new(get_stream(&state, "/aura/sessions").await);
+        let first_message = tokio::spawn(async move {
+            let message = reader.next().await.expect("the stream is still open");
+            (reader, message)
+        });
+        tokio::time::timeout(PATIENCE, runs.listings_begun.acquire())
+            .await
+            .expect("the stream begins reading the sessions in time")
+            .expect("the semaphore stays open")
+            .forget();
+
+        let run = start(&state, on_session("s1")).await;
+        ended(&state, run).await;
+        runs.gate.add_permits(1);
+
+        let (mut reader, first) = first_message.await.expect("the reader does not panic");
+        let sessions = sessions_data(first);
+        assert_eq!(session_ids_of(&sessions), ["s1"]);
+        let messages = messages_until_ending(&mut reader, run).await;
+        let types: Vec<_> = messages.iter().map(event_type).collect();
+        assert_eq!(types, ["accepted", "started", "finished"]);
+    }
+
+    /// A reader that falls behind gets a `resync` message, then a new
+    /// `sessions` message read after it, so it never lists the sessions
+    /// itself.
+    #[tokio::test]
+    async fn a_reader_that_falls_behind_gets_resync_then_every_session_again() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let run = start(&state, on_session("s1")).await;
+        ended(&state, run).await;
+        let (mut reader, sessions) = opened_stream(&state).await;
+        assert_eq!(session_ids_of(&sessions), ["s1"]);
+
+        make_reader_fall_behind(&state, "s1").await;
+        let second = start(&state, on_session("s2")).await;
+        ended(&state, second).await;
+
+        let resync = reader.next().await.expect("the stream is still open");
+        assert_eq!(resync.event.as_deref(), Some("resync"), "{resync:?}");
+        assert!(
+            resync.data["missed_events"].as_u64() > Some(0),
+            "{resync:?}"
+        );
+        let sessions = sessions_data(reader.next().await.expect("the stream is still open"));
+        assert_eq!(session_ids_of(&sessions), ["s1", "s2"]);
+        let next = reader.next().await.expect("the stream is still open");
+        assert_eq!(next.event.as_deref(), Some("lifecycle"), "{next:?}");
+    }
+
+    /// The `sessions` message holds every session, past the most one page
+    /// of the listing holds.
+    #[tokio::test]
+    async fn the_sessions_message_holds_more_sessions_than_one_page() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let count = PageLimit::MAX.get() + 1;
+        for n in 0..count {
+            start(&state, on_session(&format!("s{n:04}"))).await;
+        }
+        tokio::time::timeout(PATIENCE, async {
+            loop {
+                let stored = state
+                    .runtime
+                    .list(&RunFilter {
+                        limit: count + 1,
+                        ..RunFilter::default()
+                    })
+                    .await
+                    .expect("the run store lists runs");
+                if stored.len() == count
+                    && stored.iter().all(|facts| facts.run().status.is_terminal())
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("every run ends in time");
+
+        let (_reader, sessions) = opened_stream(&state).await;
+
+        assert_eq!(session_ids_of(&sessions).len(), count);
+        assert_eq!(
+            sessions,
+            json!({ "sessions": listed_sessions(&state).await })
+        );
+    }
+
+    /// A read of the sessions that fails ends the stream with
+    /// `stream_closing` naming `store_unavailable`.
+    #[tokio::test]
+    async fn a_sessions_read_that_fails_ends_the_stream() {
+        let stores = Stores::new();
+        let runs = Arc::new(RunStoreRefusingListings::new(&stores.runs, 0));
+        let state = answering_state_over_run_store(&stores, runs);
+        let mut reader = SseReader::new(get_stream(&state, "/aura/sessions").await);
+
+        assert_eq!(
+            reader.rest().await,
+            [stream_closing("store_unavailable", None)]
+        );
+    }
+
+    /// Writes twice as many lifecycle events on the given session as the
+    /// stream holds for a reader that reads nothing, so an open reader falls
+    /// behind. Each attach and detach is one.
+    async fn make_reader_fall_behind(state: &Arc<AppState>, session: &str) {
+        for _ in 0..LIFECYCLE_CAPACITY {
+            let subscription = state
+                .runtime
+                .attach(&session_id(session), Attach::collecting())
+                .await
+                .expect("the attach is written");
+            drop(subscription);
+        }
+    }
+
+    /// A read of the sessions after a `resync` that fails ends the stream
+    /// with `stream_closing` naming `store_unavailable`.
+    #[tokio::test]
+    async fn a_sessions_read_after_resync_that_fails_ends_the_stream() {
+        let stores = Stores::new();
+        let runs = Arc::new(RunStoreRefusingListings::new(&stores.runs, 1));
+        let state = answering_state_over_run_store(&stores, runs);
+        let run = start(&state, on_session("s1")).await;
+        ended(&state, run).await;
+        let (mut reader, sessions) = opened_stream(&state).await;
+        assert_eq!(session_ids_of(&sessions), ["s1"]);
+
+        make_reader_fall_behind(&state, "s1").await;
+
+        let resync = reader.next().await.expect("the stream is still open");
+        assert_eq!(resync.event.as_deref(), Some("resync"), "{resync:?}");
+        assert_eq!(
+            reader.rest().await,
+            [stream_closing("store_unavailable", None)]
+        );
+    }
+
+    /// A shutdown while the first read of the sessions is held ends the
+    /// stream, with no `sessions` message.
+    #[tokio::test]
+    async fn shutdown_during_the_first_sessions_read_ends_the_stream() {
+        let stores = Stores::new();
+        let runs = Arc::new(RunStoreHoldingListings {
+            inner: Arc::clone(&stores.runs),
+            gate: Semaphore::new(0),
+            listings_begun: Semaphore::new(0),
+        });
+        let state = answering_state_over_run_store(&stores, Arc::clone(&runs) as Arc<dyn RunStore>);
+        let mut reader = SseReader::new(get_stream(&state, "/aura/sessions").await);
+        let rest = tokio::spawn(async move { reader.rest().await });
+        tokio::time::timeout(PATIENCE, runs.listings_begun.acquire())
+            .await
+            .expect("the stream begins reading the sessions in time")
+            .expect("the semaphore stays open")
+            .forget();
+
+        state.shutdown_token.cancel();
+
+        let rest = tokio::time::timeout(PATIENCE, rest)
+            .await
+            .expect("the stream ends in time")
+            .expect("the reader does not panic");
+        assert_eq!(rest, [stream_closing("server_shutting_down", None)]);
+    }
+
+    /// A shutdown while the read of the sessions after a `resync` is held
+    /// ends the stream after the `resync`.
+    #[tokio::test]
+    async fn shutdown_during_the_sessions_read_after_resync_ends_the_stream() {
+        let stores = Stores::new();
+        let runs = Arc::new(RunStoreHoldingListings {
+            inner: Arc::clone(&stores.runs),
+            gate: Semaphore::new(1),
+            listings_begun: Semaphore::new(0),
+        });
+        let state = answering_state_over_run_store(&stores, Arc::clone(&runs) as Arc<dyn RunStore>);
+        let run = start(&state, on_session("s1")).await;
+        ended(&state, run).await;
+        let (mut reader, _) = opened_stream(&state).await;
+
+        make_reader_fall_behind(&state, "s1").await;
+
+        let resync = reader.next().await.expect("the stream is still open");
+        assert_eq!(resync.event.as_deref(), Some("resync"), "{resync:?}");
+        let rest = tokio::spawn(async move { reader.rest().await });
+        tokio::time::timeout(PATIENCE, runs.listings_begun.acquire_many(2))
+            .await
+            .expect("the stream begins reading the sessions again in time")
+            .expect("the semaphore stays open")
+            .forget();
+
+        state.shutdown_token.cancel();
+
+        let rest = tokio::time::timeout(PATIENCE, rest)
+            .await
+            .expect("the stream ends in time")
+            .expect("the reader does not panic");
+        assert_eq!(rest, [stream_closing("server_shutting_down", None)]);
+    }
+
     /// Each lifecycle event of a run comes as a `lifecycle` message with
     /// the run and its session as they read after the event. The rows of
     /// the last one are what the two `GET` routes answer once the run has
@@ -5926,9 +6310,8 @@ mod lifecycle_stream {
     async fn each_lifecycle_event_comes_with_its_session_and_run() {
         let stores = Stores::new();
         let state = answering_state(&stores);
-        let response = get_stream(&state, "/aura/sessions").await;
-        assert_event_stream(&response);
-        let mut reader = SseReader::new(response);
+        let (mut reader, sessions) = opened_stream(&state).await;
+        assert_eq!(sessions, json!({ "sessions": [] }));
 
         let run = start(&state, on_session("s1")).await;
         let messages = messages_until_ending(&mut reader, run).await;
@@ -5971,7 +6354,7 @@ mod lifecycle_stream {
     async fn every_sessions_runs_come_through_one_stream() {
         let stores = Stores::new();
         let state = answering_state(&stores);
-        let mut reader = SseReader::new(get_stream(&state, "/aura/sessions").await);
+        let (mut reader, _) = opened_stream(&state).await;
 
         let first = start(&state, on_session("s1")).await;
         ended(&state, first).await;
@@ -6001,7 +6384,7 @@ mod lifecycle_stream {
         let state = answering_state(&stores);
         let run = start(&state, on_session("s1")).await;
         ended(&state, run).await;
-        let mut reader = SseReader::new(get_stream(&state, "/aura/sessions").await);
+        let (mut reader, _) = opened_stream(&state).await;
 
         let subscription = state
             .runtime
@@ -6060,7 +6443,7 @@ mod lifecycle_stream {
     async fn shutdown_ends_the_stream_once_the_runtime_is_idle() {
         let stores = Stores::new();
         let state = answering_state(&stores);
-        let mut reader = SseReader::new(get_stream(&state, "/aura/sessions").await);
+        let (mut reader, _) = opened_stream(&state).await;
         reader.is_quiet_for(Duration::from_millis(100)).await;
 
         state.shutdown_token.cancel();
