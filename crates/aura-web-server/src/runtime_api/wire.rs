@@ -434,6 +434,52 @@ impl TryFrom<RunEventsQueryOnWire> for RunEventsQuery {
     }
 }
 
+/// The query of `GET /aura/runs` read as a stream of every run's events.
+#[derive(Debug, Default, Deserialize)]
+#[serde(try_from = "EveryRunEventsQueryOnWire")]
+pub struct EveryRunEventsQuery {
+    /// The types of event the client asks to be sent.
+    pub event_types: EventTypeFilter,
+    /// The agent whose runs the client asks for, by its `Config::agent_id`.
+    pub agent: Option<String>,
+    /// The runtime session whose runs the client asks for.
+    pub session_id: Option<SessionId>,
+}
+
+/// An [`EveryRunEventsQuery`] as the client sends it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EveryRunEventsQueryOnWire {
+    types: Option<String>,
+    skip_types: Option<String>,
+    agent: Option<String>,
+    session_id: Option<SessionId>,
+}
+
+impl TryFrom<EveryRunEventsQueryOnWire> for EveryRunEventsQuery {
+    type Error = InvalidEventsQuery;
+
+    /// Reads the type filter as the events routes read it. A blank `agent`
+    /// names no agent, so it is refused rather than matching no run.
+    fn try_from(query: EveryRunEventsQueryOnWire) -> Result<Self, InvalidEventsQuery> {
+        if query
+            .agent
+            .as_deref()
+            .is_some_and(|agent| agent.trim().is_empty())
+        {
+            return Err(InvalidEventsQuery::BlankAgent);
+        }
+        Ok(Self {
+            event_types: EventTypeFilter::from_types_pair(
+                query.types.as_deref(),
+                query.skip_types.as_deref(),
+            )?,
+            agent: query.agent,
+            session_id: query.session_id,
+        })
+    }
+}
+
 /// Why an events query does not parse.
 #[derive(Debug, thiserror::Error)]
 enum InvalidEventsQuery {
@@ -441,6 +487,8 @@ enum InvalidEventsQuery {
     IncompleteAfter(#[from] IncompleteAfter),
     #[error(transparent)]
     EventTypes(#[from] InvalidEventTypes),
+    #[error("`agent` cannot be blank")]
+    BlankAgent,
 }
 
 /// An events query that gives one of `after_id` and `after_seq` without

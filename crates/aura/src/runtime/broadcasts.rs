@@ -1,10 +1,12 @@
-//! The lifecycle events of every session this runtime holds, as one stream.
+//! The events of every session this runtime holds, as streams.
 //!
 //! Each session's journal has its own stream and its own numbers. A reader
 //! that wants to know when any session's runs start, stop or gain an
-//! observer would otherwise have to follow every session, or poll the
-//! listings. This module sends every lifecycle event the runtime's journals
-//! record to one broadcast that any number of readers can follow.
+//! observer, or what every run says, would otherwise have to follow every
+//! session, or poll the listings. This module sends the events the
+//! runtime's journals record to two broadcasts that any number of readers
+//! can follow: one of every lifecycle event, and one of every event of a
+//! run.
 
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
@@ -26,32 +28,36 @@ use super::projection::RunProjection;
 /// [`AgentRuntime::lifecycle_events`](super::AgentRuntime::lifecycle_events).
 pub const LIFECYCLE_CAPACITY: usize = 1024;
 
-/// What a reader of the runtime's lifecycle events gets.
+/// Events buffered for each reader of
+/// [`AgentRuntime::events_of_every_run`](super::AgentRuntime::events_of_every_run).
+pub const RUN_EVENTS_CAPACITY: usize = 4096;
+
+/// What a reader of one of the runtime's broadcasts gets.
 #[derive(Clone, Debug)]
-pub enum LifecycleItem {
-    /// A lifecycle event, as its session's journal recorded it.
+pub enum BroadcastItem {
+    /// An event, as its session's journal recorded it.
     Event(Arc<SessionEvent>),
     /// The reader fell behind the broadcast's buffer, and this many events
     /// went by unread.
     ReaderFellBehind { missed_events: u64 },
 }
 
-/// The lifecycle events of every session the runtime holds.
+/// The events of one of the runtime's broadcasts.
 #[must_use = "a stream does nothing unless polled"]
-pub struct LifecycleEvents(Pin<Box<dyn Stream<Item = LifecycleItem> + Send>>);
+pub struct BroadcastEvents(Pin<Box<dyn Stream<Item = BroadcastItem> + Send>>);
 
-impl LifecycleEvents {
+impl BroadcastEvents {
     /// Reads the given receiver until its broadcast closes. A reader that
     /// falls behind is told how many events it missed, and goes on from the
     /// oldest event the broadcast still has.
-    pub(super) fn new(receiver: broadcast::Receiver<Arc<SessionEvent>>) -> Self {
+    fn new(receiver: broadcast::Receiver<Arc<SessionEvent>>) -> Self {
         Self(Box::pin(futures::stream::unfold(
             receiver,
             |mut receiver| async move {
                 let item = match receiver.recv().await {
-                    Ok(event) => LifecycleItem::Event(event),
+                    Ok(event) => BroadcastItem::Event(event),
                     Err(broadcast::error::RecvError::Lagged(missed_events)) => {
-                        LifecycleItem::ReaderFellBehind { missed_events }
+                        BroadcastItem::ReaderFellBehind { missed_events }
                     }
                     Err(broadcast::error::RecvError::Closed) => return None,
                 };
@@ -61,21 +67,80 @@ impl LifecycleEvents {
     }
 }
 
-impl Stream for LifecycleEvents {
-    type Item = LifecycleItem;
+impl Stream for BroadcastEvents {
+    type Item = BroadcastItem;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         self.0.as_mut().poll_next(cx)
     }
 }
 
+/// The runtime's two broadcasts of the events its journals record.
+#[derive(Clone)]
+pub(super) struct Broadcasts {
+    /// Every lifecycle event, with or without a run id.
+    lifecycle: broadcast::Sender<Arc<SessionEvent>>,
+    /// Every event that has a run id.
+    run_events: broadcast::Sender<Arc<SessionEvent>>,
+    /// How many agent events have been copied to be sent.
+    #[cfg(test)]
+    pub(super) agent_events_copied: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Broadcasts {
+    pub(super) fn new() -> Self {
+        Self {
+            lifecycle: broadcast::Sender::new(LIFECYCLE_CAPACITY),
+            run_events: broadcast::Sender::new(RUN_EVENTS_CAPACITY),
+            #[cfg(test)]
+            agent_events_copied: Arc::default(),
+        }
+    }
+
+    /// The lifecycle events sent from now on.
+    pub(super) fn lifecycle_events(&self) -> BroadcastEvents {
+        BroadcastEvents::new(self.lifecycle.subscribe())
+    }
+
+    /// The events of every run sent from now on.
+    pub(super) fn events_of_every_run(&self) -> BroadcastEvents {
+        BroadcastEvents::new(self.run_events.subscribe())
+    }
+
+    /// Sends the given event to each broadcast it goes on: a lifecycle
+    /// event to the lifecycle broadcast, and an event with a run id to the
+    /// run events broadcast while that broadcast has a reader. With no
+    /// reader of the run events, an agent event is neither copied nor sent,
+    /// so a server nobody reads that way pays only the check. Having no
+    /// reader is not an error.
+    fn send(&self, event: &SessionEvent) {
+        let is_lifecycle = matches!(event.payload, SessionEventPayload::Lifecycle(_));
+        let to_run_readers = event.run_id.is_some() && self.run_events.receiver_count() > 0;
+        if !is_lifecycle && !to_run_readers {
+            return;
+        }
+        let event = Arc::new(event.clone());
+        #[cfg(test)]
+        if !is_lifecycle {
+            self.agent_events_copied
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if to_run_readers {
+            let _ = self.run_events.send(Arc::clone(&event));
+        }
+        if is_lifecycle {
+            let _ = self.lifecycle.send(event);
+        }
+    }
+}
+
 /// The [`ObserverProjection`] and the [`RunProjection`], followed by the
-/// runtime's lifecycle broadcast, and the runtime that closes a session
-/// whose journal gives up an event.
+/// runtime's broadcasts, and the runtime that closes a session whose
+/// journal gives up an event.
 pub(super) struct RuntimeProjection {
     observers: ObserverProjection,
     runs: RunProjection,
-    lifecycle: broadcast::Sender<Arc<SessionEvent>>,
+    broadcasts: Broadcasts,
     shared: Weak<Shared>,
 }
 
@@ -84,12 +149,12 @@ impl RuntimeProjection {
         shared: &Arc<Shared>,
         observers: ObserverProjection,
         runs: RunProjection,
-        lifecycle: broadcast::Sender<Arc<SessionEvent>>,
+        broadcasts: Broadcasts,
     ) -> Self {
         Self {
             observers,
             runs,
-            lifecycle,
+            broadcasts,
             shared: Arc::downgrade(shared),
         }
     }
@@ -104,19 +169,16 @@ impl JournalProjection for RuntimeProjection {
     /// queued or not as the journal's order decides. Then applies it to the
     /// run projection, so the run's
     /// facts, in its record and in the run store, already hold the event
-    /// when a reader of the broadcast gets it. A reader that reads the run
+    /// when a reader of a broadcast gets it. A reader that reads the run
     /// or its session after the event then sees the event or something
-    /// newer. A lifecycle event then goes to the broadcast, with or without
-    /// a run id. Having no reader is not an error.
+    /// newer. The event then goes to the broadcasts ([`Broadcasts::send`]).
     async fn apply(&self, event: &SessionEvent) {
         self.observers.apply(event);
         if let Some(shared) = self.shared.upgrade() {
             shared.apply_to_run_queue(event);
         }
         self.runs.apply(event).await;
-        if matches!(event.payload, SessionEventPayload::Lifecycle(_)) {
-            let _ = self.lifecycle.send(Arc::new(event.clone()));
-        }
+        self.broadcasts.send(event);
     }
 
     /// Closes the event's session (see `Shared::close_session`).
@@ -151,20 +213,20 @@ mod tests {
     #[tokio::test]
     async fn a_reader_that_falls_behind_is_told_how_many_events_it_missed() {
         let sender = broadcast::Sender::new(2);
-        let mut events = LifecycleEvents::new(sender.subscribe());
+        let mut events = BroadcastEvents::new(sender.subscribe());
         for number in 1..=5 {
             sender.send(event(number)).unwrap();
         }
 
         match events.next().await {
-            Some(LifecycleItem::ReaderFellBehind { missed_events }) => {
+            Some(BroadcastItem::ReaderFellBehind { missed_events }) => {
                 assert_eq!(missed_events, 3);
             }
             other => panic!("not ReaderFellBehind: {other:?}"),
         }
         for number in [4, 5] {
             match events.next().await {
-                Some(LifecycleItem::Event(event)) => assert_eq!(event.seq.get(), number),
+                Some(BroadcastItem::Event(event)) => assert_eq!(event.seq.get(), number),
                 other => panic!("not an event: {other:?}"),
             }
         }
@@ -174,7 +236,7 @@ mod tests {
     #[tokio::test]
     async fn the_stream_ends_when_the_broadcast_closes() {
         let sender = broadcast::Sender::<Arc<SessionEvent>>::new(2);
-        let mut events = LifecycleEvents::new(sender.subscribe());
+        let mut events = BroadcastEvents::new(sender.subscribe());
         drop(sender);
         assert!(events.next().await.is_none());
     }

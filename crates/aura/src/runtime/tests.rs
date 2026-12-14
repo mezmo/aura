@@ -44,6 +44,7 @@ use crate::streaming::{AgentRun, RunOptions, StreamingAgent};
 use crate::streaming_request_hook::UsageState;
 use aura_events::McpServerStatus;
 
+mod events_of_every_run;
 mod follow;
 mod idempotency;
 mod introspect;

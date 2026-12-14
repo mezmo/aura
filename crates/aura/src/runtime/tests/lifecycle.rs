@@ -11,10 +11,10 @@ fn session(name: &str) -> SessionId {
 
 /// The next event on the given stream. Panics if the reader fell behind or
 /// nothing comes in time.
-async fn next_event(events: &mut LifecycleEvents) -> Arc<SessionEvent> {
+async fn next_event(events: &mut BroadcastEvents) -> Arc<SessionEvent> {
     match tokio::time::timeout(PATIENCE, events.next()).await {
-        Ok(Some(LifecycleItem::Event(event))) => event,
-        Ok(Some(LifecycleItem::ReaderFellBehind { missed_events })) => {
+        Ok(Some(BroadcastItem::Event(event))) => event,
+        Ok(Some(BroadcastItem::ReaderFellBehind { missed_events })) => {
             panic!("the reader fell behind by {missed_events} events")
         }
         Ok(None) => panic!("the lifecycle events ended"),
@@ -23,7 +23,7 @@ async fn next_event(events: &mut LifecycleEvents) -> Arc<SessionEvent> {
 }
 
 /// Events read from the given stream until the given run's ending.
-async fn events_until_ending(events: &mut LifecycleEvents, run: RunId) -> Vec<Arc<SessionEvent>> {
+async fn events_until_ending(events: &mut BroadcastEvents, run: RunId) -> Vec<Arc<SessionEvent>> {
     let mut read = Vec::new();
     loop {
         let event = next_event(events).await;

@@ -13,7 +13,7 @@
 //! [`AgentRuntime`]: aura::runtime::AgentRuntime
 
 mod events;
-mod lifecycle;
+mod listing_streams;
 mod wire;
 
 #[cfg(test)]
@@ -57,9 +57,10 @@ use crate::types::AppState;
 use events::EventsRoute;
 
 pub use wire::{
-    CancelRunRequest, ListRunsQuery, ListRunsResponse, ListSessionsQuery, ListSessionsResponse,
-    MetadataInput, RunEventsQuery, RunMetadataError, RunSummary, RunTimeout, SessionEventsQuery,
-    SessionSummary, StartRunRequest, idempotency_key_from_headers, metadata_from_headers,
+    CancelRunRequest, EveryRunEventsQuery, ListRunsQuery, ListRunsResponse, ListSessionsQuery,
+    ListSessionsResponse, MetadataInput, RunEventsQuery, RunMetadataError, RunSummary, RunTimeout,
+    SessionEventsQuery, SessionSummary, StartRunRequest, idempotency_key_from_headers,
+    metadata_from_headers,
 };
 
 /// The last event a reader saw on a session's stream, and whether the
@@ -119,7 +120,7 @@ async fn list_sessions(
     RawQuery(raw_query): RawQuery,
     query: Result<Query<ListSessionsQuery>, QueryRejection>,
 ) -> Response {
-    if lifecycle::accepts_event_stream(&headers) {
+    if listing_streams::accepts_event_stream(&headers) {
         return session_lifecycle_events(&state, raw_query.as_deref());
     }
     let Query(query) = match query {
@@ -135,7 +136,7 @@ async fn list_sessions(
 /// `GET /aura/sessions` as an SSE stream: every session the run store
 /// holds, then, from the moment it opens, every lifecycle event of every
 /// session this process holds, each with its session and its run as they
-/// read after it (see [`lifecycle::lifecycle_body`]). It joins the
+/// read after it (see [`listing_streams::lifecycle_body`]). It joins the
 /// lifecycle events before the body lists the sessions. Reading it
 /// attaches no observer and writes nothing to any session's journal.
 ///
@@ -149,7 +150,7 @@ fn session_lifecycle_events(state: &Arc<AppState>, raw_query: Option<&str>) -> R
             "invalid_request_error",
         );
     }
-    let body = lifecycle::lifecycle_body(
+    let body = listing_streams::lifecycle_body(
         Arc::clone(state),
         state.runtime.lifecycle_events(),
         shutdown_with_no_run_going(state),
@@ -333,11 +334,17 @@ async fn last_seen_event(
 }
 
 /// `GET /aura/runs`: one page of the runs the query selects, as a
-/// [`ListRunsResponse`].
+/// [`ListRunsResponse`]. A request whose `Accept` header lists
+/// `text/event-stream` gets [`events_of_every_run`] instead.
 async fn list_runs(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     query: Result<Query<ListRunsQuery>, QueryRejection>,
+    stream_query: Result<Query<EveryRunEventsQuery>, QueryRejection>,
 ) -> Response {
+    if listing_streams::accepts_event_stream(&headers) {
+        return events_of_every_run(&state, stream_query);
+    }
     let Query(query) = match query {
         Ok(query) => query,
         Err(rejection) => return refused_query(&rejection),
@@ -346,6 +353,31 @@ async fn list_runs(
         Ok(page) => Json(ListRunsResponse::from(&page)).into_response(),
         Err(error) => store_fault(&error),
     }
+}
+
+/// `GET /aura/runs` as an SSE stream: from the moment it opens, every event
+/// of every run on every session this process holds, each as an `event`
+/// message holding the event as the run events route sends it, under the
+/// query's filters (see [`listing_streams::every_run_body`]). Reading it
+/// attaches no observer and writes nothing to any session's journal.
+///
+/// A query that does not parse is a 400 that opens nothing.
+fn events_of_every_run(
+    state: &Arc<AppState>,
+    query: Result<Query<EveryRunEventsQuery>, QueryRejection>,
+) -> Response {
+    let Query(query) = match query {
+        Ok(query) => query,
+        Err(rejection) => return refused_query(&rejection),
+    };
+    let body = listing_streams::every_run_body(
+        Arc::clone(state),
+        query,
+        state.runtime.events_of_every_run(),
+        shutdown_with_no_run_going(state),
+        Some(HEARTBEAT_INTERVAL),
+    );
+    sse_response(Body::from_stream(body))
 }
 
 /// `POST /aura/runs`: starts a run with no client attached and responds as

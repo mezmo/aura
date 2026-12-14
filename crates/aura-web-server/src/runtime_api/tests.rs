@@ -6763,6 +6763,344 @@ mod lifecycle_stream {
     }
 }
 
+/// `GET /aura/runs` read as a stream of every run's events.
+mod every_run_stream {
+    use super::lifecycle_stream::get_stream;
+    use super::*;
+
+    /// The type of the event an `event` message carries.
+    fn event_type(message: &SseMessage) -> &str {
+        message
+            .data
+            .pointer("/payload/event/type")
+            .or_else(|| message.data.pointer("/payload/event/payload/type"))
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("an event message carries a typed event: {message:?}"))
+    }
+
+    /// The frames of `event` messages read until the given run's ending,
+    /// which is the last one returned, heartbeats left out. Panics on any
+    /// other kind of message.
+    async fn frames_until_ending(reader: &mut SseReader, run: RunId) -> Vec<String> {
+        let mut frames = Vec::new();
+        loop {
+            let frame = reader.next_frame().await.expect("the stream is still open");
+            if frame == HEARTBEAT {
+                continue;
+            }
+            let message = message_of(&frame);
+            assert_eq!(message.event.as_deref(), Some("event"), "{message:?}");
+            let ends_run = message.data["run_id"] == json!(run.to_string())
+                && matches!(event_type(&message), "finished" | "failed" | "cancelled");
+            frames.push(frame);
+            if ends_run {
+                return frames;
+            }
+        }
+    }
+
+    /// `event` messages read until the given run's ending, which is the
+    /// last one returned. Panics on any other kind of message.
+    async fn messages_until_ending(reader: &mut SseReader, run: RunId) -> Vec<SseMessage> {
+        frames_until_ending(reader, run)
+            .await
+            .iter()
+            .map(|frame| message_of(frame))
+            .collect()
+    }
+
+    /// The text of the given frame's `data` line, as it was sent.
+    fn data_text(frame: &str) -> &str {
+        frame
+            .lines()
+            .find_map(|line| field_of(line, "data"))
+            .unwrap_or_else(|| panic!("a frame has a data line: {frame:?}"))
+    }
+
+    /// The text of the `data` line of every message the run events route
+    /// sends for the given ended run, as it was sent.
+    async fn run_route_data_text(state: &Arc<AppState>, run: RunId) -> Vec<String> {
+        let mut reader = SseReader::new(get(state, &format!("/aura/runs/{run}/events")).await);
+        let mut texts = Vec::new();
+        while let Some(frame) = reader.next_frame().await {
+            if frame != HEARTBEAT {
+                texts.push(data_text(&frame).to_owned());
+            }
+        }
+        texts
+    }
+
+    /// The data of every message the run events route sends for the given
+    /// ended run.
+    async fn run_route_data(state: &Arc<AppState>, run: RunId) -> Vec<Value> {
+        SseReader::new(get(state, &format!("/aura/runs/{run}/events")).await)
+            .rest()
+            .await
+            .into_iter()
+            .map(|message| message.data)
+            .collect()
+    }
+
+    fn data_of(messages: &[SseMessage]) -> Vec<Value> {
+        messages
+            .iter()
+            .map(|message| message.data.clone())
+            .collect()
+    }
+
+    fn types_of(messages: &[SseMessage]) -> Vec<&str> {
+        messages.iter().map(event_type).collect()
+    }
+
+    /// A state over the agents `AGENT` and `other`, each of whose runs
+    /// answers `answer`.
+    fn two_agents(stores: &Stores) -> Arc<AppState> {
+        state_over(vec![config(AGENT), config("other")], stores, |_, run| {
+            answering(run, "answer")
+        })
+    }
+
+    /// Runs on two sessions come through one stream in the order they were
+    /// recorded, each event as the run events route sends it.
+    #[tokio::test]
+    async fn two_sessions_runs_come_as_the_run_events_route_sends_them() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let response = get_stream(&state, "/aura/runs").await;
+        assert_event_stream(&response);
+        let mut reader = SseReader::new(response);
+
+        let first = start(&state, on_session("s1")).await;
+        ended(&state, first).await;
+        let second = start(&state, on_chat(CHAT)).await;
+        ended(&state, second).await;
+
+        let first_frames = frames_until_ending(&mut reader, first).await;
+        let second_frames = frames_until_ending(&mut reader, second).await;
+        let texts = |frames: &[String]| -> Vec<String> {
+            frames
+                .iter()
+                .map(|frame| data_text(frame).to_owned())
+                .collect()
+        };
+        assert_eq!(
+            texts(&first_frames),
+            run_route_data_text(&state, first).await
+        );
+        assert_eq!(
+            texts(&second_frames),
+            run_route_data_text(&state, second).await
+        );
+        let first_messages: Vec<SseMessage> =
+            first_frames.iter().map(|frame| message_of(frame)).collect();
+        assert_eq!(
+            types_of(&first_messages),
+            [
+                "accepted",
+                "started",
+                "session_info",
+                "text_delta",
+                "usage",
+                "finished"
+            ]
+        );
+    }
+
+    /// `types` sends only its types and the run's ending; `skip_types`
+    /// sends every type but its own.
+    #[tokio::test]
+    async fn a_type_filter_keeps_its_types_and_the_runs_ending() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let mut only = SseReader::new(get_stream(&state, "/aura/runs?types=text_delta").await);
+        let mut all_but = SseReader::new(
+            get_stream(&state, "/aura/runs?skip_types=text_delta,session_info").await,
+        );
+
+        let run = start(&state, on_session("s1")).await;
+        ended(&state, run).await;
+
+        assert_eq!(
+            types_of(&messages_until_ending(&mut only, run).await),
+            ["text_delta", "finished"]
+        );
+        assert_eq!(
+            types_of(&messages_until_ending(&mut all_but, run).await),
+            ["accepted", "started", "usage", "finished"]
+        );
+    }
+
+    /// `agent` sends only the runs of that agent. The other agent's run goes
+    /// first, so the first message read shows it was held back.
+    #[tokio::test]
+    async fn an_agent_filter_keeps_only_that_agents_runs() {
+        let stores = Stores::new();
+        let state = two_agents(&stores);
+        let mut reader = SseReader::new(get_stream(&state, "/aura/runs?agent=solo").await);
+
+        let held_back = start(&state, by_agent_on_session("other", "s1")).await;
+        ended(&state, held_back).await;
+        let sent = start(&state, by_agent_on_session(AGENT, "s2")).await;
+        ended(&state, sent).await;
+
+        let messages = messages_until_ending(&mut reader, sent).await;
+        assert!(
+            messages
+                .iter()
+                .all(|message| message.data["run_id"] == json!(sent.to_string())),
+            "{messages:?}"
+        );
+        assert_eq!(data_of(&messages), run_route_data(&state, sent).await);
+    }
+
+    /// `session_id` sends only the runs on that session.
+    #[tokio::test]
+    async fn a_session_filter_keeps_only_that_sessions_runs() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let mut reader = SseReader::new(get_stream(&state, "/aura/runs?session_id=s2").await);
+
+        let held_back = start(&state, on_session("s1")).await;
+        ended(&state, held_back).await;
+        let sent = start(&state, on_session("s2")).await;
+        ended(&state, sent).await;
+
+        let messages = messages_until_ending(&mut reader, sent).await;
+        assert!(
+            messages
+                .iter()
+                .all(|message| message.data["session_id"] == "s2"),
+            "{messages:?}"
+        );
+        assert_eq!(data_of(&messages), run_route_data(&state, sent).await);
+    }
+
+    /// A reader that falls more than the broadcast's buffer behind gets one
+    /// `resync` with how many events it missed, then the events the buffer
+    /// still has, then goes on live. Time is paused, so the mock agent's
+    /// pause between items costs no wall-clock time.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_reader_gets_one_resync_then_goes_on_live() {
+        let stores = Stores::new();
+        let count_of_runs = AtomicUsize::new(0);
+        let state = state_over(vec![config(AGENT)], &stores, move |_, run| {
+            if count_of_runs.fetch_add(1, Ordering::SeqCst) == 0 {
+                let deltas =
+                    (0..aura::runtime::RUN_EVENTS_CAPACITY + 100).map(|_| items::text("x"));
+                agent_for(run, MockAgent::yielding(deltas))
+            } else {
+                answering(run, "live")
+            }
+        });
+        let mut reader = SseReader::new(get_stream(&state, "/aura/runs").await);
+
+        let long = start(&state, on_session("s1")).await;
+        // The run's items take longer than `PATIENCE` in paused time.
+        let long_facts = tokio::time::timeout(Duration::from_secs(600), async {
+            loop {
+                if let Some(facts) = stored_facts(&state, long).await
+                    && facts.run().status.is_terminal()
+                {
+                    return facts;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        })
+        .await
+        .expect("the long run ends in time");
+        let events_of_long_run = latest_event_of(&long_facts);
+
+        let resync = reader.next().await.expect("the stream is still open");
+        assert_eq!(resync.event.as_deref(), Some("resync"), "{resync:?}");
+        let missed = resync.data["missed_events"]
+            .as_u64()
+            .expect("a count of missed events");
+        assert_eq!(
+            missed,
+            events_of_long_run - aura::runtime::RUN_EVENTS_CAPACITY as u64
+        );
+        let rest_of_long_run = messages_until_ending(&mut reader, long).await;
+        let numbers: Vec<u64> = rest_of_long_run
+            .iter()
+            .map(|message| message.data["seq"].as_u64().expect("a number"))
+            .collect();
+        assert_eq!(
+            numbers,
+            (missed + 1..=events_of_long_run).collect::<Vec<_>>()
+        );
+
+        let live = start(&state, on_session("s2")).await;
+        ended(&state, live).await;
+        let live_messages = messages_until_ending(&mut reader, live).await;
+        assert_eq!(data_of(&live_messages), run_route_data(&state, live).await);
+    }
+
+    /// A query the stream does not take is a 400 that opens no stream and
+    /// writes nothing.
+    #[tokio::test]
+    async fn a_refused_query_opens_nothing() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let too_long = "s".repeat(SessionId::MAX_CHARS + 1);
+        for uri in [
+            "/aura/runs?types=text_delta&skip_types=reasoning".to_owned(),
+            "/aura/runs?types=no_such_type".to_owned(),
+            "/aura/runs?types=".to_owned(),
+            "/aura/runs?limit=2".to_owned(),
+            "/aura/runs?status=running".to_owned(),
+            "/aura/runs?agent=".to_owned(),
+            "/aura/runs?session_id=".to_owned(),
+            format!("/aura/runs?session_id={too_long}"),
+            "/aura/runs?session_id=s1&session_id=s2".to_owned(),
+        ] {
+            let (status, _, kind) = refusal(get_stream(&state, &uri).await).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+            assert_eq!(kind, "invalid_request_error", "{uri}");
+        }
+        assert!(
+            session_ids_of(&json_body(get(&state, "/aura/sessions").await).await).is_empty(),
+            "no session was written"
+        );
+    }
+
+    /// A request that does not ask for a stream gets the JSON listing,
+    /// query and all.
+    #[tokio::test]
+    async fn without_the_accept_header_the_listing_is_json() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let run = start(&state, on_session("s1")).await;
+        ended(&state, run).await;
+
+        let response = send(
+            &state,
+            Request::get("/aura/runs?session_id=s1&limit=1")
+                .header("accept", "application/json")
+                .body(Body::empty())
+                .expect("a request"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(run_ids_of(&json_body(response).await), [run.to_string()]);
+    }
+
+    /// With no run going, the stream ends once the server is shutting down,
+    /// with one `stream_closing` message.
+    #[tokio::test]
+    async fn shutdown_ends_the_stream_once_the_runtime_is_idle() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let mut reader = SseReader::new(get_stream(&state, "/aura/runs").await);
+        reader.is_quiet_for(Duration::from_millis(100)).await;
+
+        state.shutdown_token.cancel();
+        assert_eq!(
+            reader.rest().await,
+            [stream_closing("server_shutting_down", None)]
+        );
+    }
+}
+
 /// A run's metadata: kept from its start, shown on its summaries, and
 /// selected on by the run listing.
 mod run_metadata {

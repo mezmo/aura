@@ -18,12 +18,12 @@
 //! a session's events. The agent, the run's event channel, and its task are
 //! never handed out.
 
+mod broadcasts;
 mod claim_key;
 mod follow;
 mod history;
 mod idempotency;
 mod lanes;
-mod lifecycle;
 mod observe;
 mod otel;
 mod prepare;
@@ -67,14 +67,14 @@ use crate::session_store::{
     SessionRuns, SessionStoreError, SkillInvocationStore,
 };
 
+use broadcasts::{Broadcasts, RuntimeProjection};
 use claim_key::ClaimKey;
 use idempotency::{IdempotencyKeyReservation, IdempotencyKeyReservations};
-use lifecycle::RuntimeProjection;
 use projection::RunProjection;
 
 pub use crate::conversation::RunSession;
+pub use broadcasts::{BroadcastEvents, BroadcastItem, LIFECYCLE_CAPACITY, RUN_EVENTS_CAPACITY};
 pub use follow::{FollowedRun, FollowedRunItem};
-pub use lifecycle::{LIFECYCLE_CAPACITY, LifecycleEvents, LifecycleItem};
 pub use observe::{Attach, AttachError, ObserverCounts, Subscription};
 use observe::{AttachingObserver, ObserverProjection};
 pub use otel::record_ending;
@@ -141,8 +141,8 @@ struct Shared {
     shut_down: CancellationToken,
     /// The task that does the async work a `Drop` cannot.
     recorder: OnceLock<recorder::Recorder>,
-    /// Every lifecycle event the runtime's journals record.
-    lifecycle: tokio::sync::broadcast::Sender<Arc<SessionEvent>>,
+    /// The broadcasts of the events the runtime's journals record.
+    broadcasts: Broadcasts,
     /// The key claim tokens are hashed under.
     claim_key: ClaimKey,
     /// The sessions closed for the rest of the process, each with the
@@ -191,7 +191,7 @@ impl AgentRuntime {
                 draining: AtomicBool::new(false),
                 shut_down: CancellationToken::new(),
                 recorder: OnceLock::new(),
-                lifecycle: tokio::sync::broadcast::Sender::new(LIFECYCLE_CAPACITY),
+                broadcasts: Broadcasts::new(),
                 claim_key: ClaimKey::new(),
                 closed_sessions: Mutex::new(HashMap::new()),
                 idempotency_keys: IdempotencyKeyReservations::default(),
@@ -777,10 +777,24 @@ impl AgentRuntime {
     ///
     /// Reading registers no observer and writes nothing to any journal. A
     /// reader that falls behind by more than [`LIFECYCLE_CAPACITY`] events
-    /// gets [`LifecycleItem::ReaderFellBehind`] in place of the ones it
+    /// gets [`BroadcastItem::ReaderFellBehind`] in place of the ones it
     /// missed.
-    pub fn lifecycle_events(&self) -> LifecycleEvents {
-        LifecycleEvents::new(self.shared.lifecycle.subscribe())
+    pub fn lifecycle_events(&self) -> BroadcastEvents {
+        self.shared.broadcasts.lifecycle_events()
+    }
+
+    /// The events of every run on every session this runtime holds, from
+    /// now on: agent and lifecycle events alike, each once the run's facts
+    /// hold it. An event with no run id, such as an attach between runs, is
+    /// not among them. Events of two sessions come in the order they were
+    /// recorded, as [`lifecycle_events`](Self::lifecycle_events) gives them.
+    ///
+    /// Reading registers no observer and writes nothing to any journal. A
+    /// reader that falls behind by more than [`RUN_EVENTS_CAPACITY`] events
+    /// gets [`BroadcastItem::ReaderFellBehind`] in place of the ones it
+    /// missed.
+    pub fn events_of_every_run(&self) -> BroadcastEvents {
+        self.shared.broadcasts.events_of_every_run()
     }
 
     /// Attaches an observer to `session` and returns its `Subscription`: the
@@ -1614,7 +1628,7 @@ impl Shared {
                 self,
                 ObserverProjection::new(self),
                 RunProjection::new(self),
-                self.lifecycle.clone(),
+                self.broadcasts.clone(),
             )),
         )
         .await?;

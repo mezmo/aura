@@ -1,6 +1,6 @@
 //! The messages of the runtime API's events streams, other than a recorded
-//! event, which is an unnamed message holding a
-//! [`SessionEvent`](crate::run::SessionEvent) as JSON.
+//! event on a session's or a run's stream, which is an unnamed message
+//! holding a [`SessionEvent`](crate::run::SessionEvent) as JSON.
 
 use serde::{Deserialize, Serialize};
 
@@ -19,8 +19,10 @@ pub mod message_names {
     pub const SESSIONS: &str = "sessions";
     /// A lifecycle event of any session, with the rows it changed.
     pub const LIFECYCLE: &str = "lifecycle";
-    /// The reader missed lifecycle events.
+    /// The reader missed events.
     pub const RESYNC: &str = "resync";
+    /// An event of any run.
+    pub const EVENT: &str = "event";
 }
 
 /// The data of a `gap` message.
@@ -57,7 +59,7 @@ impl From<&SessionEvent> for UnknownEvent {
 /// The data of a `resync` message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Resync {
-    /// How many lifecycle events the reader missed.
+    /// How many events the reader missed.
     pub missed_events: u64,
 }
 

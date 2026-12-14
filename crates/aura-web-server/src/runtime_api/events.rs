@@ -392,33 +392,16 @@ fn is_event_of_another_run(item: &JournalItem, route: EventsRoute) -> bool {
 /// The frame of the envelope projection, which sends a session's events as
 /// they are:
 ///
-/// - An event is one unnamed SSE message whose data is the `SessionEvent`
-///   as JSON on one line.
+/// - An event is its unnamed [`event_message`].
 /// - A gap is its [`gap_message`].
 /// - An entry this binary cannot decode has no `SessionEvent` to write as
 ///   JSON. Such an entry is one unnamed SSE message whose data is the bytes
 ///   the store holds.
-/// - An event that fails to serialize as JSON is an SSE message named
-///   `unknown` whose data is an [`UnknownEvent`] as JSON on one line: the
-///   event's ids, `seq` and `at`, without its payload. An event that holds
-///   a variant read as unknown fails that way.
 /// - A store that could not be read has no frame: the body answers it with
 ///   [`stream_closing_message`].
 pub(super) fn envelope_frame(item: &JournalItem) -> Option<Bytes> {
     match item {
-        JournalItem::Recorded(event) => match serde_json::to_string(&**event) {
-            Ok(json) => Some(message(None, json.as_bytes())),
-            Err(error) => {
-                tracing::debug!(
-                    session_id = %event.session_id,
-                    seq = %event.seq,
-                    %error,
-                    "an event could not be written as JSON; sending it as `unknown`"
-                );
-                let marker = serde_json::to_string(&UnknownEvent::from(&**event)).ok()?;
-                Some(message(Some(message_names::UNKNOWN), marker.as_bytes()))
-            }
-        },
+        JournalItem::Recorded(event) => event_message(None, event),
         JournalItem::Gap { resumed_at } => Some(gap_message(*resumed_at)),
         // An entry this binary cannot decode goes to the client as the
         // store holds it, so a claim token hash inside it goes out too. That
@@ -428,6 +411,33 @@ pub(super) fn envelope_frame(item: &JournalItem) -> Option<Bytes> {
         JournalItem::Unknown { raw, .. } => Some(message(None, raw)),
         JournalItem::StoreUnreadable { .. } => None,
     }
+}
+
+/// The message of the given event, named as given: its data is the
+/// event's [`event_data`]. An event that fails to serialize as JSON is an
+/// SSE message named `unknown` whose data is an [`UnknownEvent`] as JSON on
+/// one line: the event's ids, `seq` and `at`, without its payload. An event
+/// that holds a variant read as unknown fails that way.
+pub(super) fn event_message(name: Option<&str>, event: &SessionEvent) -> Option<Bytes> {
+    match event_data(event) {
+        Ok(json) => Some(message(name, json.as_bytes())),
+        Err(error) => {
+            tracing::debug!(
+                session_id = %event.session_id,
+                seq = %event.seq,
+                %error,
+                "an event could not be written as JSON; sending it as `unknown`"
+            );
+            let marker = serde_json::to_string(&UnknownEvent::from(event)).ok()?;
+            Some(message(Some(message_names::UNKNOWN), marker.as_bytes()))
+        }
+    }
+}
+
+/// The data of an event's message on the events routes: the event as
+/// JSON on one line, its `id` and `seq` included.
+pub(super) fn event_data(event: &SessionEvent) -> serde_json::Result<String> {
+    serde_json::to_string(event)
 }
 
 /// An SSE message named `gap` whose data is `{"resumed_at": <seq>}`, the
