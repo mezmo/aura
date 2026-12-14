@@ -18,6 +18,7 @@
 
 pub mod agent;
 pub mod claim;
+pub mod client_tools;
 pub mod duration_ms;
 pub mod env_flags;
 pub mod error_response;

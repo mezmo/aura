@@ -201,6 +201,7 @@ mod tests {
                     history_source: aura_events::run::HistorySource::Supplied,
                     instructions: None,
                     mcp_servers: Vec::new(),
+                    client_tools: Vec::new(),
                     webhooks: Vec::new(),
                 },
             )

@@ -29,18 +29,9 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-/// A client-side tool definition supplied with a request.
-///
-/// Used to register passthrough tools on the agent — the LLM sees them as
-/// callable, but `call()` returns `PASSTHROUGH_MARKER` and the streaming layer
-/// terminates the stream with `finish_reason: "tool_calls"` so the client can
-/// execute the tool locally and submit results back in a follow-up request.
-#[derive(Debug, Clone)]
-pub struct ClientTool {
-    pub name: String,
-    pub description: String,
-    pub parameters: serde_json::Value,
-}
+/// A client-side tool definition supplied with a request. The agent
+/// registers each as a passthrough tool (see `add_passthrough_tools`).
+pub use aura_events::client_tools::ClientTool;
 
 /// Default maximum depth for multi-turn conversations.
 ///

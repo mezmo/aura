@@ -57,15 +57,16 @@ use crate::handlers::{
 };
 use crate::refused_starts::{RefusedStart, StartAdmission};
 use crate::streaming::HEARTBEAT_INTERVAL;
-use crate::types::AppState;
+use crate::types::{AppState, Role};
 use crate::webhooks::{InvalidWebhook, webhooks_from_headers};
 use events::EventsRoute;
 
 pub use wire::{
     CancelRunRequest, EveryRunEventsQuery, ListRunsQuery, ListRunsResponse, ListSessionsQuery,
     ListSessionsResponse, MetadataInput, OperatorEventTypeFilter, RunEventsQuery, RunMetadataError,
-    RunSummary, RunTimeout, RuntimeEventsQuery, SessionEventsQuery, SessionSummary, StartInput,
-    StartMessage, StartRunRequest, idempotency_key_from_headers, metadata_from_headers,
+    RunSummary, RunTimeout, RuntimeEventsQuery, SessionEventsQuery, SessionSummary,
+    StartClientTools, StartInput, StartMessage, StartMessages, StartRunRequest,
+    idempotency_key_from_headers, metadata_from_headers,
 };
 
 /// The last event a reader saw on a session's stream, and whether the
@@ -497,16 +498,20 @@ async fn start_run(
         },
         Err(refused) => {
             let (reason, response) = match refused {
-                PrepareError::NotFound(name) => {
+                StartRequestError::Prepare(PrepareError::NotFound(name)) => {
                     (StartRefusalReason::AgentNotFound, no_agent(&name))
                 }
-                refusal @ PrepareError::Internal(_) => (
+                StartRequestError::Prepare(refusal @ PrepareError::Internal(_)) => (
                     StartRefusalReason::InternalError,
                     refusal.into_http_response(),
                 ),
-                refusal => (
+                StartRequestError::Prepare(refusal) => (
                     StartRefusalReason::InvalidRequest,
                     refusal.into_http_response(),
+                ),
+                StartRequestError::ClientToolsNotTaken(message) => (
+                    StartRefusalReason::ClientToolsNotTaken,
+                    error_response(StatusCode::BAD_REQUEST, message, "client_tools_not_taken"),
                 ),
             };
             let refused = RefusedStart {
@@ -569,14 +574,23 @@ async fn start_run(
 ///   [`PrepareError::NotFound`]. With no `agent`, we use whatever
 ///   [`AppState::resolve_config`] picks, or [`PrepareError::BadRequest`]
 ///   when it picks none.
+/// - Client tools: `client_tools` from the request, already parsed into
+///   [`ClientTool`](aura::builder::ClientTool)s as the body was read. An
+///   empty list is none. A start that offers some to an agent that takes
+///   none is [`StartRequestError::ClientToolsNotTaken`] (see
+///   [`refuse_client_tools_unless_taken`]). The runtime applies the agent's
+///   `client_tool_filter`.
 /// - Messages: with `history` `session`, the one user message, parsed as
 ///   the body was read ([`StartInput::FromSession`]), is the prompt, and
 ///   the run reads its history from the session's journal when it starts.
 ///   Otherwise the last message is the prompt and the rest is history,
-///   parsed the same way as chat completions, with client tools off, since
-///   no client is there to run them (see [`input_from_messages`]). A user
-///   message's `name`, parsed into its author as the body was read, goes
-///   with its message.
+///   parsed the same way as chat completions (see [`input_from_messages`]).
+///   With client tools, an assistant's tool calls and the `tool` messages
+///   answering them are kept, and a start may end with a `tool` message, as
+///   a chat request with `tools` may. Every `tool` message answers a call of
+///   an earlier assistant message, checked as the body was read
+///   ([`StartMessages`]). A user message's `name`,
+///   parsed into its author as the body was read, goes with its message.
 /// - Instructions: `instructions` from the request, already parsed into
 ///   [`RunInstructions`](aura_events::instructions::RunInstructions) as the
 ///   body was read, or none.
@@ -600,9 +614,10 @@ fn start_for_request(
     state: &AppState,
     headers: &HeaderMap,
     request: StartRunRequest,
-) -> Result<StartRun, PrepareError> {
+) -> Result<StartRun, StartRequestError> {
     let StartRunRequest {
         agent,
+        client_tools,
         fail_on_agent_mismatch,
         instructions,
         liveness_policy,
@@ -625,10 +640,17 @@ fn start_for_request(
             )
         })?,
     };
+    let client_tools = client_tools
+        .map(StartClientTools::into_tools)
+        .filter(|tools| !tools.is_empty());
+    if client_tools.is_some() {
+        refuse_client_tools_unless_taken(&config)?;
+    }
     let serves_skills = !config.agent.skills.local.is_empty();
     let (prompt, prompt_author, history) = match input {
         StartInput::Supplied(messages) => {
-            let (prompt, prompt_author, history) = input_from_messages(&messages, serves_skills)?;
+            let (prompt, prompt_author, history) =
+                input_from_messages(messages.as_slice(), client_tools.is_some(), serves_skills)?;
             (prompt, prompt_author, RunHistory::Supplied(history))
         }
         StartInput::FromSession(message) => {
@@ -646,7 +668,7 @@ fn start_for_request(
         agent: Some(config.agent_id().to_owned()),
         fail_on_agent_mismatch,
         req_headers: Some(aura::headers_an_agent_may_see(headers)),
-        client_tools: None,
+        client_tools,
         run_tools: state.run_tools(&config),
         target,
         prompt,
@@ -675,18 +697,63 @@ fn start_for_request(
     })
 }
 
+/// Why a `POST /aura/runs` body is not a start the runtime can be given.
+#[derive(Debug)]
+enum StartRequestError {
+    Prepare(PrepareError),
+    /// The start offers client tools to an agent that takes none. The text
+    /// says why the agent takes none.
+    ClientToolsNotTaken(String),
+}
+
+impl From<PrepareError> for StartRequestError {
+    fn from(error: PrepareError) -> Self {
+        Self::Prepare(error)
+    }
+}
+
+/// Refuses client tools offered to the given agent unless it takes them:
+/// a single agent whose config sets `[agent].enable_client_tools = true`.
+/// An orchestrated agent takes none.
+fn refuse_client_tools_unless_taken(config: &aura_config::Config) -> Result<(), StartRequestError> {
+    let agent = config.agent_id();
+    if config.orchestration_enabled() {
+        return Err(StartRequestError::ClientToolsNotTaken(format!(
+            "agent `{agent}` is orchestrated and takes no client tools; only a single agent takes them"
+        )));
+    }
+    if !config.agent.enable_client_tools {
+        return Err(StartRequestError::ClientToolsNotTaken(format!(
+            "agent `{agent}` takes no client tools; its config does not set \
+             `[agent].enable_client_tools = true`"
+        )));
+    }
+    Ok(())
+}
+
 /// The prompt, its author and the history of a start's messages, converted
 /// as chat completions convert theirs
-/// ([`convert_chat_messages`](crate::handlers::convert_chat_messages)) with client
-/// tools off, so the prompt is the last message. A message that names its
-/// author is kept as its text and author apart, for the runtime to journal.
+/// ([`convert_chat_messages`](crate::handlers::convert_chat_messages)). With
+/// the given client tools flag off, the prompt is the last message. With it
+/// on, assistant tool calls and `tool` messages are kept, and a start that
+/// ends with a `tool` message has the last user message for its prompt. A
+/// message that names its author is kept as its text and author apart, for
+/// the runtime to journal.
 fn input_from_messages(
     messages: &[StartMessage],
+    offers_client_tools: bool,
     serves_skills: bool,
 ) -> Result<(String, Option<MessageAuthor>, Vec<EarlierMessage>), PrepareError> {
-    let (prompt, history) = extract_query_and_history(messages, false)?;
-    let prompt_author = messages.last().and_then(StartMessage::author).cloned();
-    let history = convert_history(history, false, serves_skills)
+    let (prompt, history) = extract_query_and_history(messages, offers_client_tools)?;
+    let prompt_message = match messages.last() {
+        Some(last) if offers_client_tools && last.as_ref().role == Role::Tool => messages
+            .iter()
+            .rev()
+            .find(|message| message.as_ref().role == Role::User),
+        last => last,
+    };
+    let prompt_author = prompt_message.and_then(StartMessage::author).cloned();
+    let history = convert_history(history, offers_client_tools, serves_skills)
         .into_iter()
         .map(
             |(source, message)| match (source.author(), &source.as_ref().content) {

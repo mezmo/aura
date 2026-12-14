@@ -116,6 +116,8 @@ pub enum StartRefusalReason {
     SessionClaimed,
     /// The session's newest run is another agent's.
     AgentMismatch,
+    /// The start offers client tools to an agent that takes none.
+    ClientToolsNotTaken,
     /// The agent does not connect an MCP server the start names.
     McpServerNotAllowed,
     /// The agent cannot honour the liveness policy the start asks for.
@@ -136,6 +138,7 @@ impl StartRefusalReason {
             Self::SessionBusy => "session_busy",
             Self::SessionClaimed => "session_claimed",
             Self::AgentMismatch => "agent_mismatch",
+            Self::ClientToolsNotTaken => "client_tools_not_taken",
             Self::McpServerNotAllowed => "mcp_server_not_allowed",
             Self::LivenessPolicyUnsupported => "liveness_policy_unsupported",
             Self::ShuttingDown => "shutting_down",

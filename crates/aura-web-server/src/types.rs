@@ -356,7 +356,6 @@ pub struct ChatMessageFunctionCall {
 pub struct ClientToolDefinition {
     /// Always `"function"` in OpenAI's API today — accepted for spec fidelity.
     #[serde(rename = "type")]
-    #[allow(dead_code)]
     pub tool_type: String,
     pub function: ClientFunctionDefinition,
 }

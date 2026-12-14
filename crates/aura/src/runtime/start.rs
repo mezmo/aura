@@ -149,8 +149,8 @@ impl StartRun {
     /// A run of `prompt`, by no named author, on a new session with the
     /// default agent, no history, no extra tools, no timeout, the default liveness, refused on
     /// a busy session, with `fail_on_agent_mismatch` off, and no
-    /// instructions, MCP servers or webhooks of its own, claim token or
-    /// idempotency key.
+    /// instructions, MCP servers, client tools or webhooks of its own, claim
+    /// token or idempotency key.
     pub fn new(prompt: impl Into<String>) -> Self {
         Self {
             agent: None,
@@ -192,6 +192,7 @@ impl std::fmt::Debug for StartRun {
             )
             .field("instructions", &self.instructions.is_some())
             .field("mcp_servers", &self.mcp_servers.len())
+            .field("client_tools", &self.client_tools.as_ref().map(Vec::len))
             .field("webhooks", &self.webhooks.len())
             .field("timeout", &self.timeout)
             .field("liveness", &self.liveness)

@@ -155,6 +155,7 @@ pub(super) async fn run(
                     history: RunHistory::default(),
                     instructions: None,
                     mcp_servers: RequestedMcpServers::default(),
+                    client_tools: None,
                     webhooks: Vec::new(),
                     ..start
                 },
@@ -181,12 +182,12 @@ pub(super) async fn run(
 }
 
 /// Runs a queued run whose turn has come, on the task the runtime gave it:
-/// reads its prompt, history, instructions and MCP servers from the
-/// session's journal (see [`queued_run_input`]), the servers' headers from
-/// the queued start, then prepares the agent and streams the run as
-/// [`execute_accepted`] does, and records how it ended as [`run`] does. A
-/// run stopped while it waited ends here without reading anything, and so
-/// without `Started`. A run whose input cannot be read fails without
+/// reads its prompt, history, instructions, MCP servers and client tools
+/// from the session's journal (see [`queued_run_input`]), the servers'
+/// headers from the queued start, then prepares the agent and streams the
+/// run as [`execute_accepted`] does, and records how it ended as [`run`]
+/// does. A run stopped while it waited ends here without reading anything,
+/// and so without `Started`. A run whose input cannot be read fails without
 /// preparing its agent.
 pub(super) async fn run_queued(
     shared: Arc<Shared>,
@@ -220,6 +221,7 @@ pub(super) async fn run_queued(
             history,
             instructions,
             mcp_servers,
+            client_tools,
         }) => match RequestedMcpServers::from_accepted(mcp_servers, mcp_server_headers) {
             Ok(mcp_servers) => {
                 start.prompt = prompt;
@@ -227,6 +229,7 @@ pub(super) async fn run_queued(
                 start.history = history;
                 start.instructions = instructions;
                 start.mcp_servers = mcp_servers;
+                start.client_tools = (!client_tools.is_empty()).then_some(client_tools);
                 execute_to_end(shared, session, record, config, start, preparing).await;
             }
             Err(error) => {
@@ -661,6 +664,7 @@ async fn accept(
         idempotency_key,
         start.instructions.clone(),
         start.mcp_servers.of_run(),
+        start.client_tools.clone().unwrap_or_default(),
         start.webhooks.clone(),
     );
     // The reservation is let go when this returns: by then the run store's

@@ -9684,6 +9684,607 @@ base_url = "{uri}/v1"
     }
 }
 
+mod run_client_tools {
+    use wiremock::{Mock, MockServer, Respond, ResponseTemplate, matchers::any};
+
+    use super::*;
+
+    /// A model that streams OpenAI chat completion chunks. A request that
+    /// holds a tool's result is answered with text, a prompt holding `slow`
+    /// is answered with text after a second, and any other is answered with
+    /// a call to the client tool `lookup`.
+    struct ModelStandIn;
+
+    impl ModelStandIn {
+        fn stream(chunks: &[Value]) -> ResponseTemplate {
+            let mut body: String = chunks
+                .iter()
+                .map(|delta| {
+                    let chunk = json!({
+                        "id": "c1",
+                        "object": "chat.completion.chunk",
+                        "created": 0,
+                        "model": "gpt-4o-mini",
+                        "choices": [delta],
+                    });
+                    format!("data: {chunk}\n\n")
+                })
+                .collect();
+            body.push_str("data: [DONE]\n\n");
+            ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")
+        }
+
+        fn text(answer: &str) -> ResponseTemplate {
+            Self::stream(&[
+                json!({ "index": 0, "delta": { "role": "assistant", "content": answer }, "finish_reason": null }),
+                json!({ "index": 0, "delta": {}, "finish_reason": "stop" }),
+            ])
+        }
+    }
+
+    impl Respond for ModelStandIn {
+        fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+            let body: Value = serde_json::from_slice(&request.body).expect("a JSON request");
+            let messages = body["messages"]
+                .as_array()
+                .expect("the request has messages");
+            if messages.iter().any(|message| message["role"] == "tool") {
+                return Self::text("done");
+            }
+            let last = messages.last().expect("the request has messages");
+            if last.to_string().contains("slow") {
+                return Self::text("slowly").set_delay(Duration::from_secs(1));
+            }
+            Self::stream(&[
+                json!({
+                    "index": 0,
+                    "delta": {
+                        "role": "assistant",
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call_1",
+                            "type": "function",
+                            "function": { "name": "lookup", "arguments": "{\"q\":\"x\"}" },
+                        }],
+                    },
+                    "finish_reason": null,
+                }),
+                json!({ "index": 0, "delta": {}, "finish_reason": "tool_calls" }),
+            ])
+        }
+    }
+
+    async fn model_stand_in() -> MockServer {
+        let model = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ModelStandIn)
+            .mount(&model)
+            .await;
+        model
+    }
+
+    /// The config of an agent whose model is the given stand-in, with the
+    /// given lines added to `[agent]`.
+    fn config_against(model: &MockServer, agent_lines: &str) -> aura_config::Config {
+        aura_config::load_config_from_str(&format!(
+            r#"
+[agent]
+name = "{AGENT}"
+system_prompt = "You answer."
+{agent_lines}
+
+[agent.llm]
+provider = "openai"
+api_key = "test-key"
+model = "gpt-4o-mini"
+base_url = "{uri}/v1"
+"#,
+            uri = model.uri()
+        ))
+        .expect("the config loads")
+    }
+
+    fn taking_config(model: &MockServer) -> aura_config::Config {
+        config_against(model, "enable_client_tools = true")
+    }
+
+    /// A state over the given config whose runtime builds its agents as the
+    /// server's does and keeps its runs and journals in the given stores.
+    fn state_with(config: aura_config::Config, stores: &Stores) -> Arc<AppState> {
+        let mut state = AppState::for_tests(vec![config]);
+        let preparer = aura::runtime::RigBuilderPreparer::new(
+            Arc::clone(&state.configs),
+            state.pending_approvals.clone(),
+        );
+        state.runtime = Arc::new(AgentRuntime::new(preparer, stores.for_runtime()));
+        Arc::new(state)
+    }
+
+    fn tool(name: &str) -> Value {
+        json!({
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": format!("The {name} tool."),
+                "parameters": { "type": "object", "properties": { "q": { "type": "string" } } },
+            },
+        })
+    }
+
+    async fn model_requests(model: &MockServer) -> Vec<Value> {
+        model
+            .received_requests()
+            .await
+            .expect("the stand-in records requests")
+            .iter()
+            .map(|request| serde_json::from_slice(&request.body).expect("a JSON request"))
+            .collect()
+    }
+
+    /// The names of the tools a model request offers.
+    fn offered_tools(request: &Value) -> Vec<String> {
+        request["tools"]
+            .as_array()
+            .map(|tools| {
+                tools
+                    .iter()
+                    .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Every event in the given session's journal.
+    async fn journal(stores: &Stores, session: &str) -> Vec<Arc<aura_events::run::SessionEvent>> {
+        stores
+            .journals
+            .read(&session_id(session), seq(1), seq(u64::MAX), usize::MAX)
+            .await
+            .expect("the journal store reads")
+            .into_iter()
+            .map(|entry| match entry {
+                JournalEntry::Event(event) => event,
+                JournalEntry::Undecodable { .. } => panic!("the journal decodes"),
+            })
+            .collect()
+    }
+
+    /// The given run's `Accepted` in the given journal.
+    fn accepted_of(journal: &[Arc<aura_events::run::SessionEvent>], run: RunId) -> &LifecycleEvent {
+        journal
+            .iter()
+            .filter(|event| event.run_id == Some(run))
+            .find_map(|event| match &event.payload {
+                SessionEventPayload::Lifecycle(accepted @ LifecycleEvent::Accepted { .. }) => {
+                    Some(accepted)
+                }
+                _ => None,
+            })
+            .expect("the run has an `Accepted`")
+    }
+
+    /// The names of the client tools the given run's `Accepted` holds.
+    fn journaled_client_tools(
+        journal: &[Arc<aura_events::run::SessionEvent>],
+        run: RunId,
+    ) -> Vec<String> {
+        match accepted_of(journal, run) {
+            LifecycleEvent::Accepted { client_tools, .. } => {
+                client_tools.iter().map(|tool| tool.name.clone()).collect()
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// A run that calls a client tool ends `Finished`, with the call and its
+    /// arguments on its events and nothing run on the server, and the next
+    /// run on the session, with the call and its result in its history,
+    /// goes on to answer. The prompt of a start that ends with the tool's
+    /// result is the last user message, with its author.
+    #[tokio::test]
+    async fn a_run_that_calls_a_client_tool_finishes_and_the_next_run_takes_the_result() {
+        let model = model_stand_in().await;
+        let stores = Stores::new();
+        let state = state_with(taking_config(&model), &stores);
+        let user_message = json!({ "role": "user", "content": "q", "name": "ana" });
+        let first = accepted_summary(
+            post_start(
+                &state,
+                &json!({
+                    "messages": [user_message],
+                    "session_id": "client-tools",
+                    "client_tools": [tool("lookup")],
+                }),
+            )
+            .await,
+        )
+        .await;
+        let first_run = run_in(&first);
+        assert_eq!(
+            ended(&state, first_run).await.run().status,
+            RunStatus::Finished
+        );
+        let session = session_in(&first);
+        let journal_after_first = journal(&stores, &session).await;
+        let requested: Vec<_> = journal_after_first
+            .iter()
+            .filter_map(|event| match &event.payload {
+                SessionEventPayload::Agent(aura_events::agent::AgentEvent {
+                    payload:
+                        AgentEventPayload::ToolRequested {
+                            tool_call_id,
+                            tool_name,
+                            arguments,
+                            ..
+                        },
+                    ..
+                }) => Some((
+                    tool_call_id.to_string(),
+                    tool_name.to_string(),
+                    arguments.clone(),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            requested,
+            [(
+                "call_1".to_owned(),
+                "lookup".to_owned(),
+                json!({ "q": "x" })
+            )]
+        );
+        assert!(matches!(
+            journal_after_first.last().map(|event| &event.payload),
+            Some(SessionEventPayload::Lifecycle(
+                LifecycleEvent::Finished { .. }
+            ))
+        ));
+        let events = body_text(get(&state, &format!("/aura/runs/{first_run}/events")).await).await;
+        assert!(events.contains(r#""tool_name":"lookup""#), "{events}");
+        let requests = model_requests(&model).await;
+        assert_eq!(requests.len(), 1, "the run stops at the client tool's call");
+        assert_eq!(offered_tools(&requests[0]), ["lookup"]);
+
+        let second = accepted_summary(
+            post_start(
+                &state,
+                &json!({
+                    "messages": [
+                        user_message,
+                        {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": "call_1",
+                                "type": "function",
+                                "function": { "name": "lookup", "arguments": "{\"q\":\"x\"}" },
+                            }],
+                        },
+                        { "role": "tool", "tool_call_id": "call_1", "name": "lookup", "content": "42" },
+                    ],
+                    "session_id": "client-tools",
+                    "client_tools": [tool("lookup")],
+                }),
+            )
+            .await,
+        )
+        .await;
+        let second_run = run_in(&second);
+        assert_eq!(session_in(&second), session);
+        assert_eq!(
+            ended(&state, second_run).await.run().status,
+            RunStatus::Finished
+        );
+        let requests = model_requests(&model).await;
+        assert_eq!(requests.len(), 2, "the second run answers without a call");
+        let sent = requests[1]["messages"].to_string();
+        assert!(sent.contains(r#""id":"call_1""#), "{sent}");
+        assert!(sent.contains(r#""tool_call_id":"call_1""#), "{sent}");
+        assert!(sent.contains("42"), "{sent}");
+        let journal_after_second = journal(&stores, &session).await;
+        let answer: String = journal_after_second
+            .iter()
+            .filter(|event| event.run_id == Some(second_run))
+            .filter_map(|event| match &event.payload {
+                SessionEventPayload::Agent(aura_events::agent::AgentEvent {
+                    payload: AgentEventPayload::TextDelta { content },
+                    ..
+                }) => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(answer, "done");
+        match accepted_of(&journal_after_second, second_run) {
+            LifecycleEvent::Accepted {
+                prompt,
+                prompt_author,
+                history,
+                ..
+            } => {
+                assert_eq!(prompt, "q");
+                assert_eq!(
+                    prompt_author.as_ref().map(|author| author.as_str()),
+                    Some("ana")
+                );
+                assert_eq!(history.len(), 2, "the call and its result: {history:?}");
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// The client tools a start offers are journaled on its run's
+    /// `Accepted`, and a start that offers none journals none.
+    #[tokio::test]
+    async fn the_client_tools_are_journaled_on_the_accepted() {
+        let model = model_stand_in().await;
+        let stores = Stores::new();
+        let state = state_with(taking_config(&model), &stores);
+        let with = accepted_summary(
+            post_start(
+                &state,
+                &json!({ "messages": prompt(), "client_tools": [tool("lookup")] }),
+            )
+            .await,
+        )
+        .await;
+        ended(&state, run_in(&with)).await;
+        let without = accepted_summary(
+            post_start(
+                &state,
+                &json!({ "messages": [{ "role": "user", "content": "slow" }] }),
+            )
+            .await,
+        )
+        .await;
+        ended(&state, run_in(&without)).await;
+
+        let journaled = journal(&stores, &session_in(&with)).await;
+        assert_eq!(
+            journaled_client_tools(&journaled, run_in(&with)),
+            ["lookup"]
+        );
+        match accepted_of(&journaled, run_in(&with)) {
+            LifecycleEvent::Accepted { client_tools, .. } => {
+                assert_eq!(client_tools[0].description, "The lookup tool.");
+                assert_eq!(
+                    client_tools[0].parameters,
+                    json!({ "type": "object", "properties": { "q": { "type": "string" } } })
+                );
+            }
+            _ => unreachable!(),
+        }
+        let journaled = journal(&stores, &session_in(&without)).await;
+        assert!(journaled_client_tools(&journaled, run_in(&without)).is_empty());
+    }
+
+    /// A run queued behind another reads its client tools back from its
+    /// `Accepted` when it starts, and its model is offered them.
+    #[tokio::test]
+    async fn a_queued_run_gets_its_client_tools_when_it_starts() {
+        let model = model_stand_in().await;
+        let stores = Stores::new();
+        let state = state_with(taking_config(&model), &stores);
+        let first = accepted_summary(
+            post_start(
+                &state,
+                &json!({
+                    "messages": [{ "role": "user", "content": "slow" }],
+                    "session_id": "queued-client-tools",
+                }),
+            )
+            .await,
+        )
+        .await;
+        let queued = accepted_summary(
+            post_start(
+                &state,
+                &json!({
+                    "messages": prompt(),
+                    "session_id": "queued-client-tools",
+                    "when_busy": "queue",
+                    "client_tools": [tool("lookup")],
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(queued["status"], "queued", "{queued}");
+
+        assert_eq!(
+            ended(&state, run_in(&first)).await.run().status,
+            RunStatus::Finished
+        );
+        assert_eq!(
+            ended(&state, run_in(&queued)).await.run().status,
+            RunStatus::Finished
+        );
+        let requests = model_requests(&model).await;
+        assert_eq!(requests.len(), 2);
+        assert!(offered_tools(&requests[0]).is_empty());
+        assert_eq!(offered_tools(&requests[1]), ["lookup"]);
+        let journaled = journal(&stores, &session_in(&queued)).await;
+        assert!(journaled_client_tools(&journaled, run_in(&first)).is_empty());
+        assert_eq!(
+            journaled_client_tools(&journaled, run_in(&queued)),
+            ["lookup"]
+        );
+    }
+
+    /// The agent's `client_tool_filter` picks which of the offered tools its
+    /// model sees, as it does for chat completions.
+    #[tokio::test]
+    async fn the_agents_client_tool_filter_picks_the_tools_offered_to_the_model() {
+        let model = model_stand_in().await;
+        let state = state_with(
+            config_against(
+                &model,
+                "enable_client_tools = true\nclient_tool_filter = [\"look*\"]",
+            ),
+            &Stores::new(),
+        );
+        let summary = accepted_summary(
+            post_start(
+                &state,
+                &json!({ "messages": prompt(), "client_tools": [tool("lookup"), tool("Shell")] }),
+            )
+            .await,
+        )
+        .await;
+        ended(&state, run_in(&summary)).await;
+        assert_eq!(offered_tools(&model_requests(&model).await[0]), ["lookup"]);
+    }
+
+    /// An agent whose config does not set `enable_client_tools` refuses a
+    /// start that offers client tools with a 400 `client_tools_not_taken`
+    /// that starts nothing, and an empty list offers none.
+    #[tokio::test]
+    async fn an_agent_that_takes_no_client_tools_refuses_them_and_starts_nothing() {
+        let model = model_stand_in().await;
+        let state = state_with(config_against(&model, ""), &Stores::new());
+        let (status, message, kind) = refusal(
+            post_start(
+                &state,
+                &json!({
+                    "messages": prompt(),
+                    "client_tools": [tool("lookup")],
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{message}");
+        assert_eq!(kind, "client_tools_not_taken");
+        assert!(message.contains("enable_client_tools"), "{message}");
+        assert!(
+            state
+                .runtime
+                .list(&RunFilter::default())
+                .await
+                .expect("the run store lists runs")
+                .is_empty()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(model_requests(&model).await.is_empty());
+
+        let summary = accepted_summary(
+            post_start(&state, &json!({ "messages": prompt(), "client_tools": [] })).await,
+        )
+        .await;
+        assert_eq!(
+            ended(&state, run_in(&summary)).await.run().status,
+            RunStatus::Finished
+        );
+    }
+
+    /// A malformed client tool is a 400 as the body is read, naming what is
+    /// wrong, and starts nothing.
+    #[tokio::test]
+    async fn a_malformed_client_tool_is_400_as_the_body_is_read() {
+        let model = model_stand_in().await;
+        let state = state_with(taking_config(&model), &Stores::new());
+        for (tools, why) in [
+            (
+                json!([{ "type": "web_search", "function": { "name": "lookup" } }]),
+                "`type` is `function`",
+            ),
+            (
+                json!([{ "type": "function", "function": { "name": " " } }]),
+                "is blank",
+            ),
+            (json!([tool("lookup"), tool("lookup")]), "more than once"),
+            (
+                json!([{ "type": "function", "function": { "name": "lookup", "parameters": "q" } }]),
+                "not a JSON object",
+            ),
+            (json!([{ "type": "function" }]), "client_tools"),
+            (json!({ "lookup": {} }), "client_tools"),
+        ] {
+            let (status, message, kind) = refusal(
+                post_start(
+                    &state,
+                    &json!({ "messages": prompt(), "client_tools": tools }),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{message}");
+            assert_eq!(kind, "invalid_request_error", "{message}");
+            assert!(message.contains(why), "{why}: {message}");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(model_requests(&model).await.is_empty());
+    }
+
+    /// A `tool` message with no `tool_call_id`, with no `content`, or
+    /// answering a call no earlier assistant message makes, is a 400 as the
+    /// body is read: no run starts and the session's journal stays empty.
+    #[tokio::test]
+    async fn a_tool_message_that_answers_no_call_is_400_and_writes_nothing() {
+        let model = model_stand_in().await;
+        let stores = Stores::new();
+        let state = state_with(taking_config(&model), &stores);
+        let call = |id: &str| {
+            json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": id,
+                    "type": "function",
+                    "function": { "name": "lookup", "arguments": "{}" },
+                }],
+            })
+        };
+        let user = json!({ "role": "user", "content": "q" });
+        for (messages, why) in [
+            (
+                json!([user, call("call_1"), { "role": "tool", "content": "42" }]),
+                "no `tool_call_id`",
+            ),
+            (
+                json!([user, call("call_1"), { "role": "tool", "tool_call_id": "call_1" }]),
+                "has no `content`",
+            ),
+            (
+                json!([user, call("call_1"), { "role": "tool", "tool_call_id": "call_2", "content": "42" }]),
+                "follows no assistant message",
+            ),
+            (
+                json!([user, { "role": "tool", "tool_call_id": "call_1", "content": "42" }, call("call_1")]),
+                "follows no assistant message",
+            ),
+        ] {
+            let (status, message, kind) = refusal(
+                post_start(
+                    &state,
+                    &json!({
+                        "messages": messages,
+                        "session_id": "bad-tool-exchange",
+                        "client_tools": [tool("lookup")],
+                    }),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{message}");
+            assert_eq!(kind, "invalid_request_error", "{message}");
+            assert!(message.contains(why), "{why}: {message}");
+        }
+        assert!(
+            state
+                .runtime
+                .list(&RunFilter::default())
+                .await
+                .expect("the run store lists runs")
+                .is_empty()
+        );
+        let session = SessionId::from_name(session_id("bad-tool-exchange"));
+        assert!(journal(&stores, session.as_str()).await.is_empty());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(model_requests(&model).await.is_empty());
+    }
+}
+
 /// `types` and `skip_types` on the two events routes.
 mod event_type_filters {
     use aura_events::agent::AgentEvent;

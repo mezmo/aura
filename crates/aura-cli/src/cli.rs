@@ -78,10 +78,14 @@ pub struct Args {
     /// **Both halves of the system must opt in for local tools to fire.** This
     /// flag turns advertisement on at the CLI side; the connected agent's
     /// TOML config must also set `[agent].enable_client_tools = true` (single-
-    /// agent configs only — orchestrated configs drop client tools). This is
-    /// true in both HTTP and standalone mode: standalone uses the same
-    /// handler path as the web server, so the TOML opt-in is required there
-    /// too.
+    /// agent configs only). This is true in both HTTP and standalone mode:
+    /// standalone uses the same handler path as the web server, so the TOML
+    /// opt-in is required there too.
+    ///
+    /// On chat completions, an agent that takes no client tools drops them.
+    /// On the runtime API (`AURA_RUNTIME_API=true`), such an agent refuses a
+    /// start that offers them, so the CLI warns once and sends that agent's
+    /// starts without them.
     ///
     /// Defaults to disabled. Pass `--enable-client-tools` (or set
     /// `AURA_ENABLE_CLIENT_TOOLS=true`) to opt in to local tool execution.

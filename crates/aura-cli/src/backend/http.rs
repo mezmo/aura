@@ -37,9 +37,6 @@ pub struct HttpBackend {
     runtime: Box<RuntimeClient>,
     /// The server's base URL.
     api_url: Box<ApiUrl>,
-    /// Whether the CLI has warned that the runtime API offers no client
-    /// tools.
-    has_warned_of_no_client_tools: AtomicBool,
     /// A stopped run, and the task that reads its ending.
     stopped_run_ending: std::sync::Mutex<Option<(RunId, tokio::task::JoinHandle<()>)>>,
     /// The last turn's detached run.
@@ -52,6 +49,9 @@ pub struct HttpBackend {
     session_name_from_headers: Option<SessionId>,
     /// Which starts ask the server to check the session's agent.
     agent_check: std::sync::Mutex<AgentCheck>,
+    /// The agents that refused the CLI's tools, each by the name the CLI's
+    /// starts give it, with `None` for the server's default.
+    agents_refusing_client_tools: std::sync::Mutex<Vec<Option<String>>>,
     /// What reads this backend's turns.
     turn_reader: TurnReader,
 }
@@ -108,13 +108,13 @@ impl HttpBackend {
             client: Box::new(ChatClient::new(config, api_url.clone())),
             api_url: Box::new(api_url),
             turn_path,
-            has_warned_of_no_client_tools: AtomicBool::new(false),
             stopped_run_ending: std::sync::Mutex::new(None),
             detached_run: std::sync::Mutex::new(None),
             session_of_last_run: std::sync::Mutex::new(None),
             read_through_of_last_run: std::sync::Mutex::new(None),
             session_name_from_headers,
             agent_check: std::sync::Mutex::new(AgentCheck::OnEveryStart),
+            agents_refusing_client_tools: std::sync::Mutex::new(Vec::new()),
             turn_reader,
         }
     }
@@ -194,6 +194,24 @@ impl HttpBackend {
         }
     }
 
+    /// Whether the given agent, by the name a start gives it, has refused
+    /// the CLI's tools.
+    fn has_refused_client_tools(&self, agent: Option<&str>) -> bool {
+        self.agents_refusing_client_tools
+            .lock()
+            .is_ok_and(|agents| agents.iter().any(|refusing| refusing.as_deref() == agent))
+    }
+
+    /// Records that the given agent refused the CLI's tools, and warns that
+    /// it cannot use them, with the server's words.
+    fn note_refused_client_tools(&self, agent: Option<&str>, message: &str) {
+        if let Ok(mut agents) = self.agents_refusing_client_tools.lock() {
+            agents.push(agent.map(str::to_owned));
+        }
+        tracing::warn!(%message, "the agent takes no client tools");
+        eprintln!("warning: {message}, so it cannot use this machine's tools");
+    }
+
     /// The session name that `x-chat-session-id` in `AURA_EXTRA_HEADERS`
     /// locks this CLI to.
     pub fn session_name_from_headers(&self) -> Option<&SessionId> {
@@ -215,6 +233,12 @@ impl HttpBackend {
     /// With the runtime API, it starts a run with `POST /aura/runs` and
     /// renders the run's events from its session's stream. The liveness
     /// policy applies only to runs on the runtime API.
+    ///
+    /// The given tools are offered as the request's `tools` with chat
+    /// completions and as the start's `client_tools` with the runtime API.
+    /// On both, a reply that asks the CLI to run one of them comes back as
+    /// [`StreamResult::ToolCalls`], and the next turn sends their results
+    /// in the conversation.
     pub async fn stream_chat(
         &self,
         messages: &[Message],
@@ -231,9 +255,6 @@ impl HttpBackend {
                 .await?;
             return process_stream(response, cancel, handler).await;
         }
-        if tools.is_some_and(|tools| !tools.is_empty()) {
-            self.warn_of_no_client_tools();
-        }
         // A session runs one run at a time, so a turn sent right after a
         // stop waits for the stopped run to end.
         let stopped_run_ending = self
@@ -246,9 +267,12 @@ impl HttpBackend {
         }
         let agent = get_selected_model();
         let fail_on_agent_mismatch = self.is_agent_checked_on_next_start();
-        let body = StartRunBody {
+        let client_tools = tools
+            .filter(|tools| !tools.is_empty() && !self.has_refused_client_tools(agent.as_deref()));
+        let mut body = StartRunBody {
             agent: agent.as_deref(),
             messages,
+            client_tools,
             session_id,
             liveness_policy: liveness,
             fail_on_agent_mismatch,
@@ -263,7 +287,18 @@ impl HttpBackend {
         // could leave a run going that the CLI has no id for.
         // A start right after this CLI's last turn can find the session
         // still claimed by that turn's stream.
-        let run = match retry_while_claimed(|| self.runtime.start_run(&body)).await {
+        let started = match retry_while_claimed(|| self.runtime.start_run(&body)).await {
+            // An agent that takes no client tools refuses a start that
+            // offers them, so the start is sent again without them, and
+            // later starts to that agent offer none.
+            Err(RuntimeApiError::ClientToolsNotTaken { message }) => {
+                self.note_refused_client_tools(agent.as_deref(), &message);
+                body.client_tools = None;
+                retry_while_claimed(|| self.runtime.start_run(&body)).await
+            }
+            started => started,
+        };
+        let run = match started {
             Ok(run) => run,
             Err(RuntimeApiError::Refused { status, message })
                 if fail_on_agent_mismatch && status == reqwest::StatusCode::BAD_REQUEST =>
@@ -568,20 +603,6 @@ impl HttpBackend {
         if let Err(error) = self.runtime.cancel_run(run, CANCEL_REASON).await {
             tracing::warn!(run_id = %run, %error, "the run could not be cancelled");
             eprintln!("warning: run {run} could not be cancelled and may still be going: {error}");
-        }
-    }
-
-    /// Warns, once, that turns on the runtime API offer the agent no client
-    /// tools.
-    fn warn_of_no_client_tools(&self) {
-        if !self
-            .has_warned_of_no_client_tools
-            .swap(true, Ordering::Relaxed)
-        {
-            tracing::warn!("client tools are not offered on the runtime API");
-            eprintln!(
-                "warning: client tools are not offered on the runtime API, so the agent cannot use this machine's tools"
-            );
         }
     }
 }
@@ -1575,5 +1596,381 @@ mod tests {
         let run: RunId = RUN.parse().expect("a run id");
         assert_eq!(backend.take_detached_run().map(|run| run.run_id), Some(run));
         assert_eq!(backend.take_detached_run(), None);
+    }
+
+    /// The given payload as a single agent's event on a session's stream.
+    fn single_agent(payload: aura_events::agent::AgentEventPayload) -> serde_json::Value {
+        json!({
+            "kind": "agent",
+            "event": aura_events::agent::AgentEvent::single_agent(payload),
+        })
+    }
+
+    /// On the runtime API, a turn offers the CLI's tools as the start's
+    /// `client_tools`. A run that calls one comes back as the call for the
+    /// CLI to run, and the next turn starts a run whose messages carry the
+    /// call and its result, with the tools offered again.
+    #[tokio::test]
+    async fn a_run_that_calls_a_client_tool_comes_back_and_the_next_run_takes_its_result() {
+        use aura_events::agent::{AgentEventPayload, ResultFormat, ToolOutcome};
+        use aura_events::{ToolCallId, ToolName};
+
+        let session = "cs_client_tool_turns";
+        let next_run = "0193b1a0-0000-7000-8000-000000000002";
+        let call = [
+            frame(2, Some(RUN), started("What is in a.txt?")),
+            frame(
+                3,
+                Some(RUN),
+                single_agent(AgentEventPayload::ToolRequested {
+                    tool_call_id: ToolCallId::new("call_1"),
+                    tool_name: ToolName::new("Read"),
+                    arguments: json!({ "path": "a.txt" }),
+                    unparsed_arguments: None,
+                }),
+            ),
+            frame(
+                4,
+                Some(RUN),
+                single_agent(AgentEventPayload::ToolComplete {
+                    tool_call_id: ToolCallId::new("call_1"),
+                    tool_name: ToolName::new("Read"),
+                    duration_ms: 0,
+                    outcome: ToolOutcome::Success {
+                        result: aura_events::agent::PASSTHROUGH_MARKER.to_owned(),
+                        format: ResultFormat::Text,
+                    },
+                    task_id: None,
+                }),
+            ),
+            frame(5, Some(RUN), finished()),
+        ]
+        .concat();
+        let answer = [
+            frame(7, Some(next_run), started("What is in a.txt?")),
+            frame(8, Some(next_run), text_delta("It says hello.")),
+            frame(9, Some(next_run), finished()),
+        ]
+        .concat();
+        let next_accepted = json!({ "id": event_id(6), "seq": 6 });
+        let (address, requests) = serve_responses(vec![
+            started_run_answer(session, 1),
+            CannedResponse::sse(call),
+            CannedResponse::json(
+                202,
+                json!({
+                    "run_id": next_run,
+                    "session_id": session,
+                    "first_event": next_accepted,
+                    "latest_event": next_accepted,
+                    "status": "accepted",
+                }),
+            ),
+            CannedResponse::sse(answer),
+        ])
+        .await;
+        let mut config = crate::test_fixtures::app_config();
+        config.api_url = format!("http://{address}");
+        config.query = Some("What is in a.txt?".to_owned());
+        let backend = crate::test_fixtures::http_backend(config, HttpTurnPath::RuntimeApi);
+        let session_id = SessionId::new(session).expect("a session id");
+        let tools = crate::tools::client_tool_definitions();
+        let mut handler = TurnRecorder {
+            text: String::new(),
+            cancel: None,
+        };
+        let mut messages = vec![Message::user("What is in a.txt?")];
+
+        let first = backend
+            .stream_chat(
+                &messages,
+                Some(&tools),
+                &session_id,
+                LivenessPolicy::Cancel,
+                Arc::new(AtomicBool::new(false)),
+                &mut handler,
+            )
+            .await
+            .expect("the turn succeeds");
+        let StreamResult::ToolCalls { tool_calls, .. } = first else {
+            panic!("the run asks the CLI to run a tool: {first:?}");
+        };
+        assert_eq!(tool_calls.len(), 1);
+        assert_eq!(tool_calls[0].id, "call_1");
+        assert_eq!(tool_calls[0].name, "Read");
+        assert_eq!(tool_calls[0].arguments, r#"{"path":"a.txt"}"#);
+
+        messages.push(Message::assistant_with_tool_calls(
+            None,
+            vec![crate::api::types::ToolCallInfo {
+                id: "call_1".to_owned(),
+                call_type: "function".to_owned(),
+                function: crate::api::types::FunctionCallInfo {
+                    name: "Read".to_owned(),
+                    arguments: r#"{"path":"a.txt"}"#.to_owned(),
+                },
+            }],
+        ));
+        messages.push(Message::tool_result("call_1", "Read", "hello"));
+        let second = backend
+            .stream_chat(
+                &messages,
+                Some(&tools),
+                &session_id,
+                LivenessPolicy::Cancel,
+                Arc::new(AtomicBool::new(false)),
+                &mut handler,
+            )
+            .await
+            .expect("the turn succeeds");
+        assert!(
+            matches!(&second, StreamResult::TextResponse(text) if text == "It says hello."),
+            "{second:?}"
+        );
+
+        let requests = requests.lock().expect("the requests").clone();
+        let starts: Vec<serde_json::Value> = requests
+            .iter()
+            .filter(|request| request.line == "POST /aura/runs HTTP/1.1")
+            .map(|request| serde_json::from_str(&request.body).expect("the start body is JSON"))
+            .collect();
+        assert_eq!(starts.len(), 2);
+        let offered = |start: &serde_json::Value| -> Vec<String> {
+            start["client_tools"]
+                .as_array()
+                .expect("the start offers client tools")
+                .iter()
+                .map(|tool| {
+                    tool["function"]["name"]
+                        .as_str()
+                        .expect("a name")
+                        .to_owned()
+                })
+                .collect()
+        };
+        let names: Vec<String> = tools
+            .iter()
+            .map(|tool| tool.function.name.clone())
+            .collect();
+        assert_eq!(offered(&starts[0]), names);
+        assert_eq!(offered(&starts[1]), names);
+        assert_eq!(starts[0]["client_tools"][0]["type"], "function");
+        let sent = &starts[1]["messages"];
+        assert_eq!(sent[1]["tool_calls"][0]["id"], "call_1");
+        assert_eq!(sent[2]["role"], "tool");
+        assert_eq!(sent[2]["tool_call_id"], "call_1");
+        assert_eq!(sent[2]["content"], "hello");
+    }
+
+    /// One-shot's tool loop, on the runtime API, runs the client tool a run
+    /// calls once on this machine and starts the next run with the tool's
+    /// real output in its messages.
+    #[test]
+    fn one_shot_runs_a_client_tool_once_and_sends_its_output_to_the_next_run() {
+        use aura_events::agent::{AgentEventPayload, ResultFormat, ToolOutcome};
+        use aura_events::{ToolCallId, ToolName};
+
+        let _ui_state = crate::ui::state::lock_ui_state_for_tests();
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let runs_of_the_tool = scratch.path().join("runs");
+        let command = format!(
+            "printf 'ran\\n' >> '{}'; printf 'output of the local tool'",
+            runs_of_the_tool.display()
+        );
+        let session = "cs_client_tool_one_shot";
+        let next_run = "0193b1a0-0000-7000-8000-000000000004";
+        let call = [
+            frame(2, Some(RUN), started("Run it.")),
+            frame(
+                3,
+                Some(RUN),
+                single_agent(AgentEventPayload::ToolRequested {
+                    tool_call_id: ToolCallId::new("call_1"),
+                    tool_name: ToolName::new("Shell"),
+                    arguments: json!({ "command": command }),
+                    unparsed_arguments: None,
+                }),
+            ),
+            frame(
+                4,
+                Some(RUN),
+                single_agent(AgentEventPayload::ToolComplete {
+                    tool_call_id: ToolCallId::new("call_1"),
+                    tool_name: ToolName::new("Shell"),
+                    duration_ms: 0,
+                    outcome: ToolOutcome::Success {
+                        result: aura_events::agent::PASSTHROUGH_MARKER.to_owned(),
+                        format: ResultFormat::Text,
+                    },
+                    task_id: None,
+                }),
+            ),
+            frame(5, Some(RUN), finished()),
+        ]
+        .concat();
+        let answer = [
+            frame(7, Some(next_run), started("Run it.")),
+            frame(8, Some(next_run), text_delta("It ran.")),
+            frame(9, Some(next_run), finished()),
+        ]
+        .concat();
+        let next_accepted = json!({ "id": event_id(6), "seq": 6 });
+        let runtime = tokio::runtime::Runtime::new().expect("a tokio runtime");
+        let (address, requests) = runtime.block_on(serve_responses(vec![
+            started_run_answer(session, 1),
+            CannedResponse::sse(call),
+            CannedResponse::json(
+                202,
+                json!({
+                    "run_id": next_run,
+                    "session_id": session,
+                    "first_event": next_accepted,
+                    "latest_event": next_accepted,
+                    "status": "accepted",
+                }),
+            ),
+            CannedResponse::sse(answer),
+        ]));
+        let mut config = crate::test_fixtures::app_config();
+        config.api_url = format!("http://{address}");
+        config.query = Some("Run it.".to_owned());
+        config.enable_client_tools = true;
+        let backend = crate::backend::Backend::Http(crate::test_fixtures::http_backend(
+            config.clone(),
+            HttpTurnPath::RuntimeApi,
+        ));
+        let mut permissions = crate::permissions::PermissionChecker::default();
+        permissions.add_allow_rule("Shell", "*");
+
+        crate::oneshot::run_oneshot(&runtime, config, permissions, &backend)
+            .expect("the one-shot turn succeeds");
+
+        assert_eq!(
+            std::fs::read_to_string(&runs_of_the_tool).expect("the tool ran"),
+            "ran\n",
+            "the tool runs once"
+        );
+        let requests = requests.lock().expect("the requests").clone();
+        let starts: Vec<serde_json::Value> = requests
+            .iter()
+            .filter(|request| request.line == "POST /aura/runs HTTP/1.1")
+            .map(|request| serde_json::from_str(&request.body).expect("the start body is JSON"))
+            .collect();
+        assert_eq!(starts.len(), 2);
+        let sent = &starts[1]["messages"];
+        assert_eq!(sent[1]["tool_calls"][0]["id"], "call_1");
+        assert_eq!(sent[1]["tool_calls"][0]["function"]["name"], "Shell");
+        assert_eq!(sent[2]["role"], "tool");
+        assert_eq!(sent[2]["tool_call_id"], "call_1");
+        assert_eq!(sent[2]["content"], "output of the local tool");
+    }
+
+    /// A turn with no tools to offer sends no `client_tools`.
+    #[tokio::test]
+    async fn a_turn_without_tools_offers_no_client_tools() {
+        let body = [
+            frame(2, Some(RUN), started("What is the capital of France?")),
+            frame(3, Some(RUN), finished()),
+        ]
+        .concat();
+        let (backend, requests) =
+            runtime_backend(vec![started_run(), CannedResponse::sse(body)]).await;
+        let mut handler = TurnRecorder {
+            text: String::new(),
+            cancel: None,
+        };
+        send(
+            &backend,
+            LivenessPolicy::Cancel,
+            &mut handler,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect("the turn succeeds");
+        let requests = requests.lock().expect("the requests").clone();
+        let start: serde_json::Value =
+            serde_json::from_str(&requests[0].body).expect("the start body is JSON");
+        assert!(start.get("client_tools").is_none(), "{start}");
+    }
+
+    /// A start an agent refuses for offering client tools is sent again
+    /// without them, and the next turn to that agent offers none.
+    #[tokio::test]
+    async fn an_agent_that_takes_no_client_tools_gets_starts_without_them() {
+        let session = "cs_client_tools_refused";
+        let next_run = "0193b1a0-0000-7000-8000-000000000003";
+        let answered = |run: &str, first: u64| {
+            CannedResponse::sse(
+                [
+                    frame(first, Some(run), started("Hi")),
+                    frame(first + 1, Some(run), text_delta("Hello.")),
+                    frame(first + 2, Some(run), finished()),
+                ]
+                .concat(),
+            )
+        };
+        let next_accepted = json!({ "id": event_id(5), "seq": 5 });
+        let (address, requests) = serve_responses(vec![
+            CannedResponse::json(
+                400,
+                json!({ "error": {
+                    "message": "agent `solo` takes no client tools; its config does not set `[agent].enable_client_tools = true`",
+                    "type": "client_tools_not_taken",
+                } }),
+            ),
+            started_run_answer(session, 1),
+            answered(RUN, 2),
+            CannedResponse::json(
+                202,
+                json!({
+                    "run_id": next_run,
+                    "session_id": session,
+                    "first_event": next_accepted,
+                    "latest_event": next_accepted,
+                    "status": "accepted",
+                }),
+            ),
+            answered(next_run, 6),
+        ])
+        .await;
+        let mut config = crate::test_fixtures::app_config();
+        config.api_url = format!("http://{address}");
+        config.query = Some("Hi".to_owned());
+        let backend = crate::test_fixtures::http_backend(config, HttpTurnPath::RuntimeApi);
+        let session_id = SessionId::new(session).expect("a session id");
+        let tools = crate::tools::client_tool_definitions();
+        for _ in 0..2 {
+            let mut handler = TurnRecorder {
+                text: String::new(),
+                cancel: None,
+            };
+            let answer = backend
+                .stream_chat(
+                    &[Message::user("Hi")],
+                    Some(&tools),
+                    &session_id,
+                    LivenessPolicy::Cancel,
+                    Arc::new(AtomicBool::new(false)),
+                    &mut handler,
+                )
+                .await
+                .expect("the turn succeeds");
+            assert!(
+                matches!(&answer, StreamResult::TextResponse(text) if text == "Hello."),
+                "{answer:?}"
+            );
+        }
+
+        let requests = requests.lock().expect("the requests").clone();
+        let offers: Vec<bool> = requests
+            .iter()
+            .filter(|request| request.line == "POST /aura/runs HTTP/1.1")
+            .map(|request| {
+                let start: serde_json::Value =
+                    serde_json::from_str(&request.body).expect("the start body is JSON");
+                start.get("client_tools").is_some()
+            })
+            .collect();
+        assert_eq!(offers, [true, false, false]);
     }
 }

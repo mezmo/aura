@@ -125,9 +125,10 @@ pub struct AppConfig {
     pub force: bool,
     /// Advertise CLI local tools (Shell, Read, Update, ...) to the model and
     /// execute them locally with permission checks. Defaults to `false` —
-    /// pure chat client. When `true`, the CLI sends a `tools` field so the
-    /// model can request local execution and the REPL's tool-execution path
-    /// runs the requests with permission checks.
+    /// pure chat client. When `true`, the CLI offers its tools with each
+    /// request (`tools` on chat completions, `client_tools` on the runtime
+    /// API) so the model can request local execution, and the REPL's
+    /// tool-execution path runs the requests with permission checks.
     ///
     /// **Local tools only fire when both halves opt in.** This flag controls
     /// the CLI side (advertisement). The agent side must also opt in via

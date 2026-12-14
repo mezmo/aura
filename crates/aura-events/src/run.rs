@@ -81,6 +81,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::AgentEvent;
 use crate::claim::ClaimTokenHash;
+use crate::client_tools::ClientTool;
 use crate::idempotency::IdempotencyKey;
 use crate::instructions::RunInstructions;
 use crate::mcp_servers::McpServerOfRun;
@@ -354,6 +355,11 @@ pub struct ChatLane {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one `Accepted` is written per run and read back behind `Arc`; boxing \
+              its fields would churn every place that builds or matches one"
+)]
 pub enum LifecycleEvent {
     /// The runtime accepted the run.
     Accepted {
@@ -389,6 +395,10 @@ pub enum LifecycleEvent {
         /// The MCP servers the start connected for this run alone.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         mcp_servers: Vec<McpServerOfRun>,
+        /// The tools the start's client offered the run, which the client
+        /// runs itself.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        client_tools: Vec<ClientTool>,
         /// The URLs the start asked AURA to post the run's events to.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         webhooks: Vec<Webhook>,
@@ -978,6 +988,7 @@ mod tests {
                     idempotency_key,
                     instructions: None,
                     mcp_servers: Vec::new(),
+                    client_tools: Vec::new(),
                     webhooks: Vec::new(),
                 },
             )
@@ -1020,6 +1031,7 @@ mod tests {
                 idempotency_key: None,
                 instructions: None,
                 mcp_servers: Vec::new(),
+                client_tools: Vec::new(),
                 webhooks: Vec::new(),
             },
             LifecycleEvent::Accepted {
@@ -1055,6 +1067,11 @@ mod tests {
                     name: "tickets".parse().unwrap(),
                     url: "https://mcp.example.com/mcp".to_owned(),
                     tools: vec!["open_ticket".into()],
+                }],
+                client_tools: vec![crate::client_tools::ClientTool {
+                    name: "Read".to_owned(),
+                    description: "Reads a file.".to_owned(),
+                    parameters: json!({ "type": "object" }),
                 }],
                 webhooks: vec![crate::webhooks::Webhook {
                     url: "https://hooks.example.com/aura".to_owned(),
@@ -1404,6 +1421,7 @@ mod tests {
             idempotency_key: None,
             instructions: None,
             mcp_servers: Vec::new(),
+            client_tools: Vec::new(),
             webhooks: Vec::new(),
         };
         let json = serde_json::to_value(&accepted).unwrap();
@@ -1439,6 +1457,7 @@ mod tests {
             idempotency_key: None,
             instructions: None,
             mcp_servers: Vec::new(),
+            client_tools: Vec::new(),
             webhooks: Vec::new(),
         };
         let supplied = serde_json::to_value(accepted(HistorySource::Supplied)).unwrap();
@@ -1482,6 +1501,7 @@ mod tests {
             idempotency_key: None,
             instructions,
             mcp_servers: Vec::new(),
+            client_tools: Vec::new(),
             webhooks: Vec::new(),
         };
         let without = serde_json::to_value(accepted(None)).unwrap();
@@ -1555,6 +1575,7 @@ mod tests {
             idempotency_key: None,
             instructions: None,
             mcp_servers: Vec::new(),
+            client_tools: Vec::new(),
             webhooks: Vec::new(),
         })
         .unwrap();
@@ -1611,6 +1632,7 @@ mod tests {
             idempotency_key: None,
             instructions: None,
             mcp_servers,
+            client_tools: Vec::new(),
             webhooks: Vec::new(),
         };
         let without = serde_json::to_value(accepted(Vec::new())).unwrap();
@@ -1649,6 +1671,64 @@ mod tests {
         assert_eq!(mcp_servers, [server]);
     }
 
+    /// An `accepted` with no client tools writes no `client_tools` field,
+    /// one stored before the field existed reads back with none, and one
+    /// with client tools keeps each one's name, description and parameters.
+    #[test]
+    fn an_accepted_carries_client_tools_only_when_the_start_offered_some() {
+        use crate::client_tools::ClientTool;
+
+        let accepted = |client_tools| LifecycleEvent::Accepted {
+            agent: "sre".to_string(),
+            liveness: Liveness::default(),
+            lane: None,
+            metadata: RunMetadata::default(),
+            prompt: "hi".to_string(),
+            prompt_author: None,
+            history: Vec::new(),
+            history_source: HistorySource::Supplied,
+            idempotency_key: None,
+            instructions: None,
+            mcp_servers: Vec::new(),
+            client_tools,
+            webhooks: Vec::new(),
+        };
+        let without = serde_json::to_value(accepted(Vec::new())).unwrap();
+        assert!(without.get("client_tools").is_none(), "{without}");
+
+        let read: LifecycleEvent = serde_json::from_value(json!({
+            "type": "accepted",
+            "agent": "sre",
+            "liveness": { "policy": "cancel", "grace_ms": 0 },
+            "prompt": "hi"
+        }))
+        .unwrap();
+        let LifecycleEvent::Accepted { client_tools, .. } = read else {
+            panic!("expected an accept");
+        };
+        assert!(client_tools.is_empty());
+
+        let tool = ClientTool {
+            name: "Read".to_owned(),
+            description: "Reads a file.".to_owned(),
+            parameters: json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
+        };
+        let with = serde_json::to_value(accepted(vec![tool.clone()])).unwrap();
+        assert_eq!(
+            with["client_tools"],
+            json!([{
+                "name": "Read",
+                "description": "Reads a file.",
+                "parameters": { "type": "object", "properties": { "path": { "type": "string" } } }
+            }])
+        );
+        let read: LifecycleEvent = serde_json::from_value(with).unwrap();
+        let LifecycleEvent::Accepted { client_tools, .. } = read else {
+            panic!("expected an accept");
+        };
+        assert_eq!(client_tools, [tool]);
+    }
+
     /// An `accepted` with no webhooks writes no `webhooks` field, one stored
     /// before the field existed reads back with none, and one with webhooks
     /// keeps each one's URL and event types.
@@ -1669,6 +1749,7 @@ mod tests {
             idempotency_key: None,
             instructions: None,
             mcp_servers: Vec::new(),
+            client_tools: Vec::new(),
             webhooks,
         };
         let without = serde_json::to_value(accepted(Vec::new())).unwrap();
@@ -1726,6 +1807,7 @@ mod tests {
             idempotency_key: None,
             instructions: None,
             mcp_servers: Vec::new(),
+            client_tools: Vec::new(),
             webhooks: Vec::new(),
         };
         let json = serde_json::to_string(&accepted).unwrap();
@@ -2104,6 +2186,7 @@ mod tests {
                 idempotency_key: None,
                 instructions: None,
                 mcp_servers: Vec::new(),
+                client_tools: Vec::new(),
                 webhooks: Vec::new(),
             },
             LifecycleEvent::StopRequested {
@@ -2174,6 +2257,7 @@ mod tests {
                 idempotency_key: None,
                 instructions: None,
                 mcp_servers: Vec::new(),
+                client_tools: Vec::new(),
                 webhooks: Vec::new(),
             },
             LifecycleEvent::StopRequested {

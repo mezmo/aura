@@ -84,6 +84,7 @@ fn accepted_event() -> LifecycleEvent {
         history_source: aura_events::run::HistorySource::Supplied,
         instructions: None,
         mcp_servers: Vec::new(),
+        client_tools: Vec::new(),
         webhooks: Vec::new(),
     }
 }
@@ -675,6 +676,7 @@ fn an_accepted_event_on_a_plain_session_starts_the_run_preparing() {
             history_source: aura_events::run::HistorySource::Supplied,
             instructions: None,
             mcp_servers: Vec::new(),
+            client_tools: Vec::new(),
             webhooks: Vec::new(),
         },
     );
@@ -726,6 +728,7 @@ fn an_accepted_event_on_a_lane_starts_the_run_on_that_lane() {
             aura_events::run::HistorySource::Supplied,
             None,
             None,
+            Vec::new(),
             Vec::new(),
             Vec::new(),
         ),
@@ -798,6 +801,7 @@ fn an_accepted_event_naming_a_lane_past_the_cap_starts_no_facts() {
             history_source: aura_events::run::HistorySource::Supplied,
             instructions: None,
             mcp_servers: Vec::new(),
+            client_tools: Vec::new(),
             webhooks: Vec::new(),
         },
     );
@@ -844,6 +848,7 @@ fn an_accepted_event_naming_a_lane_of_another_session_starts_no_facts() {
                 history_source: aura_events::run::HistorySource::Supplied,
                 instructions: None,
                 mcp_servers: Vec::new(),
+                client_tools: Vec::new(),
                 webhooks: Vec::new(),
             },
         );
@@ -945,6 +950,7 @@ fn a_later_accepted_event_changes_nothing() {
             history_source: aura_events::run::HistorySource::Supplied,
             instructions: None,
             mcp_servers: Vec::new(),
+            client_tools: Vec::new(),
             webhooks: Vec::new(),
         },
     );

@@ -1122,6 +1122,7 @@ async fn a_run_journals_its_lifecycle_around_the_agents_events() {
             idempotency_key,
             instructions,
             mcp_servers,
+            client_tools,
             webhooks,
         }) => {
             assert_eq!(*prompt_author, None);
@@ -1129,6 +1130,7 @@ async fn a_run_journals_its_lifecycle_around_the_agents_events() {
             assert_eq!(*idempotency_key, None);
             assert_eq!(*instructions, None);
             assert!(mcp_servers.is_empty());
+            assert!(client_tools.is_empty());
             assert!(webhooks.is_empty());
             assert_eq!(agent, "a");
             assert_eq!(*liveness, Liveness::default());
@@ -3058,6 +3060,76 @@ async fn a_run_that_yields_to_a_client_tool_takes_no_further_turn() {
     let kinds = kinds(&journal);
     assert_eq!(kinds.last(), Some(&"finished"), "{kinds:?}");
     assert!(!kinds.contains(&"text_delta"), "{kinds:?}");
+}
+
+/// A prepared agent whose model calls the client tool `lookup` stops at the
+/// call: rig still asks the model for the turn after the hook's error, but
+/// the run never reads that turn, so the model is asked once and no answer
+/// to the tool's marker reaches the journal. The call and its arguments do.
+#[tokio::test]
+async fn a_prepared_agent_that_calls_a_client_tool_stops_at_the_call() {
+    use crate::orchestration::ScriptedToolCall;
+    use crate::passthrough_tool::PassthroughTool;
+
+    let model = ScriptedCompletionModel::new(vec![
+        ScriptedTurn::tool_calls(vec![ScriptedToolCall::new(
+            "call-1",
+            "lookup",
+            serde_json::json!({ "q": "x" }),
+        )]),
+        ScriptedTurn::text("a reply to the marker"),
+    ]);
+    let requests = model.requests();
+    let agent = rig::agent::AgentBuilder::new(model)
+        .tool(PassthroughTool::new(
+            "lookup".to_owned(),
+            "Looks a thing up.".to_owned(),
+            serde_json::json!({ "type": "object" }),
+        ))
+        .build();
+    let mut prepared = prepared_agent(
+        ProviderAgent::Scripted(agent),
+        ForwardedHeaders::default(),
+        None,
+    );
+    prepared.turn_nudge = None;
+    prepared.max_depth = 4;
+    prepared.client_tool_names = std::collections::HashSet::from(["lookup".to_owned()]);
+    let h = harness(TestPreparer::new(
+        &["a"],
+        vec![Prepared::Ready(Arc::new(prepared))],
+    ));
+
+    let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    assert_eq!(h.ended(run).await.run().status, RunStatus::Finished);
+
+    assert_eq!(requests.lock().unwrap().len(), 1, "the model is asked once");
+    let journal = h.journal(&SessionId::new("s1").unwrap()).await;
+    assert!(
+        !kinds(&journal).contains(&"text_delta"),
+        "{:?}",
+        kinds(&journal)
+    );
+    let calls: Vec<_> = journal
+        .iter()
+        .filter_map(|event| match &event.payload {
+            SessionEventPayload::Agent(AgentEvent {
+                payload:
+                    AgentEventPayload::ToolRequested {
+                        tool_name,
+                        arguments,
+                        ..
+                    },
+                ..
+            }) => Some((tool_name.to_string(), arguments.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [("lookup".to_owned(), serde_json::json!({ "q": "x" }))]
+    );
+    assert_eq!(kind(journal.last().unwrap()), "finished");
 }
 
 /// A run whose task panics fails like any other error, so the session is

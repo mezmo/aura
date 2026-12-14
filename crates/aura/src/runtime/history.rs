@@ -1,13 +1,14 @@
 //! What a queued run starts with, read from its session's journal: the
-//! prompt, history, instructions and MCP servers its `Accepted` holds, and
-//! the turns of the runs that ended while it waited. The history a run whose
-//! history comes from its session starts with, folded from the session's
-//! journal. And how a run's prompt and history, with who wrote each message,
-//! are journaled and sent to the model.
+//! prompt, history, instructions, MCP servers and client tools its
+//! `Accepted` holds, and the turns of the runs that ended while it waited.
+//! The history a run whose history comes from its session starts with,
+//! folded from the session's journal. And how a run's prompt and history,
+//! with who wrote each message, are journaled and sent to the model.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use aura_events::client_tools::ClientTool;
 use aura_events::instructions::RunInstructions;
 use aura_events::mcp_servers::McpServerOfRun;
 use aura_events::message_author::MessageAuthor;
@@ -44,6 +45,7 @@ pub(crate) struct QueuedRunInput {
     pub(crate) history: RunHistory,
     pub(crate) instructions: Option<RunInstructions>,
     pub(crate) mcp_servers: Vec<McpServerOfRun>,
+    pub(crate) client_tools: Vec<ClientTool>,
 }
 
 /// Why a run's input could not be read from its session's journal.
@@ -59,9 +61,9 @@ pub(crate) enum RunInputError {
     AuthorOffUserText,
 }
 
-/// The given queued run's prompt, its author, the run's instructions and
-/// MCP servers, as its `Accepted` holds them, and the history it starts
-/// with.
+/// The given queued run's prompt, its author, the run's instructions, MCP
+/// servers and client tools, as its `Accepted` holds them, and the history it
+/// starts with.
 ///
 /// A run whose history its start supplied starts with the history its
 /// `Accepted` holds, with each message's author, then, for each run that
@@ -81,30 +83,39 @@ pub(crate) async fn queued_run_input(
     place: QueuedInputPlace,
 ) -> Result<QueuedRunInput, RunInputError> {
     let events = session_events_from(journal_store, session, place.holder_accepted_seq).await?;
-    let (prompt, prompt_author, journaled_history, history_source, instructions, mcp_servers) =
-        events
-            .iter()
-            .find(|event| event.seq == place.accepted.seq && event.id == place.accepted.id)
-            .and_then(|event| match &event.payload {
-                SessionEventPayload::Lifecycle(LifecycleEvent::Accepted {
-                    prompt,
-                    prompt_author,
-                    history,
-                    history_source,
-                    instructions,
-                    mcp_servers,
-                    ..
-                }) => Some((
-                    prompt.clone(),
-                    prompt_author.clone(),
-                    history.clone(),
-                    *history_source,
-                    instructions.clone(),
-                    mcp_servers.clone(),
-                )),
-                _ => None,
-            })
-            .ok_or(RunInputError::AcceptedNotInJournal)?;
+    let (
+        prompt,
+        prompt_author,
+        journaled_history,
+        history_source,
+        instructions,
+        mcp_servers,
+        client_tools,
+    ) = events
+        .iter()
+        .find(|event| event.seq == place.accepted.seq && event.id == place.accepted.id)
+        .and_then(|event| match &event.payload {
+            SessionEventPayload::Lifecycle(LifecycleEvent::Accepted {
+                prompt,
+                prompt_author,
+                history,
+                history_source,
+                instructions,
+                mcp_servers,
+                client_tools,
+                ..
+            }) => Some((
+                prompt.clone(),
+                prompt_author.clone(),
+                history.clone(),
+                *history_source,
+                instructions.clone(),
+                mcp_servers.clone(),
+                client_tools.clone(),
+            )),
+            _ => None,
+        })
+        .ok_or(RunInputError::AcceptedNotInJournal)?;
     let history = match history_source {
         HistorySource::Session => RunHistory::FromSession,
         HistorySource::Supplied => {
@@ -127,6 +138,7 @@ pub(crate) async fn queued_run_input(
         history,
         instructions,
         mcp_servers,
+        client_tools,
     })
 }
 

@@ -300,6 +300,7 @@ mod tests {
             idempotency_key: None,
             instructions: None,
             mcp_servers: Vec::new(),
+            client_tools: Vec::new(),
             webhooks: Vec::new(),
         };
         let mut stream = Stream::new();

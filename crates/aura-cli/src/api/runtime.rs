@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::api_url::ApiUrl;
 use crate::api::client::apply_common_headers;
-use crate::api::types::Message;
+use crate::api::types::{Message, ToolDefinition};
 use crate::config::AppConfig;
 
 /// The most sessions one page of the listing holds.
@@ -65,6 +65,13 @@ pub enum RuntimeApiError {
     /// The server refused a start because a run is going on the session.
     #[error("the server refused the request ({}): {message}", StatusCode::CONFLICT)]
     SessionBusy { message: String },
+    /// The server refused a start because it offered client tools to an
+    /// agent that takes none.
+    #[error(
+        "the server refused the request ({}): {message}",
+        StatusCode::BAD_REQUEST
+    )]
+    ClientToolsNotTaken { message: String },
     /// The server refused a start or a claim because the session has a
     /// claimant.
     #[error(
@@ -143,8 +150,12 @@ pub struct StartRunBody<'a> {
     /// The agent to run, by the name `/model` shows.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent: Option<&'a str>,
-    /// The conversation so far, ending with the prompt.
+    /// The conversation so far, ending with the prompt or with the results
+    /// of the tools the last run asked the CLI to run.
     pub messages: &'a [Message],
+    /// The tools the CLI offers the run and runs itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_tools: Option<&'a [ToolDefinition]>,
     /// The name of the session to run on.
     pub session_id: &'a SessionId,
     /// What the run does once nothing claims it.
@@ -432,6 +443,14 @@ impl RuntimeClient {
                 if status == StatusCode::CONFLICT && error.error_type == "session_claimed" =>
             {
                 Err(RuntimeApiError::SessionClaimed {
+                    message: error.message,
+                })
+            }
+            Ok(ErrorResponse { error })
+                if status == StatusCode::BAD_REQUEST
+                    && error.error_type == "client_tools_not_taken" =>
+            {
+                Err(RuntimeApiError::ClientToolsNotTaken {
                     message: error.message,
                 })
             }

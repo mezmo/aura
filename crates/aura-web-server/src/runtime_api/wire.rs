@@ -13,6 +13,7 @@ use aura::runtime::{
 };
 use aura::session_store::{RunDetails, RunStatus};
 use aura_events::claim::ClaimToken;
+use aura_events::client_tools::ClientTool;
 use aura_events::event_types::{EventTypeFilter, InvalidEventTypes};
 use aura_events::header_names::IDEMPOTENCY_KEY;
 use aura_events::idempotency::{IdempotencyKey, MalformedIdempotencyKey};
@@ -26,7 +27,7 @@ use aura_events::{RunId, SequenceNumber, SessionEventId, SessionId, Timestamp, T
 use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
 
-use crate::types::{ChatMessage, Role};
+use crate::types::{ChatMessage, ClientToolDefinition, Role};
 
 /// The request header that carries a run's metadata as `key:value` pairs.
 /// The runtime keeps a run's metadata and shows it, values included, to
@@ -648,6 +649,8 @@ pub struct StartRunRequest {
     pub instructions: Option<RunInstructions>,
     /// MCP servers to connect for this run alone, beside its agent's own.
     pub mcp_servers: RequestedMcpServers,
+    /// Tools the client offers the run and runs itself.
+    pub client_tools: Option<StartClientTools>,
     /// The run's prompt, and its history or where the history comes from.
     pub input: StartInput,
     /// The session to run on, by id or by any name.
@@ -669,7 +672,8 @@ struct StartRunRequestOnWire {
     instructions: Option<RunInstructions>,
     #[serde(default)]
     mcp_servers: RequestedMcpServers,
-    messages: Vec<StartMessage>,
+    client_tools: Option<StartClientTools>,
+    messages: StartMessages,
     history: Option<StartHistorySource>,
     session_id: Option<SessionId>,
     timeout_secs: Option<RunTimeout>,
@@ -688,6 +692,7 @@ impl TryFrom<StartRunRequestOnWire> for StartRunRequest {
             liveness_policy,
             instructions,
             mcp_servers,
+            client_tools,
             messages,
             history,
             session_id,
@@ -706,6 +711,7 @@ impl TryFrom<StartRunRequestOnWire> for StartRunRequest {
             liveness_policy,
             instructions,
             mcp_servers,
+            client_tools,
             input,
             session_id,
             timeout_secs,
@@ -718,7 +724,7 @@ impl TryFrom<StartRunRequestOnWire> for StartRunRequest {
 #[derive(Debug)]
 pub enum StartInput {
     /// The whole conversation, ending with the prompt.
-    Supplied(Vec<StartMessage>),
+    Supplied(StartMessages),
     /// The prompt alone, whose history the session's journal holds.
     FromSession(NewUserMessage),
 }
@@ -755,14 +761,14 @@ pub enum InvalidMessagesForSessionHistory {
     NotUserMessage(Role),
 }
 
-impl TryFrom<Vec<StartMessage>> for NewUserMessage {
+impl TryFrom<StartMessages> for NewUserMessage {
     type Error = InvalidMessagesForSessionHistory;
 
     /// The one message, when it is a user's. A message with no `content` has
     /// empty text, as the prompt of a start that supplies its history has.
-    fn try_from(messages: Vec<StartMessage>) -> Result<Self, Self::Error> {
-        let count = messages.len();
-        let [message] = <[StartMessage; 1]>::try_from(messages)
+    fn try_from(messages: StartMessages) -> Result<Self, Self::Error> {
+        let count = messages.0.len();
+        let [message] = <[StartMessage; 1]>::try_from(messages.0)
             .map_err(|_| InvalidMessagesForSessionHistory::NotOneMessage(count))?;
         if message.message.role != Role::User {
             return Err(InvalidMessagesForSessionHistory::NotUserMessage(
@@ -862,6 +868,136 @@ impl TryFrom<ChatMessage> for StartMessage {
             _ => None,
         };
         Ok(Self { message, author })
+    }
+}
+
+/// A start's `messages`, in which every `tool` message answers a tool call
+/// of an assistant message before it.
+#[derive(Debug, Deserialize)]
+#[serde(try_from = "Vec<StartMessage>")]
+pub struct StartMessages(Vec<StartMessage>);
+
+impl StartMessages {
+    pub fn as_slice(&self) -> &[StartMessage] {
+        &self.0
+    }
+}
+
+/// A `tool` message of a start that is not the answer to a tool call.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum InvalidToolExchange {
+    #[error("a `tool` message has no `tool_call_id`, so it answers no tool call")]
+    NoToolCallId,
+    /// The `tool_call_id` of the message with no content.
+    #[error("the `tool` message answering `{0}` has no `content`")]
+    NoContent(String),
+    /// The `tool_call_id` no earlier assistant message calls.
+    #[error(
+        "the `tool` message answering `{0}` follows no assistant message whose \
+         `tool_calls` hold a call with that id"
+    )]
+    AnswersNoCall(String),
+}
+
+impl TryFrom<Vec<StartMessage>> for StartMessages {
+    type Error = InvalidToolExchange;
+
+    /// Each `tool` message has a `tool_call_id` and `content`, and its
+    /// `tool_call_id` is the id of a call in the `tool_calls` of an
+    /// assistant message before it. Chat completions skip such a message
+    /// with a warning instead.
+    fn try_from(messages: Vec<StartMessage>) -> Result<Self, InvalidToolExchange> {
+        let mut ids_called = std::collections::HashSet::new();
+        for message in messages.iter().map(AsRef::<ChatMessage>::as_ref) {
+            match message.role {
+                Role::Assistant => ids_called.extend(
+                    message
+                        .tool_calls
+                        .iter()
+                        .flatten()
+                        .map(|call| call.id.as_str()),
+                ),
+                Role::Tool => {
+                    let id = message
+                        .tool_call_id
+                        .as_deref()
+                        .ok_or(InvalidToolExchange::NoToolCallId)?;
+                    if message.content.is_none() {
+                        return Err(InvalidToolExchange::NoContent(id.to_owned()));
+                    }
+                    if !ids_called.contains(id) {
+                        return Err(InvalidToolExchange::AnswersNoCall(id.to_owned()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(Self(messages))
+    }
+}
+
+/// The tools a start's client offers its run and runs itself, each an
+/// OpenAI function tool as chat completions' `tools` takes it.
+#[derive(Debug, Deserialize)]
+#[serde(try_from = "Vec<ClientToolDefinition>")]
+pub struct StartClientTools(Vec<ClientTool>);
+
+impl StartClientTools {
+    pub fn into_tools(self) -> Vec<ClientTool> {
+        self.0
+    }
+}
+
+/// A `client_tools` entry that is not a client tool.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum InvalidClientTool {
+    /// The entry's `type`.
+    #[error("a client tool's `type` is `function`, not `{0}`")]
+    NotFunction(String),
+    #[error("a client tool's `function.name` is blank")]
+    BlankName,
+    /// The name given more than once.
+    #[error("the client tool `{0}` is given more than once")]
+    NamedTwice(String),
+    /// The name of the tool whose `parameters` are not an object.
+    #[error("the client tool `{0}`'s `function.parameters` is not a JSON object")]
+    ParametersNotObject(String),
+}
+
+impl TryFrom<Vec<ClientToolDefinition>> for StartClientTools {
+    type Error = InvalidClientTool;
+
+    /// Each entry's `type` is `function`, its name is not blank and no other
+    /// entry's, and its `parameters`, when it gives them, are a JSON object.
+    /// Without them a tool takes `{}`, as chat completions read it.
+    fn try_from(definitions: Vec<ClientToolDefinition>) -> Result<Self, InvalidClientTool> {
+        let mut names = std::collections::HashSet::new();
+        definitions
+            .into_iter()
+            .map(|definition| {
+                if definition.tool_type != "function" {
+                    return Err(InvalidClientTool::NotFunction(definition.tool_type));
+                }
+                let function = &definition.function;
+                if function.name.trim().is_empty() {
+                    return Err(InvalidClientTool::BlankName);
+                }
+                if !names.insert(function.name.clone()) {
+                    return Err(InvalidClientTool::NamedTwice(function.name.clone()));
+                }
+                if function
+                    .parameters
+                    .as_ref()
+                    .is_some_and(|parameters| !parameters.is_object())
+                {
+                    return Err(InvalidClientTool::ParametersNotObject(
+                        function.name.clone(),
+                    ));
+                }
+                Ok(ClientTool::from(&definition))
+            })
+            .collect::<Result<_, _>>()
+            .map(Self)
     }
 }
 
@@ -1606,7 +1742,7 @@ mod tests {
         ] {
             let request = serde_json::from_str::<StartRunRequest>(body).expect("a start body");
             assert!(
-                matches!(&request.input, StartInput::Supplied(messages) if messages.len() == 1),
+                matches!(&request.input, StartInput::Supplied(messages) if messages.as_slice().len() == 1),
                 "{body}"
             );
         }
