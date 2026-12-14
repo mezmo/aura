@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aura::journal::JournalItem;
+use aura_events::event_types::EventTypeFilter;
 use aura_events::run::{LifecycleEvent, SessionEvent, SessionEventPayload, SessionEventRef};
 use aura_events::{RunId, SequenceNumber};
 use bytes::Bytes;
@@ -53,8 +54,10 @@ enum Wake {
 
 /// The SSE body of an events route. It reads the given items, which are a
 /// session's stream from an observer's subscription or from a run's read.
-/// It renders each item with the given frame, and sends a heartbeat comment
-/// every heartbeat period, the first one right away.
+/// It renders each item the given filter lets through ([`is_sent`]) with
+/// the given frame, and sends a heartbeat comment every heartbeat period,
+/// the first one right away. An item the filter holds back still counts
+/// toward each end below, as if it had been sent.
 ///
 /// The body ends at the first of these:
 ///
@@ -87,8 +90,10 @@ enum Wake {
 ///
 /// A `stream_closing` message names, as the event to resume after, the
 /// last recorded event the body sent, or else the given event the stream
-/// opened after. A gap or an entry this binary cannot decode is not an
-/// event to resume after, so it leaves that event as it was.
+/// opened after. A gap, an entry this binary cannot decode and an event
+/// the filter held back are not events to resume after, so they leave that
+/// event as it was. A client that resumes after the last event it was sent
+/// reads again only events the filter holds back, and no gap.
 ///
 /// On the session route the body is a session's stream, which has no end
 /// of its own. The items are dropped when the body ends, which detaches the
@@ -96,6 +101,7 @@ enum Wake {
 pub(super) fn sse_body(
     items: impl Stream<Item = JournalItem> + Send + 'static,
     frame: Frame,
+    filter: EventTypeFilter,
     route: EventsRoute,
     opened_after: Option<SessionEventRef>,
     shutdown: impl Future<Output = ()> + Send + 'static,
@@ -164,11 +170,13 @@ pub(super) fn sse_body(
                 }
                 Wake::Item(Some(item)) => {
                     let last = ends_body(&item, route);
-                    if let Some(bytes) = frame(&item) {
-                        yield Ok::<Bytes, std::io::Error>(bytes);
-                    }
-                    if let JournalItem::Recorded(event) = &item {
-                        last_sent_event = Some(SessionEventRef::from(&**event));
+                    if is_sent(&item, &filter) {
+                        if let Some(bytes) = frame(&item) {
+                            yield Ok::<Bytes, std::io::Error>(bytes);
+                        }
+                        if let JournalItem::Recorded(event) = &item {
+                            last_sent_event = Some(SessionEventRef::from(&**event));
+                        }
                     }
                     gap_came_last = matches!(item, JournalItem::Gap { .. });
                     if last {
@@ -319,6 +327,19 @@ async fn model_of_run(state: &AppState, run: RunId) -> Option<String> {
         .find(|config| config.agent_id() == agent)?;
     let (provider, model) = config.get_provider_info();
     Some(format!("{provider}/{model}"))
+}
+
+/// Whether a body under the given filter sends the given item. A gap and
+/// an entry this binary cannot decode are sent whatever the filter, so a
+/// filtered reader still learns of what it missed. An event is sent when
+/// the filter sends it ([`EventTypeFilter::sends`]).
+fn is_sent(item: &JournalItem, filter: &EventTypeFilter) -> bool {
+    match item {
+        JournalItem::Recorded(event) => filter.sends(event),
+        JournalItem::Gap { .. }
+        | JournalItem::Unknown { .. }
+        | JournalItem::StoreUnreadable { .. } => true,
+    }
 }
 
 /// Whether the given item is the last one a body on the given route sends.

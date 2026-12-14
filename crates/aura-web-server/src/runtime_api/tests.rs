@@ -4965,6 +4965,7 @@ mod sse_body {
 
     use super::super::events::{EventsRoute, sse_body};
     use super::*;
+    use aura_events::event_types::EventTypeFilter;
 
     /// One line naming the item.
     fn named_frame(item: &JournalItem) -> Option<Bytes> {
@@ -5017,6 +5018,7 @@ mod sse_body {
         let body = sse_body(
             reader_of(&state, "s1").await,
             named_frame,
+            EventTypeFilter::Every,
             EventsRoute::Run {
                 run,
                 last_number: Some(seq(3)),
@@ -5036,6 +5038,7 @@ mod sse_body {
         let body = sse_body(
             super::super::events::opened_with_gap(reader_of(&state, "s1").await),
             named_frame,
+            EventTypeFilter::Every,
             EventsRoute::Run {
                 run,
                 last_number: Some(seq(2)),
@@ -5060,6 +5063,7 @@ mod sse_body {
         let body = sse_body(
             reader_of(&state, "s1").await,
             named_frame,
+            EventTypeFilter::Every,
             EventsRoute::Run {
                 run,
                 last_number: None,
@@ -5087,6 +5091,7 @@ mod sse_body {
         let body = sse_body(
             reader_of(&state, "s1").await,
             named_frame,
+            EventTypeFilter::Every,
             EventsRoute::Run {
                 run,
                 last_number: Some(seq(2)),
@@ -5116,6 +5121,7 @@ mod sse_body {
         let body = sse_body(
             reader_of(&state, "s1").await,
             named_frame,
+            EventTypeFilter::Every,
             EventsRoute::Run {
                 run,
                 last_number: Some(seq(6)),
@@ -5142,6 +5148,7 @@ mod sse_body {
         let body = sse_body(
             reader_of(&state, "s1").await.take(2),
             named_frame,
+            EventTypeFilter::Every,
             EventsRoute::Run {
                 run: first,
                 last_number: None,
@@ -5172,6 +5179,7 @@ mod sse_body {
         let body = sse_body(
             reader_of(&state, "s1").await,
             named_frame,
+            EventTypeFilter::Every,
             EventsRoute::Run {
                 run: RunId::mint(),
                 last_number: Some(seq(5)),
@@ -5194,6 +5202,7 @@ mod sse_body {
         let body = sse_body(
             reader_of(&state, "s_idle").await,
             named_frame,
+            EventTypeFilter::Every,
             EventsRoute::Session,
             None,
             std::future::pending(),
@@ -5226,6 +5235,7 @@ mod sse_body {
         let body = sse_body(
             items,
             named_frame,
+            EventTypeFilter::Every,
             EventsRoute::Run {
                 run: first,
                 last_number: None,
@@ -5289,6 +5299,7 @@ mod sse_body {
             let body = sse_body(
                 items,
                 named_frame,
+                EventTypeFilter::Every,
                 route,
                 None,
                 std::future::ready(()),
@@ -5323,6 +5334,7 @@ mod sse_body {
         let body = sse_body(
             futures_util::stream::pending(),
             named_frame,
+            EventTypeFilter::Every,
             route,
             Some(opened_after),
             std::future::ready(()),
@@ -5340,6 +5352,7 @@ mod sse_body {
         let body = sse_body(
             futures_util::stream::pending(),
             named_frame,
+            EventTypeFilter::Every,
             EventsRoute::Session,
             None,
             std::future::ready(()),
@@ -5365,6 +5378,7 @@ mod sse_body {
         let body = sse_body(
             items,
             named_frame,
+            EventTypeFilter::Every,
             EventsRoute::Run {
                 run,
                 last_number: Some(seq(6)),
@@ -5401,6 +5415,7 @@ mod sse_body {
         let body = sse_body(
             futures_util::stream::iter(sent.clone()),
             named_frame,
+            EventTypeFilter::Every,
             route,
             None,
             std::future::pending(),
@@ -5415,6 +5430,7 @@ mod sse_body {
         let body = sse_body(
             items,
             named_frame,
+            EventTypeFilter::Every,
             route,
             None,
             std::future::pending(),
@@ -5433,6 +5449,7 @@ mod sse_body {
         let body = sse_body(
             futures_util::stream::iter(sent),
             named_frame,
+            EventTypeFilter::Every,
             EventsRoute::Run {
                 run,
                 last_number: None,
@@ -5456,6 +5473,7 @@ mod sse_body {
         let body = sse_body(
             reader_of(&state, "s1").await,
             named_frame,
+            EventTypeFilter::Every,
             EventsRoute::Session,
             None,
             std::future::ready(()),
@@ -5480,6 +5498,7 @@ mod sse_body {
         let mut body = sse_body(
             reader_of(&state, "s_idle").await,
             named_frame,
+            EventTypeFilter::Every,
             EventsRoute::Session,
             None,
             std::future::pending(),
@@ -5508,6 +5527,7 @@ mod sse_body {
         let mut body = sse_body(
             reader_of(&state, "s_idle").await,
             named_frame,
+            EventTypeFilter::Every,
             EventsRoute::Session,
             None,
             std::future::pending(),
@@ -7974,5 +7994,242 @@ mod idempotency_keys {
                 "{message:?}"
             );
         }
+    }
+}
+
+/// `types` and `skip_types` on the two events routes.
+mod event_type_filters {
+    use aura_events::agent::AgentEvent;
+    use aura_events::{ToolCallId, ToolName};
+
+    use super::*;
+
+    /// A step in which the agent sends the given payload on the run's event
+    /// channel.
+    fn sent_event(payload: AgentEventPayload) -> Step {
+        let event = AgentEvent::single_agent(payload);
+        Step::effect(move |_| {
+            let event = event.clone();
+            async move {
+                aura::run_context::emit(event).await;
+            }
+        })
+    }
+
+    /// A state over the one agent `AGENT`, each of whose runs reasons,
+    /// starts a tool, and answers.
+    fn reasoning_state(stores: &Stores) -> Arc<AppState> {
+        state_over(vec![config(AGENT)], stores, |_, run| {
+            agent_for(
+                run,
+                MockAgent::scripted(vec![
+                    sent_event(AgentEventPayload::Reasoning {
+                        content: "thinking".to_owned(),
+                        task_id: None,
+                    }),
+                    sent_event(AgentEventPayload::ToolStart {
+                        tool_call_id: ToolCallId::new("call_1"),
+                        tool_name: ToolName::new("list_files"),
+                        progress_token: None,
+                        arguments: None,
+                        task_id: None,
+                    }),
+                    Step::item(items::text("answer")),
+                ]),
+            )
+        })
+    }
+
+    /// The `type` of the event a message holds, or `None` for a message that
+    /// holds no event, such as a gap.
+    fn type_of(message: &SseMessage) -> Option<&str> {
+        let payload = &message.data["payload"];
+        let event = match payload["kind"].as_str()? {
+            "agent" => &payload["event"]["payload"],
+            _ => &payload["event"],
+        };
+        event["type"].as_str()
+    }
+
+    /// The type of each message, `gap` for a gap message.
+    fn types_of(messages: &[SseMessage]) -> Vec<&str> {
+        messages
+            .iter()
+            .map(|message| match message.event.as_deref() {
+                Some(name) => name,
+                None => type_of(message).expect("an event has a type"),
+            })
+            .collect()
+    }
+
+    /// The whole run without its reasoning, ending with its ending.
+    #[tokio::test]
+    async fn skip_types_reasoning_leaves_no_reasoning_and_keeps_the_ending() {
+        let stores = Stores::new();
+        let state = reasoning_state(&stores);
+        let run = start(&state, on_session("s1")).await;
+        ended(&state, run).await;
+
+        let response = get(
+            &state,
+            &format!("/aura/runs/{run}/events?skip_types=reasoning"),
+        )
+        .await;
+        assert_event_stream(&response);
+        let messages = SseReader::new(response).rest().await;
+
+        assert_eq!(
+            types_of(&messages),
+            [
+                "accepted",
+                "started",
+                "session_info",
+                "tool_start",
+                "text_delta",
+                "usage",
+                "finished"
+            ]
+        );
+    }
+
+    /// The ending comes through though `types` does not name it, and ends
+    /// the run's stream.
+    #[tokio::test]
+    async fn types_tool_start_still_ends_with_the_ending() {
+        let stores = Stores::new();
+        let state = reasoning_state(&stores);
+        let run = start(&state, on_session("s1")).await;
+        ended(&state, run).await;
+
+        let response = get(&state, &format!("/aura/runs/{run}/events?types=tool_start")).await;
+        let messages = SseReader::new(response).rest().await;
+
+        assert_eq!(types_of(&messages), ["tool_start", "finished"]);
+    }
+
+    /// The session route sends only the types asked for and the ending,
+    /// leaving out its reader's own attach, and a claim and presence asked
+    /// for beside the filter are counted as without it.
+    #[tokio::test]
+    async fn the_session_route_filters_and_still_claims() {
+        let stores = Stores::new();
+        let state = reasoning_state(&stores);
+        let run = start(&state, on_session("s1")).await;
+        ended(&state, run).await;
+
+        let response = get(
+            &state,
+            "/aura/sessions/s1/events?types=tool_start&claim=true&presence=true",
+        )
+        .await;
+        assert_event_stream(&response);
+        assert!(response.headers().contains_key("x-aura-claim-token"));
+        let session = json_body(get(&state, "/aura/sessions/s1").await).await;
+        assert_eq!(
+            session["observers"],
+            json!({ "collecting": 0, "claiming": 1, "present": 1 })
+        );
+        let mut reader = SseReader::new(response);
+        assert_eq!(types_of(&reader.take(2).await), ["tool_start", "finished"]);
+        reader.is_quiet_for(Duration::from_millis(100)).await;
+    }
+
+    /// A reader that resumes after the last event a filtered stream sent
+    /// gets what it has not read with no gap, on the run route and on the
+    /// session route, though the events held back from it lie between.
+    #[tokio::test]
+    async fn a_resume_after_a_filtered_streams_last_event_opens_with_no_gap() {
+        let stores = Stores::new();
+        let state = reasoning_state(&stores);
+        let run = start(&state, on_session("s1")).await;
+        ended(&state, run).await;
+
+        let first_read =
+            SseReader::new(get(&state, &format!("/aura/runs/{run}/events?types=tool_start")).await)
+                .take(1)
+                .await;
+        let tool_start = &first_read[0];
+        assert_eq!(type_of(tool_start), Some("tool_start"));
+        let resumed = SseReader::new(
+            get(
+                &state,
+                &format!(
+                    "/aura/runs/{run}/events?types=tool_start&after_id={}&after_seq={}",
+                    tool_start.data["id"].as_str().expect("an event id"),
+                    tool_start.data["seq"],
+                ),
+            )
+            .await,
+        )
+        .rest()
+        .await;
+        assert_eq!(types_of(&resumed), ["finished"]);
+
+        let ending = resumed.last().expect("the run's ending");
+        let mut reader = SseReader::new(
+            get(
+                &state,
+                &format!(
+                    "/aura/sessions/s1/events?types=tool_start&after_id={}&after_seq={}",
+                    ending.data["id"].as_str().expect("an event id"),
+                    ending.data["seq"],
+                ),
+            )
+            .await,
+        );
+        let second_run = start_next(&state, || on_session("s1")).await;
+        let next = reader.take(2).await;
+        assert_eq!(types_of(&next), ["tool_start", "finished"]);
+        assert_eq!(next[0].data["run_id"], json!(second_run.to_string()));
+    }
+
+    /// Both parameters, an empty list and a name no event has are a 400 on
+    /// both events routes, for `GET` and `HEAD`, and nothing is written to
+    /// the session's journal.
+    #[tokio::test]
+    async fn types_that_do_not_parse_are_400_and_write_nothing() {
+        let stores = Stores::new();
+        let state = reasoning_state(&stores);
+        let run = start(&state, on_session("s1")).await;
+        ended(&state, run).await;
+        let s1 = session_id("s1");
+        let newest = || async {
+            stores
+                .journals
+                .latest(&s1)
+                .await
+                .expect("the journal store answers")
+        };
+        let before = newest().await;
+
+        for (query, words) in [
+            (
+                "types=tool_start&skip_types=reasoning",
+                "`types` and `skip_types`",
+            ),
+            ("types=", "`types` names no event type"),
+            ("skip_types=thinking", "`skip_types` names `thinking`"),
+        ] {
+            for uri in [
+                format!("/aura/sessions/s1/events?{query}"),
+                format!("/aura/runs/{run}/events?{query}"),
+            ] {
+                let (status, message, kind) = refusal(get(&state, &uri).await).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+                assert_eq!(kind, "invalid_request_error", "{uri}");
+                assert!(message.contains(words), "{uri}: {message}");
+                let head = send(
+                    &state,
+                    Request::head(&uri).body(Body::empty()).expect("a request"),
+                )
+                .await;
+                assert_eq!(head.status(), StatusCode::BAD_REQUEST, "HEAD {uri}");
+            }
+        }
+
+        // A detach would be written after the response, so wait a moment
+        // for one before checking that none was written.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(newest().await, before, "nothing was written to the session");
     }
 }

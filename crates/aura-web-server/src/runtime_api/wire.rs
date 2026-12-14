@@ -11,6 +11,7 @@ use aura::runtime::{
 };
 use aura::session_store::{RunDetails, RunStatus};
 use aura_events::claim::ClaimToken;
+use aura_events::event_types::{EventTypeFilter, InvalidEventTypes};
 use aura_events::header_names::IDEMPOTENCY_KEY;
 use aura_events::idempotency::{IdempotencyKey, MalformedIdempotencyKey};
 use aura_events::run::{
@@ -365,6 +366,8 @@ pub struct SessionEventsQuery {
     pub claim: bool,
     /// Whether the client can answer a prompt.
     pub presence: bool,
+    /// The types of event the client asks to be sent.
+    pub event_types: EventTypeFilter,
 }
 
 /// A [`SessionEventsQuery`] as the client sends it.
@@ -377,16 +380,22 @@ struct SessionEventsQueryOnWire {
     claim: bool,
     #[serde(default)]
     presence: bool,
+    types: Option<String>,
+    skip_types: Option<String>,
 }
 
 impl TryFrom<SessionEventsQueryOnWire> for SessionEventsQuery {
-    type Error = IncompleteAfter;
+    type Error = InvalidEventsQuery;
 
-    fn try_from(query: SessionEventsQueryOnWire) -> Result<Self, IncompleteAfter> {
+    fn try_from(query: SessionEventsQueryOnWire) -> Result<Self, InvalidEventsQuery> {
         Ok(Self {
             after: event_from_after_pair(query.after_id, query.after_seq)?,
             claim: query.claim,
             presence: query.presence,
+            event_types: EventTypeFilter::from_types_pair(
+                query.types.as_deref(),
+                query.skip_types.as_deref(),
+            )?,
         })
     }
 }
@@ -397,6 +406,8 @@ impl TryFrom<SessionEventsQueryOnWire> for SessionEventsQuery {
 pub struct RunEventsQuery {
     /// The last event the client saw on the stream of the run's session.
     pub after: Option<SessionEventRef>,
+    /// The types of event the client asks to be sent.
+    pub event_types: EventTypeFilter,
 }
 
 /// A [`RunEventsQuery`] as the client sends it.
@@ -405,16 +416,31 @@ pub struct RunEventsQuery {
 struct RunEventsQueryOnWire {
     after_id: Option<SessionEventId>,
     after_seq: Option<SequenceNumber>,
+    types: Option<String>,
+    skip_types: Option<String>,
 }
 
 impl TryFrom<RunEventsQueryOnWire> for RunEventsQuery {
-    type Error = IncompleteAfter;
+    type Error = InvalidEventsQuery;
 
-    fn try_from(query: RunEventsQueryOnWire) -> Result<Self, IncompleteAfter> {
+    fn try_from(query: RunEventsQueryOnWire) -> Result<Self, InvalidEventsQuery> {
         Ok(Self {
             after: event_from_after_pair(query.after_id, query.after_seq)?,
+            event_types: EventTypeFilter::from_types_pair(
+                query.types.as_deref(),
+                query.skip_types.as_deref(),
+            )?,
         })
     }
+}
+
+/// Why an events query does not parse.
+#[derive(Debug, thiserror::Error)]
+enum InvalidEventsQuery {
+    #[error(transparent)]
+    IncompleteAfter(#[from] IncompleteAfter),
+    #[error(transparent)]
+    EventTypes(#[from] InvalidEventTypes),
 }
 
 /// An events query that gives one of `after_id` and `after_seq` without
@@ -696,6 +722,10 @@ mod tests {
     use aura_events::run::LivenessPolicy;
     use serde_json::json;
 
+    use std::collections::BTreeSet;
+
+    use aura_events::event_types::{EventType, EventTypeFilter};
+
     use super::{
         CancelRunRequest, ListRunsQuery, ListSessionsQuery, RunEventsQuery, RunMetadata,
         RunTimeout, RunTimeoutOutOfRange, SessionEventsQuery, StartLivenessPolicy, StartRunRequest,
@@ -975,6 +1005,63 @@ mod tests {
                     message.contains("`after_id` and `after_seq`"),
                     "`{query}`: {message}"
                 );
+            }
+        }
+    }
+
+    /// The given names as a set of event types. Panics on a name that is
+    /// not one.
+    fn event_types(names: &[&str]) -> BTreeSet<EventType> {
+        names
+            .iter()
+            .map(|name| EventType::known(name).unwrap_or_else(|| panic!("`{name}` is a type")))
+            .collect()
+    }
+
+    /// `types` and `skip_types` read on both events routes, as a list
+    /// separated by commas, and a query with neither sends every event.
+    #[test]
+    fn an_events_query_reads_types_or_skip_types() {
+        let only = EventTypeFilter::Only(event_types(&["reasoning", "finished"]));
+        let all_but = EventTypeFilter::AllBut(event_types(&["text_delta"]));
+        for (query, filter) in [
+            ("", EventTypeFilter::Every),
+            ("types=reasoning,finished", only),
+            ("skip_types=text_delta", all_but),
+        ] {
+            let session = parsed::<SessionEventsQuery>(query).expect("the query parses");
+            let run = parsed::<RunEventsQuery>(query).expect("the query parses");
+            assert_eq!(session.event_types, filter, "`{query}`");
+            assert_eq!(run.event_types, filter, "`{query}`");
+        }
+    }
+
+    /// Both parameters at once, an empty list, an empty name in a list, a
+    /// name no event has, and a parameter given twice are refused on both
+    /// events routes, with a message that names the parameter.
+    #[test]
+    fn an_events_query_refuses_types_it_cannot_parse() {
+        for (query, words) in [
+            (
+                "types=reasoning&skip_types=text_delta",
+                "`types` and `skip_types`",
+            ),
+            ("types=", "`types` names no event type"),
+            ("skip_types=", "`skip_types` names no event type"),
+            ("types=reasoning,,finished", "`types` names ``"),
+            ("skip_types=thinking", "`skip_types` names `thinking`"),
+            ("types=unknown", "`types` names `unknown`"),
+            ("types=Reasoning", "`types` names `Reasoning`"),
+            ("types=reasoning&types=finished", "duplicate field `types`"),
+        ] {
+            for refusal in [
+                parsed::<SessionEventsQuery>(query).map(drop),
+                parsed::<RunEventsQuery>(query).map(drop),
+            ] {
+                let message = refusal
+                    .expect_err(&format!("`{query}` is refused"))
+                    .body_text();
+                assert!(message.contains(words), "`{query}`: {message}");
             }
         }
     }

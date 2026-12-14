@@ -32,6 +32,7 @@ use aura::runtime::{
 };
 use aura::session_store::SessionStoreError;
 use aura_events::claim::{ClaimToken, MalformedClaimToken};
+use aura_events::event_types::EventTypeFilter;
 use aura_events::events_stream::StreamClosingReason;
 use aura_events::header_names::{CLAIM_TOKEN, IDEMPOTENCY_KEY};
 use aura_events::idempotency::MalformedIdempotencyKey;
@@ -215,7 +216,13 @@ async fn session_events(
     let attach = query.attach(from, claim_token.clone());
     match state.runtime.attach(&id, attach).await {
         Ok(subscription) => {
-            let mut response = event_stream(&state, subscription, last_seen, EventsRoute::Session);
+            let mut response = event_stream(
+                &state,
+                subscription,
+                last_seen,
+                EventsRoute::Session,
+                query.event_types.clone(),
+            );
             if query.claim {
                 let token = HeaderValue::from_str(&claim_token.hyphenated())
                     .expect("a hyphenated UUID is a header value");
@@ -547,9 +554,12 @@ async fn run_events(
     query: Result<Query<RunEventsQuery>, QueryRejection>,
 ) -> Response {
     match run_events_for_request(&state, id, &headers, query).await {
-        ControlFlow::Continue((last_seen, route, items)) => {
-            event_stream(&state, items, last_seen, route)
-        }
+        ControlFlow::Continue(RunEventsRequest {
+            last_seen,
+            route,
+            run_events,
+            event_types,
+        }) => event_stream(&state, run_events, last_seen, route, event_types),
         ControlFlow::Break(response) => response,
     }
 }
@@ -580,16 +590,16 @@ async fn head_run_events(
 /// - for a run with nothing left to read, what [`run_read_through_response`]
 ///   answers.
 ///
-/// Otherwise returns `Continue` with the reader's last event, the route,
-/// which names the run, the number of the last event to send (`None` when
+/// Otherwise returns `Continue` with the request and the run's events. Its
+/// route names the run, the number of the last event to send (`None` when
 /// the read follows a live run to its ending) and whether the run's facts
-/// hold its ending, and the run's events.
+/// hold its ending.
 async fn run_events_for_request(
     state: &AppState,
     id: Result<Path<RunId>, PathRejection>,
     headers: &HeaderMap,
     query: Result<Query<RunEventsQuery>, QueryRejection>,
-) -> ControlFlow<Response, (LastSeenEvent, EventsRoute, JournalSubscription)> {
+) -> ControlFlow<Response, RunEventsRequest> {
     match claim_token_from_headers(headers) {
         Ok(None) => {}
         Ok(Some(_)) => {
@@ -646,7 +656,24 @@ async fn run_events_for_request(
         last_number: range.to.map(|event| event.seq),
         ending_on_record: snapshot.facts().run().status.is_terminal(),
     };
-    ControlFlow::Continue((last_seen, route, items))
+    ControlFlow::Continue(RunEventsRequest {
+        last_seen,
+        route,
+        run_events: items,
+        event_types: query.event_types,
+    })
+}
+
+/// A run events request, parsed and checked, with the run's events read
+/// for it.
+struct RunEventsRequest {
+    last_seen: LastSeenEvent,
+    route: EventsRoute,
+    /// The part of the session's stream that holds the run's events the
+    /// reader has not seen.
+    run_events: JournalSubscription,
+    /// The types of event the reader asks to be sent.
+    event_types: EventTypeFilter,
 }
 
 /// The response for a reader that has read the whole of the run the given
@@ -809,15 +836,16 @@ async fn lost_events_response(
 
 /// The SSE response of an events route. Each of the given items of a
 /// session's stream goes through [`events::item_for_clients`], and
-/// [`events::sse_body`] sends them with the envelope frame and the
-/// server's heartbeat. When the session's journal does not have the
-/// reader's last event, the items open with one gap
+/// [`events::sse_body`] sends those the given filter lets through with the
+/// envelope frame and the server's heartbeat. When the session's journal
+/// does not have the reader's last event, the items open with one gap
 /// ([`events::opened_with_gap`]).
 fn event_stream(
     state: &Arc<AppState>,
     items: impl Stream<Item = JournalItem> + Send + 'static,
     last_seen: LastSeenEvent,
     route: EventsRoute,
+    event_types: EventTypeFilter,
 ) -> Response {
     let opened_after = match &last_seen {
         LastSeenEvent::Found(event) => Some(SessionEventRef::from(&**event)),
@@ -837,6 +865,7 @@ fn event_stream(
     let body = events::sse_body(
         items,
         events::envelope_frame,
+        event_types,
         route,
         opened_after,
         shutdown_with_no_run_going(state),
