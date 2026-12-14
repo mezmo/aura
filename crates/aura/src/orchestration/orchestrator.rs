@@ -599,8 +599,6 @@ pub struct Orchestrator {
 
     /// Run-scoped park guard (park mode).
     park_guard: Option<Arc<ParkGuard>>,
-
-    pub(super) run_tools: crate::builder::RunToolFactory,
 }
 
 /// The task and worker a stream's reasoning is attributed to.
@@ -956,19 +954,17 @@ impl Orchestrator {
             usage_state: crate::UsageState::new(),
             outer_budget: None,
             park_guard,
-            run_tools: crate::builder::no_run_tools(),
         })
     }
 
     /// The tools a worker executes itself beside its MCP tools: `wait_for`
-    /// when an MCP manager exists, plus fresh instances of the run's own
-    /// tools. Called once per worker built, with that worker's labels.
+    /// when an MCP manager exists. Called once per worker built, with that
+    /// worker's labels.
     fn worker_own_tools(
         &self,
         worker: &crate::metrics::AgentLabels,
     ) -> Vec<Box<dyn rig::tool::ToolDyn>> {
-        let mut tools: Vec<Box<dyn rig::tool::ToolDyn>> = self
-            .mcp_manager
+        self.mcp_manager
             .as_ref()
             .map(|mcp| {
                 vec![Box::new(super::tools::wait_for::WaitForTool::new(
@@ -976,16 +972,7 @@ impl Orchestrator {
                     Arc::clone(mcp),
                 )) as Box<dyn rig::tool::ToolDyn>]
             })
-            .unwrap_or_default();
-        tools.extend((self.run_tools)());
-        tools
-    }
-
-    /// The names of the run's own tools, as the planner lists them under
-    /// every worker: the planner sees names only, so it costs one throwaway
-    /// build of the tools.
-    fn run_tool_names(&self) -> Vec<String> {
-        (self.run_tools)().iter().map(|tool| tool.name()).collect()
+            .unwrap_or_default()
     }
 
     /// Tokens every call of a worker carries before its task prompt: the
@@ -2864,7 +2851,6 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     .collect()
             })
             .unwrap_or_default();
-        names.extend(self.run_tool_names());
 
         // Remove duplicates while preserving order
         let mut seen = std::collections::HashSet::new();
@@ -2873,14 +2859,10 @@ Assign tasks to the worker whose tools best match the required operations."#,
         names
     }
 
-    /// Every tool's parameter schema by name, for the coordinator's
-    /// `inspect_tool_params`: the MCP tools' schemas when a manager exists,
-    /// plus the run's own tools' definitions, which are built once and
-    /// asked for their definition since a `ToolDyn` yields it
-    /// asynchronously.
-    async fn get_all_tool_schemas(&self) -> std::collections::HashMap<String, serde_json::Value> {
-        let mut schemas: std::collections::HashMap<String, serde_json::Value> = self
-            .mcp_manager
+    /// Every MCP tool's parameter schema by name, for the coordinator's
+    /// `inspect_tool_params`; empty when no MCP manager exists.
+    fn get_all_tool_schemas(&self) -> std::collections::HashMap<String, serde_json::Value> {
+        self.mcp_manager
             .as_ref()
             .map(|mcp_manager| {
                 mcp_manager
@@ -2888,12 +2870,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     .map(|tool| (tool.name().to_string(), tool.input_schema()))
                     .collect()
             })
-            .unwrap_or_default();
-        for tool in (self.run_tools)() {
-            let definition = tool.definition(String::new()).await;
-            schemas.insert(definition.name, definition.parameters);
-        }
-        schemas
+            .unwrap_or_default()
     }
 
     /// Resolve which tools each worker can access based on their mcp_filter.
@@ -2919,7 +2896,6 @@ Assign tasks to the worker whose tools best match the required operations."#,
             .map(|m| m.all_tools())
             .unwrap_or_default();
         let mut worker_tools = std::collections::HashMap::new();
-        let run_tool_names = self.run_tool_names();
 
         for (worker_name, worker_config) in &self.config.workers {
             // Omitted filter = every MCP tool (backwards compatibility);
@@ -2940,8 +2916,6 @@ Assign tasks to the worker whose tools best match the required operations."#,
             for store_name in &worker_config.vector_stores {
                 matching_tools.push(format!("vector_search_{}", store_name));
             }
-            // The run's own tools reach every worker, filter or not.
-            matching_tools.extend(run_tool_names.iter().cloned());
 
             worker_tools.insert(worker_name.clone(), matching_tools);
         }
@@ -3164,7 +3138,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
 
         // Capture tool information for reconnaissance tools
         let tool_names = self.get_all_tool_names();
-        let tool_schemas = self.get_all_tool_schemas().await;
+        let tool_schemas = self.get_all_tool_schemas();
 
         // Create reconnaissance tools
         let list_tool = ListToolsTool::new(tool_names);
@@ -8918,80 +8892,6 @@ mod tests {
     /// `park_enabled` requires the flag AND the conversational route — the
     /// webhook arm of park mode is out of V1 scope.
     #[tokio::test]
-    async fn workers_get_fresh_instances_of_the_run_tools() {
-        use rig::tool::Tool as _;
-
-        #[derive(Debug, serde::Deserialize)]
-        struct NoArgs {}
-        struct Marker;
-        impl rig::tool::Tool for Marker {
-            const NAME: &'static str = "run_marker";
-            type Error = std::convert::Infallible;
-            type Args = NoArgs;
-            type Output = String;
-            async fn definition(&self, _p: String) -> rig::completion::ToolDefinition {
-                rig::completion::ToolDefinition {
-                    name: Self::NAME.to_owned(),
-                    description: String::new(),
-                    parameters: serde_json::json!({"type": "object"}),
-                }
-            }
-            async fn call(&self, _a: Self::Args) -> Result<Self::Output, Self::Error> {
-                Ok(String::new())
-            }
-        }
-
-        let mut orchestrator = Orchestrator::new(AgentBuildContext::default())
-            .await
-            .unwrap();
-        assert!(
-            orchestrator
-                .worker_own_tools(&crate::metrics::AgentLabels::main("worker"))
-                .is_empty()
-        );
-
-        let built = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = Arc::clone(&built);
-        orchestrator.run_tools = Arc::new(move || {
-            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            vec![Box::new(Marker) as Box<dyn rig::tool::ToolDyn>]
-        });
-        let first = orchestrator.worker_own_tools(&crate::metrics::AgentLabels::main("worker"));
-        let second = orchestrator.worker_own_tools(&crate::metrics::AgentLabels::main("worker"));
-        assert_eq!(first.len(), 1);
-        assert_eq!(first[0].name(), Marker::NAME);
-        assert_eq!(second[0].name(), Marker::NAME);
-        assert_eq!(built.load(std::sync::atomic::Ordering::SeqCst), 2);
-
-        // The planner's inventory lists them under a worker that has no MCP
-        // tools at all, and the recon tool's name list carries them too.
-        let worker: aura_config::WorkerConfig = serde_json::from_value(serde_json::json!({
-            "description": "searches",
-            "preamble": "You search.",
-            "mcp_filter": []
-        }))
-        .unwrap();
-        orchestrator
-            .config
-            .workers
-            .insert("finder".to_owned(), worker);
-        let inventory = orchestrator.resolve_worker_tools();
-        assert_eq!(inventory["finder"], vec![Marker::NAME.to_owned()]);
-        assert!(
-            orchestrator
-                .get_all_tool_names()
-                .contains(&Marker::NAME.to_owned())
-        );
-        let schemas = orchestrator.get_all_tool_schemas().await;
-        assert_eq!(schemas[Marker::NAME], serde_json::json!({"type": "object"}));
-        assert!(
-            orchestrator
-                .build_workers_section_with_tools()
-                .contains("Tools: run_marker")
-        );
-    }
-
-    #[tokio::test]
     async fn park_enabled_requires_flag_and_conversational_route() {
         fn hitl_build_context(park_enabled: bool, conversational: bool) -> AgentBuildContext {
             let mut build_context = AgentBuildContext::default();
@@ -9853,80 +9753,6 @@ mod tests {
                 .await
                 .is_err(),
             "no further approval events fire after the sweep"
-        );
-    }
-
-    /// The gate `create_worker` builds reaches a worker's native run tools.
-    /// Nothing here sets `hitl_gate_layer`, so this fails if `create_worker`
-    /// stops wiring the layer. The run tool takes the gated name, and the
-    /// scripted model calls it on the loop's final turn, as in the depth
-    /// exhaustion test below, so the parked call is cancelled with the task.
-    #[tokio::test]
-    async fn a_worker_run_tool_named_by_hitl_parks_instead_of_running() {
-        let _serial = WORKER_OVERRIDE_LOCK.lock().await;
-        let dir = tempfile::tempdir().unwrap();
-        let (mut orchestrator, store, _registry, request_id) =
-            override_park_orchestrator(dir.path(), 1).await;
-        let (run, mut events) =
-            crate::run_context::RunContext::channel(request_id.parse().expect("a run id"));
-
-        let run_tool_invocations: Arc<std::sync::Mutex<Vec<test_rig::ToolInvocation>>> =
-            Arc::new(std::sync::Mutex::new(Vec::new()));
-        orchestrator.run_tools = Arc::new({
-            let invocations = Arc::clone(&run_tool_invocations);
-            move || {
-                vec![
-                    Box::new(test_rig::RecordingTool::new(Arc::clone(&invocations)))
-                        as Box<dyn rig::tool::ToolDyn>,
-                ]
-            }
-        });
-        let setup_tool = Box::new(
-            test_rig::RecordingTool::new(Arc::new(std::sync::Mutex::new(Vec::new())))
-                .with_name("setup_tool"),
-        ) as Box<dyn rig::tool::ToolDyn>;
-        test_rig::install_worker_overrides(vec![WorkerOverride {
-            model: test_rig::ScriptedCompletionModel::new(vec![
-                ScriptedTurn::tool_calls(vec![ScriptedToolCall::new(
-                    "call_s0",
-                    "setup_tool",
-                    serde_json::json!({"step": 1}),
-                )]),
-                ScriptedTurn::tool_calls(vec![ScriptedToolCall::new(
-                    "call_s1",
-                    "setup_tool",
-                    serde_json::json!({"step": 2}),
-                )]),
-                ScriptedTurn::tool_calls(vec![
-                    ScriptedToolCall::new(
-                        "call_2",
-                        test_rig::ECHO_TOOL_NAME,
-                        serde_json::json!({"namespace": "prod"}),
-                    )
-                    .with_call_id("call_id_2"),
-                ]),
-            ]),
-            extra_tools: vec![setup_tool],
-        }]);
-
-        let mut plan = Plan::new("Deploy");
-        plan.add_task(Task::new(0, "Gated apply", "r").with_worker("operations"));
-        let params = TaskExecutionParams {
-            task_description: "apply the manifest",
-            task_context: &None,
-            worker_name: Some("operations"),
-        };
-        let (emitter, _event_rx) = unobserved_emitter(32);
-        let result = crate::run_context::with_run(
-            Arc::clone(&run),
-            orchestrator.execute_task(0, &params, Some(&emitter), None, None),
-        )
-        .await;
-
-        assert_orphaned(result, &store, &mut events, 1, "MaxDepthError").await;
-        assert!(
-            run_tool_invocations.lock().unwrap().is_empty(),
-            "the gated run tool must never have run"
         );
     }
 

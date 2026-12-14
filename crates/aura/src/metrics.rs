@@ -21,7 +21,6 @@ use std::time::Duration;
 pub enum Ingress {
     Http,
     A2a,
-    Slack,
 }
 
 impl Ingress {
@@ -29,7 +28,6 @@ impl Ingress {
         match self {
             Ingress::Http => "http",
             Ingress::A2a => "a2a",
-            Ingress::Slack => "slack",
         }
     }
 }

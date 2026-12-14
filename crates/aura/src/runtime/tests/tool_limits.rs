@@ -55,7 +55,7 @@ fn tool_limits(toml: &str) -> ToolLimits {
 }
 
 /// A prepared agent over a model playing `turns`, with `tools` as its
-/// native run tools behind the tool limits `limits`, placed as `prepare`
+/// native tools behind the tool limits `limits`, placed as `prepare`
 /// places them. The slot it hands back holds each run the agent serves.
 async fn limited_agent(
     limits: ToolLimits,

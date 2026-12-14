@@ -3951,15 +3951,9 @@ mod starts {
 
     /// The start the handler builds, before it goes to the runtime.
     #[tokio::test]
-    async fn the_start_carries_the_headers_the_run_tools_and_the_servers_timeout() {
-        let mut poster = config("poster");
-        poster.agent.enable_slack_tools = true;
-        let mut state = AppState::for_tests(vec![poster]);
+    async fn the_start_carries_the_headers_and_the_servers_timeout() {
+        let mut state = AppState::for_tests(vec![config("poster")]);
         state.streaming_timeout_secs = 900;
-        state.slack_api = Some(crate::slack::SlackApi::new(
-            crate::slack::BotToken::new("xoxb-bot".to_owned()).expect("a bot token"),
-            crate::slack::AppToken::new("xapp-app".to_owned()).expect("an app token"),
-        ));
         let mut headers = axum::http::HeaderMap::new();
         headers.insert("x-tenant", "acme".parse().expect("a header value"));
         let request = |body: Value| -> super::super::StartRunRequest {
@@ -3983,8 +3977,6 @@ mod starts {
                 .map(String::as_str),
             Some("acme")
         );
-        let tool_names: Vec<String> = (start.run_tools)().iter().map(|tool| tool.name()).collect();
-        assert_eq!(tool_names, [crate::slack::POST_TOOL_NAME]);
         assert_eq!(start.target, RunTarget::Fresh);
         assert_eq!(start.prompt, "q");
         assert_eq!(start.history, RunHistory::Supplied(Vec::new()));

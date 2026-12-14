@@ -59,8 +59,7 @@ pub mod vector_store;
 pub mod webhook_utils;
 
 pub use builder::{
-    Agent, AgentBuilder, BeginRunError, FilesystemTools, PreparedAgent, RunToolFactory,
-    build_streaming_agent, build_streaming_agent_with_tools, no_run_tools,
+    Agent, AgentBuilder, BeginRunError, FilesystemTools, PreparedAgent, build_streaming_agent,
 };
 pub use config::{AgentBuildContext, RunId, SessionId, ToolContextFactory};
 pub use conversation::{Conversation, LANES_PER_CONVERSATION, Lane, LaneNumber, RunSession};

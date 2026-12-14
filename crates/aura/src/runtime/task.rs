@@ -802,7 +802,6 @@ async fn execute_accepted(
     let StartRun {
         req_headers,
         client_tools,
-        run_tools,
         prompt,
         prompt_author,
         history,
@@ -884,7 +883,6 @@ async fn execute_accepted(
                     run_id: record.id,
                     req_headers: req_headers.as_ref(),
                     client_tools,
-                    run_tools,
                     skill_recorder: skill_recorder.clone(),
                     mcp_servers_for_run: mcp_servers.for_run(),
                 },

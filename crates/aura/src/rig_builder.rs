@@ -8,10 +8,7 @@
 //! handles request-scoped MCP header resolution (`headers_from_request`) so the
 //! web server can inject per-request credentials into MCP calls.
 
-use crate::builder::{
-    Agent, ClientTool, PreparedAgent, RunToolFactory, build_streaming_agent_with_tools,
-    no_run_tools,
-};
+use crate::builder::{Agent, ClientTool, PreparedAgent, build_streaming_agent};
 use crate::config::{AgentBuildContext, RunId, SessionId, WorkerSkills};
 use crate::error::BuilderError;
 use crate::forwarded_headers::ForwardedHeaders;
@@ -231,35 +228,13 @@ impl RigBuilder {
         client_tools: Option<Vec<ClientTool>>,
         run_id: Option<RunId>,
     ) -> Result<Arc<dyn StreamingAgent>, BuilderError> {
-        self.build_streaming_agent_with_tools(
-            req_headers,
-            session_id,
-            client_tools,
-            run_id,
-            no_run_tools(),
-        )
-        .await
-    }
-
-    /// [`Self::build_streaming_agent_with_headers`] plus `run_tools`: a
-    /// factory for rig tools the agent executes itself that exist for this
-    /// one run, called once per agent built (see
-    /// [`build_streaming_agent_with_tools`]).
-    pub async fn build_streaming_agent_with_tools(
-        &self,
-        req_headers: Option<&HashMap<String, String>>,
-        session_id: Option<SessionId>,
-        client_tools: Option<Vec<ClientTool>>,
-        run_id: Option<RunId>,
-        run_tools: RunToolFactory,
-    ) -> Result<Arc<dyn StreamingAgent>, BuilderError> {
         let mut build_context = self.discovered_build_context(req_headers)?;
         resolve_mcp_headers(&mut build_context, req_headers);
         build_context.session_id = session_id;
         build_context.run_id = run_id;
         build_context.skill_recorder = self.skill_recorder.clone();
 
-        build_streaming_agent_with_tools(&build_context, client_tools, run_tools)
+        build_streaming_agent(&build_context, client_tools)
             .await
             .map_err(|e| BuilderError::AgentError(format!("Failed to build streaming agent: {e}")))
     }

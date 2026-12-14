@@ -363,7 +363,6 @@ fn start_for_request(
         fail_on_agent_mismatch: request.fail_on_agent_mismatch,
         req_headers: Some(aura::headers_an_agent_may_see(headers)),
         client_tools,
-        run_tools: aura::no_run_tools(),
         claim_token,
         idempotency_key,
         target,

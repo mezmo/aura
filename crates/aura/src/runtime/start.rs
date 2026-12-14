@@ -12,7 +12,7 @@ use aura_events::webhooks::Webhook;
 use aura_events::{RunId, SessionId};
 use rig::completion::Message;
 
-use crate::builder::{ClientTool, RunToolFactory, no_run_tools};
+use crate::builder::ClientTool;
 use crate::conversation::{Conversation, LANES_PER_CONVERSATION, LaneNumber, RunSession};
 use crate::session_store::SessionStoreError;
 
@@ -30,8 +30,6 @@ pub struct StartRun {
     pub req_headers: Option<HashMap<String, String>>,
     /// Tools the client executes.
     pub client_tools: Option<Vec<ClientTool>>,
-    /// Tools the agent executes that exist for this run only.
-    pub run_tools: RunToolFactory,
     pub target: RunTarget,
     pub prompt: String,
     /// Who wrote the prompt.
@@ -147,7 +145,7 @@ impl std::fmt::Debug for Caller {
 
 impl StartRun {
     /// A run of `prompt`, by no named author, on a new session with the
-    /// default agent, no history, no extra tools, no timeout, the default liveness, refused on
+    /// default agent, no history, no timeout, the default liveness, refused on
     /// a busy session, with `fail_on_agent_mismatch` off, and no
     /// instructions, MCP servers, client tools or webhooks of its own, claim
     /// token or idempotency key.
@@ -157,7 +155,6 @@ impl StartRun {
             fail_on_agent_mismatch: false,
             req_headers: None,
             client_tools: None,
-            run_tools: no_run_tools(),
             target: RunTarget::Fresh,
             prompt: prompt.into(),
             prompt_author: None,

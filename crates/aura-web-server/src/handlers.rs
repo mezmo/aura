@@ -2,7 +2,7 @@ use a2a::VERSION;
 use aura::RigBuilder;
 use aura::{ResponseContent, StreamingAgent, UsageState};
 use aura_events::claim::ClaimToken;
-use aura_events::{AgentInfo, NativeToolOverview, ServerInfo};
+use aura_events::{AgentInfo, ServerInfo};
 use axum::Json;
 use axum::body::Body;
 use axum::extract::{Query, State};
@@ -464,7 +464,6 @@ pub(crate) async fn start_run(
                 fail_on_agent_mismatch: false,
                 req_headers: Some(headers),
                 client_tools,
-                run_tools: state.run_tools(&config),
                 target: RunTarget::Conversation { chat: chat.clone() },
                 prompt,
                 // A chat request's `name` on a message is not read as its
@@ -1160,7 +1159,7 @@ pub async fn prepare_request(
     // Client-side tools go only to a single agent whose config sets
     // `[agent].enable_client_tools`: the single-agent branch below checks the
     // opt-in, and `prepare_agent` applies `client_tool_filter`. An orchestrated
-    // config gets none, since `build_streaming_agent_with_tools` drops them
+    // config gets none, since `build_streaming_agent` drops them
     // with a warning. `has_client_tools` here is a *transport* flag — it tells
     // the streaming layer to keep assistant tool_calls in chat history and emit
     // `finish_reason: "tool_calls"` when one fires.
@@ -1202,9 +1201,8 @@ pub async fn prepare_request(
     validate_hitl_delivery_mode(&config, req)?;
 
     // Tools the server executes for the agent: the deployment's (CLI tools in
-    // standalone mode) and the run's (Slack tools for an opted-in agent).
+    // standalone mode).
     let additional_tools = (data.additional_tools)();
-    let run_tools = data.run_tools(&config);
 
     // Convert request-supplied client tool definitions once; both paths use them.
     let client_tools_vec: Option<Vec<aura::builder::ClientTool>> = req
@@ -1242,12 +1240,11 @@ pub async fn prepare_request(
                 .with_hitl_hmac(data.hitl_webhook_hmac.clone())
                 .with_skill_recorder(skill_recorder.clone());
             let agent = builder
-                .build_streaming_agent_with_tools(
+                .build_streaming_agent_with_headers(
                     Some(req_headers_map),
                     Some(chat_session_id.clone()),
                     client_tools_vec.clone(),
                     Some(run_id),
-                    run_tools,
                 )
                 .await
                 .map_err(|e| {
@@ -1267,8 +1264,6 @@ pub async fn prepare_request(
             let builder = RigBuilder::new(config.clone(), data.pending_approvals.clone())
                 .with_hitl_hmac(data.hitl_webhook_hmac.clone())
                 .with_skill_recorder(skill_recorder.clone());
-            let mut additional_tools = additional_tools;
-            additional_tools.extend(run_tools());
             let agent = build_agent_for_request(
                 builder,
                 req_headers_map,
@@ -2224,19 +2219,6 @@ impl ToolDetail {
     }
 }
 
-/// Name and description of each tool `factory` builds, for `/aura/info`.
-async fn native_tool_overviews(factory: aura::RunToolFactory) -> Vec<NativeToolOverview> {
-    let mut tools = Vec::new();
-    for tool in factory() {
-        let definition = tool.definition(String::new()).await;
-        tools.push(NativeToolOverview {
-            name: definition.name,
-            description: Some(definition.description),
-        });
-    }
-    tools
-}
-
 /// `GET /aura/info`: aura-native introspection. Off `/v1/` to keep the OpenAI surface clean.
 ///
 /// `?detail=tools` (or `tools:summary`) additionally connects to every visible
@@ -2263,20 +2245,10 @@ pub async fn info(
     } else {
         let req_headers = aura::headers_an_agent_may_see(&headers);
 
-        let req_headers = &req_headers;
-        let state = &state;
-        let mut agents: Vec<AgentInfo> =
-            futures_util::future::join_all(visible.map(|config| async move {
-                let mut info = aura::agent_info_with_tools(
-                    config,
-                    Some(req_headers),
-                    INFO_TOOL_DISCOVERY_TIMEOUT,
-                )
-                .await;
-                info.tools = native_tool_overviews(state.run_tools(config)).await;
-                info
-            }))
-            .await;
+        let mut agents: Vec<AgentInfo> = futures_util::future::join_all(visible.map(|config| {
+            aura::agent_info_with_tools(config, Some(&req_headers), INFO_TOOL_DISCOVERY_TIMEOUT)
+        }))
+        .await;
 
         if detail == ToolDetail::Summary {
             agents.iter_mut().for_each(aura::summarize_tools);
@@ -3261,18 +3233,7 @@ model = "gpt-4o"
         configs: Vec<aura_config::Config>,
         default_agent: Option<&str>,
     ) -> Arc<AppState> {
-        info_state(configs, default_agent, None)
-    }
-
-    fn info_state(
-        configs: Vec<aura_config::Config>,
-        default_agent: Option<&str>,
-        slack_api: Option<crate::slack::SlackApi>,
-    ) -> Arc<AppState> {
-        let mut state =
-            AppState::for_tests(configs).with_default_agent(default_agent.map(str::to_owned));
-        state.slack_api = slack_api;
-        Arc::new(state)
+        Arc::new(AppState::for_tests(configs).with_default_agent(default_agent.map(str::to_owned)))
     }
 
     async fn parse_info_response(resp: Response) -> ServerInfo {
@@ -3515,56 +3476,6 @@ url = "http://127.0.0.1:9"
         let server = &body["agents"][0]["mcp_servers"]["dead"];
         assert_eq!(server["transport"], "http_streamable");
         assert!(server.get("tools").is_none(), "{body}");
-    }
-
-    /// The post tool is listed under the agent that opted in, only while the
-    /// server has a Slack client, and never without `detail`.
-    #[tokio::test]
-    async fn test_info_lists_slack_tools_for_opted_in_agents_only() {
-        let configs = || {
-            vec![
-                info_config("poster", "enable_slack_tools = true", ""),
-                solo_info_config("quiet"),
-            ]
-        };
-        let api = crate::slack::SlackApi::new(
-            crate::slack::BotToken::new("xoxb-t".to_owned()).unwrap(),
-            crate::slack::AppToken::new("xapp-t".to_owned()).unwrap(),
-        );
-        let tools_query = || {
-            Query(InfoQuery {
-                detail: Some("tools".to_string()),
-            })
-        };
-        let names = |agent: &AgentInfo| -> Vec<String> {
-            agent.tools.iter().map(|t| t.name.clone()).collect()
-        };
-
-        let state = info_state(configs(), None, Some(api.clone()));
-        let parsed =
-            parse_info_response(info(State(state), HeaderMap::new(), tools_query()).await).await;
-        assert_eq!(names(&parsed.agents[0]), [crate::slack::POST_TOOL_NAME]);
-        assert!(
-            parsed.agents[0].tools[0]
-                .description
-                .as_deref()
-                .unwrap_or_default()
-                .contains("permalink")
-        );
-        assert!(names(&parsed.agents[1]).is_empty());
-
-        let state = info_state(configs(), None, Some(api));
-        let resp = info(State(state), HeaderMap::new(), Query(InfoQuery::default())).await;
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert!(body["agents"][0].get("tools").is_none(), "{body}");
-
-        let state = info_state(configs(), None, None);
-        let parsed =
-            parse_info_response(info(State(state), HeaderMap::new(), tools_query()).await).await;
-        assert!(parsed.agents.iter().all(|agent| agent.tools.is_empty()));
     }
 
     /// An unreachable server reports no tools under either detail level, and

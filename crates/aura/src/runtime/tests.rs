@@ -23,8 +23,8 @@ use super::prepare::{PrepareRequest, PreparedForRun};
 use super::record::RunRecord;
 use super::task::{MCP_CLOSE_TIMEOUT, STOP_GRACE};
 use super::*;
+use crate::builder::ClientTool;
 use crate::builder::test_support::prepared_agent;
-use crate::builder::{ClientTool, no_run_tools};
 use crate::config::SkillConfig;
 use crate::error::BuilderError;
 use crate::forwarded_headers::ForwardedHeaders;
@@ -1925,7 +1925,6 @@ model = "gpt-4o"
                     run_id: RunId::mint(),
                     req_headers: None,
                     client_tools: Some(vec![tool("Read"), tool("Shell")]),
-                    run_tools: no_run_tools(),
                     skill_recorder: None,
                     mcp_servers_for_run: crate::mcp::McpServersForRun::default(),
                 },

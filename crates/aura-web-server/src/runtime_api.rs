@@ -671,7 +671,6 @@ fn start_for_request(
         fail_on_agent_mismatch,
         req_headers: Some(aura::headers_an_agent_may_see(headers)),
         client_tools,
-        run_tools: state.run_tools(&config),
         target,
         prompt,
         prompt_author,

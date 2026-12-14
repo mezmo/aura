@@ -26,7 +26,6 @@ use super::orchestrator::{
 /// allocation and ensure MCP progress notifications route correctly.
 pub struct OrchestratorFactory {
     agent_build_context: AgentBuildContext,
-    run_tools: crate::builder::RunToolFactory,
     /// The one run this factory streams.
     run_id: RunId,
     stream_claim: crate::streaming::StreamClaim,
@@ -74,17 +73,9 @@ impl OrchestratorFactory {
         let run_id = *agent_build_context.run_id.get_or_insert_with(RunId::mint);
         Self {
             agent_build_context,
-            run_tools: crate::builder::no_run_tools(),
             run_id,
             stream_claim: crate::streaming::StreamClaim::default(),
         }
-    }
-
-    /// Give every worker of every run the tools `run_tools` builds, one
-    /// instance per worker.
-    pub fn with_run_tools(mut self, run_tools: crate::builder::RunToolFactory) -> Self {
-        self.run_tools = run_tools;
-        self
     }
 
     /// Spawn the background orchestration task and return its event stream.
@@ -103,7 +94,6 @@ impl OrchestratorFactory {
         outer_budget: Option<Duration>,
     ) -> BoxStream<'static, Result<StreamItem, StreamError>> {
         let agent_build_context = self.agent_build_context.clone();
-        let run_tools = std::sync::Arc::clone(&self.run_tools);
 
         // Create channel for orchestrator events
         let (event_tx, event_rx) =
@@ -136,7 +126,6 @@ impl OrchestratorFactory {
                 // are visible to the streaming handler (UsageState is Arc-backed).
                 orchestrator.usage_state = usage_state.clone();
                 orchestrator.outer_budget = outer_budget;
-                orchestrator.run_tools = run_tools;
                 let emitter = Emitter::new(event_tx.clone(), std::sync::Arc::clone(&run));
 
                 // Surface per-server connection status so degraded/unavailable

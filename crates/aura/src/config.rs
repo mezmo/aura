@@ -279,7 +279,7 @@ impl AgentBuildContext {
         });
     }
 
-    /// Hold the agent's MCP and native run tools to its tool limits, counted
+    /// Hold the agent's MCP and native tools to its tool limits, counted
     /// on the run `run` holds. The layer goes outside every layer already
     /// placed, the HITL gate included, so a call past a limit never asks
     /// for an approval. Places nothing for an agent with no limits.
@@ -292,7 +292,7 @@ impl AgentBuildContext {
         }
     }
 
-    /// The layers a native run tool runs through: the tool limits outside
+    /// The layers a native tool runs through: the tool limits outside
     /// the HITL gate, each when placed.
     pub fn native_tool_layers(&self) -> Option<MiddlewareStack> {
         let layers: Vec<Arc<dyn ToolMiddleware>> = [&self.tool_limit_layer, &self.hitl_gate_layer]

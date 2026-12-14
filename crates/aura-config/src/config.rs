@@ -437,6 +437,10 @@ impl Config {
             orch.validate_worker_names()?;
         }
 
+        if let Some(msg) = retired_slack_tools_warning(&self.agent) {
+            tracing::warn!("agent '{}': {msg}", self.agent.name);
+        }
+
         Ok(())
     }
 
@@ -561,6 +565,16 @@ fn inactivity_vs_per_call_warning(
 /// fails as a worker timeout rather than an approval timeout. Returns `None`
 /// when there is no conflict: no HITL config, per-call timeout disabled (0),
 /// or route timeout strictly less than per-call timeout.
+/// The warning for an agent that still sets `enable_slack_tools`, which
+/// loads but does nothing.
+fn retired_slack_tools_warning(agent: &AgentConfig) -> Option<String> {
+    agent.enable_slack_tools.map(|_| {
+        "`[agent].enable_slack_tools` is ignored: Slack's tools are no longer in AURA. \
+         The Slack example built on the AURA SDK does the same jobs."
+            .to_owned()
+    })
+}
+
 fn hitl_timeout_conflict_warning(hitl: &HitlConfig, per_call_timeout_secs: u64) -> Option<String> {
     if per_call_timeout_secs == 0 {
         return None;
@@ -980,10 +994,9 @@ pub struct AgentConfig {
     /// run alone.
     #[serde(default)]
     pub mcp_server_allowlist: Vec<UrlOriginPattern>,
-    /// Whether this agent may use the Slack tools the server offers, such
-    /// as `slack_post_message` (default: false).
-    #[serde(default)]
-    pub enable_slack_tools: bool,
+    /// A retired key, kept so a config that still sets it loads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_slack_tools: Option<bool>,
     /// LLM configuration for this agent.
     ///
     /// Parsed from the `[agent.llm]` TOML table. Workers inherit this config
@@ -1052,7 +1065,7 @@ impl Default for AgentConfig {
             enable_client_tools: false,
             client_tool_filter: None,
             mcp_server_allowlist: Vec::new(),
-            enable_slack_tools: false,
+            enable_slack_tools: None,
             llm: LlmConfig::default(),
             scratchpad: None,
             hidden: bool::default(),
@@ -1188,6 +1201,42 @@ mod tests {
         )
         .unwrap();
         assert!(without.agent.mcp_server_allowlist.is_empty());
+    }
+
+    #[test]
+    fn a_config_that_still_sets_enable_slack_tools_loads_with_a_warning() {
+        let toml = r#"
+            [agent]
+            name = "test"
+            system_prompt = "test"
+            enable_slack_tools = true
+            [agent.llm]
+            provider = "openai"
+            api_key = "test-key"
+            model = "gpt-4o"
+        "#;
+        let config = crate::load_config_from_str(toml).expect("the config loads");
+        let warning = retired_slack_tools_warning(&config.agent).expect("a warning");
+        assert!(
+            warning.contains("`[agent].enable_slack_tools`"),
+            "{warning}"
+        );
+        let written = toml::to_string(&config).expect("the config serializes");
+        let read_back: Config = toml::from_str(&written).expect("the written config reads");
+        assert_eq!(read_back.agent.enable_slack_tools, Some(true));
+        assert!(retired_slack_tools_warning(&read_back.agent).is_some());
+
+        let without: Config = toml::from_str(
+            r#"
+            [agent]
+            name = "test"
+            system_prompt = "test"
+        "#,
+        )
+        .unwrap();
+        assert!(retired_slack_tools_warning(&without.agent).is_none());
+        let written = toml::to_string(&without).expect("the config serializes");
+        assert!(!written.contains("enable_slack_tools"), "{written}");
     }
 
     #[test]

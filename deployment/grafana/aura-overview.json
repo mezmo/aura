@@ -562,7 +562,7 @@
           "sort": "desc"
         }
       },
-      "description": "Runs ending per second by agent, ingress (http, a2a, slack) and mode."
+      "description": "Runs ending per second by agent, ingress (http, a2a) and mode."
     },
     {
       "type": "timeseries",

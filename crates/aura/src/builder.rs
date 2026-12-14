@@ -1681,7 +1681,7 @@ impl PreparedAgent {
             builder_state = builder_state.add_tool(submit_tool);
         }
 
-        // Native run tools (the Slack tools) run through the tool limits and
+        // Native tools run through the tool limits and
         // the HITL gate layer alone: a `[hitl]` pattern or a tool limit
         // naming one applies to it as it would to an MCP tool, without the
         // MCP-only layers (scratchpad, persistence) changing what the tool
@@ -2514,28 +2514,6 @@ pub async fn build_streaming_agent(
     build_context: &crate::config::AgentBuildContext,
     client_tools: Option<Vec<ClientTool>>,
 ) -> Result<Arc<dyn StreamingAgent>, Box<dyn std::error::Error + Send + Sync>> {
-    build_streaming_agent_with_tools(build_context, client_tools, no_run_tools()).await
-}
-
-/// A factory for the rig tools that exist for one run.
-pub type RunToolFactory = Arc<dyn Fn() -> Vec<Box<dyn rig::tool::ToolDyn>> + Send + Sync>;
-
-/// A factory that yields no tools.
-pub fn no_run_tools() -> RunToolFactory {
-    Arc::new(Vec::new)
-}
-
-/// [`build_streaming_agent`] plus `run_tools`, the rig tools the agent
-/// executes itself that exist for this one run. A boxed tool cannot be
-/// cloned, so they come from a factory: in single-agent mode it is called
-/// once and its tools join the agent's; in orchestration mode it is called
-/// once per worker and every worker gets its own instances, while the
-/// coordinator, whose tool set is routing only, gets none.
-pub async fn build_streaming_agent_with_tools(
-    build_context: &crate::config::AgentBuildContext,
-    client_tools: Option<Vec<ClientTool>>,
-    run_tools: RunToolFactory,
-) -> Result<Arc<dyn StreamingAgent>, Box<dyn std::error::Error + Send + Sync>> {
     use crate::orchestration::OrchestratorFactory;
 
     if build_context.orchestration_enabled() {
@@ -2547,7 +2525,7 @@ pub async fn build_streaming_agent_with_tools(
                  will be ignored. Use a non-orchestrated agent config to enable them."
             );
         }
-        let factory = OrchestratorFactory::new(build_context.clone()).with_run_tools(run_tools);
+        let factory = OrchestratorFactory::new(build_context.clone());
         Ok(Arc::new(factory))
     } else {
         // Standard single-agent mode: gate client tools on the agent's TOML opt-in
@@ -2564,7 +2542,7 @@ pub async fn build_streaming_agent_with_tools(
         } else {
             None
         };
-        let agent = Agent::new(build_context, run_tools(), attached).await?;
+        let agent = Agent::new(build_context, Vec::new(), attached).await?;
         Ok(Arc::new(agent))
     }
 }
@@ -3227,7 +3205,7 @@ mod tests {
         }
 
         /// A native tool that counts its calls and returns a fixed string,
-        /// boxed as `ToolDyn` the way the Slack run tools arrive.
+        /// boxed as `ToolDyn` the way native tools arrive.
         #[derive(Clone)]
         struct CountingNativeTool {
             name: &'static str,
@@ -3309,16 +3287,16 @@ mod tests {
             );
             let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let tool = CountingNativeTool {
-                name: "slack_post_message",
+                name: "post_message",
                 calls: Arc::clone(&calls),
             };
-            let agent = compose_gated_native_agent("slack_post_message", tool, run).await;
+            let agent = compose_gated_native_agent("post_message", tool, run).await;
 
             // The approval expires unanswered; the call's own outcome is not
             // what this test is about.
             let _ = agent
                 .tool_server_handle
-                .call_tool("slack_post_message", &json!({}).to_string())
+                .call_tool("post_message", &json!({}).to_string())
                 .await;
 
             let event = rx
@@ -3327,7 +3305,7 @@ mod tests {
             let AgentEventPayload::ApprovalRequested(requested) = event.payload else {
                 panic!("the gate must raise Requested first");
             };
-            assert_eq!(requested.tool_name, "slack_post_message");
+            assert_eq!(requested.tool_name, "post_message");
             assert_eq!(requested.tool_namespace, None);
             assert_eq!(
                 calls.load(std::sync::atomic::Ordering::SeqCst),
@@ -3346,18 +3324,18 @@ mod tests {
             );
             let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let tool = CountingNativeTool {
-                name: "slack_search",
+                name: "search_messages",
                 calls: Arc::clone(&calls),
             };
             let ungated_output = rig::tool::ToolDyn::call(&tool, json!({}).to_string())
                 .await
                 .expect("the bare tool runs");
             calls.store(0, std::sync::atomic::Ordering::SeqCst);
-            let agent = compose_gated_native_agent("slack_post_message", tool, run).await;
+            let agent = compose_gated_native_agent("post_message", tool, run).await;
 
             let output = agent
                 .tool_server_handle
-                .call_tool("slack_search", &json!({}).to_string())
+                .call_tool("search_messages", &json!({}).to_string())
                 .await
                 .expect("a native tool outside the pattern runs ungated");
 
@@ -3370,11 +3348,11 @@ mod tests {
             );
         }
 
-        /// The gate `prepare` builds for a `[hitl]` policy reaches a native run
+        /// The gate `prepare` builds for a `[hitl]` policy reaches a native
         /// tool. Nothing here sets `hitl_gate_layer`, so this fails if
         /// `prepare` stops wiring the layer.
         #[tokio::test]
-        async fn prepare_gates_a_native_run_tool_named_by_hitl() {
+        async fn prepare_gates_a_native_tool_named_by_hitl() {
             let config = aura_config::load_config_from_str(
                 r#"
 [agent]
@@ -3387,7 +3365,7 @@ api_key = "test"
 model = "gpt-4o"
 
 [hitl]
-require_approval = ["slack_post_message"]
+require_approval = ["post_message"]
 
 [hitl.route]
 mode = "conversational"
@@ -3397,7 +3375,7 @@ timeout_secs = 60
             .expect("config parses");
             let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let tool = CountingNativeTool {
-                name: "slack_post_message",
+                name: "post_message",
                 calls: Arc::clone(&calls),
             };
             let prepared = crate::rig_builder::RigBuilder::new(config, PendingApprovals::new())
@@ -3418,7 +3396,7 @@ timeout_secs = 60
             let call = tokio::spawn({
                 let prepared = Arc::clone(&prepared);
                 async move {
-                    let _ = prepared.inner.call_tool("slack_post_message", "{}").await;
+                    let _ = prepared.inner.call_tool("post_message", "{}").await;
                 }
             });
             let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
@@ -3433,7 +3411,7 @@ timeout_secs = 60
                     event.payload
                 );
             };
-            assert_eq!(requested.tool_name, "slack_post_message");
+            assert_eq!(requested.tool_name, "post_message");
             assert_eq!(
                 calls.load(std::sync::atomic::Ordering::SeqCst),
                 0,
@@ -3441,7 +3419,7 @@ timeout_secs = 60
             );
         }
 
-        /// The tool limits `prepare` places reach a native run tool, and
+        /// The tool limits `prepare` places reach a native tool, and
         /// count on the run `begin_run` binds. Nothing here sets
         /// `tool_limit_layer`, so this fails if `prepare` stops placing the
         /// layer.
@@ -3459,13 +3437,13 @@ api_key = "test"
 model = "gpt-4o"
 
 [agent.tool_limits]
-slack_post_message = 1
+post_message = 1
 "#,
             )
             .expect("config parses");
             let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let tool = CountingNativeTool {
-                name: "slack_post_message",
+                name: "post_message",
                 calls: Arc::clone(&calls),
             };
             let prepared = crate::rig_builder::RigBuilder::new(config, PendingApprovals::new())
@@ -3482,12 +3460,12 @@ slack_post_message = 1
 
             prepared
                 .inner
-                .call_tool("slack_post_message", "{}")
+                .call_tool("post_message", "{}")
                 .await
                 .expect("the call within the limit runs");
             let refused = prepared
                 .inner
-                .call_tool("slack_post_message", "{}")
+                .call_tool("post_message", "{}")
                 .await
                 .expect_err("the call past the limit is refused");
 
@@ -3495,7 +3473,7 @@ slack_post_message = 1
             assert!(
                 refused
                     .to_string()
-                    .contains("tool limit `slack_post_message` allows 1 call per run"),
+                    .contains("tool limit `post_message` allows 1 call per run"),
                 "{refused}"
             );
             drop(agent);
@@ -3518,10 +3496,10 @@ api_key = "test"
 model = "gpt-4o"
 
 [agent.tool_limits]
-slack_post_message = 1
+post_message = 1
 
 [hitl]
-require_approval = ["slack_post_message"]
+require_approval = ["post_message"]
 
 [hitl.route]
 mode = "conversational"
@@ -3531,7 +3509,7 @@ timeout_secs = 1
             .expect("config parses");
             let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let tool = CountingNativeTool {
-                name: "slack_post_message",
+                name: "post_message",
                 calls: Arc::clone(&calls),
             };
             let prepared = crate::rig_builder::RigBuilder::new(config, PendingApprovals::new())
@@ -3549,17 +3527,15 @@ timeout_secs = 1
 
             // The call within the limit asks for an approval nobody gives,
             // so it does not run.
-            let _ = prepared.inner.call_tool("slack_post_message", "{}").await;
+            let _ = prepared.inner.call_tool("post_message", "{}").await;
             let refused = prepared
                 .inner
-                .call_tool("slack_post_message", "{}")
+                .call_tool("post_message", "{}")
                 .await
                 .expect_err("the call past the limit is refused");
 
             assert!(
-                refused
-                    .to_string()
-                    .contains("tool limit `slack_post_message`"),
+                refused.to_string().contains("tool limit `post_message`"),
                 "{refused}"
             );
             let mut approvals_asked = 0;

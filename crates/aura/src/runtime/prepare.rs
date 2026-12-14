@@ -9,7 +9,7 @@ use aura_config::Config;
 use aura_events::instructions::RunInstructions;
 use aura_events::{EmittingAgent, RunId, SessionId};
 
-use crate::builder::{ClientTool, PreparedAgent, RunToolFactory};
+use crate::builder::{ClientTool, PreparedAgent};
 use crate::error::BuilderError;
 use crate::hitl::{PendingApprovals, WebhookHmac};
 use crate::mcp::McpServersForRun;
@@ -85,7 +85,6 @@ pub(crate) struct PrepareRequest<'a> {
     pub run_id: RunId,
     pub req_headers: Option<&'a HashMap<String, String>>,
     pub client_tools: Option<Vec<ClientTool>>,
-    pub run_tools: RunToolFactory,
     pub skill_recorder: Option<Arc<SkillInvocationRecorder>>,
     /// The MCP servers among the config's that the start connected for this
     /// run alone.
@@ -152,11 +151,10 @@ impl AgentPreparer for RigBuilderPreparer {
         resolve_config(&self.configs, self.default_agent.as_deref(), agent)
     }
 
-    /// An orchestrated config is built fresh for the run, and every worker
-    /// gets its own set of the run's tools. A single agent is prepared with
-    /// the run's tools added to its own, and with the client's tools only
-    /// when its config sets `[agent].enable_client_tools`, as the server
-    /// does for a request; `prepare_agent` applies `client_tool_filter`.
+    /// An orchestrated config is built fresh for the run. A single agent is
+    /// prepared with the client's tools only when its config sets
+    /// `[agent].enable_client_tools`, as the server does for a request;
+    /// `prepare_agent` applies `client_tool_filter`.
     async fn prepare(
         &self,
         config: &Config,
@@ -170,12 +168,11 @@ impl AgentPreparer for RigBuilderPreparer {
 
         if config.orchestration_enabled() {
             return builder
-                .build_streaming_agent_with_tools(
+                .build_streaming_agent_with_headers(
                     request.req_headers,
                     session,
                     request.client_tools,
                     Some(request.run_id),
-                    request.run_tools,
                 )
                 .await
                 .map(|agent| PreparedForRun::Built {
@@ -188,12 +185,7 @@ impl AgentPreparer for RigBuilderPreparer {
             .client_tools
             .filter(|_| config.agent.enable_client_tools);
         builder
-            .prepare_agent(
-                request.req_headers,
-                (request.run_tools)(),
-                client_tools,
-                session,
-            )
+            .prepare_agent(request.req_headers, Vec::new(), client_tools, session)
             .await
             .map(PreparedForRun::Prepared)
     }

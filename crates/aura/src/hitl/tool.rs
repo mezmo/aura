@@ -557,7 +557,7 @@ mod tests {
     #[tokio::test]
     async fn definition_names_only_the_gated_tools_it_is_given() {
         // Only the tools passed in are named: a wildcard pattern must not add
-        // a tool the caller did not pass (`slack_post_message` here), or the
+        // a tool the caller did not pass (`post_message` here), or the
         // pattern itself.
         let tool = tool_for_definition()
             .with_gated_patterns(Arc::from([GlobPattern::from("*")]))
@@ -567,7 +567,7 @@ mod tests {
             description.contains("first: `search_logs`."),
             "{description}"
         );
-        assert!(!description.contains("slack_post_message"), "{description}");
+        assert!(!description.contains("post_message"), "{description}");
         assert!(!description.contains("`*`"), "{description}");
     }
 
@@ -592,19 +592,19 @@ mod tests {
     #[tokio::test]
     async fn definition_lists_a_native_tool_only_under_a_bare_pattern() {
         let bare = tool_for_definition()
-            .with_gated_patterns(Arc::from([GlobPattern::from("slack_*")]))
-            .with_gated_tools([(None, "slack_post_message")]);
+            .with_gated_patterns(Arc::from([GlobPattern::from("post_*")]))
+            .with_gated_tools([(None, "post_message")]);
         let description = bare.definition(String::new()).await.description;
         assert!(
-            description.contains("first: `slack_post_message`."),
+            description.contains("first: `post_message`."),
             "{description}"
         );
 
         let scoped = tool_for_definition()
-            .with_gated_patterns(Arc::from([GlobPattern::from("*:slack_*")]))
-            .with_gated_tools([(None, "slack_post_message")]);
+            .with_gated_patterns(Arc::from([GlobPattern::from("*:post_*")]))
+            .with_gated_tools([(None, "post_message")]);
         let description = scoped.definition(String::new()).await.description;
-        assert!(!description.contains("slack_post_message"), "{description}");
+        assert!(!description.contains("post_message"), "{description}");
     }
 
     /// A live `request_approval` counts as pending while it waits and records
