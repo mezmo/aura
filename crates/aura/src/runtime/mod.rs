@@ -99,8 +99,8 @@ pub use snapshot::{
     SessionSnapshot, StopOutcome,
 };
 pub use start::{
-    AcceptedStart, Admitted, BusyLane, Caller, EarlierMessage, FailureAfterAccepted, RunTarget,
-    StartError, StartRun, WhenBusy,
+    AcceptedStart, Admitted, BusyLane, Caller, EarlierMessage, FailureAfterAccepted, RunHistory,
+    RunTarget, StartError, StartRun, WhenBusy,
 };
 pub use state::{AgentState, AgentStateKind, BlockReason};
 use task::{AcceptedClaimCheck, TurnForAccepted};
@@ -319,6 +319,9 @@ impl AgentRuntime {
     /// facts read [`RunStatus::Queued`] until its turn comes. A queued run
     /// starts with the history its start gave, then the prompt and answer of
     /// each run that ended while it waited (see `history::queued_run_input`).
+    /// A run whose history comes from the session
+    /// ([`RunHistory::FromSession`]) starts with the history the session's
+    /// journal holds when it starts (see `history::history_from_session_events`).
     /// A start on a conversation's lane cannot queue
     /// ([`StartError::QueueOnLane`]). The agent may change from one run to
     /// the next.

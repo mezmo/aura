@@ -198,6 +198,7 @@ mod tests {
                     prompt: "q".to_owned(),
                     prompt_author: None,
                     history: Vec::new(),
+                    history_source: aura_events::run::HistorySource::Supplied,
                     instructions: None,
                     mcp_servers: Vec::new(),
                     webhooks: Vec::new(),

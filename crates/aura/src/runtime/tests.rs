@@ -59,6 +59,7 @@ mod observers_reset;
 mod operator_events;
 mod queue;
 mod refusals;
+mod session_history;
 mod starts;
 mod tool_limits;
 
@@ -1117,12 +1118,14 @@ async fn a_run_journals_its_lifecycle_around_the_agents_events() {
             prompt,
             prompt_author,
             history,
+            history_source,
             idempotency_key,
             instructions,
             mcp_servers,
             webhooks,
         }) => {
             assert_eq!(*prompt_author, None);
+            assert_eq!(*history_source, aura_events::run::HistorySource::Supplied);
             assert_eq!(*idempotency_key, None);
             assert_eq!(*instructions, None);
             assert!(mcp_servers.is_empty());
@@ -4279,10 +4282,10 @@ async fn a_run_opens_with_session_info_then_rehydrated_skills_then_mcp_status() 
     let run = h
         .runtime
         .start(StartRun {
-            history: vec![
+            history: RunHistory::Supplied(vec![
                 Message::user("deploy it").into(),
                 Message::assistant("deployed").into(),
-            ],
+            ]),
             ..on_session("s1", "again")
         })
         .await
@@ -4882,7 +4885,7 @@ mod spans {
 
         let request = tracing::info_span!("chat_completions");
         let start = StartRun {
-            history: vec![Message::user("earlier").into()],
+            history: RunHistory::Supplied(vec![Message::user("earlier").into()]),
             caller: Some(Caller {
                 user: Some("u-1".to_owned()),
                 metadata: RunMetadata::from_iter([("team".to_owned(), "sre".to_owned())]),

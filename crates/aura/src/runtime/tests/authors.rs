@@ -88,7 +88,10 @@ async fn each_author_reaches_the_model_at_the_start_of_their_message() {
     let run = h
         .runtime
         .start(StartRun {
-            history: vec![by("U1", "before"), Message::assistant("earlier").into()],
+            history: RunHistory::Supplied(vec![
+                by("U1", "before"),
+                Message::assistant("earlier").into(),
+            ]),
             ..written_by("U2", "s1", "q")
         })
         .await
@@ -150,10 +153,10 @@ async fn messages_without_authors_reach_the_model_as_given() {
     let run = h
         .runtime
         .start(StartRun {
-            history: vec![
+            history: RunHistory::Supplied(vec![
                 Message::user("before").into(),
                 Message::assistant("earlier").into(),
-            ],
+            ]),
             ..on_session("s1", "q")
         })
         .await
@@ -200,7 +203,7 @@ async fn a_queued_run_carries_its_own_authors_and_an_earlier_runs_prompt_author(
         .runtime
         .start(StartRun {
             when_busy: WhenBusy::Queue,
-            history: vec![by("U3", "before")],
+            history: RunHistory::Supplied(vec![by("U3", "before")]),
             ..written_by("U2", "s1", "q2")
         })
         .await

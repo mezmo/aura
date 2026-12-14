@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use aura::journal::{Cursor, JournalItem};
 use aura::runtime::{
-    AcceptedStart, AgentForRun, AgentRuntime, AgentState, Attach, ObserverCounts, RunTarget,
-    RuntimeStores, StartError, StartRun,
+    AcceptedStart, AgentForRun, AgentRuntime, AgentState, Attach, ObserverCounts, RunHistory,
+    RunTarget, RuntimeStores, StartError, StartRun,
 };
 use aura::session_store::{
     InMemoryJournalStore, InMemoryRunStore, InMemorySkillInvocationStore, JournalEntry,
@@ -3987,7 +3987,7 @@ mod starts {
         assert_eq!(tool_names, [crate::slack::POST_TOOL_NAME]);
         assert_eq!(start.target, RunTarget::Fresh);
         assert_eq!(start.prompt, "q");
-        assert!(start.history.is_empty());
+        assert_eq!(start.history, RunHistory::Supplied(Vec::new()));
         assert_eq!(start.timeout, Some(Duration::from_secs(900)));
         assert_eq!(
             start.liveness,
@@ -9320,7 +9320,7 @@ base_url = "{uri}/v1"
 
     /// A state over the given config whose runtime builds its agents as the
     /// server's does and keeps its runs and journals in the given stores.
-    fn state_with(config: aura_config::Config, stores: &Stores) -> Arc<AppState> {
+    pub(super) fn state_with(config: aura_config::Config, stores: &Stores) -> Arc<AppState> {
         let mut state = AppState::for_tests(vec![config]);
         let preparer = aura::runtime::RigBuilderPreparer::new(
             Arc::clone(&state.configs),
@@ -11344,6 +11344,247 @@ mod run_webhooks {
                 .await
                 .expect("the journal store answers"),
             None
+        );
+    }
+}
+
+/// Starts whose `history` is `session`: the run's history is read from its
+/// session's journal, and a body that is not one user message is refused.
+mod session_history {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
+
+    use super::*;
+
+    /// A model that answers every request with the text `answer`, streamed
+    /// as OpenAI chat completion chunks.
+    async fn model_stand_in() -> MockServer {
+        let chunks = [
+            json!({ "index": 0, "delta": { "role": "assistant", "content": "answer" }, "finish_reason": null }),
+            json!({ "index": 0, "delta": {}, "finish_reason": "stop" }),
+        ];
+        let mut body: String = chunks
+            .iter()
+            .map(|delta| {
+                let chunk = json!({
+                    "id": "c1",
+                    "object": "chat.completion.chunk",
+                    "created": 0,
+                    "model": "gpt-4o-mini",
+                    "choices": [delta],
+                });
+                format!("data: {chunk}\n\n")
+            })
+            .collect();
+        body.push_str("data: [DONE]\n\n");
+        let model = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+            .mount(&model)
+            .await;
+        model
+    }
+
+    /// Each message of a model request as its role and its text.
+    fn roles_and_texts(request: &Value) -> Vec<(String, String)> {
+        request["messages"]
+            .as_array()
+            .expect("the request has messages")
+            .iter()
+            .map(|message| {
+                let text = match &message["content"] {
+                    Value::String(text) => text.clone(),
+                    content => content[0]["text"].as_str().unwrap_or_default().to_owned(),
+                };
+                (
+                    message["role"].as_str().unwrap_or_default().to_owned(),
+                    text,
+                )
+            })
+            .collect()
+    }
+
+    /// The given run's `Accepted`, as the journal store holds it.
+    async fn journaled_accepted(stores: &Stores, summary: &Value) -> Value {
+        let run = run_in(summary);
+        stores
+            .journals
+            .read(
+                &session_id(&session_in(summary)),
+                seq(1),
+                seq(u64::MAX),
+                usize::MAX,
+            )
+            .await
+            .expect("the journal store reads")
+            .into_iter()
+            .find_map(|entry| match entry {
+                JournalEntry::Event(event) if event.run_id == Some(run) => {
+                    match serde_json::to_value(&*event).expect("an event is JSON") {
+                        accepted if accepted["payload"]["event"]["type"] == "accepted" => {
+                            Some(accepted["payload"]["event"].clone())
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+            .expect("the run's Accepted is in the journal store")
+    }
+
+    /// A start with `history` `session` and one user message sends the model
+    /// the session's conversation before its prompt: the earlier run's
+    /// prompt, by its author, and its answer. Its `Accepted` journals the
+    /// source and no history.
+    #[tokio::test]
+    async fn a_start_from_the_session_sends_the_model_the_sessions_conversation() {
+        let model = model_stand_in().await;
+        let stores = Stores::new();
+        let state = super::run_mcp_servers::state_with(
+            super::run_instructions::config_against(&model),
+            &stores,
+        );
+
+        let first = accepted_summary(
+            post_start(
+                &state,
+                &json!({
+                    "messages": [{ "role": "user", "content": "q1", "name": "U1" }],
+                    "session_id": "kept",
+                }),
+            )
+            .await,
+        )
+        .await;
+        ended(&state, run_in(&first)).await;
+        let second = accepted_summary(
+            post_start(
+                &state,
+                &json!({
+                    "messages": [{ "role": "user", "content": "q2", "name": "U2" }],
+                    "session_id": "kept",
+                    "history": "session",
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            ended(&state, run_in(&second)).await.run().status,
+            RunStatus::Finished
+        );
+
+        let requests = model
+            .received_requests()
+            .await
+            .expect("the stand-in records requests");
+        let second_request: Value =
+            serde_json::from_slice(&requests[1].body).expect("a JSON request");
+        let expected: Vec<(String, String)> = [
+            ("system", "You answer."),
+            ("user", "U1: q1"),
+            ("assistant", "answer"),
+            ("user", "U2: q2"),
+        ]
+        .into_iter()
+        .map(|(role, text)| (role.to_owned(), text.to_owned()))
+        .collect();
+        assert_eq!(roles_and_texts(&second_request), expected);
+
+        let accepted = journaled_accepted(&stores, &second).await;
+        assert_eq!(accepted["history_source"], "session", "{accepted}");
+        assert_eq!(accepted["prompt"], "q2", "{accepted}");
+        assert_eq!(accepted["prompt_author"], "U2", "{accepted}");
+        assert!(accepted.get("history").is_none(), "{accepted}");
+        let first_accepted = journaled_accepted(&stores, &first).await;
+        assert!(
+            first_accepted.get("history_source").is_none(),
+            "{first_accepted}"
+        );
+    }
+
+    /// A `history` other than `supplied` or `session`, and with `session`
+    /// any `messages` but one user message, are a 400 as the body is read:
+    /// no run starts and the session's journal stays empty.
+    #[tokio::test]
+    async fn a_history_body_that_is_not_one_user_message_is_400_and_writes_nothing() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let user = |text: &str| json!({ "role": "user", "content": text });
+        let call = json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": { "name": "lookup", "arguments": "{}" },
+            }],
+        });
+        let answer = json!({ "role": "tool", "tool_call_id": "call_1", "content": "42" });
+        for (history, messages, why) in [
+            (
+                json!("saved"),
+                json!([user("q")]),
+                "`history` takes `supplied` or `session`",
+            ),
+            (
+                json!(5),
+                json!([user("q")]),
+                "`history` takes `supplied` or `session`",
+            ),
+            (
+                json!("session"),
+                json!([{ "role": "assistant", "content": "earlier" }]),
+                "this start's message is `assistant`",
+            ),
+            (
+                json!("session"),
+                json!([{ "role": "system", "content": "be brief" }]),
+                "this start's message is `system`",
+            ),
+            (
+                json!("session"),
+                json!([user("before"), user("q")]),
+                "this start sends 2 messages",
+            ),
+            (json!("session"), json!([]), "this start sends 0 messages"),
+            (
+                json!("session"),
+                json!([user("q"), call, answer]),
+                "this start sends 3 messages",
+            ),
+        ] {
+            let (status, message, kind) = refusal(
+                post_start(
+                    &state,
+                    &json!({
+                        "messages": messages,
+                        "history": history,
+                        "session_id": "refused-history",
+                    }),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{message}");
+            assert_eq!(kind, "invalid_request_error", "{message}");
+            assert!(message.contains(why), "{why}: {message}");
+        }
+        assert!(
+            state
+                .runtime
+                .list(&RunFilter::default())
+                .await
+                .expect("the run store lists runs")
+                .is_empty()
+        );
+        let session = SessionId::from_name(session_id("refused-history"));
+        assert!(
+            stores
+                .journals
+                .read(&session, seq(1), seq(u64::MAX), usize::MAX)
+                .await
+                .expect("the journal store reads")
+                .is_empty()
         );
     }
 }

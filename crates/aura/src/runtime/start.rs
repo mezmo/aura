@@ -7,7 +7,7 @@ use aura_events::claim::ClaimToken;
 use aura_events::idempotency::IdempotencyKey;
 use aura_events::instructions::RunInstructions;
 use aura_events::message_author::MessageAuthor;
-use aura_events::run::{Liveness, LivenessPolicy, ObserverId, RunMetadata};
+use aura_events::run::{HistorySource, Liveness, LivenessPolicy, ObserverId, RunMetadata};
 use aura_events::webhooks::Webhook;
 use aura_events::{RunId, SessionId};
 use rig::completion::Message;
@@ -36,8 +36,8 @@ pub struct StartRun {
     pub prompt: String,
     /// Who wrote the prompt.
     pub prompt_author: Option<MessageAuthor>,
-    /// The conversation before the prompt.
-    pub history: Vec<EarlierMessage>,
+    /// The conversation before the prompt, or where it comes from.
+    pub history: RunHistory,
     /// Instructions for this run, beside its agent's own system prompt.
     pub instructions: Option<RunInstructions>,
     /// MCP servers connected for this run alone, beside its agent's own.
@@ -69,6 +69,31 @@ pub enum EarlierMessage {
     Plain(Message),
     /// A user's text, and who wrote it.
     Authored { author: MessageAuthor, text: String },
+}
+
+/// The conversation before a run's prompt.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RunHistory {
+    /// The conversation as the start gives it.
+    Supplied(Vec<EarlierMessage>),
+    /// The conversation the session's journal holds.
+    FromSession,
+}
+
+impl RunHistory {
+    /// Where the history comes from, as the run's `Accepted` records it.
+    pub fn source(&self) -> HistorySource {
+        match self {
+            Self::Supplied(_) => HistorySource::Supplied,
+            Self::FromSession => HistorySource::Session,
+        }
+    }
+}
+
+impl Default for RunHistory {
+    fn default() -> Self {
+        Self::Supplied(Vec::new())
+    }
 }
 
 impl From<Message> for EarlierMessage {
@@ -136,7 +161,7 @@ impl StartRun {
             target: RunTarget::Fresh,
             prompt: prompt.into(),
             prompt_author: None,
-            history: Vec::new(),
+            history: RunHistory::default(),
             instructions: None,
             mcp_servers: RequestedMcpServers::default(),
             webhooks: Vec::new(),
@@ -158,7 +183,13 @@ impl std::fmt::Debug for StartRun {
             .field("agent", &self.agent)
             .field("target", &self.target)
             .field("prompt_author", &self.prompt_author.is_some())
-            .field("history", &self.history.len())
+            .field(
+                "history",
+                &match &self.history {
+                    RunHistory::Supplied(history) => format!("{} supplied", history.len()),
+                    RunHistory::FromSession => "from session".to_owned(),
+                },
+            )
             .field("instructions", &self.instructions.is_some())
             .field("mcp_servers", &self.mcp_servers.len())
             .field("webhooks", &self.webhooks.len())

@@ -29,8 +29,8 @@ use std::time::Duration;
 use aura::claim_token_from_headers;
 use aura::journal::{Cursor, JournalItem, JournalSubscription};
 use aura::runtime::{
-    AcceptedStart, AttachError, Caller, EarlierMessage, RunQuery, RunSnapshot, RunTarget,
-    SessionQuery, StartError, StartRefusalReason, StartRun, StopOutcome, WhenBusy,
+    AcceptedStart, AttachError, Caller, EarlierMessage, RunHistory, RunQuery, RunSnapshot,
+    RunTarget, SessionQuery, StartError, StartRefusalReason, StartRun, StopOutcome, WhenBusy,
 };
 use aura::session_store::SessionStoreError;
 use aura_events::claim::{ClaimToken, MalformedClaimToken};
@@ -64,8 +64,8 @@ use events::EventsRoute;
 pub use wire::{
     CancelRunRequest, EveryRunEventsQuery, ListRunsQuery, ListRunsResponse, ListSessionsQuery,
     ListSessionsResponse, MetadataInput, OperatorEventTypeFilter, RunEventsQuery, RunMetadataError,
-    RunSummary, RunTimeout, RuntimeEventsQuery, SessionEventsQuery, SessionSummary, StartMessage,
-    StartRunRequest, idempotency_key_from_headers, metadata_from_headers,
+    RunSummary, RunTimeout, RuntimeEventsQuery, SessionEventsQuery, SessionSummary, StartInput,
+    StartMessage, StartRunRequest, idempotency_key_from_headers, metadata_from_headers,
 };
 
 /// The last event a reader saw on a session's stream, and whether the
@@ -569,7 +569,10 @@ async fn start_run(
 ///   [`PrepareError::NotFound`]. With no `agent`, we use whatever
 ///   [`AppState::resolve_config`] picks, or [`PrepareError::BadRequest`]
 ///   when it picks none.
-/// - Messages: the last message is the prompt and the rest is history,
+/// - Messages: with `history` `session`, the one user message, parsed as
+///   the body was read ([`StartInput::FromSession`]), is the prompt, and
+///   the run reads its history from the session's journal when it starts.
+///   Otherwise the last message is the prompt and the rest is history,
 ///   parsed the same way as chat completions, with client tools off, since
 ///   no client is there to run them (see [`input_from_messages`]). A user
 ///   message's `name`, parsed into its author as the body was read, goes
@@ -604,7 +607,7 @@ fn start_for_request(
         instructions,
         liveness_policy,
         mcp_servers,
-        messages,
+        input,
         session_id,
         timeout_secs,
         when_busy,
@@ -623,7 +626,16 @@ fn start_for_request(
         })?,
     };
     let serves_skills = !config.agent.skills.local.is_empty();
-    let (prompt, prompt_author, history) = input_from_messages(&messages, serves_skills)?;
+    let (prompt, prompt_author, history) = match input {
+        StartInput::Supplied(messages) => {
+            let (prompt, prompt_author, history) = input_from_messages(&messages, serves_skills)?;
+            (prompt, prompt_author, RunHistory::Supplied(history))
+        }
+        StartInput::FromSession(message) => {
+            let (prompt, prompt_author) = message.into_parts();
+            (prompt, prompt_author, RunHistory::FromSession)
+        }
+    };
     let target = match session_id {
         Some(name) => RunTarget::Session(SessionId::from_name(name)),
         None => RunTarget::Fresh,

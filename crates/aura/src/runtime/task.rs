@@ -41,8 +41,8 @@ use crate::streaming::{RunOptions, StreamingAgent, tee_run_events};
 use crate::streaming_request_hook::{BilledUsage, UsageState, resolve_billed_usage};
 
 use super::history::{
-    QueuedInputPlace, QueuedRunInput, history_from_message, message_for_model, queued_run_input,
-    text_for_model,
+    QueuedInputPlace, QueuedRunInput, history_from_message, history_from_session_journal,
+    message_for_model, queued_run_input, text_for_model,
 };
 use super::idempotency::IdempotencyKeyReservation;
 use super::mcp_servers::{HeadersByMcpServer, RequestedMcpServers, config_with_mcp_servers};
@@ -52,7 +52,7 @@ use super::record::{
     AcceptedOutcome, EmittedEnding, RefusalOfEnding, RefusalThatStoppedRun, RunRecord,
     SessionRecord,
 };
-use super::{Caller, Shared, StartRun, WhenBusy};
+use super::{Caller, RunHistory, Shared, StartRun, WhenBusy};
 
 /// How long a stopped run's stream is given to end on its own.
 pub(super) const STOP_GRACE: Duration = Duration::from_secs(5);
@@ -152,7 +152,7 @@ pub(super) async fn run(
                 start: StartRun {
                     prompt: String::new(),
                     prompt_author: None,
-                    history: Vec::new(),
+                    history: RunHistory::default(),
                     instructions: None,
                     mcp_servers: RequestedMcpServers::default(),
                     webhooks: Vec::new(),
@@ -589,16 +589,19 @@ enum Accepted {
 /// The `Accepted` is the run's first event. It holds the run's prompt, and
 /// the prompt's author, history, instructions and MCP servers its start
 /// gave, each author apart from its message's text and the servers without
-/// their headers. It waits its turn in the session's line of
-/// writes, behind every attach, detach and stop counted before the run was
-/// admitted. An attach, detach or stop counted after that names the run and
-/// waits for its `Accepted`, so it is behind the run in the line and never
-/// holds the `Accepted` up. A refused write that holds up the line while the
-/// run waits ends the run with no `Accepted`, as does a refused `Accepted` or
-/// an event that cannot be built because the lane's conversation runs another
-/// agent. In each case the run fails without preparing its agent. A run
-/// stopped while it waits is accepted at its turn and then ends as its stop
-/// says; a drain that gives up on it aborts its task.
+/// their headers, and where the run's history comes from. A run whose
+/// history comes from its session journals no history: its history is read
+/// from the session's journal when it is prepared. It waits its turn in
+/// the session's line of writes, behind every attach, detach and stop
+/// counted before the run was admitted. An attach, detach or stop counted
+/// after that names the run and waits for its `Accepted`, so it is behind
+/// the run in the line and never holds the `Accepted` up. A refused write
+/// that holds up the line while the run waits ends the run with no
+/// `Accepted`, as does a refused `Accepted` or an event that cannot be built
+/// because the lane's conversation runs another agent. In each case the run
+/// fails without preparing its agent. A run stopped while it waits is
+/// accepted at its turn and then ends as its stop says; a drain that gives
+/// up on it aborts its task.
 ///
 /// At its turn the run holds the session's order of writes, and the checks
 /// below and the appends are made in that one turn:
@@ -633,14 +636,16 @@ async fn accept(
     start: &StartRun,
     turn_for_accepted: TurnForAccepted,
 ) -> Result<Accepted, Outcome> {
-    let history = start
-        .history
-        .iter()
-        .map(history_from_message)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| {
-            Outcome::failed(format!("the run's history cannot be journaled: {error}"))
-        })?;
+    let history = match &start.history {
+        RunHistory::Supplied(history) => history
+            .iter()
+            .map(history_from_message)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| {
+                Outcome::failed(format!("the run's history cannot be journaled: {error}"))
+            })?,
+        RunHistory::FromSession => Vec::new(),
+    };
     let idempotency_key = turn_for_accepted
         .idempotency_key
         .as_ref()
@@ -652,6 +657,7 @@ async fn accept(
         start.prompt.clone(),
         start.prompt_author.clone(),
         history,
+        start.history.source(),
         idempotency_key,
         start.instructions.clone(),
         start.mcp_servers.of_run(),
@@ -768,6 +774,11 @@ async fn accept(
 /// the agent's content and tool results onto the run's event channel.
 /// Returns how the run came out. [`end`] writes the ending.
 ///
+/// A run whose history comes from its session first reads it from the
+/// session's journal ([`history_from_session_journal`]), so it holds every
+/// run that ended before this one starts. A read that fails fails the run
+/// without preparing its agent, and so without `Started`.
+///
 /// Preparing the agent runs inside the `preparing` span, so what it logs
 /// belongs to the caller's trace. Once the agent is prepared, the run's span
 /// records the run's id and its input, and is entered for the rest of the
@@ -805,6 +816,23 @@ async fn execute_accepted(
     // The model reads each author at the start of their message's text. The
     // run's `Started` and its span keep the prompt as the start gave it.
     let prompt_for_model = text_for_model(prompt_author.as_ref(), prompt.clone());
+    let history = match history {
+        RunHistory::Supplied(history) => history,
+        RunHistory::FromSession => {
+            let read = history_from_session_journal(&shared.journal_store, &session.id, record.id)
+                .instrument(preparing.clone())
+                .await;
+            match read {
+                Ok(history) => history,
+                Err(error) => {
+                    tracing::warn!(run_id = %record.id, %error, "the run's history could not be read from its session's journal; the run fails without starting");
+                    return Outcome::failed(format!(
+                        "the run's history could not be read from its session's journal: {error}"
+                    ));
+                }
+            }
+        }
+    };
     let mut history: Vec<_> = history.into_iter().map(message_for_model).collect();
     let agent_id = config.agent_id().to_owned();
     // The agent, the skill log and the span see the chat id, not the lane's

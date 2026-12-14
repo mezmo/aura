@@ -296,6 +296,7 @@ mod tests {
             prompt: "p".to_owned(),
             prompt_author: author.map(|author| author.parse().unwrap()),
             history: Vec::new(),
+            history_source: crate::run::HistorySource::Supplied,
             idempotency_key: None,
             instructions: None,
             mcp_servers: Vec::new(),

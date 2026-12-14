@@ -11,7 +11,9 @@ use aura_events::idempotency::IdempotencyKey;
 use aura_events::instructions::RunInstructions;
 use aura_events::mcp_servers::McpServerOfRun;
 use aura_events::message_author::MessageAuthor;
-use aura_events::run::{ChatLane, HistoryMessage, LifecycleEvent, Liveness, RunMetadata};
+use aura_events::run::{
+    ChatLane, HistoryMessage, HistorySource, LifecycleEvent, Liveness, RunMetadata,
+};
 use aura_events::webhooks::Webhook;
 use serde::{Deserialize, Serialize};
 
@@ -117,8 +119,9 @@ impl RunSession {
     /// The `Accepted` event that opens a run on this session, for a run of
     /// the given agent with the given liveness, the metadata, idempotency
     /// key, instructions, MCP servers and webhooks its caller gave, and the
-    /// prompt, its author and the history it answers. On a lane, the event
-    /// records the lane's chat id and number.
+    /// prompt, its author, the history it answers and where that history
+    /// comes from. On a lane, the event records the lane's chat id and
+    /// number.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn accepted_event(
         &self,
@@ -128,6 +131,7 @@ impl RunSession {
         prompt: String,
         prompt_author: Option<MessageAuthor>,
         history: Vec<HistoryMessage>,
+        history_source: HistorySource,
         idempotency_key: Option<IdempotencyKey>,
         instructions: Option<RunInstructions>,
         mcp_servers: Vec<McpServerOfRun>,
@@ -144,6 +148,7 @@ impl RunSession {
             prompt,
             prompt_author,
             history,
+            history_source,
             idempotency_key,
             instructions,
             mcp_servers,
@@ -338,6 +343,7 @@ mod tests {
                 "q".to_owned(),
                 None,
                 Vec::new(),
+                HistorySource::Supplied,
                 None,
                 None,
                 Vec::new(),
@@ -365,6 +371,7 @@ mod tests {
             String::new(),
             None,
             Vec::new(),
+            HistorySource::Supplied,
             None,
             None,
             Vec::new(),

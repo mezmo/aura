@@ -20,7 +20,7 @@ use uuid::Uuid;
 use aura::journal::JournalItem;
 use aura::runtime::{
     Admitted, Attach, AttachError, Caller, EarlierMessage, FailureAfterAccepted, FollowedRun,
-    FollowedRunItem, RunTarget, StartError, StartRefusalReason, StartRun, WhenBusy,
+    FollowedRunItem, RunHistory, RunTarget, StartError, StartRefusalReason, StartRun, WhenBusy,
 };
 use aura::session_store::SessionStoreError;
 use aura_events::run::{
@@ -470,7 +470,9 @@ pub(crate) async fn start_run(
                 // A chat request's `name` on a message is not read as its
                 // author.
                 prompt_author: None,
-                history: history.into_iter().map(EarlierMessage::from).collect(),
+                history: RunHistory::Supplied(
+                    history.into_iter().map(EarlierMessage::from).collect(),
+                ),
                 // A chat request's system messages are its instructions.
                 instructions: None,
                 // A chat request connects only its agent's own MCP servers.

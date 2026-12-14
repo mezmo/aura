@@ -376,6 +376,9 @@ pub enum LifecycleEvent {
         /// The conversation before the prompt, as the start gave it.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         history: Vec<HistoryMessage>,
+        /// Where the run's history comes from.
+        #[serde(default, skip_serializing_if = "HistorySource::is_supplied")]
+        history_source: HistorySource,
         /// The key the run's caller gave its start.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         idempotency_key: Option<IdempotencyKey>,
@@ -483,6 +486,23 @@ pub enum LifecycleEvent {
     /// A value this version of the crate does not know.
     #[serde(other, skip_serializing)]
     Unknown,
+}
+
+/// Where a run's history comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistorySource {
+    /// The start's messages.
+    #[default]
+    Supplied,
+    /// The session's journal.
+    Session,
+}
+
+impl HistorySource {
+    pub fn is_supplied(&self) -> bool {
+        *self == Self::Supplied
+    }
 }
 
 /// One message of the conversation a run was started with, as JSON in the
@@ -954,6 +974,7 @@ mod tests {
                     prompt: "hi".to_string(),
                     prompt_author: None,
                     history: Vec::new(),
+                    history_source: HistorySource::Supplied,
                     idempotency_key,
                     instructions: None,
                     mcp_servers: Vec::new(),
@@ -995,6 +1016,7 @@ mod tests {
                 prompt: String::new(),
                 prompt_author: None,
                 history: Vec::new(),
+                history_source: HistorySource::Supplied,
                 idempotency_key: None,
                 instructions: None,
                 mcp_servers: Vec::new(),
@@ -1026,6 +1048,7 @@ mod tests {
                     ),
                     HistoryMessage::from_json(json!({"role": "assistant", "content": "hello"})),
                 ],
+                history_source: HistorySource::Supplied,
                 idempotency_key: Some("retry-1".parse().unwrap()),
                 instructions: Some("Answer in French.".parse().unwrap()),
                 mcp_servers: vec![crate::mcp_servers::McpServerOfRun {
@@ -1377,6 +1400,7 @@ mod tests {
             prompt: String::new(),
             prompt_author: None,
             history: Vec::new(),
+            history_source: HistorySource::Supplied,
             idempotency_key: None,
             instructions: None,
             mcp_servers: Vec::new(),
@@ -1397,6 +1421,50 @@ mod tests {
         assert!(metadata.is_empty());
     }
 
+    /// An `accepted` whose history the start supplied writes no
+    /// `history_source` field, one stored before the field existed reads back
+    /// as supplied, and one whose history comes from the session writes and
+    /// reads back `session`.
+    #[test]
+    fn an_accepted_names_its_history_source_only_when_it_is_the_session() {
+        let accepted = |history_source| LifecycleEvent::Accepted {
+            agent: "sre".to_string(),
+            liveness: Liveness::default(),
+            lane: None,
+            metadata: RunMetadata::default(),
+            prompt: "hi".to_string(),
+            prompt_author: None,
+            history: Vec::new(),
+            history_source,
+            idempotency_key: None,
+            instructions: None,
+            mcp_servers: Vec::new(),
+            webhooks: Vec::new(),
+        };
+        let supplied = serde_json::to_value(accepted(HistorySource::Supplied)).unwrap();
+        assert!(supplied.get("history_source").is_none(), "{supplied}");
+
+        let read: LifecycleEvent = serde_json::from_value(json!({
+            "type": "accepted",
+            "agent": "sre",
+            "liveness": { "policy": "cancel", "grace_ms": 0 },
+            "prompt": "hi"
+        }))
+        .unwrap();
+        let LifecycleEvent::Accepted { history_source, .. } = read else {
+            panic!("expected an accept");
+        };
+        assert_eq!(history_source, HistorySource::Supplied);
+
+        let session = serde_json::to_value(accepted(HistorySource::Session)).unwrap();
+        assert_eq!(session["history_source"], "session");
+        let read: LifecycleEvent = serde_json::from_value(session).unwrap();
+        let LifecycleEvent::Accepted { history_source, .. } = read else {
+            panic!("expected an accept");
+        };
+        assert_eq!(history_source, HistorySource::Session);
+    }
+
     /// An `accepted` with no instructions writes no `instructions` field,
     /// one stored before the field existed reads back with none, and one
     /// with instructions keeps them as their text.
@@ -1410,6 +1478,7 @@ mod tests {
             prompt: "hi".to_string(),
             prompt_author: None,
             history: Vec::new(),
+            history_source: HistorySource::Supplied,
             idempotency_key: None,
             instructions,
             mcp_servers: Vec::new(),
@@ -1482,6 +1551,7 @@ mod tests {
             prompt: "and then?".to_string(),
             prompt_author: Some("U2".parse().unwrap()),
             history: vec![HistoryMessage::by_author(keys, "U1".parse().unwrap())],
+            history_source: HistorySource::Supplied,
             idempotency_key: None,
             instructions: None,
             mcp_servers: Vec::new(),
@@ -1537,6 +1607,7 @@ mod tests {
             prompt: "hi".to_string(),
             prompt_author: None,
             history: Vec::new(),
+            history_source: HistorySource::Supplied,
             idempotency_key: None,
             instructions: None,
             mcp_servers,
@@ -1594,6 +1665,7 @@ mod tests {
             prompt: "hi".to_string(),
             prompt_author: None,
             history: Vec::new(),
+            history_source: HistorySource::Supplied,
             idempotency_key: None,
             instructions: None,
             mcp_servers: Vec::new(),
@@ -1650,6 +1722,7 @@ mod tests {
             prompt: String::new(),
             prompt_author: None,
             history: Vec::new(),
+            history_source: HistorySource::Supplied,
             idempotency_key: None,
             instructions: None,
             mcp_servers: Vec::new(),
@@ -2027,6 +2100,7 @@ mod tests {
                 prompt: String::new(),
                 prompt_author: None,
                 history: Vec::new(),
+                history_source: HistorySource::Supplied,
                 idempotency_key: None,
                 instructions: None,
                 mcp_servers: Vec::new(),
@@ -2096,6 +2170,7 @@ mod tests {
                 prompt: String::new(),
                 prompt_author: None,
                 history: Vec::new(),
+                history_source: HistorySource::Supplied,
                 idempotency_key: None,
                 instructions: None,
                 mcp_servers: Vec::new(),

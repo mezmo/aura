@@ -636,28 +636,177 @@ pub struct CancelRunRequest {
 
 /// The body of `POST /aura/runs`.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "StartRunRequestOnWire")]
 pub struct StartRunRequest {
     /// The agent to run, by its `Config::agent_id`.
     pub agent: Option<String>,
     /// Whether the start requires the session's current agent.
-    #[serde(default)]
     pub fail_on_agent_mismatch: bool,
     /// The run's liveness policy.
     pub liveness_policy: Option<StartLivenessPolicy>,
     /// Instructions for this run, beside its agent's own system prompt.
     pub instructions: Option<RunInstructions>,
     /// MCP servers to connect for this run alone, beside its agent's own.
-    #[serde(default)]
     pub mcp_servers: RequestedMcpServers,
-    /// The conversation so far, ending with the prompt.
-    pub messages: Vec<StartMessage>,
+    /// The run's prompt, and its history or where the history comes from.
+    pub input: StartInput,
     /// The session to run on, by id or by any name.
     pub session_id: Option<SessionId>,
     /// How long the run may take.
     pub timeout_secs: Option<RunTimeout>,
     /// What the start does on a session with a run going.
     pub when_busy: Option<StartWhenBusy>,
+}
+
+/// The body of `POST /aura/runs` as it is sent.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartRunRequestOnWire {
+    agent: Option<String>,
+    #[serde(default)]
+    fail_on_agent_mismatch: bool,
+    liveness_policy: Option<StartLivenessPolicy>,
+    instructions: Option<RunInstructions>,
+    #[serde(default)]
+    mcp_servers: RequestedMcpServers,
+    messages: Vec<StartMessage>,
+    history: Option<StartHistorySource>,
+    session_id: Option<SessionId>,
+    timeout_secs: Option<RunTimeout>,
+    when_busy: Option<StartWhenBusy>,
+}
+
+impl TryFrom<StartRunRequestOnWire> for StartRunRequest {
+    type Error = InvalidMessagesForSessionHistory;
+
+    /// With `history` `session`, `messages` is one user message, read as the
+    /// new user message. Otherwise `messages` is the whole conversation.
+    fn try_from(request: StartRunRequestOnWire) -> Result<Self, Self::Error> {
+        let StartRunRequestOnWire {
+            agent,
+            fail_on_agent_mismatch,
+            liveness_policy,
+            instructions,
+            mcp_servers,
+            messages,
+            history,
+            session_id,
+            timeout_secs,
+            when_busy,
+        } = request;
+        let input = match history.unwrap_or(StartHistorySource::Supplied) {
+            StartHistorySource::Supplied => StartInput::Supplied(messages),
+            StartHistorySource::Session => {
+                StartInput::FromSession(NewUserMessage::try_from(messages)?)
+            }
+        };
+        Ok(Self {
+            agent,
+            fail_on_agent_mismatch,
+            liveness_policy,
+            instructions,
+            mcp_servers,
+            input,
+            session_id,
+            timeout_secs,
+            when_busy,
+        })
+    }
+}
+
+/// A start's prompt, and its history or where the history comes from.
+#[derive(Debug)]
+pub enum StartInput {
+    /// The whole conversation, ending with the prompt.
+    Supplied(Vec<StartMessage>),
+    /// The prompt alone, whose history the session's journal holds.
+    FromSession(NewUserMessage),
+}
+
+/// The one user message of a start whose history comes from its session.
+#[derive(Debug)]
+pub struct NewUserMessage {
+    text: String,
+    author: Option<MessageAuthor>,
+}
+
+impl NewUserMessage {
+    /// The message's text and who wrote it.
+    pub fn into_parts(self) -> (String, Option<MessageAuthor>) {
+        (self.text, self.author)
+    }
+}
+
+/// A start's `messages` that are not one user message, given `history`
+/// `session`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum InvalidMessagesForSessionHistory {
+    /// How many messages the start sends.
+    #[error(
+        "with `history` `session`, `messages` holds only the new user message, \
+         since the session's journal holds the conversation; this start sends {0} messages"
+    )]
+    NotOneMessage(usize),
+    /// The role of the one message the start sends.
+    #[error(
+        "with `history` `session`, `messages` holds only the new user message, \
+         since the session's journal holds the conversation; this start's message is `{0}`"
+    )]
+    NotUserMessage(Role),
+}
+
+impl TryFrom<Vec<StartMessage>> for NewUserMessage {
+    type Error = InvalidMessagesForSessionHistory;
+
+    /// The one message, when it is a user's. A message with no `content` has
+    /// empty text, as the prompt of a start that supplies its history has.
+    fn try_from(messages: Vec<StartMessage>) -> Result<Self, Self::Error> {
+        let count = messages.len();
+        let [message] = <[StartMessage; 1]>::try_from(messages)
+            .map_err(|_| InvalidMessagesForSessionHistory::NotOneMessage(count))?;
+        if message.message.role != Role::User {
+            return Err(InvalidMessagesForSessionHistory::NotUserMessage(
+                message.message.role,
+            ));
+        }
+        Ok(Self {
+            text: message.message.content.unwrap_or_default(),
+            author: message.author,
+        })
+    }
+}
+
+/// Where a start over HTTP takes its run's history from: its `messages`,
+/// or the session's journal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "serde_json::Value")]
+pub enum StartHistorySource {
+    Supplied,
+    Session,
+}
+
+/// A `history` value that isn't `supplied` or `session`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("`history` takes `supplied` or `session`")]
+pub struct UnknownHistorySource;
+
+impl TryFrom<serde_json::Value> for StartHistorySource {
+    type Error = UnknownHistorySource;
+
+    /// Accepts `supplied` or `session` in any case. Anything else, including
+    /// a value that isn't a string, gets the same error listing the two
+    /// valid words.
+    fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
+        let word = value
+            .as_str()
+            .map(str::to_ascii_lowercase)
+            .ok_or(UnknownHistorySource)?;
+        match word.as_str() {
+            "supplied" => Ok(Self::Supplied),
+            "session" => Ok(Self::Session),
+            _ => Err(UnknownHistorySource),
+        }
+    }
 }
 
 /// One message of a start's `messages`, and who wrote it.
@@ -933,7 +1082,8 @@ mod tests {
 
     use super::{
         CancelRunRequest, ListRunsQuery, ListSessionsQuery, RunEventsQuery, RunMetadata,
-        RunTimeout, RunTimeoutOutOfRange, SessionEventsQuery, StartLivenessPolicy, StartRunRequest,
+        RunTimeout, RunTimeoutOutOfRange, SessionEventsQuery, StartInput, StartLivenessPolicy,
+        StartRunRequest,
     };
 
     fn session_id(id: &str) -> SessionId {
@@ -1441,5 +1591,47 @@ mod tests {
         )
         .expect("a start body with a liveness policy parses");
         assert_eq!(request.liveness_policy, Some(StartLivenessPolicy::Cancel));
+    }
+
+    /// A start body without `history`, or with `supplied`, takes its
+    /// messages as the whole conversation. With `session` in any case, its
+    /// one user message is the new user message, with the author its `name`
+    /// gives.
+    #[test]
+    fn a_start_body_reads_history_supplied_or_its_one_user_message_from_the_session() {
+        for body in [
+            r#"{"messages":[{"role":"user","content":"q"}]}"#,
+            r#"{"messages":[{"role":"user","content":"q"}],"history":"Supplied"}"#,
+            r#"{"messages":[{"role":"user","content":"q"}],"history":null}"#,
+        ] {
+            let request = serde_json::from_str::<StartRunRequest>(body).expect("a start body");
+            assert!(
+                matches!(&request.input, StartInput::Supplied(messages) if messages.len() == 1),
+                "{body}"
+            );
+        }
+        for (body, author) in [
+            (
+                r#"{"messages":[{"role":"user","content":"q","name":"U1"}],"history":"session"}"#,
+                Some("U1"),
+            ),
+            (
+                r#"{"messages":[{"role":"user","content":"q"}],"history":"SESSION"}"#,
+                None,
+            ),
+        ] {
+            let request = serde_json::from_str::<StartRunRequest>(body).expect("a start body");
+            let StartInput::FromSession(message) = request.input else {
+                panic!("{body} takes its history from the session");
+            };
+            let (text, read_author) = message.into_parts();
+            assert_eq!(text, "q");
+            assert_eq!(
+                read_author
+                    .as_ref()
+                    .map(aura_events::message_author::MessageAuthor::as_str),
+                author
+            );
+        }
     }
 }
