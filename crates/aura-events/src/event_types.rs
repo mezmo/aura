@@ -38,7 +38,13 @@ impl EventType {
     /// The `type` the given event has on the wire, or `None` for an event
     /// whose variant this crate does not know, which has no `type` to write.
     pub fn name_of_event(event: &SessionEvent) -> Option<String> {
-        let payload = match &event.payload {
+        Self::name_of_payload(&event.payload)
+    }
+
+    /// The `type` an event with the given payload has on the wire, or
+    /// `None` for a variant this crate does not know.
+    pub fn name_of_payload(payload: &SessionEventPayload) -> Option<String> {
+        let payload = match payload {
             SessionEventPayload::Agent(agent) => serde_json::to_value(&agent.payload),
             SessionEventPayload::Lifecycle(lifecycle) => serde_json::to_value(lifecycle),
         };

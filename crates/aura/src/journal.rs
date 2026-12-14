@@ -42,6 +42,17 @@ use tracing::Instrument;
 
 use crate::session_store::{JournalEntry, JournalStore, SessionStoreError};
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "no producer writes through the ordered writer yet"
+    )
+)]
+pub(crate) mod writes;
+
+use writes::{OrderedWriter, ReservedPlace, StalledJournalHook, WriteOutcome};
+
 /// Live events buffered for a subscriber before it falls back to the store.
 pub const LIVE_CAPACITY: usize = 1024;
 
@@ -364,6 +375,9 @@ pub struct SessionJournal {
     live: broadcast::Sender<Arc<SessionEvent>>,
     /// The tries of writes the store refused.
     refusals: broadcast::Sender<RefusedWrite>,
+    /// The writer of the events the session owes its journal, in the order
+    /// they happened.
+    ordered_writer: Arc<OrderedWriter>,
 }
 
 /// The lock of a session's journal, held for one append.
@@ -406,22 +420,45 @@ impl SessionJournal {
         store: Arc<dyn JournalStore>,
         projection: Box<dyn JournalProjection>,
     ) -> Result<Self, SessionStoreError> {
+        Self::open_reporting_stalls(session_id, store, projection, Arc::new(|_| {})).await
+    }
+
+    /// Opens the session's journal as [`open`](Self::open) does, with an
+    /// ordered writer that reports each refused try of an owed event, from
+    /// its [`FIRST_STALLED_ATTEMPT`](writes::FIRST_STALLED_ATTEMPT) on, to
+    /// the given hook.
+    pub(crate) async fn open_reporting_stalls(
+        session_id: SessionId,
+        store: Arc<dyn JournalStore>,
+        projection: Box<dyn JournalProjection>,
+        stalled_hook: StalledJournalHook,
+    ) -> Result<Self, SessionStoreError> {
         let latest = store.latest(&session_id).await?;
         let (live, _) = broadcast::channel(LIVE_CAPACITY);
         let (refusals, _) = broadcast::channel(REFUSALS_CAPACITY);
+        let writer = Arc::new(JournalWriter {
+            session_id,
+            store,
+            append_lock: Arc::new(Mutex::new(())),
+            latest: AtomicU64::new(latest.map_or(0, SequenceNumber::get)),
+            fenced: OnceLock::new(),
+            projection,
+            closed_at: OnceLock::new(),
+            closed: CancellationToken::new(),
+        });
+        let ordered_writer = Arc::new(OrderedWriter::new(
+            Arc::clone(&writer),
+            WeakBroadcasts {
+                live: live.downgrade(),
+                refusals: refusals.downgrade(),
+            },
+            stalled_hook,
+        ));
         Ok(Self {
-            writer: Arc::new(JournalWriter {
-                session_id,
-                store,
-                append_lock: Arc::new(Mutex::new(())),
-                latest: AtomicU64::new(latest.map_or(0, SequenceNumber::get)),
-                fenced: OnceLock::new(),
-                projection,
-                closed_at: OnceLock::new(),
-                closed: CancellationToken::new(),
-            }),
+            writer,
             live,
             refusals,
+            ordered_writer,
         })
     }
 
@@ -713,6 +750,36 @@ impl SessionJournal {
                 }
             }
         })
+    }
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "no producer writes through the ordered writer yet"
+    )
+)]
+impl SessionJournal {
+    /// Reserves the next place in the session's order of writes, for an
+    /// event that has happened now. Nothing reserved after it is written
+    /// before it is filled and written, or let go.
+    pub(crate) fn reserve_place(&self) -> ReservedPlace {
+        self.ordered_writer.reserve(None)
+    }
+
+    /// Reserves the next place in the session's order of writes, as
+    /// [`reserve_place`](Self::reserve_place) does, to be written only if
+    /// the given earlier write of this session lands. Otherwise the place
+    /// is let go at its turn, filled or not.
+    pub(crate) fn reserve_place_if_landed(&self, earlier: &WriteOutcome) -> ReservedPlace {
+        self.ordered_writer.reserve(Some(earlier.clone()))
+    }
+
+    /// Seals the session's ordered writer for shutdown, and returns the owed
+    /// events it did not write, in order (see `OrderedWriter::seal`).
+    pub(crate) async fn seal_writes(&self) -> Vec<Arc<EmittedEvent>> {
+        self.ordered_writer.seal().await
     }
 }
 
