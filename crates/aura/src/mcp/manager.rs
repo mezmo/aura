@@ -1,7 +1,7 @@
 use crate::config::{McpServerConfig, McpUserAgent, default_mcp_user_agent};
 use crate::error::BuilderError;
-use crate::mcp::client::McpClient;
-use crate::mcp::types::{AuraTool, ToolName};
+use crate::mcp::client::{McpClient, RedirectsFollowed};
+use crate::mcp::types::{AuraTool, McpServersForRun, ToolName};
 use aura_config::GlobPattern;
 use rig::completion::ToolDefinition;
 use serde_json::Value;
@@ -10,8 +10,8 @@ use tracing::{debug, info, warn};
 
 /// MCP client for managing connections to MCP servers
 pub struct McpManager {
-    /// Servers whose connection is opened per request, with the request's
-    /// forwarded headers.
+    /// Servers whose connection is one caller's: opened with a request's
+    /// forwarded headers, or named by a start for its run alone.
     pub per_request_servers: std::collections::HashSet<String>,
     pub server_info: HashMap<String, ServerInfo>,
     /// Store streamable HTTP clients for http_streamable transport
@@ -94,6 +94,18 @@ impl McpManager {
     pub async fn initialize_from_config(
         mcp_config: &crate::config::McpConfig,
     ) -> Result<Self, BuilderError> {
+        Self::initialize_for_run(mcp_config, &McpServersForRun::default()).await
+    }
+
+    /// [`Self::initialize_from_config`] for a run whose start connected the
+    /// given servers among the config's for it alone. Each of those servers'
+    /// clients follows a redirect only to its own URL's scheme, host and
+    /// port, since the agent's allowlist admitted that origin and no other,
+    /// and keeps only the tools the run may call from it.
+    pub async fn initialize_for_run(
+        mcp_config: &crate::config::McpConfig,
+        servers_for_run: &McpServersForRun,
+    ) -> Result<Self, BuilderError> {
         let mut manager = Self::with_sanitization(mcp_config.sanitize_schemas);
         manager.user_agent = mcp_config.user_agent.clone();
 
@@ -115,9 +127,14 @@ impl McpManager {
             }
 
             let transport = Self::transport_label(server_config).to_string();
+            let redirects = if servers_for_run.contains(server_name) {
+                RedirectsFollowed::ToServerOrigin
+            } else {
+                RedirectsFollowed::ToAnyOrigin
+            };
             let connect_result = tokio::time::timeout(
                 std::time::Duration::from_secs(mcp_config.connect_timeout_secs),
-                manager.connect_and_discover_tools(server_name, server_config),
+                manager.connect_and_discover_tools(server_name, server_config, redirects),
             )
             .await
             .unwrap_or_else(|_| {
@@ -187,14 +204,41 @@ impl McpManager {
             warn!("  - Failed connections: {}", failed_connections);
         }
 
+        manager.keep_tools_of_servers_for_run(servers_for_run);
         Ok(manager)
     }
 
-    /// Connect to a single MCP server and discover its tools
+    /// Keeps, of each server the given start connected for its run alone,
+    /// only the tools the run may call from it (see
+    /// [`McpServersForRun::allows`]), and counts those servers as one
+    /// caller's, so [`Self::record_connection_metrics`] leaves them out.
+    fn keep_tools_of_servers_for_run(&mut self, servers: &McpServersForRun) {
+        if servers.is_empty() {
+            return;
+        }
+        for tools_by_server in [
+            &mut self.streamable_tools,
+            &mut self.sse_tools,
+            &mut self.stdio_tools,
+        ] {
+            for (server, tools) in tools_by_server.iter_mut() {
+                tools.retain(|tool| servers.allows(server, tool.name()));
+                if let Some(info) = self.server_info.get_mut(server) {
+                    info.tools_count = tools.len();
+                }
+            }
+        }
+        self.per_request_servers
+            .extend(servers.names().map(str::to_owned));
+    }
+
+    /// Connect to a single MCP server and discover its tools. The given
+    /// redirects are those an `http_streamable` server's client follows.
     async fn connect_and_discover_tools(
         &mut self,
         server_name: &str,
         server_config: &McpServerConfig,
+        redirects: RedirectsFollowed,
     ) -> Result<usize, BuilderError> {
         // A server-level identity replaces the manager-wide one for this
         // server alone.
@@ -204,7 +248,7 @@ impl McpManager {
             .clone();
         match server_config {
             McpServerConfig::HttpStreamable { url, headers, .. } => {
-                self.connect_http_streamable(server_name, url, headers, &user_agent)
+                self.connect_http_streamable(server_name, url, headers, &user_agent, redirects)
                     .await
             }
             McpServerConfig::Sse { url, headers, .. } => {
@@ -225,11 +269,12 @@ impl McpManager {
         url: &str,
         headers: &HashMap<String, String>,
         user_agent: &str,
+        redirects: RedirectsFollowed,
     ) -> Result<usize, BuilderError> {
         info!("  Connecting to HTTP streamable server at: {}", url);
 
         match self
-            .try_connect_http_streamable(server_name, url, headers, user_agent)
+            .try_connect_http_streamable(server_name, url, headers, user_agent, redirects)
             .await
         {
             Ok(tools_count) => {
@@ -263,6 +308,7 @@ impl McpManager {
         url: &str,
         headers: &HashMap<String, String>,
         user_agent: &str,
+        redirects: RedirectsFollowed,
     ) -> Result<usize, BuilderError> {
         debug!("  Creating HTTP Streamable client for: {}", url);
         debug!("  Headers to be applied: {:?}", headers.keys());
@@ -274,13 +320,19 @@ impl McpManager {
         // Use McpClient. Render with `{e:#}` so anyhow's full cause chain (e.g.
         // the captured HTTP status → transport error) is included, not just the
         // outermost context.
-        let client = McpClient::new(url.to_string(), server_name.into(), headers, user_agent)
-            .await
-            .map_err(|e| {
-                BuilderError::McpInitError(format!(
-                    "Failed to connect to HTTP MCP server '{server_name}': {e:#}"
-                ))
-            })?;
+        let client = McpClient::with_redirects_followed(
+            url.to_string(),
+            server_name.into(),
+            headers,
+            user_agent,
+            redirects,
+        )
+        .await
+        .map_err(|e| {
+            BuilderError::McpInitError(format!(
+                "Failed to connect to HTTP MCP server '{server_name}': {e:#}"
+            ))
+        })?;
 
         info!(
             "  Successfully connected to HTTP streamable server '{}'",

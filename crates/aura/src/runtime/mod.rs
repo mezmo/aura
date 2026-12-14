@@ -24,6 +24,7 @@ mod follow;
 mod history;
 mod idempotency;
 mod lanes;
+mod mcp_servers;
 mod observe;
 mod opening;
 mod operator;
@@ -78,6 +79,10 @@ use operator::OperatorBroadcast;
 pub use crate::conversation::RunSession;
 pub use broadcasts::{BroadcastEvents, BroadcastItem, LIFECYCLE_CAPACITY, RUN_EVENTS_CAPACITY};
 pub use follow::{FollowedRun, FollowedRunItem};
+pub use mcp_servers::{
+    InvalidMcpServerRequest, McpServerHeaders, McpServerNotAllowed, RequestedMcpServer,
+    RequestedMcpServers,
+};
 use observe::AttachingObserver;
 pub use observe::{Attach, AttachError, ObserverCounts, Subscription};
 pub use operator::{
@@ -564,6 +569,10 @@ impl AgentRuntime {
                 agent: config.agent_id().to_owned(),
             });
         }
+        // Before the session is admitted, so a start whose servers the agent
+        // does not connect opens no session, creates no run and dials
+        // nothing.
+        start.mcp_servers.check_allowed_for(&config)?;
 
         // With `fail_on_agent_mismatch`, check the agent before admitting
         // the session, so a refused start opens no session and creates no

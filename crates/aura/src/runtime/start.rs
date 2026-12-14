@@ -16,6 +16,7 @@ use crate::builder::{ClientTool, RunToolFactory, no_run_tools};
 use crate::conversation::{Conversation, LANES_PER_CONVERSATION, LaneNumber, RunSession};
 use crate::session_store::SessionStoreError;
 
+use super::mcp_servers::{McpServerNotAllowed, RequestedMcpServers};
 use super::observe::{AttachError, Subscription};
 use super::snapshot::RunSnapshot;
 
@@ -39,6 +40,8 @@ pub struct StartRun {
     pub history: Vec<EarlierMessage>,
     /// Instructions for this run, beside its agent's own system prompt.
     pub instructions: Option<RunInstructions>,
+    /// MCP servers connected for this run alone, beside its agent's own.
+    pub mcp_servers: RequestedMcpServers,
     /// The URLs AURA posts the run's events to.
     pub webhooks: Vec<Webhook>,
     /// The longest the run may take.
@@ -121,7 +124,8 @@ impl StartRun {
     /// A run of `prompt`, by no named author, on a new session with the
     /// default agent, no history, no extra tools, no timeout, the default liveness, refused on
     /// a busy session, with `fail_on_agent_mismatch` off, and no
-    /// instructions or webhooks of its own, claim token or idempotency key.
+    /// instructions, MCP servers or webhooks of its own, claim token or
+    /// idempotency key.
     pub fn new(prompt: impl Into<String>) -> Self {
         Self {
             agent: None,
@@ -134,6 +138,7 @@ impl StartRun {
             prompt_author: None,
             history: Vec::new(),
             instructions: None,
+            mcp_servers: RequestedMcpServers::default(),
             webhooks: Vec::new(),
             timeout: None,
             liveness: Liveness::default(),
@@ -155,6 +160,7 @@ impl std::fmt::Debug for StartRun {
             .field("prompt_author", &self.prompt_author.is_some())
             .field("history", &self.history.len())
             .field("instructions", &self.instructions.is_some())
+            .field("mcp_servers", &self.mcp_servers.len())
             .field("webhooks", &self.webhooks.len())
             .field("timeout", &self.timeout)
             .field("liveness", &self.liveness)
@@ -192,6 +198,9 @@ pub enum StartError {
         /// Why each lane is busy, by lane number.
         lanes: Box<[BusyLane; LANES_PER_CONVERSATION]>,
     },
+    /// The agent does not connect one of the MCP servers the start names.
+    #[error(transparent)]
+    McpServerNotAllowed(#[from] McpServerNotAllowed),
     #[error("agent `{agent}` cannot honour the {policy:?} liveness policy")]
     PolicyUnsupported {
         policy: LivenessPolicy,

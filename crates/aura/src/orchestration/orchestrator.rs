@@ -881,7 +881,11 @@ impl Orchestrator {
         // Initialize MCP manager (shared across coordinator and all workers via Arc)
         let mcp_manager = if let Some(ref mcp_config) = agent_build_context.mcp {
             tracing::info!("Orchestrator: initializing MCP connections");
-            let manager = McpManager::initialize_from_config(mcp_config).await?;
+            let manager = McpManager::initialize_for_run(
+                mcp_config,
+                &agent_build_context.mcp_servers_for_run,
+            )
+            .await?;
             manager.record_connection_metrics(&agent_build_context.config_agent);
             Some(Arc::new(manager))
         } else {

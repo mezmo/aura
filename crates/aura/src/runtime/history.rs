@@ -1,11 +1,13 @@
 //! What a queued run starts with, read from its session's journal: the
-//! prompt, history and instructions its `Accepted` holds, and the turns of
-//! the runs that ended while it waited. And how a run's prompt and history,
-//! with who wrote each message, are journaled and sent to the model.
+//! prompt, history, instructions and MCP servers its `Accepted` holds, and
+//! the turns of the runs that ended while it waited. And how a run's prompt
+//! and history, with who wrote each message, are journaled and sent to the
+//! model.
 
 use std::sync::Arc;
 
 use aura_events::instructions::RunInstructions;
+use aura_events::mcp_servers::McpServerOfRun;
 use aura_events::message_author::MessageAuthor;
 use aura_events::run::{
     HistoryMessage, LifecycleEvent, SessionEvent, SessionEventPayload, SessionEventRef,
@@ -38,6 +40,7 @@ pub(crate) struct QueuedRunInput {
     pub(crate) prompt_author: Option<MessageAuthor>,
     pub(crate) history: Vec<EarlierMessage>,
     pub(crate) instructions: Option<RunInstructions>,
+    pub(crate) mcp_servers: Vec<McpServerOfRun>,
 }
 
 /// Why a queued run's input could not be read.
@@ -53,13 +56,13 @@ pub(crate) enum QueuedInputError {
     AuthorOffUserText,
 }
 
-/// The given queued run's prompt, its author and the run's instructions, as
-/// its `Accepted` holds them, and the history it starts with: the history its
-/// `Accepted` holds, with each message's author, then, for each run that
-/// ended after the run was queued, that run's prompt, by the author its
-/// `Accepted` names, as the user's message and its answer as the
-/// assistant's, in the order those runs ended (see [`ended_run_turns`] for
-/// how a run that did not finish is answered).
+/// The given queued run's prompt, its author, the run's instructions and
+/// MCP servers, as its `Accepted` holds them, and the history it starts
+/// with: the history its `Accepted` holds, with each message's author, then,
+/// for each run that ended after the run was queued, that run's prompt, by
+/// the author its `Accepted` names, as the user's message and its answer as
+/// the assistant's, in the order those runs ended (see [`ended_run_turns`]
+/// for how a run that did not finish is answered).
 ///
 /// The journal store is read from the `Accepted` of the run that held the
 /// session when this run was queued. Every run that can end while this one
@@ -81,7 +84,7 @@ pub(crate) async fn queued_run_input(
             JournalEntry::Undecodable { .. } => None,
         })
         .collect();
-    let (prompt, prompt_author, journaled_history, instructions) = events
+    let (prompt, prompt_author, journaled_history, instructions, mcp_servers) = events
         .iter()
         .find(|event| event.seq == place.accepted.seq && event.id == place.accepted.id)
         .and_then(|event| match &event.payload {
@@ -90,12 +93,14 @@ pub(crate) async fn queued_run_input(
                 prompt_author,
                 history,
                 instructions,
+                mcp_servers,
                 ..
             }) => Some((
                 prompt.clone(),
                 prompt_author.clone(),
                 history.clone(),
                 instructions.clone(),
+                mcp_servers.clone(),
             )),
             _ => None,
         })
@@ -122,6 +127,7 @@ pub(crate) async fn queued_run_input(
         prompt_author,
         history,
         instructions,
+        mcp_servers,
     })
 }
 

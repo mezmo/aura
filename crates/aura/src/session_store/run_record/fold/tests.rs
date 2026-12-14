@@ -82,6 +82,7 @@ fn accepted_event() -> LifecycleEvent {
         prompt_author: None,
         history: Vec::new(),
         instructions: None,
+        mcp_servers: Vec::new(),
         webhooks: Vec::new(),
     }
 }
@@ -671,6 +672,7 @@ fn an_accepted_event_on_a_plain_session_starts_the_run_preparing() {
             prompt_author: None,
             history: Vec::new(),
             instructions: None,
+            mcp_servers: Vec::new(),
             webhooks: Vec::new(),
         },
     );
@@ -721,6 +723,7 @@ fn an_accepted_event_on_a_lane_starts_the_run_on_that_lane() {
             Vec::new(),
             None,
             None,
+            Vec::new(),
             Vec::new(),
         ),
     );
@@ -790,6 +793,7 @@ fn an_accepted_event_naming_a_lane_past_the_cap_starts_no_facts() {
             prompt_author: None,
             history: Vec::new(),
             instructions: None,
+            mcp_servers: Vec::new(),
             webhooks: Vec::new(),
         },
     );
@@ -834,6 +838,7 @@ fn an_accepted_event_naming_a_lane_of_another_session_starts_no_facts() {
                 prompt_author: None,
                 history: Vec::new(),
                 instructions: None,
+                mcp_servers: Vec::new(),
                 webhooks: Vec::new(),
             },
         );
@@ -933,6 +938,7 @@ fn a_later_accepted_event_changes_nothing() {
             prompt_author: None,
             history: Vec::new(),
             instructions: None,
+            mcp_servers: Vec::new(),
             webhooks: Vec::new(),
         },
     );

@@ -116,6 +116,8 @@ pub enum StartRefusalReason {
     SessionClaimed,
     /// The session's newest run is another agent's.
     AgentMismatch,
+    /// The agent does not connect an MCP server the start names.
+    McpServerNotAllowed,
     /// The agent cannot honour the liveness policy the start asks for.
     LivenessPolicyUnsupported,
     ShuttingDown,
@@ -134,6 +136,7 @@ impl StartRefusalReason {
             Self::SessionBusy => "session_busy",
             Self::SessionClaimed => "session_claimed",
             Self::AgentMismatch => "agent_mismatch",
+            Self::McpServerNotAllowed => "mcp_server_not_allowed",
             Self::LivenessPolicyUnsupported => "liveness_policy_unsupported",
             Self::ShuttingDown => "shutting_down",
             Self::StoreUnavailable => "store_unavailable",
@@ -155,6 +158,7 @@ impl StartError {
                 StartRefusalReason::SessionBusy
             }
             Self::AlreadyClaimed { .. } => StartRefusalReason::SessionClaimed,
+            Self::McpServerNotAllowed(_) => StartRefusalReason::McpServerNotAllowed,
             Self::PolicyUnsupported { .. } => StartRefusalReason::LivenessPolicyUnsupported,
             Self::SessionAgentMismatch { .. } => StartRefusalReason::AgentMismatch,
             Self::ShuttingDown => StartRefusalReason::ShuttingDown,

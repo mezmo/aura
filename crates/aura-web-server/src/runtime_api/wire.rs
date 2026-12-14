@@ -8,8 +8,8 @@ use aura::hitl::DecisionId;
 use aura::journal::Cursor;
 use aura::runtime::{
     AgentState, AgentStateKind, Attach, ObserverCounts, OperatorEvent, OperatorEventType,
-    PageLimit, RunPage, RunQuery, RunSnapshot, SessionPage, SessionQuery, SessionSnapshot,
-    WhenBusy,
+    PageLimit, RequestedMcpServers, RunPage, RunQuery, RunSnapshot, SessionPage, SessionQuery,
+    SessionSnapshot, WhenBusy,
 };
 use aura::session_store::{RunDetails, RunStatus};
 use aura_events::claim::ClaimToken;
@@ -647,6 +647,9 @@ pub struct StartRunRequest {
     pub liveness_policy: Option<StartLivenessPolicy>,
     /// Instructions for this run, beside its agent's own system prompt.
     pub instructions: Option<RunInstructions>,
+    /// MCP servers to connect for this run alone, beside its agent's own.
+    #[serde(default)]
+    pub mcp_servers: RequestedMcpServers,
     /// The conversation so far, ending with the prompt.
     pub messages: Vec<StartMessage>,
     /// The session to run on, by id or by any name.

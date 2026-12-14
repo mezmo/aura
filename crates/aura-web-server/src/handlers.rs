@@ -473,6 +473,8 @@ pub(crate) async fn start_run(
                 history: history.into_iter().map(EarlierMessage::from).collect(),
                 // A chat request's system messages are its instructions.
                 instructions: None,
+                // A chat request connects only its agent's own MCP servers.
+                mcp_servers: aura::runtime::RequestedMcpServers::default(),
                 // A chat request's events go back on its own response.
                 webhooks: Vec::new(),
                 timeout: optional_secs(state.streaming_timeout_secs),

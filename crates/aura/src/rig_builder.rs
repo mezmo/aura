@@ -26,6 +26,7 @@ pub struct RigBuilder {
     pending_approvals: PendingApprovals,
     hitl_hmac: Option<crate::hitl::WebhookHmac>,
     skill_recorder: Option<Arc<crate::skill_tool::SkillInvocationRecorder>>,
+    mcp_servers_for_run: crate::mcp::McpServersForRun,
 }
 
 impl RigBuilder {
@@ -35,7 +36,16 @@ impl RigBuilder {
             pending_approvals,
             hitl_hmac: None,
             skill_recorder: None,
+            mcp_servers_for_run: crate::mcp::McpServersForRun::default(),
         }
+    }
+
+    /// Set the MCP servers among the config's that a start connected for
+    /// its run alone, with the tools the run may call from each.
+    #[must_use]
+    pub fn with_mcp_servers_for_run(mut self, servers: crate::mcp::McpServersForRun) -> Self {
+        self.mcp_servers_for_run = servers;
+        self
     }
 
     /// Set the startup-loaded HITL webhook HMAC for the egress webhook route.
@@ -111,6 +121,7 @@ impl RigBuilder {
             }),
             instance_id: crate::instance_id::instance_id(&self.config.agent).to_string(),
             forwarded_headers: ForwardedHeaders::resolve(&self.config, req_headers),
+            mcp_servers_for_run: self.mcp_servers_for_run.clone(),
             ..Default::default()
         }
     }

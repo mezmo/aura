@@ -83,6 +83,7 @@ use crate::agent::AgentEvent;
 use crate::claim::ClaimTokenHash;
 use crate::idempotency::IdempotencyKey;
 use crate::instructions::RunInstructions;
+use crate::mcp_servers::McpServerOfRun;
 use crate::message_author::MessageAuthor;
 use crate::webhooks::Webhook;
 use crate::{
@@ -382,6 +383,9 @@ pub enum LifecycleEvent {
         /// system prompt.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         instructions: Option<RunInstructions>,
+        /// The MCP servers the start connected for this run alone.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        mcp_servers: Vec<McpServerOfRun>,
         /// The URLs the start asked AURA to post the run's events to.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         webhooks: Vec<Webhook>,
@@ -952,6 +956,7 @@ mod tests {
                     history: Vec::new(),
                     idempotency_key,
                     instructions: None,
+                    mcp_servers: Vec::new(),
                     webhooks: Vec::new(),
                 },
             )
@@ -992,6 +997,7 @@ mod tests {
                 history: Vec::new(),
                 idempotency_key: None,
                 instructions: None,
+                mcp_servers: Vec::new(),
                 webhooks: Vec::new(),
             },
             LifecycleEvent::Accepted {
@@ -1022,6 +1028,11 @@ mod tests {
                 ],
                 idempotency_key: Some("retry-1".parse().unwrap()),
                 instructions: Some("Answer in French.".parse().unwrap()),
+                mcp_servers: vec![crate::mcp_servers::McpServerOfRun {
+                    name: "tickets".parse().unwrap(),
+                    url: "https://mcp.example.com/mcp".to_owned(),
+                    tools: vec!["open_ticket".into()],
+                }],
                 webhooks: vec![crate::webhooks::Webhook {
                     url: "https://hooks.example.com/aura".to_owned(),
                     events: ["finished", "failed"]
@@ -1368,6 +1379,7 @@ mod tests {
             history: Vec::new(),
             idempotency_key: None,
             instructions: None,
+            mcp_servers: Vec::new(),
             webhooks: Vec::new(),
         };
         let json = serde_json::to_value(&accepted).unwrap();
@@ -1400,6 +1412,7 @@ mod tests {
             history: Vec::new(),
             idempotency_key: None,
             instructions,
+            mcp_servers: Vec::new(),
             webhooks: Vec::new(),
         };
         let without = serde_json::to_value(accepted(None)).unwrap();
@@ -1471,6 +1484,7 @@ mod tests {
             history: vec![HistoryMessage::by_author(keys, "U1".parse().unwrap())],
             idempotency_key: None,
             instructions: None,
+            mcp_servers: Vec::new(),
             webhooks: Vec::new(),
         })
         .unwrap();
@@ -1508,6 +1522,62 @@ mod tests {
         assert_eq!(serde_json::to_value(&read).unwrap(), own_author_key);
     }
 
+    /// An `accepted` with no MCP servers writes no `mcp_servers` field, one
+    /// stored before the field existed reads back with none, and one with
+    /// servers keeps each one's name, URL and tools.
+    #[test]
+    fn an_accepted_carries_mcp_servers_only_when_the_start_named_some() {
+        use crate::mcp_servers::McpServerOfRun;
+
+        let accepted = |mcp_servers| LifecycleEvent::Accepted {
+            agent: "sre".to_string(),
+            liveness: Liveness::default(),
+            lane: None,
+            metadata: RunMetadata::default(),
+            prompt: "hi".to_string(),
+            prompt_author: None,
+            history: Vec::new(),
+            idempotency_key: None,
+            instructions: None,
+            mcp_servers,
+            webhooks: Vec::new(),
+        };
+        let without = serde_json::to_value(accepted(Vec::new())).unwrap();
+        assert!(without.get("mcp_servers").is_none(), "{without}");
+
+        let read: LifecycleEvent = serde_json::from_value(json!({
+            "type": "accepted",
+            "agent": "sre",
+            "liveness": { "policy": "cancel", "grace_ms": 0 },
+            "prompt": "hi"
+        }))
+        .unwrap();
+        let LifecycleEvent::Accepted { mcp_servers, .. } = read else {
+            panic!("expected an accept");
+        };
+        assert!(mcp_servers.is_empty());
+
+        let server = McpServerOfRun {
+            name: "tickets".parse().unwrap(),
+            url: "https://mcp.example.com/mcp".to_owned(),
+            tools: vec!["open_ticket".into()],
+        };
+        let with = serde_json::to_value(accepted(vec![server.clone()])).unwrap();
+        assert_eq!(
+            with["mcp_servers"],
+            json!([{
+                "name": "tickets",
+                "url": "https://mcp.example.com/mcp",
+                "tools": ["open_ticket"]
+            }])
+        );
+        let read: LifecycleEvent = serde_json::from_value(with).unwrap();
+        let LifecycleEvent::Accepted { mcp_servers, .. } = read else {
+            panic!("expected an accept");
+        };
+        assert_eq!(mcp_servers, [server]);
+    }
+
     /// An `accepted` with no webhooks writes no `webhooks` field, one stored
     /// before the field existed reads back with none, and one with webhooks
     /// keeps each one's URL and event types.
@@ -1526,6 +1596,7 @@ mod tests {
             history: Vec::new(),
             idempotency_key: None,
             instructions: None,
+            mcp_servers: Vec::new(),
             webhooks,
         };
         let without = serde_json::to_value(accepted(Vec::new())).unwrap();
@@ -1581,6 +1652,7 @@ mod tests {
             history: Vec::new(),
             idempotency_key: None,
             instructions: None,
+            mcp_servers: Vec::new(),
             webhooks: Vec::new(),
         };
         let json = serde_json::to_string(&accepted).unwrap();
@@ -1957,6 +2029,7 @@ mod tests {
                 history: Vec::new(),
                 idempotency_key: None,
                 instructions: None,
+                mcp_servers: Vec::new(),
                 webhooks: Vec::new(),
             },
             LifecycleEvent::StopRequested {
@@ -2025,6 +2098,7 @@ mod tests {
                 history: Vec::new(),
                 idempotency_key: None,
                 instructions: None,
+                mcp_servers: Vec::new(),
                 webhooks: Vec::new(),
             },
             LifecycleEvent::StopRequested {

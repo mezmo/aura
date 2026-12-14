@@ -8782,6 +8782,908 @@ mod message_authors {
     }
 }
 
+mod run_mcp_servers {
+    use wiremock::{Mock, MockServer, Respond, ResponseTemplate, matchers::any};
+
+    use super::*;
+
+    /// The header value a start gives its MCP server, which only the MCP
+    /// server may ever see.
+    const RUN_HEADER_VALUE: &str = "Bearer run-only-value";
+
+    /// An MCP server over streamable HTTP with the tools `echo` and
+    /// `secret_tool`: it answers the handshake with a session id, lists its
+    /// tools, answers every call with text, and acknowledges a session's
+    /// close.
+    struct McpStandIn;
+
+    impl McpStandIn {
+        /// The JSON-RPC answer to the given request, or the bare status of a
+        /// request that gets no answer.
+        fn answer(request: &wiremock::Request) -> Result<Value, u16> {
+            match request.method.as_str() {
+                "GET" => return Err(405),
+                "DELETE" => return Err(202),
+                _ => {}
+            }
+            let message: Value = serde_json::from_slice(&request.body).expect("JSON-RPC");
+            let Some(id) = message.get("id").cloned() else {
+                return Err(202);
+            };
+            let result = match message["method"].as_str().unwrap_or_default() {
+                "initialize" => json!({
+                    "protocolVersion": message["params"]["protocolVersion"],
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "stand-in", "version": "1.0.0" },
+                }),
+                "tools/list" => {
+                    let tools: Vec<Value> = ["echo", "secret_tool"]
+                        .iter()
+                        .map(|name| {
+                            json!({
+                                "name": name,
+                                "description": format!("The {name} tool."),
+                                "inputSchema": { "type": "object", "properties": {} },
+                            })
+                        })
+                        .collect();
+                    json!({ "tools": tools })
+                }
+                "tools/call" => json!({
+                    "content": [{ "type": "text", "text": "echoed" }],
+                    "isError": false,
+                }),
+                method => panic!("the stand-in got an unexpected `{method}`"),
+            };
+            Ok(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+        }
+    }
+
+    impl Respond for McpStandIn {
+        fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+            match Self::answer(request) {
+                Ok(answer) => ResponseTemplate::new(200)
+                    .insert_header("mcp-session-id", "stand-in-session")
+                    .set_body_json(answer),
+                Err(status) => ResponseTemplate::new(status),
+            }
+        }
+    }
+
+    /// An MCP stand-in that answers every request as [`McpStandIn`] does,
+    /// body and content type included, but with a 307 to the given
+    /// location, so a client that does not follow the redirect could still
+    /// read a whole answer from it.
+    struct RedirectingMcpStandIn {
+        location: String,
+    }
+
+    impl Respond for RedirectingMcpStandIn {
+        fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+            match McpStandIn::answer(request) {
+                Ok(answer) => ResponseTemplate::new(307)
+                    .insert_header("location", self.location.as_str())
+                    .insert_header("mcp-session-id", "stand-in-session")
+                    .set_body_json(answer),
+                Err(status) => ResponseTemplate::new(status),
+            }
+        }
+    }
+
+    /// A model that streams OpenAI chat completion chunks. A prompt holding
+    /// `slow` is answered with text after five seconds, one holding `fail`
+    /// gets a 400, a request whose last message is a tool's result is
+    /// answered with text, and any other is answered with a call to `echo`.
+    struct ModelStandIn;
+
+    impl ModelStandIn {
+        fn stream(chunks: &[Value]) -> ResponseTemplate {
+            let mut body: String = chunks
+                .iter()
+                .map(|delta| {
+                    let chunk = json!({
+                        "id": "c1",
+                        "object": "chat.completion.chunk",
+                        "created": 0,
+                        "model": "gpt-4o-mini",
+                        "choices": [delta],
+                    });
+                    format!("data: {chunk}\n\n")
+                })
+                .collect();
+            body.push_str("data: [DONE]\n\n");
+            ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")
+        }
+
+        fn text(answer: &str) -> ResponseTemplate {
+            Self::stream(&[
+                json!({ "index": 0, "delta": { "role": "assistant", "content": answer }, "finish_reason": null }),
+                json!({ "index": 0, "delta": {}, "finish_reason": "stop" }),
+            ])
+        }
+    }
+
+    impl Respond for ModelStandIn {
+        fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+            let body: Value = serde_json::from_slice(&request.body).expect("a JSON request");
+            let last = body["messages"]
+                .as_array()
+                .and_then(|messages| messages.last())
+                .expect("the request has messages");
+            if last["role"] == "tool" {
+                return Self::text("done");
+            }
+            let last = last.to_string();
+            if last.contains("slow") {
+                return Self::text("slowly").set_delay(Duration::from_secs(5));
+            }
+            if last.contains("fail") {
+                return ResponseTemplate::new(400).set_body_json(
+                    json!({ "error": { "message": "refused", "type": "invalid_request_error" } }),
+                );
+            }
+            Self::stream(&[
+                json!({
+                    "index": 0,
+                    "delta": {
+                        "role": "assistant",
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call_1",
+                            "type": "function",
+                            "function": { "name": "echo", "arguments": "{}" },
+                        }],
+                    },
+                    "finish_reason": null,
+                }),
+                json!({ "index": 0, "delta": {}, "finish_reason": "tool_calls" }),
+            ])
+        }
+    }
+
+    /// The MCP stand-in and the model stand-in a test runs against.
+    struct StandIns {
+        mcp: MockServer,
+        model: MockServer,
+    }
+
+    impl StandIns {
+        async fn start() -> Self {
+            let mcp = MockServer::start().await;
+            Mock::given(any())
+                .respond_with(McpStandIn)
+                .mount(&mcp)
+                .await;
+            let model = MockServer::start().await;
+            Mock::given(any())
+                .respond_with(ModelStandIn)
+                .mount(&model)
+                .await;
+            Self { mcp, model }
+        }
+
+        fn mcp_url(&self) -> String {
+            format!("{}/mcp", self.mcp.uri())
+        }
+
+        /// The config of an agent whose model is the model stand-in, with
+        /// the given lines added to `[agent]`.
+        fn config(&self, agent_lines: &str) -> aura_config::Config {
+            aura_config::load_config_from_str(&format!(
+                r#"
+[agent]
+name = "{AGENT}"
+system_prompt = "You answer."
+{agent_lines}
+
+[agent.llm]
+provider = "openai"
+api_key = "test-key"
+model = "gpt-4o-mini"
+base_url = "{uri}/v1"
+"#,
+                uri = self.model.uri()
+            ))
+            .expect("the config loads")
+        }
+
+        /// The config of an agent whose allowlist admits the MCP stand-in.
+        fn allowing_config(&self) -> aura_config::Config {
+            self.config(&format!(
+                r#"mcp_server_allowlist = ["http://127.0.0.1:{port}"]"#,
+                port = self.mcp.address().port()
+            ))
+        }
+
+        /// The start's `mcp_servers`: the MCP stand-in as `tickets`, with
+        /// a header and only its `echo` tool.
+        fn tickets(&self) -> Value {
+            json!([{
+                "name": "tickets",
+                "url": self.mcp_url(),
+                "headers": { "Authorization": RUN_HEADER_VALUE },
+                "tools": ["echo"],
+            }])
+        }
+
+        async fn mcp_requests(&self) -> Vec<wiremock::Request> {
+            self.mcp
+                .received_requests()
+                .await
+                .expect("the stand-in records requests")
+        }
+
+        async fn model_requests(&self) -> Vec<Value> {
+            self.model
+                .received_requests()
+                .await
+                .expect("the stand-in records requests")
+                .iter()
+                .map(|request| serde_json::from_slice(&request.body).expect("a JSON request"))
+                .collect()
+        }
+
+        /// The JSON-RPC requests the MCP stand-in got with the given method.
+        async fn mcp_calls(&self, method: &str) -> Vec<wiremock::Request> {
+            self.mcp_requests()
+                .await
+                .into_iter()
+                .filter(|request| {
+                    serde_json::from_slice::<Value>(&request.body)
+                        .is_ok_and(|message| message["method"] == method)
+                })
+                .collect()
+        }
+
+        /// Waits until the MCP stand-in gets a request the given check
+        /// accepts.
+        async fn until_mcp_gets(&self, what: &str, check: impl Fn(&wiremock::Request) -> bool) {
+            tokio::time::timeout(PATIENCE, async {
+                while !self.mcp_requests().await.iter().any(&check) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("the MCP stand-in gets {what}, in time"));
+        }
+
+        async fn until_closed(&self) {
+            self.until_mcp_gets("its session's close", |request| {
+                request.method.as_str() == "DELETE"
+            })
+            .await;
+        }
+
+        async fn until_tools_listed(&self) {
+            self.until_mcp_gets("a tools/list", |request| {
+                serde_json::from_slice::<Value>(&request.body)
+                    .is_ok_and(|message| message["method"] == "tools/list")
+            })
+            .await;
+        }
+    }
+
+    /// The names of the tools a model request offers.
+    fn offered_tools(request: &Value) -> Vec<String> {
+        request["tools"]
+            .as_array()
+            .map(|tools| {
+                tools
+                    .iter()
+                    .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The `mcp_servers` of every `Accepted` in the given session's journal.
+    async fn journaled_mcp_servers(
+        stores: &Stores,
+        session: &str,
+    ) -> Vec<Vec<aura_events::mcp_servers::McpServerOfRun>> {
+        stores
+            .journals
+            .read(&session_id(session), seq(1), seq(u64::MAX), usize::MAX)
+            .await
+            .expect("the journal store reads")
+            .into_iter()
+            .filter_map(|entry| match entry {
+                JournalEntry::Event(event) => match &event.payload {
+                    SessionEventPayload::Lifecycle(LifecycleEvent::Accepted {
+                        mcp_servers,
+                        ..
+                    }) => Some(mcp_servers.clone()),
+                    _ => None,
+                },
+                JournalEntry::Undecodable { .. } => None,
+            })
+            .collect()
+    }
+
+    /// The statuses of the MCP servers every run in the given session's
+    /// journal reported, in order.
+    async fn journaled_mcp_statuses(
+        stores: &Stores,
+        session: &str,
+    ) -> Vec<aura_events::McpServerStatus> {
+        stores
+            .journals
+            .read(&session_id(session), seq(1), seq(u64::MAX), usize::MAX)
+            .await
+            .expect("the journal store reads")
+            .into_iter()
+            .filter_map(|entry| match entry {
+                JournalEntry::Event(event) => match &event.payload {
+                    SessionEventPayload::Agent(aura_events::agent::AgentEvent {
+                        payload: AgentEventPayload::McpStatus { servers },
+                        ..
+                    }) => Some(servers.clone()),
+                    _ => None,
+                },
+                JournalEntry::Undecodable { .. } => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    /// A second MCP stand-in, on a port of its own, and the URL of its
+    /// `/mcp`.
+    async fn mcp_stand_in_elsewhere() -> (MockServer, String) {
+        let elsewhere = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(McpStandIn)
+            .mount(&elsewhere)
+            .await;
+        let url = format!("{}/mcp", elsewhere.uri());
+        (elsewhere, url)
+    }
+
+    /// Makes the MCP stand-in answer every request to its `/mcp` with a
+    /// `307` to the given location.
+    async fn redirect_mcp_path_to(stand_ins: &StandIns, location: &str) {
+        Mock::given(wiremock::matchers::path("/mcp"))
+            .respond_with(RedirectingMcpStandIn {
+                location: location.to_owned(),
+            })
+            .with_priority(1)
+            .mount(&stand_ins.mcp)
+            .await;
+    }
+
+    /// An allowed server that redirects to another origin is not followed
+    /// there, even when the redirect carries a whole MCP answer: the other
+    /// origin gets no request, and the run's MCP status shows the server
+    /// failed.
+    #[tokio::test]
+    async fn a_redirect_to_another_origin_is_not_followed() {
+        let stand_ins = StandIns::start().await;
+        let (elsewhere, elsewhere_url) = mcp_stand_in_elsewhere().await;
+        redirect_mcp_path_to(&stand_ins, &elsewhere_url).await;
+        let stores = Stores::new();
+        let state = state_with(stand_ins.allowing_config(), &stores);
+        let summary = accepted_summary(
+            post_start(
+                &state,
+                &json!({ "messages": prompt(), "mcp_servers": stand_ins.tickets() }),
+            )
+            .await,
+        )
+        .await;
+        ended(&state, run_in(&summary)).await;
+
+        assert!(
+            elsewhere
+                .received_requests()
+                .await
+                .expect("the stand-in records requests")
+                .is_empty(),
+            "the other origin is never dialled"
+        );
+        let statuses = journaled_mcp_statuses(&stores, &session_in(&summary)).await;
+        let [tickets] = statuses.as_slice() else {
+            panic!("the run reports one server: {statuses:?}");
+        };
+        assert_eq!(tickets.server_name, "tickets");
+        assert_eq!(tickets.status, "failed", "{tickets:?}");
+        assert_eq!(tickets.tools_count, 0);
+    }
+
+    /// An allowed server that redirects within its own origin, `/mcp` to
+    /// `/mcp/`, is followed, and its tools are listed and offered.
+    #[tokio::test]
+    async fn a_redirect_within_the_servers_origin_is_followed() {
+        let stand_ins = StandIns::start().await;
+        redirect_mcp_path_to(&stand_ins, "/mcp/").await;
+        let stores = Stores::new();
+        let state = state_with(stand_ins.allowing_config(), &stores);
+        let summary = accepted_summary(
+            post_start(
+                &state,
+                &json!({ "messages": prompt(), "mcp_servers": stand_ins.tickets() }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            status_of(&state, run_in(&summary)).await,
+            RunStatus::Finished
+        );
+
+        let listed = stand_ins.mcp_calls("tools/list").await;
+        assert!(
+            listed.iter().any(|request| request.url.path() == "/mcp/"),
+            "the tools are listed at the redirect's location"
+        );
+        assert_eq!(
+            offered_tools(&stand_ins.model_requests().await[0]),
+            ["echo"]
+        );
+        let statuses = journaled_mcp_statuses(&stores, &session_in(&summary)).await;
+        assert_eq!(statuses.len(), 1, "{statuses:?}");
+        assert_eq!(statuses[0].status, "connected", "{statuses:?}");
+    }
+
+    /// The agent's own configured server follows a redirect to another
+    /// origin, as its config's client always has: the origin-only rule is
+    /// a start's servers' alone.
+    #[tokio::test]
+    async fn an_agents_own_server_follows_a_redirect_to_another_origin() {
+        let stand_ins = StandIns::start().await;
+        let (elsewhere, elsewhere_url) = mcp_stand_in_elsewhere().await;
+        redirect_mcp_path_to(&stand_ins, &elsewhere_url).await;
+        let mut with_own_server = stand_ins.config("");
+        with_own_server.mcp = Some(aura_config::McpConfig {
+            servers: [(
+                "own".to_owned(),
+                aura_config::McpServerConfig::HttpStreamable {
+                    url: stand_ins.mcp_url(),
+                    headers: HashMap::new(),
+                    description: None,
+                    headers_from_request: HashMap::new(),
+                    scratchpad: aura_config::ScratchpadRules::default(),
+                    user_agent: None,
+                },
+            )]
+            .into(),
+            ..aura_config::McpConfig::default()
+        });
+        let stores = Stores::new();
+        let state = state_with(with_own_server, &stores);
+        let summary =
+            accepted_summary(post_start(&state, &json!({ "messages": prompt() })).await).await;
+        ended(&state, run_in(&summary)).await;
+
+        let elsewhere_requests = elsewhere
+            .received_requests()
+            .await
+            .expect("the stand-in records requests");
+        assert!(
+            elsewhere_requests.iter().any(|request| {
+                serde_json::from_slice::<Value>(&request.body)
+                    .is_ok_and(|message| message["method"] == "initialize")
+            }),
+            "the redirect is followed to the other origin"
+        );
+        let statuses = journaled_mcp_statuses(&stores, &session_in(&summary)).await;
+        assert_eq!(statuses.len(), 1, "{statuses:?}");
+        assert_eq!(statuses[0].status, "connected", "{statuses:?}");
+    }
+
+    /// A server whose `headers` repeat a name exactly is a 400 that starts
+    /// and dials nothing, as one repeating it in another case is. A JSON
+    /// value cannot hold the repeat, so the body is sent as text.
+    #[tokio::test]
+    async fn a_header_named_twice_exactly_is_400_and_dials_nothing() {
+        let stand_ins = StandIns::start().await;
+        let state = state_with(stand_ins.allowing_config(), &Stores::new());
+        let body = format!(
+            r#"{{"messages":[{{"role":"user","content":"q"}}],"mcp_servers":[{{"name":"tickets","url":"{url}","headers":{{"x-key":"first","x-key":"second"}}}}]}}"#,
+            url = stand_ins.mcp_url()
+        );
+        let (status, message, kind) =
+            refusal(post_start_with(&state, Some("application/json"), &body).await).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{message}");
+        assert_eq!(kind, "invalid_request_error", "{message}");
+        assert!(message.contains("more than once"), "{message}");
+        assert!(!message.contains("first"), "{message}");
+        assert!(!message.contains("second"), "{message}");
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(stand_ins.mcp_requests().await.is_empty());
+        assert!(stand_ins.model_requests().await.is_empty());
+        assert!(
+            state
+                .runtime
+                .list(&RunFilter::default())
+                .await
+                .expect("the run store lists runs")
+                .is_empty()
+        );
+    }
+
+    /// Everything the given session's journal holds, as JSON text.
+    async fn journal_text(stores: &Stores, session: &str) -> String {
+        stores
+            .journals
+            .read(&session_id(session), seq(1), seq(u64::MAX), usize::MAX)
+            .await
+            .expect("the journal store reads")
+            .into_iter()
+            .map(|entry| match entry {
+                JournalEntry::Event(event) => {
+                    serde_json::to_string(&event).expect("an event serializes")
+                }
+                JournalEntry::Undecodable { .. } => panic!("the journal decodes"),
+            })
+            .collect()
+    }
+
+    /// A state over the given config whose runtime builds its agents as the
+    /// server's does and keeps its runs and journals in the given stores.
+    fn state_with(config: aura_config::Config, stores: &Stores) -> Arc<AppState> {
+        let mut state = AppState::for_tests(vec![config]);
+        let preparer = aura::runtime::RigBuilderPreparer::new(
+            Arc::clone(&state.configs),
+            state.pending_approvals.clone(),
+        );
+        state.runtime = Arc::new(AgentRuntime::new(preparer, stores.for_runtime()));
+        Arc::new(state)
+    }
+
+    async fn status_of(state: &Arc<AppState>, run: RunId) -> RunStatus {
+        ended(state, run).await.run().status
+    }
+
+    /// An allowed server lists its tools, the run's model is offered the
+    /// ones the start named, one is called with the start's headers, and
+    /// the run finishes.
+    #[tokio::test]
+    async fn an_allowed_server_lists_its_tools_and_has_one_called() {
+        let stand_ins = StandIns::start().await;
+        let stores = Stores::new();
+        let state = state_with(stand_ins.allowing_config(), &stores);
+        let summary = accepted_summary(
+            post_start(
+                &state,
+                &json!({ "messages": prompt(), "mcp_servers": stand_ins.tickets() }),
+            )
+            .await,
+        )
+        .await;
+        let run = run_in(&summary);
+        assert_eq!(status_of(&state, run).await, RunStatus::Finished);
+
+        let model_requests = stand_ins.model_requests().await;
+        assert_eq!(offered_tools(&model_requests[0]), ["echo"]);
+        let calls = stand_ins.mcp_calls("tools/call").await;
+        assert_eq!(calls.len(), 1);
+        let call: Value = serde_json::from_slice(&calls[0].body).expect("JSON-RPC");
+        assert_eq!(call["params"]["name"], "echo");
+        assert_eq!(
+            calls[0]
+                .headers
+                .get("authorization")
+                .map(|value| value.to_str().expect("text")),
+            Some(RUN_HEADER_VALUE)
+        );
+        assert!(
+            model_requests[1].to_string().contains("echoed"),
+            "the tool's result reaches the model"
+        );
+    }
+
+    /// A start whose server's URL matches no pattern of the allowlist is a
+    /// 400 that starts nothing and dials nothing, and names the URL's origin
+    /// without its query, and so is a server named as one of the agent's
+    /// own.
+    #[tokio::test]
+    async fn a_server_outside_the_allowlist_is_400_before_any_connection() {
+        let stand_ins = StandIns::start().await;
+        let elsewhere = MockServer::start().await;
+        let stores = Stores::new();
+        let state = state_with(stand_ins.allowing_config(), &stores);
+        let outside = json!([{
+            "name": "tickets",
+            "url": format!("{}/mcp?key=in-the-query", elsewhere.uri()),
+        }]);
+        let https_instead = json!([{
+            "name": "tickets",
+            "url": stand_ins.mcp_url().replace("http://", "https://"),
+        }]);
+        for (servers, why) in [
+            (outside, "matches no pattern"),
+            (https_instead, "matches no pattern"),
+        ] {
+            let response = post_start(
+                &state,
+                &json!({ "messages": prompt(), "mcp_servers": servers }),
+            )
+            .await;
+            let (status, message, kind) = refusal(response).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{message}");
+            assert_eq!(kind, "invalid_request_error", "{message}");
+            assert!(message.contains(why), "{message}");
+            assert!(!message.contains("in-the-query"), "{message}");
+        }
+
+        let mut with_own_server = stand_ins.allowing_config();
+        with_own_server.mcp = Some(aura_config::McpConfig {
+            servers: [(
+                "tickets".to_owned(),
+                aura_config::McpServerConfig::HttpStreamable {
+                    url: format!("{}/mcp", elsewhere.uri()),
+                    headers: HashMap::new(),
+                    description: None,
+                    headers_from_request: HashMap::new(),
+                    scratchpad: aura_config::ScratchpadRules::default(),
+                    user_agent: None,
+                },
+            )]
+            .into(),
+            ..aura_config::McpConfig::default()
+        });
+        let own_state = state_with(with_own_server, &Stores::new());
+        let (status, message, _) = refusal(
+            post_start(
+                &own_state,
+                &json!({ "messages": prompt(), "mcp_servers": stand_ins.tickets() }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{message}");
+        assert!(message.contains("has its own MCP server"), "{message}");
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(stand_ins.mcp_requests().await.is_empty());
+        assert!(
+            elsewhere
+                .received_requests()
+                .await
+                .expect("the stand-in records requests")
+                .is_empty()
+        );
+        assert!(stand_ins.model_requests().await.is_empty());
+        for state in [&state, &own_state] {
+            assert!(
+                state
+                    .runtime
+                    .list(&RunFilter::default())
+                    .await
+                    .expect("the run store lists runs")
+                    .is_empty()
+            );
+        }
+    }
+
+    /// With no allowlist, a start naming a server is a 400 that dials
+    /// nothing, and a start naming none runs as it does without the field.
+    #[tokio::test]
+    async fn with_no_allowlist_a_start_naming_a_server_is_400_and_dials_nothing() {
+        let stand_ins = StandIns::start().await;
+        let state = state_with(stand_ins.config(""), &Stores::new());
+        let (status, message, kind) = refusal(
+            post_start(
+                &state,
+                &json!({ "messages": prompt(), "mcp_servers": stand_ins.tickets() }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{message}");
+        assert_eq!(kind, "invalid_request_error", "{message}");
+        assert!(message.contains("mcp_server_allowlist"), "{message}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(stand_ins.mcp_requests().await.is_empty());
+        assert!(stand_ins.model_requests().await.is_empty());
+
+        let summary = accepted_summary(
+            post_start(&state, &json!({ "messages": prompt(), "mcp_servers": [] })).await,
+        )
+        .await;
+        ended(&state, run_in(&summary)).await;
+        assert!(stand_ins.mcp_requests().await.is_empty());
+    }
+
+    /// A malformed server is a 400 as the body is read, naming the field.
+    #[tokio::test]
+    async fn a_malformed_server_is_400_as_the_body_is_read() {
+        let stand_ins = StandIns::start().await;
+        let state = state_with(stand_ins.allowing_config(), &Stores::new());
+        let nine: Vec<_> = (0..9)
+            .map(|n| json!({ "name": format!("s{n}"), "url": stand_ins.mcp_url() }))
+            .collect();
+        for (servers, why) in [
+            (
+                json!([{ "name": "a:b", "url": stand_ins.mcp_url() }]),
+                "mcp_servers",
+            ),
+            (json!([{ "name": "a", "url": "not a url" }]), "is not a URL"),
+            (
+                json!([
+                    { "name": "a", "url": stand_ins.mcp_url() },
+                    { "name": "a", "url": stand_ins.mcp_url() },
+                ]),
+                "more than once",
+            ),
+            (json!(nine), "at most 8"),
+        ] {
+            let (status, message, kind) = refusal(
+                post_start(
+                    &state,
+                    &json!({ "messages": prompt(), "mcp_servers": servers }),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{message}");
+            assert_eq!(kind, "invalid_request_error", "{message}");
+            assert!(message.contains(why), "{message}");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(stand_ins.mcp_requests().await.is_empty());
+    }
+
+    /// Starts a run over the MCP stand-in with the given prompt and extra
+    /// body fields, and returns the state and the run.
+    async fn run_over(stand_ins: &StandIns, text: &str, extra: Value) -> (Arc<AppState>, RunId) {
+        let state = state_with(stand_ins.allowing_config(), &Stores::new());
+        let mut body = json!({
+            "messages": [{ "role": "user", "content": text }],
+            "mcp_servers": stand_ins.tickets(),
+        });
+        body.as_object_mut()
+            .expect("an object")
+            .extend(extra.as_object().expect("an object").clone());
+        let summary = accepted_summary(post_start(&state, &body).await).await;
+        (state, run_in(&summary))
+    }
+
+    #[tokio::test]
+    async fn the_connection_closes_when_the_run_finishes() {
+        let stand_ins = StandIns::start().await;
+        let (state, run) = run_over(&stand_ins, "q", json!({})).await;
+        assert_eq!(status_of(&state, run).await, RunStatus::Finished);
+        stand_ins.until_closed().await;
+    }
+
+    #[tokio::test]
+    async fn the_connection_closes_when_the_run_fails() {
+        let stand_ins = StandIns::start().await;
+        let (state, run) = run_over(&stand_ins, "fail", json!({})).await;
+        assert_eq!(status_of(&state, run).await, RunStatus::Failed);
+        stand_ins.until_closed().await;
+    }
+
+    #[tokio::test]
+    async fn the_connection_closes_when_the_run_is_cancelled() {
+        let stand_ins = StandIns::start().await;
+        let (state, run) = run_over(&stand_ins, "slow", json!({})).await;
+        stand_ins.until_tools_listed().await;
+        assert_eq!(cancel(&state, run).await.status(), StatusCode::ACCEPTED);
+        assert_eq!(status_of(&state, run).await, RunStatus::Cancelled);
+        stand_ins.until_closed().await;
+    }
+
+    #[tokio::test]
+    async fn the_connection_closes_when_the_run_reaches_its_deadline() {
+        let stand_ins = StandIns::start().await;
+        let (state, run) = run_over(&stand_ins, "slow", json!({ "timeout_secs": 1 })).await;
+        assert_eq!(status_of(&state, run).await, RunStatus::Cancelled);
+        stand_ins.until_closed().await;
+    }
+
+    /// The run's `Accepted` in the journal store holds each server's name,
+    /// URL and tools, which are what the run connected and offered, and no
+    /// journal entry or event a client reads holds a header's value.
+    #[tokio::test]
+    async fn the_servers_are_journaled_on_the_accepted_without_their_headers() {
+        let stand_ins = StandIns::start().await;
+        let stores = Stores::new();
+        let state = state_with(stand_ins.allowing_config(), &stores);
+        let summary = accepted_summary(
+            post_start(
+                &state,
+                &json!({ "messages": prompt(), "mcp_servers": stand_ins.tickets() }),
+            )
+            .await,
+        )
+        .await;
+        let run = run_in(&summary);
+        let session = session_in(&summary);
+        assert_eq!(status_of(&state, run).await, RunStatus::Finished);
+
+        let journaled = journaled_mcp_servers(&stores, &session).await;
+        assert_eq!(journaled.len(), 1);
+        let [server] = journaled[0].as_slice() else {
+            panic!("the accepted holds one server: {journaled:?}");
+        };
+        assert_eq!(server.name.as_str(), "tickets");
+        assert_eq!(server.url, stand_ins.mcp_url());
+        assert_eq!(server.tools, [aura_events::ToolName::from("echo")]);
+
+        let connected = stand_ins.mcp_calls("initialize").await;
+        assert_eq!(connected.len(), 1);
+        assert!(server.url.ends_with(connected[0].url.path()));
+        let offered = offered_tools(&stand_ins.model_requests().await[0]);
+        let journaled_tools: Vec<_> = server.tools.iter().map(|tool| tool.to_string()).collect();
+        assert_eq!(offered, journaled_tools);
+
+        let journal = journal_text(&stores, &session).await;
+        assert!(journal.contains(&server.url), "{journal}");
+        assert!(!journal.contains(RUN_HEADER_VALUE), "{journal}");
+        assert!(
+            !journal.to_ascii_lowercase().contains("authorization"),
+            "{journal}"
+        );
+        let events = body_text(get(&state, &format!("/aura/runs/{run}/events")).await).await;
+        assert!(events.contains(&server.url), "{events}");
+        assert!(!events.contains(RUN_HEADER_VALUE), "{events}");
+        let read = json_body(get(&state, &format!("/aura/runs/{run}")).await).await;
+        assert!(!read.to_string().contains(RUN_HEADER_VALUE), "{read}");
+    }
+
+    /// A run queued behind another reads its servers back from its
+    /// `Accepted` and its headers from memory when it starts, and connects
+    /// them then, not while it waits.
+    #[tokio::test]
+    async fn a_queued_run_gets_its_servers_and_headers_when_it_starts() {
+        let stand_ins = StandIns::start().await;
+        let stores = Stores::new();
+        let state = state_with(stand_ins.allowing_config(), &stores);
+        let first = accepted_summary(
+            post_start(
+                &state,
+                &json!({
+                    "messages": [{ "role": "user", "content": "slow" }],
+                    "session_id": "queued-servers",
+                }),
+            )
+            .await,
+        )
+        .await;
+        let queued = accepted_summary(
+            post_start(
+                &state,
+                &json!({
+                    "messages": prompt(),
+                    "session_id": "queued-servers",
+                    "when_busy": "queue",
+                    "mcp_servers": stand_ins.tickets(),
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(queued["status"], "queued", "{queued}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            stand_ins.mcp_requests().await.is_empty(),
+            "a queued run connects nothing while it waits"
+        );
+
+        assert_eq!(status_of(&state, run_in(&first)).await, RunStatus::Finished);
+        assert_eq!(
+            status_of(&state, run_in(&queued)).await,
+            RunStatus::Finished
+        );
+        let calls = stand_ins.mcp_calls("tools/call").await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0]
+                .headers
+                .get("authorization")
+                .map(|value| value.to_str().expect("text")),
+            Some(RUN_HEADER_VALUE)
+        );
+        let journaled = journaled_mcp_servers(&stores, &session_in(&queued)).await;
+        assert_eq!(journaled.len(), 2);
+        assert!(journaled[0].is_empty());
+        assert_eq!(journaled[1][0].url, stand_ins.mcp_url());
+        stand_ins.until_closed().await;
+    }
+}
+
 /// `types` and `skip_types` on the two events routes.
 mod event_type_filters {
     use aura_events::agent::AgentEvent;

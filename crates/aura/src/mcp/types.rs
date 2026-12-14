@@ -3,7 +3,43 @@
 use aura_config::GlobPattern;
 use aura_events::{McpToolAnnotations, McpToolOverview};
 pub use aura_events::{ToolName, ToolNamespace};
+use std::collections::BTreeMap;
 use std::sync::Arc;
+
+/// The MCP servers a start connected for its run alone, by name, each with
+/// the names of the tools the run may call from it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct McpServersForRun(BTreeMap<String, Vec<ToolName>>);
+
+impl McpServersForRun {
+    /// The given servers, by name, each with the names of the tools the run
+    /// may call from it.
+    pub fn new(servers: impl IntoIterator<Item = (String, Vec<ToolName>)>) -> Self {
+        Self(servers.into_iter().collect())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.0.keys().map(String::as_str)
+    }
+
+    /// Whether the given server is one the start connected for the run.
+    pub fn contains(&self, server: &str) -> bool {
+        self.0.contains_key(server)
+    }
+
+    /// Whether the run may call the given tool of the given server: every
+    /// tool of a server the start named no tools for, and of a server not
+    /// connected for the run; only the named tools of any other.
+    pub fn allows(&self, server: &str, tool: &ToolName) -> bool {
+        self.0
+            .get(server)
+            .is_none_or(|tools| tools.is_empty() || tools.contains(tool))
+    }
+}
 
 /// An MCP tool discovered from a server, carrying its namespace alongside
 /// the raw `rmcp` tool definition.

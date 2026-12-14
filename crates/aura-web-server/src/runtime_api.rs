@@ -577,6 +577,10 @@ async fn start_run(
 /// - Instructions: `instructions` from the request, already parsed into
 ///   [`RunInstructions`](aura_events::instructions::RunInstructions) as the
 ///   body was read, or none.
+/// - MCP servers: `mcp_servers` from the request, already parsed into
+///   [`RequestedMcpServers`](aura::runtime::RequestedMcpServers) as the
+///   body was read, or none. The runtime checks them against the agent's
+///   allowlist.
 /// - Session: a `session_id` goes through [`SessionId::from_name`].
 ///   With none, the run gets a new session.
 /// - Liveness: `liveness_policy` from the request, or `Continue` if it
@@ -599,6 +603,7 @@ fn start_for_request(
         fail_on_agent_mismatch,
         instructions,
         liveness_policy,
+        mcp_servers,
         messages,
         session_id,
         timeout_secs,
@@ -636,6 +641,7 @@ fn start_for_request(
         prompt_author,
         history,
         instructions,
+        mcp_servers,
         webhooks: Vec::new(),
         timeout: timeout_secs
             .map(Duration::from)
@@ -1168,6 +1174,9 @@ fn refused_attach(error: &AttachError) -> Response {
 ///   different agent: 400 `invalid_request_error`, naming both agents.
 /// - A start on a conversation's lane asked to queue: 400
 ///   `invalid_request_error`.
+/// - The agent does not connect one of the start's MCP servers: no
+///   allowlist, a URL its allowlist does not match, or the name of one of
+///   its own servers. 400 `invalid_request_error`.
 /// - The server is shutting down: [`shutting_down_response`].
 /// - The session store failed, either on this start or on an earlier
 ///   write the start was waiting behind: [`store_refused_write_response`].
@@ -1182,7 +1191,9 @@ fn refused_start(error: &StartError) -> Response {
         StartError::AlreadyClaimed { .. } => {
             error_response(StatusCode::CONFLICT, error.to_string(), "session_claimed")
         }
-        StartError::SessionAgentMismatch { .. } | StartError::QueueOnLane => error_response(
+        StartError::SessionAgentMismatch { .. }
+        | StartError::QueueOnLane
+        | StartError::McpServerNotAllowed(_) => error_response(
             StatusCode::BAD_REQUEST,
             error.to_string(),
             "invalid_request_error",

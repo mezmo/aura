@@ -27,6 +27,7 @@ pub mod events_stream;
 pub mod header_names;
 pub mod idempotency;
 pub mod instructions;
+pub mod mcp_servers;
 pub mod message_author;
 pub mod orchestration;
 pub mod run;

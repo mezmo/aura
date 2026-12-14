@@ -9,6 +9,7 @@ use std::fmt;
 use aura_events::SessionId;
 use aura_events::idempotency::IdempotencyKey;
 use aura_events::instructions::RunInstructions;
+use aura_events::mcp_servers::McpServerOfRun;
 use aura_events::message_author::MessageAuthor;
 use aura_events::run::{ChatLane, HistoryMessage, LifecycleEvent, Liveness, RunMetadata};
 use aura_events::webhooks::Webhook;
@@ -115,9 +116,9 @@ impl RunSession {
 
     /// The `Accepted` event that opens a run on this session, for a run of
     /// the given agent with the given liveness, the metadata, idempotency
-    /// key, instructions and webhooks its caller gave, and the prompt, its
-    /// author and the history it answers. On a lane, the event records the
-    /// lane's chat id and number.
+    /// key, instructions, MCP servers and webhooks its caller gave, and the
+    /// prompt, its author and the history it answers. On a lane, the event
+    /// records the lane's chat id and number.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn accepted_event(
         &self,
@@ -129,6 +130,7 @@ impl RunSession {
         history: Vec<HistoryMessage>,
         idempotency_key: Option<IdempotencyKey>,
         instructions: Option<RunInstructions>,
+        mcp_servers: Vec<McpServerOfRun>,
         webhooks: Vec<Webhook>,
     ) -> LifecycleEvent {
         LifecycleEvent::Accepted {
@@ -144,6 +146,7 @@ impl RunSession {
             history,
             idempotency_key,
             instructions,
+            mcp_servers,
             webhooks,
         }
     }
@@ -338,6 +341,7 @@ mod tests {
                 None,
                 None,
                 Vec::new(),
+                Vec::new(),
             )
             else {
                 panic!("expected an `Accepted` that names a lane");
@@ -363,6 +367,7 @@ mod tests {
             Vec::new(),
             None,
             None,
+            Vec::new(),
             Vec::new(),
         ) else {
             panic!("expected an `Accepted`");

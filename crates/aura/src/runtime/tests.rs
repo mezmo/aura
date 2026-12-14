@@ -1115,11 +1115,13 @@ async fn a_run_journals_its_lifecycle_around_the_agents_events() {
             history,
             idempotency_key,
             instructions,
+            mcp_servers,
             webhooks,
         }) => {
             assert_eq!(*prompt_author, None);
             assert_eq!(*idempotency_key, None);
             assert_eq!(*instructions, None);
+            assert!(mcp_servers.is_empty());
             assert!(webhooks.is_empty());
             assert_eq!(agent, "a");
             assert_eq!(*liveness, Liveness::default());
@@ -1916,6 +1918,7 @@ model = "gpt-4o"
                     client_tools: Some(vec![tool("Read"), tool("Shell")]),
                     run_tools: no_run_tools(),
                     skill_recorder: None,
+                    mcp_servers_for_run: crate::mcp::McpServersForRun::default(),
                 },
             )
             .await

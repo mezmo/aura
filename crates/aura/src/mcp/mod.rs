@@ -38,7 +38,7 @@ pub use progress::ProgressEnabledHandler;
 pub(crate) use response::MCP_ERROR_PREFIX;
 pub use response::extract_tool_result;
 pub use sse::SseTransport;
-pub use types::{AuraTool, ToolName, ToolNamespace};
+pub use types::{AuraTool, McpServersForRun, ToolName, ToolNamespace};
 
 #[allow(deprecated)]
 pub use tools::{

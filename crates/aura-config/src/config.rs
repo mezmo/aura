@@ -4,6 +4,7 @@ use crate::lenient_bool;
 use crate::lenient_int;
 use crate::orchestration::OrchestrationConfig;
 use crate::scratchpad::{ScratchpadConfig, ScratchpadRules};
+use crate::url_origin_pattern::UrlOriginPattern;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
@@ -974,6 +975,10 @@ pub struct AgentConfig {
     /// Glob patterns selecting which client-side tools this agent can call.
     #[serde(default)]
     pub client_tool_filter: Option<Vec<GlobPattern>>,
+    /// Patterns for the URLs of the MCP servers a start may connect for its
+    /// run alone.
+    #[serde(default)]
+    pub mcp_server_allowlist: Vec<UrlOriginPattern>,
     /// Whether this agent may use the Slack tools the server offers, such
     /// as `slack_post_message` (default: false).
     #[serde(default)]
@@ -1042,6 +1047,7 @@ impl Default for AgentConfig {
             mcp_filter: None,
             enable_client_tools: false,
             client_tool_filter: None,
+            mcp_server_allowlist: Vec::new(),
             enable_slack_tools: false,
             llm: LlmConfig::default(),
             scratchpad: None,
@@ -1144,6 +1150,59 @@ mod tests {
         assert_eq!(patterns.len(), 2);
         assert!(patterns[1].matches(None, "FindFiles"));
         assert!(!patterns[1].matches(None, "Shell"));
+    }
+
+    #[test]
+    fn mcp_server_allowlist_patterns_are_parsed_at_load() {
+        let toml = r#"
+            [agent]
+            name = "test"
+            system_prompt = "test"
+            mcp_server_allowlist = ["https://*.internal.example.com", "http://127.0.0.1:8080"]
+            [agent.llm]
+            provider = "openai"
+            api_key = "test-key"
+            model = "gpt-4o"
+        "#;
+        let config = crate::load_config_from_str(toml).expect("the config loads");
+        let patterns = &config.agent.mcp_server_allowlist;
+        assert_eq!(patterns.len(), 2);
+        assert!(patterns[0].matches("https", "mcp.internal.example.com", 443));
+        assert!(patterns[1].matches("http", "127.0.0.1", 8080));
+
+        let without: Config = toml::from_str(
+            r#"
+            [agent]
+            name = "test"
+            system_prompt = "test"
+        "#,
+        )
+        .unwrap();
+        assert!(without.agent.mcp_server_allowlist.is_empty());
+    }
+
+    #[test]
+    fn a_config_with_a_bad_mcp_server_allowlist_pattern_fails_to_load() {
+        for (pattern, why) in [
+            ("mcp.example.com", "no `://`"),
+            ("https://mcp.example.com/mcp", "takes no path"),
+            ("https://mcp.example.com:99999", "port"),
+        ] {
+            let toml = format!(
+                r#"
+                [agent]
+                name = "test"
+                system_prompt = "test"
+                mcp_server_allowlist = ["{pattern}"]
+                [agent.llm]
+                provider = "openai"
+                api_key = "test-key"
+                model = "gpt-4o"
+            "#
+            );
+            let error = crate::load_config_from_str(&toml).expect_err(pattern);
+            assert!(error.to_string().contains(why), "{pattern}: {error}");
+        }
     }
 
     #[test]

@@ -301,6 +301,47 @@ impl StreamableHttpClient for CustomHttpClient {
     }
 }
 
+/// Which redirects an MCP server's HTTP client follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedirectsFollowed {
+    /// To any URL.
+    ToAnyOrigin,
+    /// Only to the scheme, host and port of the server's URL.
+    ToServerOrigin,
+}
+
+impl RedirectsFollowed {
+    /// The most redirects one request follows, as many as `reqwest`'s own
+    /// default.
+    const MOST_PER_REQUEST: usize = 10;
+
+    /// The given client builder with these redirects: unchanged for
+    /// [`Self::ToAnyOrigin`], so `reqwest`'s default holds. For
+    /// [`Self::ToServerOrigin`], a redirect to another origin than the given
+    /// server URL's is not followed and fails the request, whatever the
+    /// redirect's own response holds.
+    fn apply_to(self, builder: reqwest::ClientBuilder, server_url: &str) -> reqwest::ClientBuilder {
+        match self {
+            Self::ToAnyOrigin => builder,
+            Self::ToServerOrigin => {
+                let server_origin = reqwest::Url::parse(server_url).ok().map(|url| url.origin());
+                builder.redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                    if attempt.previous().len() > Self::MOST_PER_REQUEST {
+                        attempt.error("too many redirects")
+                    } else if server_origin
+                        .as_ref()
+                        .is_some_and(|origin| *origin == attempt.url().origin())
+                    {
+                        attempt.follow()
+                    } else {
+                        attempt.error("redirect to another origin than the server's")
+                    }
+                }))
+            }
+        }
+    }
+}
+
 /// Build the CallTool request, attaching approver header overrides as a
 /// request extension when present. The extension rides on this one
 /// request value through the transport worker and is never serialized to
@@ -478,6 +519,24 @@ impl McpClient {
         forwarded_headers: &HashMap<String, String>,
         user_agent: &str,
     ) -> Result<Self> {
+        Self::with_redirects_followed(
+            server_url,
+            namespace,
+            forwarded_headers,
+            user_agent,
+            RedirectsFollowed::ToAnyOrigin,
+        )
+        .await
+    }
+
+    /// [`Self::new`], following the given redirects.
+    pub async fn with_redirects_followed(
+        server_url: String,
+        namespace: ToolNamespace,
+        forwarded_headers: &HashMap<String, String>,
+        user_agent: &str,
+        redirects: RedirectsFollowed,
+    ) -> Result<Self> {
         info!("Creating streamable HTTP MCP client for: {}", server_url);
 
         let mut header_map = HeaderMap::new();
@@ -504,8 +563,11 @@ impl McpClient {
             }
         }
 
-        let http_client = reqwest::Client::builder()
-            .default_headers(header_map)
+        let http_client = redirects
+            .apply_to(
+                reqwest::Client::builder().default_headers(header_map),
+                &server_url,
+            )
             .build()
             .context("Failed to build HTTP client")?;
 

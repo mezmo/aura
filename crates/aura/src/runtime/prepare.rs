@@ -12,6 +12,7 @@ use aura_events::{EmittingAgent, RunId, SessionId};
 use crate::builder::{ClientTool, PreparedAgent, RunToolFactory};
 use crate::error::BuilderError;
 use crate::hitl::{PendingApprovals, WebhookHmac};
+use crate::mcp::McpServersForRun;
 use crate::rig_builder::RigBuilder;
 use crate::skill_tool::SkillInvocationRecorder;
 use crate::streaming::StreamingAgent;
@@ -86,6 +87,9 @@ pub(crate) struct PrepareRequest<'a> {
     pub client_tools: Option<Vec<ClientTool>>,
     pub run_tools: RunToolFactory,
     pub skill_recorder: Option<Arc<SkillInvocationRecorder>>,
+    /// The MCP servers among the config's that the start connected for this
+    /// run alone.
+    pub mcp_servers_for_run: McpServersForRun,
 }
 
 /// Resolves and prepares the agents the runtime runs.
@@ -160,7 +164,8 @@ impl AgentPreparer for RigBuilderPreparer {
     ) -> Result<PreparedForRun, BuilderError> {
         let builder = RigBuilder::new(config.clone(), self.pending_approvals.clone())
             .with_hitl_hmac(self.hitl_hmac.clone())
-            .with_skill_recorder(request.skill_recorder);
+            .with_skill_recorder(request.skill_recorder)
+            .with_mcp_servers_for_run(request.mcp_servers_for_run);
         let session = Some(request.session.clone());
 
         if config.orchestration_enabled() {

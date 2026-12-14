@@ -199,6 +199,7 @@ mod tests {
                     prompt_author: None,
                     history: Vec::new(),
                     instructions: None,
+                    mcp_servers: Vec::new(),
                     webhooks: Vec::new(),
                 },
             )

@@ -656,7 +656,9 @@ impl PreparedAgent {
         // Initialize MCP manager first (shared across all providers)
         let mcp_manager = if let Some(mcp_config) = &build_context.mcp {
             tracing::info!("Initializing MCP tools using dynamic adaptors");
-            let manager = McpManager::initialize_from_config(mcp_config).await?;
+            let manager =
+                McpManager::initialize_for_run(mcp_config, &build_context.mcp_servers_for_run)
+                    .await?;
             manager.record_connection_metrics(&build_context.config_agent);
             Some(Arc::new(manager))
         } else {

@@ -133,6 +133,9 @@ pub struct AgentBuildContext {
 
     /// Recorder for this request's skill-tool invocations.
     pub skill_recorder: Option<Arc<crate::skill_tool::SkillInvocationRecorder>>,
+
+    /// The MCP servers a start connected for this run alone.
+    pub mcp_servers_for_run: crate::mcp::McpServersForRun,
 }
 
 // Manual Clone implementation because Arc<dyn Trait> fields require special handling
@@ -166,6 +169,7 @@ impl Clone for AgentBuildContext {
             instance_id: self.instance_id.clone(),
             hitl_request_approval_tool: self.hitl_request_approval_tool.clone(),
             skill_recorder: self.skill_recorder.clone(),
+            mcp_servers_for_run: self.mcp_servers_for_run.clone(),
         }
     }
 }
@@ -228,6 +232,7 @@ impl std::fmt::Debug for AgentBuildContext {
                 "skill_recorder",
                 &self.skill_recorder.as_ref().map(|_| "<recorder>"),
             )
+            .field("mcp_servers_for_run", &self.mcp_servers_for_run)
             .finish()
     }
 }

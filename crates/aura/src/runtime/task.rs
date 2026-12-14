@@ -45,6 +45,7 @@ use super::history::{
     text_for_model,
 };
 use super::idempotency::IdempotencyKeyReservation;
+use super::mcp_servers::{HeadersByMcpServer, RequestedMcpServers, config_with_mcp_servers};
 use super::otel::{RunMode, RunSpan};
 use super::prepare::{PrepareRequest, PreparedForRun, config_with_instructions};
 use super::record::{
@@ -144,6 +145,7 @@ pub(super) async fn run(
             execute_to_end(shared, session, record, config, start, preparing).await;
         }
         Ok(Accepted::Queued(place)) => {
+            let mcp_server_headers = start.mcp_servers.headers();
             let queued = QueuedStart {
                 record: Arc::clone(&record),
                 config,
@@ -152,9 +154,11 @@ pub(super) async fn run(
                     prompt_author: None,
                     history: Vec::new(),
                     instructions: None,
+                    mcp_servers: RequestedMcpServers::default(),
                     webhooks: Vec::new(),
                     ..start
                 },
+                mcp_server_headers,
                 preparing,
                 place,
             };
@@ -177,8 +181,9 @@ pub(super) async fn run(
 }
 
 /// Runs a queued run whose turn has come, on the task the runtime gave it:
-/// reads its prompt, history and instructions from the session's journal (see
-/// [`queued_run_input`]), then prepares the agent and streams the run as
+/// reads its prompt, history, instructions and MCP servers from the
+/// session's journal (see [`queued_run_input`]), the servers' headers from
+/// the queued start, then prepares the agent and streams the run as
 /// [`execute_accepted`] does, and records how it ended as [`run`] does. A
 /// run stopped while it waited ends here without reading anything, and so
 /// without `Started`. A run whose input cannot be read fails without
@@ -192,6 +197,7 @@ pub(super) async fn run_queued(
         record,
         config,
         mut start,
+        mcp_server_headers,
         preparing,
         place,
     } = queued;
@@ -213,13 +219,24 @@ pub(super) async fn run_queued(
             prompt_author,
             history,
             instructions,
-        }) => {
-            start.prompt = prompt;
-            start.prompt_author = prompt_author;
-            start.history = history;
-            start.instructions = instructions;
-            execute_to_end(shared, session, record, config, start, preparing).await;
-        }
+            mcp_servers,
+        }) => match RequestedMcpServers::from_accepted(mcp_servers, mcp_server_headers) {
+            Ok(mcp_servers) => {
+                start.prompt = prompt;
+                start.prompt_author = prompt_author;
+                start.history = history;
+                start.instructions = instructions;
+                start.mcp_servers = mcp_servers;
+                execute_to_end(shared, session, record, config, start, preparing).await;
+            }
+            Err(error) => {
+                tracing::warn!(run_id = %record.id, %error, "the queued run's MCP servers could not be read back; the run fails without starting");
+                let outcome = Outcome::failed(format!(
+                    "the queued run's MCP servers could not be read back: {error}"
+                ));
+                end_and_flush_tracer(&shared, &session, &record, outcome, None, start.span).await;
+            }
+        },
         Err(error) => {
             tracing::warn!(run_id = %record.id, %error, "the queued run's input could not be read; the run fails without starting");
             let outcome =
@@ -478,9 +495,12 @@ pub(super) fn hand_session_to_holder(
 pub(crate) struct QueuedStart {
     pub(super) record: Arc<RunRecord>,
     pub(super) config: Config,
-    /// The start, without its prompt, the prompt's author, its history and
-    /// instructions, which the run's `Accepted` holds.
+    /// The start, without its prompt, the prompt's author, its history,
+    /// instructions and MCP servers, which the run's `Accepted` holds.
     pub(super) start: StartRun,
+    /// The headers of the start's MCP servers, which the run's `Accepted`
+    /// leaves out.
+    pub(super) mcp_server_headers: HeadersByMcpServer,
     /// The span the run's agent is prepared under.
     pub(super) preparing: tracing::Span,
     pub(super) place: QueuedInputPlace,
@@ -567,8 +587,9 @@ enum Accepted {
 /// outcome of a run that was not.
 ///
 /// The `Accepted` is the run's first event. It holds the run's prompt, and
-/// the prompt's author, history and instructions its start gave, each author
-/// apart from its message's text. It waits its turn in the session's line of
+/// the prompt's author, history, instructions and MCP servers its start
+/// gave, each author apart from its message's text and the servers without
+/// their headers. It waits its turn in the session's line of
 /// writes, behind every attach, detach and stop counted before the run was
 /// admitted. An attach, detach or stop counted after that names the run and
 /// waits for its `Accepted`, so it is behind the run in the line and never
@@ -633,6 +654,7 @@ async fn accept(
         history,
         idempotency_key,
         start.instructions.clone(),
+        start.mcp_servers.of_run(),
         start.webhooks.clone(),
     );
     // The reservation is let go when this returns: by then the run store's
@@ -770,14 +792,16 @@ async fn execute_accepted(
         prompt_author,
         history,
         instructions,
+        mcp_servers,
         timeout,
         liveness,
         caller,
         span,
         ..
     } = start;
-    let config = config_with_instructions(config, instructions.as_ref());
-    let config = config.as_ref();
+    let with_instructions = config_with_instructions(config, instructions.as_ref());
+    let with_mcp_servers = config_with_mcp_servers(with_instructions.as_ref(), &mcp_servers);
+    let config = with_mcp_servers.as_ref();
     // The model reads each author at the start of their message's text. The
     // run's `Started` and its span keep the prompt as the start gave it.
     let prompt_for_model = text_for_model(prompt_author.as_ref(), prompt.clone());
@@ -830,6 +854,7 @@ async fn execute_accepted(
                     client_tools,
                     run_tools,
                     skill_recorder: skill_recorder.clone(),
+                    mcp_servers_for_run: mcp_servers.for_run(),
                 },
             ) => prepared,
         };

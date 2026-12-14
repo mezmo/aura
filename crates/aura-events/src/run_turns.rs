@@ -298,6 +298,7 @@ mod tests {
             history: Vec::new(),
             idempotency_key: None,
             instructions: None,
+            mcp_servers: Vec::new(),
             webhooks: Vec::new(),
         };
         let mut stream = Stream::new();
