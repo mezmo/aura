@@ -11,6 +11,7 @@ import {
   type StartRunRequest,
   StartWhenBusy,
 } from "./gen/aura/runtime/v1/runtime_pb.js";
+import { chatMessages, type ClientToolResult, ClientTools } from "./client-tools.js";
 import { InstructionsError, MessageAuthorError, TextError, TimeoutError } from "./errors.js";
 import { IdempotencyKey } from "./idempotency.js";
 import { CLAIM_TOKEN_HEADER, type ClaimToken } from "./claim.js";
@@ -50,7 +51,9 @@ export class MessageAuthor {
 /** One message of a conversation. */
 export type Message =
   | { readonly role: "user"; readonly text: string; readonly author?: MessageAuthor }
-  | { readonly role: "assistant"; readonly text: string };
+  | { readonly role: "assistant"; readonly text: string }
+  /** The calls one run made of the program's own tools, and the results the program gave them. */
+  | { readonly role: "clientToolResults"; readonly results: readonly ClientToolResult[] };
 
 export const Message = {
   user(text: string): Message {
@@ -61,6 +64,9 @@ export const Message = {
   },
   assistant(text: string): Message {
     return { role: "assistant", text };
+  },
+  clientToolResults(results: readonly ClientToolResult[]): Message {
+    return { role: "clientToolResults", results };
   },
 };
 
@@ -128,9 +134,14 @@ export class History {
   }
 }
 
-/** A conversation and the prompt that asks it next. */
+/**
+ * A conversation and the prompt that asks it next, with the results of the
+ * calls earlier runs made of the program's own tools while answering the
+ * prompt, one list for each run.
+ */
 export class Conversation {
   #promptAuthor: MessageAuthor | undefined;
+  readonly #clientToolResults: (readonly ClientToolResult[])[] = [];
 
   constructor(
     readonly earlier: History,
@@ -151,9 +162,29 @@ export class Conversation {
   }
 
   /**
-   * The conversation with the run's reply recorded (B16.1 to B16.4): the
-   * prompt, then the answer, or the partial text marked as cancelled. A
-   * failed or parked run adds the prompt alone.
+   * Adds the results of one run's calls of the program's own tools after the
+   * prompt, so the next run that answers it reads them. Results the program
+   * gives none of add nothing (B32.7).
+   */
+  withClientToolResults(results: Iterable<ClientToolResult>): this {
+    const list = [...results];
+    if (list.length > 0) {
+      this.#clientToolResults.push(list);
+    }
+    return this;
+  }
+
+  /** The results of each earlier run's calls of the program's own tools, oldest first. */
+  get clientToolResults(): readonly (readonly ClientToolResult[])[] {
+    return this.#clientToolResults;
+  }
+
+  /**
+   * The conversation with the run's reply recorded (B16.1 to B16.4, B32.8):
+   * the prompt, the results of the client tool calls, then the answer, or
+   * the partial text marked as cancelled. A failed or parked run adds no
+   * answer, and a run that ended calling client tools adds none of its
+   * calls either, since they have no results yet.
    */
   record(reply: Reply): History {
     const history = new History(this.messages());
@@ -166,18 +197,22 @@ export class Conversation {
         break;
       case "failed":
       case "parked":
+      case "clientToolCalls":
         break;
     }
     return history;
   }
 
-  /** The earlier messages in order, then the prompt as the last user message (B7.1). */
+  /**
+   * The earlier messages in order, then the prompt as the user's message
+   * (B7.1), then the results of each run's client tool calls (B32.7).
+   */
   messages(): Message[] {
     const prompt =
       this.#promptAuthor === undefined
         ? Message.user(this.prompt.text)
         : Message.userWithAuthor(this.#promptAuthor, this.prompt.text);
-    return [...this.earlier.messages(), prompt];
+    return [...this.earlier.messages(), prompt, ...this.#clientToolResults.map(Message.clientToolResults)];
   }
 }
 
@@ -265,6 +300,7 @@ export class StartRun {
   #instructions: Instructions | undefined;
   readonly #webhooks: Webhook[] = [];
   readonly #mcpServers = new McpServers();
+  #clientTools = new ClientTools();
   #whenBusy: WhenBusy | undefined;
   #idempotencyKey: IdempotencyKey | undefined;
   #claimToken: ClaimToken | undefined;
@@ -302,6 +338,11 @@ export class StartRun {
   /** Adds an MCP server, refusing a name given twice (B4.7) and a ninth (B31.3). */
   mcpServer(server: McpServer): this {
     this.#mcpServers.insert(server);
+    return this;
+  }
+  /** The tools the program offers the run and runs itself, in place of any given before (B32.1). */
+  clientTools(tools: ClientTools): this {
+    this.#clientTools = tools;
     return this;
   }
   whenBusy(whenBusy: WhenBusy): this {
@@ -343,7 +384,7 @@ export class StartRun {
   intoRequest(tokenTheClientKeeps?: ClaimToken): StartRequest {
     const session = this.#session;
     const request = create(StartRunRequestSchema, {
-      messages: this.conversation.messages().map(chatMessage),
+      messages: this.conversation.messages().flatMap(chatMessagesOf),
       failOnAgentMismatch: session.kind === "namedForAgent",
       livenessPolicy:
         this.#liveness === undefined
@@ -358,6 +399,7 @@ export class StartRun {
             ? StartWhenBusy.REFUSE
             : StartWhenBusy.QUEUE,
       mcpServers: this.#mcpServers.values().map(mcpServerMessage),
+      clientTools: this.#clientTools.values().map((tool) => tool.toMessage()),
     });
     if (session.kind !== "fresh") {
       request.sessionId = session.name.text;
@@ -390,15 +432,21 @@ export class StartRun {
   }
 }
 
-function chatMessage(message: Message): ChatMessage {
-  const chat = create(ChatMessageSchema, {
-    role: message.role === "user" ? ChatRole.USER : ChatRole.ASSISTANT,
-    content: message.text,
-  });
-  if (message.role === "user" && message.author !== undefined) {
-    chat.name = message.author.text;
+/** The messages a start sends for one message of the conversation (B7.1, B30.3, B32.7). */
+function chatMessagesOf(message: Message): ChatMessage[] {
+  switch (message.role) {
+    case "user": {
+      const chat = create(ChatMessageSchema, { role: ChatRole.USER, content: message.text });
+      if (message.author !== undefined) {
+        chat.name = message.author.text;
+      }
+      return [chat];
+    }
+    case "assistant":
+      return [create(ChatMessageSchema, { role: ChatRole.ASSISTANT, content: message.text })];
+    case "clientToolResults":
+      return chatMessages(message.results);
   }
-  return chat;
 }
 
 function mcpServerMessage(server: McpServer) {

@@ -1,15 +1,22 @@
 // A run as AURA summarises it (B17), and what a start hands back (B7.5).
 
+import { create } from "@bufbuild/protobuf";
+import { Code, ConnectError } from "@connectrpc/connect";
 import {
+  AllowCallSchema,
+  type AnswerApprovalRequest,
+  AnswerApprovalRequestSchema,
   CancelOutcome as CancelOutcomeMessage,
   type CancelRunResponse,
+  DenyCallSchema,
   type Run as RunMessage,
   RunStatus as RunStatusMessage,
 } from "./gen/aura/runtime/v1/runtime_pb.js";
-import { LabelsError, TextError, TransportError } from "./errors.js";
+import { ApprovalAnswerError, LabelsError, TextError, TransportError } from "./errors.js";
 import { type Usage, usageFromProto } from "./events.js";
-import { AgentName, isBlank, RunId, SessionId } from "./ids.js";
+import { AgentName, type DecisionId, isBlank, RunId, SessionId } from "./ids.js";
 import { LabelKey, Labels, LabelValue } from "./labels.js";
+import { codeName, neverReachedAura, type Rpc, transportError } from "./transport.js";
 
 /** A run's status, by its wire name. */
 export type RunStatus =
@@ -99,10 +106,100 @@ export function labelsFromMetadata(metadata: { [key: string]: string }): Labels 
 
 /** A run the program holds. */
 export class Run {
-  constructor(readonly summary: RunSummary) {}
+  readonly #rpc: Rpc;
+
+  /** @internal */
+  constructor(
+    readonly summary: RunSummary,
+    rpc: Rpc,
+  ) {
+    this.#rpc = rpc;
+  }
 
   get id(): RunId {
     return this.summary.id;
+  }
+
+  /** Answers an approval this run waits on, as `Aura.answerApproval` does (B33.2). */
+  answerApproval(decision: DecisionId, answer: ApprovalAnswer): Promise<void> {
+    return answerApproval(this.#rpc, this.id, decision, answer);
+  }
+}
+
+/** Why a call waiting on an approval is denied, in words the model reads with the denial: not blank (B33.3). */
+export class DenialReason {
+  private constructor(readonly text: string) {}
+
+  static parse(text: string): DenialReason {
+    if (isBlank(text)) {
+      throw new TextError("DenialReason");
+    }
+    return new DenialReason(text);
+  }
+
+  toString(): string {
+    return this.text;
+  }
+}
+
+/** A person's answer to an approval a run waits on: run the call, or do not. */
+export type ApprovalAnswer =
+  | { readonly kind: "allow" }
+  | { readonly kind: "deny"; readonly reason: DenialReason | undefined };
+
+export const ApprovalAnswer = {
+  allow(): ApprovalAnswer {
+    return { kind: "allow" };
+  },
+  deny(reason?: DenialReason): ApprovalAnswer {
+    return { kind: "deny", reason };
+  },
+};
+
+/** The request that answers the given approval of the given run (B33.2). */
+function answerApprovalRequest(run: RunId, decision: DecisionId, answer: ApprovalAnswer): AnswerApprovalRequest {
+  return create(AnswerApprovalRequestSchema, {
+    runId: run.text,
+    decisionId: decision.text,
+    answer:
+      answer.kind === "allow"
+        ? { case: "allow", value: create(AllowCallSchema) }
+        : { case: "deny", value: create(DenyCallSchema, { reason: answer.reason?.text }) },
+  });
+}
+
+/**
+ * @internal Answers an approval the given run waits on (B33.2). An allowed
+ * call runs. A denied one does not: the model reads the denial, with its
+ * reason, as the call's error, and the run goes on.
+ */
+export async function answerApproval(
+  rpc: Rpc,
+  run: RunId,
+  decision: DecisionId,
+  answer: ApprovalAnswer,
+): Promise<void> {
+  try {
+    await rpc.answerApproval(answerApprovalRequest(run, decision, answer));
+  } catch (thrown) {
+    throw approvalAnswerRefusal(ConnectError.from(thrown));
+  }
+}
+
+/** An answer AURA refused, by its code, keeping none of AURA's words (B33.4, B19.4). */
+function approvalAnswerRefusal(error: ConnectError): ApprovalAnswerError {
+  if (neverReachedAura(error)) {
+    return ApprovalAnswerError.transport(transportError(error));
+  }
+  switch (error.code) {
+    case Code.NotFound:
+      return ApprovalAnswerError.notFound();
+    case Code.InvalidArgument:
+      return ApprovalAnswerError.invalidRequest();
+    case Code.Unavailable:
+      return ApprovalAnswerError.unavailable();
+    default:
+      return ApprovalAnswerError.internal(codeName(error.code));
   }
 }
 

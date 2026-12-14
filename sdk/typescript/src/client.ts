@@ -24,11 +24,13 @@ import {
 } from "./errors.js";
 import { EVERY_EVENT, type EventTypeFilter, type EventTypes, type ResumePoint, RunEvents } from "./events.js";
 import { BearerToken, type ExtraHeader } from "./headers.js";
-import { type Position, RunId, type SessionId } from "./ids.js";
+import { type DecisionId, type Position, RunId, type SessionId } from "./ids.js";
 import type { Labels } from "./labels.js";
 import { type RunListing, runs, runsWithLabels } from "./listing.js";
 import { readWholeRun, type Reply } from "./reply.js";
 import {
+  answerApproval,
+  type ApprovalAnswer,
   type CancelOutcome,
   cancelOutcomeFromProto,
   type CancelReason,
@@ -324,7 +326,7 @@ export class Aura {
     } catch (error) {
       throw StartError.transport(error as TransportError);
     }
-    const run = new Run(summary);
+    const run = new Run(summary, this.rpc);
     return response.foundByKey && keyOrigin === "givenByProgram"
       ? { kind: "foundByKey", run }
       : { kind: "started", run };
@@ -399,6 +401,16 @@ export class Aura {
     }
   }
 
+  /**
+   * Answers an approval the given run waits on, which the run's
+   * `approval_pending` event names (B33.2). An allowed call runs. A denied
+   * one does not: the model reads the denial, with its reason, as the call's
+   * error, and the run goes on.
+   */
+  answerApproval(run: RunId, decision: DecisionId, answer: ApprovalAnswer): Promise<void> {
+    return answerApproval(this.rpc, run, decision, answer);
+  }
+
   /** Every session, as a whole set after each change (B14). */
   watchSessions(): SessionWatch {
     return new SessionWatch(this);
@@ -412,7 +424,9 @@ export class Aura {
   /**
    * The session's conversation, rebuilt from its runs oldest first (B16.5).
    * A run with no `started` event and no gap adds nothing: AURA ends a run
-   * without `started` when it stops the run before its agent starts.
+   * without `started` when it stops the run before its agent starts. A run
+   * that ended calling client tools adds nothing either, since the run given
+   * their results asks the same prompt and gives the answer (B32.9).
    */
   async history(session: SessionId): Promise<History> {
     let history = new History();
@@ -461,6 +475,9 @@ export class Aura {
         reply = transcript.intoReply(ending);
       } catch (error) {
         throw readErrorFromReply(error);
+      }
+      if (reply.kind === "clientToolCalls") {
+        continue;
       }
       history = conversation.record(reply);
     }

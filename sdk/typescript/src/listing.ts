@@ -71,7 +71,7 @@ async function listOldestFirst<E>(
     const rightId = right.summary.id.text;
     return leftId < rightId ? -1 : leftId > rightId ? 1 : 0;
   });
-  return listed.map(({ summary }) => new Run(summary));
+  return listed.map(({ summary }) => new Run(summary, rpc));
 }
 
 /**

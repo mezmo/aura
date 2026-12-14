@@ -6,6 +6,9 @@ import {
   AuraError,
   type CancelCause,
   type CancelOutcome,
+  type ClientToolCall,
+  type ClientToolResult,
+  type ClientTools,
   type History,
   type Reply,
   type ReplyOutcome,
@@ -45,6 +48,23 @@ export function labels(set: Labels): Json {
 
 function labelsByKey(set: Labels): Json {
   return Object.fromEntries([...set.entries()].map(([key, value]) => [key.text, value.text]));
+}
+
+/** Each tool of the set, in its order, with its description and schema. */
+export function clientTools(tools: ClientTools): Json {
+  return tools.values().map((tool) => ({
+    name: tool.name.text,
+    description: tool.description,
+    parameters: tool.parameters as Json,
+  }));
+}
+
+function clientToolCall(call: ClientToolCall): Json {
+  return { id: call.id.text, tool: call.tool.text, arguments: call.arguments };
+}
+
+function clientToolResults(results: readonly ClientToolResult[]): Json {
+  return results.map((answered) => ({ call: clientToolCall(answered.call), result: answered.result }));
 }
 
 export function summary(run: RunSummary): Json {
@@ -211,6 +231,10 @@ export function reply(answer: Reply): Json {
       return { failed: { message: answer.message, usage: usage(answer.usage) } };
     case "parked":
       return { parked: { partial: answer.partial, usage: usage(answer.usage) } };
+    case "clientToolCalls":
+      return {
+        client_tool_calls: { calls: answer.calls.map(clientToolCall), usage: usage(answer.usage) },
+      };
   }
 }
 
@@ -271,13 +295,18 @@ export function runActivity(item: RunActivity): Json {
 }
 
 export function history(made: History): Json {
-  return made.messages().map((message): Json =>
-    message.role === "assistant"
-      ? { assistant: message.text }
-      : message.author === undefined
-        ? { user: message.text }
-        : { user: message.text, author: message.author.text },
-  );
+  return made.messages().map((message): Json => {
+    switch (message.role) {
+      case "assistant":
+        return { assistant: message.text };
+      case "clientToolResults":
+        return { client_tool_results: clientToolResults(message.results) };
+      case "user":
+        return message.author === undefined
+          ? { user: message.text }
+          : { user: message.text, author: message.author.text };
+    }
+  });
 }
 
 /** Every way a value prints: as text and as Node's inspect shows it. */

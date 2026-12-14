@@ -341,6 +341,21 @@ export class McpServersError extends AuraError<"DuplicateName" | "TooMany"> {
   }
 }
 
+/** Client tools one start cannot offer together (B32.2). */
+export class ClientToolsError extends AuraError<"DuplicateName"> {
+  readonly case = "DuplicateName";
+  private constructor(
+    message: string,
+    readonly toolName: string,
+  ) {
+    super(message);
+    define(this, "ClientToolsError");
+  }
+  static duplicateName(toolName: string): ClientToolsError {
+    return new ClientToolsError(`the client tool \`${toolName}\` is given twice`, toolName);
+  }
+}
+
 /** A label key AURA would refuse. */
 export class LabelKeyError extends AuraError<"Empty" | "Character" | "SpaceAtEnd"> {
   readonly case: "Empty" | "Character" | "SpaceAtEnd";
@@ -666,6 +681,42 @@ export class CancelError extends AuraError<"RunNotFound" | "Unavailable" | "Inte
   }
   static transport(cause: TransportError): CancelError {
     return new CancelError("Transport", cause.message, undefined, { cause });
+  }
+}
+
+/** An answer to an approval AURA refused, or that never reached it (B33.4). */
+export class ApprovalAnswerError extends AuraError<
+  "NotFound" | "InvalidRequest" | "Unavailable" | "Internal" | "Transport"
+> {
+  readonly case: "NotFound" | "InvalidRequest" | "Unavailable" | "Internal" | "Transport";
+  private constructor(
+    which: "NotFound" | "InvalidRequest" | "Unavailable" | "Internal" | "Transport",
+    message: string,
+    /** The name of AURA's code, for `Internal`. */
+    readonly code?: string,
+    options?: { cause: TransportError },
+  ) {
+    super(message, options);
+    this.case = which;
+    define(this, "ApprovalAnswerError");
+  }
+  static notFound(): ApprovalAnswerError {
+    return new ApprovalAnswerError(
+      "NotFound",
+      "AURA has no such run, or the run waits on no approval with that decision id",
+    );
+  }
+  static invalidRequest(): ApprovalAnswerError {
+    return new ApprovalAnswerError("InvalidRequest", "AURA refused the request");
+  }
+  static unavailable(): ApprovalAnswerError {
+    return new ApprovalAnswerError("Unavailable", "AURA cannot answer approvals right now");
+  }
+  static internal(code: string): ApprovalAnswerError {
+    return new ApprovalAnswerError("Internal", `AURA failed with the code ${code}`, code);
+  }
+  static transport(cause: TransportError): ApprovalAnswerError {
+    return new ApprovalAnswerError("Transport", cause.message, undefined, { cause });
   }
 }
 

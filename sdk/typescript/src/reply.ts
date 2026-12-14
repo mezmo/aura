@@ -1,8 +1,11 @@
 // A run's reply, read from its events to its ending (B13).
 
+import type { ToolRequested } from "./gen/aura/runtime/v1/runtime_pb.js";
+import { ClientToolCall } from "./client-tools.js";
 import type { Clock } from "./clock.js";
 import { ReplyError, RunStreamError, TransportError } from "./errors.js";
 import type { CancelCause, Ending, RunEvent, RunEvents, Usage } from "./events.js";
+import { ToolCallId, ToolName } from "./ids.js";
 
 /** How a run answered (B13). */
 export type Reply =
@@ -16,18 +19,27 @@ export type Reply =
       readonly usage: Usage;
     }
   | { readonly kind: "failed"; readonly message: string; readonly usage: Usage }
-  | { readonly kind: "parked"; readonly partial: string; readonly usage: Usage };
+  | { readonly kind: "parked"; readonly partial: string; readonly usage: Usage }
+  /** The run finished by calling tools its client runs, and waits for their results in a next run. */
+  | { readonly kind: "clientToolCalls"; readonly calls: readonly ClientToolCall[]; readonly usage: Usage };
 
 function unexpected(diagnostic: string): ReplyError {
   return ReplyError.stream(RunStreamError.transport(TransportError.unexpectedResponse(diagnostic)));
 }
 
-/** What a reply needs of a run's events, gathered as they are read. */
+/**
+ * What a reply needs of a run's events, gathered as they are read: the
+ * prompt its `started` gave, the prompt's author and the names of the client
+ * tools its `accepted` names, the text written, the content of its
+ * `completed`, the tool calls it requested, and whether a gap was read.
+ */
 export class RunTranscript {
   #prompt: string | undefined;
   #promptAuthor: string | undefined;
+  #clientToolNames: string[] = [];
   #textWritten = "";
   #completedContent: string | undefined;
+  readonly #requestedCalls: ToolRequested[] = [];
   #gapSeen = false;
 
   /** Adds an event, and gives the run's ending once it is read. */
@@ -43,14 +55,20 @@ export class RunTranscript {
         return event.ending;
       case "other": {
         const payload = event.event.payload;
-        if (payload.case === "agent" && payload.value.kind.case === "completed") {
-          this.#completedContent = payload.value.kind.value.content;
+        if (payload.case === "agent") {
+          const kind = payload.value.kind;
+          if (kind.case === "completed") {
+            this.#completedContent = kind.value.content;
+          } else if (kind.case === "toolRequested") {
+            this.#requestedCalls.push(kind.value);
+          }
         } else if (payload.case === "lifecycle") {
           const kind = payload.value.kind;
           if (kind.case === "started") {
             this.#prompt = kind.value.prompt;
           } else if (kind.case === "accepted") {
             this.#promptAuthor = kind.value.promptAuthor;
+            this.#clientToolNames = kind.value.clientTools.map((tool) => tool.name);
           }
         }
         break;
@@ -74,13 +92,25 @@ export class RunTranscript {
   }
 
   /**
-   * The reply the ending makes (B13.1 to B13.5). A gap that took the
-   * `completed` a finished or cancelled run's reply needs is `LostEvents`
-   * (B13.7).
+   * The reply the ending makes (B13.1 to B13.5, B32.5, B32.6). A gap that
+   * took the `completed` a finished or cancelled run's reply needs is
+   * `LostEvents` (B13.7).
+   *
+   * A finished run that requested calls of the client tools its `accepted`
+   * offered ended to wait for their results, whatever else it wrote. Since a
+   * gap may have taken some of those calls, a gap read beside them loses the
+   * reply.
    */
   intoReply(ending: Ending): Reply {
+    const clientCalls = this.#clientToolCalls();
     switch (ending.kind) {
       case "finished":
+        if (clientCalls.length > 0) {
+          if (this.#gapSeen) {
+            throw ReplyError.lostEvents();
+          }
+          return { kind: "clientToolCalls", calls: clientCalls, usage: ending.usage };
+        }
         if (this.#completedContent !== undefined) {
           return { kind: "answered", text: this.#completedContent, usage: ending.usage };
         }
@@ -104,6 +134,37 @@ export class RunTranscript {
       case "parked":
         return { kind: "parked", partial: this.#textWritten, usage: ending.usage };
     }
+  }
+
+  /**
+   * The calls the run requested of the client tools its `accepted` offered,
+   * in the order it requested them, each with its arguments as JSON text:
+   * the `unparsed_arguments` when AURA gives them, else the `arguments`
+   * object written as JSON, else `{}`. A `tool_requested` of any other tool
+   * is the agent's own, and a call with a blank id or tool name is an
+   * unexpected response (B32.5).
+   */
+  #clientToolCalls(): ClientToolCall[] {
+    return this.#requestedCalls
+      .filter((requested) => this.#clientToolNames.includes(requested.toolName))
+      .map((requested) => {
+        let id: ToolCallId;
+        let tool: ToolName;
+        try {
+          id = ToolCallId.parse(requested.toolCallId);
+        } catch {
+          throw unexpected("a client tool call's id is blank");
+        }
+        try {
+          tool = ToolName.parse(requested.toolName);
+        } catch {
+          throw unexpected("a client tool call's tool name is blank");
+        }
+        const argumentsText =
+          requested.unparsedArguments ??
+          (requested.arguments === undefined ? "{}" : JSON.stringify(requested.arguments));
+        return new ClientToolCall(id, tool, argumentsText);
+      });
   }
 
   /** Why a read ended before the run's ending. */

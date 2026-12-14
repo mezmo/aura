@@ -8,8 +8,13 @@ import {
   BearerToken,
   CancelReason,
   type CancelCause,
+  ApprovalAnswer,
   CheckpointRef,
   ClaimToken,
+  ClientTool,
+  ClientToolCall,
+  type ClientToolResult,
+  ClientTools,
   type Clock,
   type Ending,
   endingText,
@@ -17,6 +22,7 @@ import {
   type Reply,
   Conversation,
   DecisionId,
+  DenialReason,
   EventId,
   EventType,
   EventTypes,
@@ -189,6 +195,36 @@ function mcpServer(spec: JsonObject): McpServer {
   return server;
 }
 
+/**
+ * Adds each client tool the specs give to the given set, in order, and stops
+ * at the first one the set refuses.
+ */
+function insertClientTools(tools: ClientTools, specs: Json | undefined): void {
+  for (const spec of specs as JsonObject[]) {
+    const description = spec["description"];
+    tools.insert(
+      new ClientTool(
+        given(() => ToolName.parse(text(spec, "name")), "tool name"),
+        typeof description === "string" ? description : "",
+        (spec["parameters"] as JsonObject | undefined) ?? {},
+      ),
+    );
+  }
+}
+
+function clientToolCall(spec: JsonObject): ClientToolCall {
+  return new ClientToolCall(
+    given(() => ToolCallId.parse(text(spec, "id")), "tool call id"),
+    given(() => ToolName.parse(text(spec, "tool")), "tool name"),
+    text(spec, "arguments"),
+  );
+}
+
+/** One run's client tool calls and the results the program gave them. */
+function clientToolResults(specs: Json | undefined): ClientToolResult[] {
+  return (specs as JsonObject[]).map((spec) => clientToolCall(spec["call"] as JsonObject).withResult(text(spec, "result")));
+}
+
 function messages(value: Json | undefined): History {
   const history = new History();
   for (const message of (value as JsonObject[] | undefined) ?? []) {
@@ -201,6 +237,8 @@ function messages(value: Json | undefined): History {
       );
     } else if (typeof message["assistant"] === "string") {
       history.push(Message.assistant(message["assistant"]));
+    } else if (message["client_tool_results"] !== undefined) {
+      history.push(Message.clientToolResults(clientToolResults(message["client_tool_results"])));
     } else {
       throw new Error(`not a message this port reads yet: ${JSON.stringify(message)}`);
     }
@@ -214,6 +252,9 @@ function conversation(spec: JsonObject, earlierKey: string): Conversation {
   if (typeof spec["prompt_author"] === "string") {
     const author = spec["prompt_author"];
     made.withPromptAuthor(given(() => MessageAuthor.parse(author), "prompt author"));
+  }
+  for (const results of (spec["client_tool_results"] as Json[] | undefined) ?? []) {
+    made.withClientToolResults(clientToolResults(results));
   }
   return made;
 }
@@ -270,10 +311,14 @@ function start(spec: JsonObject): StartRun {
     const token = spec["claim_token"];
     made.claimToken(given(() => ClaimToken.parse(token), "claim token"));
   }
-  for (const field of ["client_tools", "client_tool_results"]) {
-    if (spec[field] !== undefined) {
-      throw new Error(`a start's \`${field}\` is not ported yet`);
-    }
+  if (spec["client_tools"] !== undefined) {
+    made.clientTools(
+      given(() => {
+        const tools = new ClientTools();
+        insertClientTools(tools, spec["client_tools"]);
+        return tools;
+      }, "set of client tools"),
+    );
   }
   return made;
 }
@@ -353,8 +398,13 @@ function reply(spec: JsonObject): Reply {
   if (failed !== undefined) {
     return { kind: "failed", message: text(failed, "message"), usage };
   }
-  if (spec["client_tool_calls"] !== undefined) {
-    throw new Error("a reply of client tool calls is not ported yet");
+  const clientToolCalls = spec["client_tool_calls"] as JsonObject | undefined;
+  if (clientToolCalls !== undefined) {
+    return {
+      kind: "clientToolCalls",
+      calls: (clientToolCalls["calls"] as JsonObject[]).map(clientToolCall),
+      usage,
+    };
   }
   return { kind: "parked", partial: text(spec["parked"] as JsonObject, "partial"), usage };
 }
@@ -421,6 +471,7 @@ const PARSERS: { [type: string]: (text: string) => { text: string } | object } =
   MessageAuthor: MessageAuthor.parse,
   CancelReason: CancelReason.parse,
   DecisionId: DecisionId.parse,
+  DenialReason: DenialReason.parse,
   EventType: EventType.parse,
   LabelKey: LabelKey.parse,
   LabelValue: LabelValue.parse,
@@ -532,6 +583,15 @@ export class Program {
           },
           () => "made",
         );
+      case "client_tools": {
+        const tools = new ClientTools();
+        try {
+          insertClientTools(tools, op["tools"]);
+        } catch (thrown) {
+          return { ...(render.error(thrown) as JsonObject), tools: render.clientTools(tools) };
+        }
+        return render.ok(render.clientTools(tools));
+      }
       case "build_history": {
         const history = messages(op["messages"]);
         const turns = op["newest_turns"];
@@ -609,6 +669,34 @@ export class Program {
         const run = given(() => RunId.parse(text(op, "run")), "run id");
         const reason = given(() => CancelReason.parse(text(op, "reason")), "cancel reason");
         return resultOf(() => aura.cancelRun(run, reason), render.cancelOutcome);
+      }
+      case "answer_approval": {
+        const decision = given(() => DecisionId.parse(text(op, "decision")), "decision id");
+        let answer: ApprovalAnswer;
+        if (op["allow"] === true) {
+          answer = ApprovalAnswer.allow();
+        } else {
+          const deny = op["deny"] as JsonObject | undefined;
+          if (deny === undefined) {
+            throw new Error(`an answer allows or denies: ${JSON.stringify(op)}`);
+          }
+          const reason = deny["reason"];
+          answer = ApprovalAnswer.deny(
+            typeof reason === "string" ? given(() => DenialReason.parse(reason), "denial reason") : undefined,
+          );
+        }
+        const startSpec = op["start"] as JsonObject | undefined;
+        if (startSpec !== undefined) {
+          let started;
+          try {
+            started = await aura.startRun(start(startSpec));
+          } catch (thrown) {
+            return render.error(thrown);
+          }
+          return resultOf(() => started.run.answerApproval(decision, answer), () => "answered");
+        }
+        const run = given(() => RunId.parse(text(op, "run")), "run id");
+        return resultOf(() => aura.answerApproval(run, decision, answer), () => "answered");
       }
       case "follow_session": {
         const follow = aura.followSession(given(() => SessionId.parse(text(op, "session")), "session id"));

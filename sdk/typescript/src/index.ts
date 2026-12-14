@@ -7,6 +7,7 @@ export * from "./labels.js";
 export * from "./idempotency.js";
 export * from "./headers.js";
 export * from "./mcp.js";
+export { ClientTool, ClientToolCall, ClientToolResult, ClientTools } from "./client-tools.js";
 export * from "./start.js";
 export * from "./run.js";
 export * from "./events.js";
