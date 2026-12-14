@@ -9319,3 +9319,310 @@ mod runtime_body_under_a_steady_flow {
         assert_eq!(next_frame(&mut body).await, HEARTBEAT);
     }
 }
+
+mod run_webhooks {
+    use aura_events::event_types::EventType;
+    use aura_events::webhooks::Webhook;
+
+    use super::*;
+    use crate::webhooks::{WebhookAllowlist, allowlist_pattern};
+
+    /// A state over the one agent `AGENT`, whose runs answer, whose server
+    /// may post to the given patterns, and whose runtime keeps its runs and
+    /// journals in `stores`.
+    fn state_posting_to(patterns: &[&str], stores: &Stores) -> Arc<AppState> {
+        let mut state = Arc::into_inner(answering_state(stores)).expect("one holder");
+        state.webhook_allowlist = WebhookAllowlist::new(
+            patterns
+                .iter()
+                .map(|pattern| allowlist_pattern(pattern).expect("a pattern"))
+                .collect(),
+        );
+        Arc::new(state)
+    }
+
+    /// One `x-aura-webhook` header per given value, in order.
+    fn webhook_headers(values: &[&str]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for value in values {
+            headers.append(
+                "x-aura-webhook",
+                HeaderValue::from_str(value).expect("a header value"),
+            );
+        }
+        headers
+    }
+
+    fn webhook_to(url: &str, names: &[&str]) -> Webhook {
+        Webhook {
+            url: url.to_owned(),
+            events: names
+                .iter()
+                .map(|name| EventType::known(name).expect("an event type"))
+                .collect(),
+        }
+    }
+
+    /// The webhooks of each run's `Accepted` in the given session's journal,
+    /// in order, read from the journal store alone.
+    async fn journaled_webhooks(stores: &Stores, session: &str) -> Vec<Vec<Webhook>> {
+        stores
+            .journals
+            .read(&session_id(session), seq(1), seq(u64::MAX), usize::MAX)
+            .await
+            .expect("the journal store reads")
+            .into_iter()
+            .filter_map(|entry| match entry {
+                JournalEntry::Event(event) => match &event.payload {
+                    SessionEventPayload::Lifecycle(LifecycleEvent::Accepted {
+                        webhooks, ..
+                    }) => Some(webhooks.clone()),
+                    _ => None,
+                },
+                JournalEntry::Undecodable { .. } => None,
+            })
+            .collect()
+    }
+
+    /// The webhooks the run a start with the given `x-aura-webhook` headers
+    /// journaled, once the run has finished.
+    async fn webhooks_journaled_for(values: &[&str]) -> Vec<Webhook> {
+        let stores = Stores::new();
+        let state = state_posting_to(&["https://*.example.com", "http://127.0.0.1:9000"], &stores);
+        let summary = accepted_summary(
+            post_start_with_headers(
+                &state,
+                &json!({ "messages": prompt() }),
+                webhook_headers(values),
+            )
+            .await,
+        )
+        .await;
+        ended(&state, run_in(&summary)).await;
+        let mut journaled = journaled_webhooks(&stores, &session_in(&summary)).await;
+        assert_eq!(journaled.len(), 1, "one run on the session");
+        journaled.remove(0)
+    }
+
+    /// A start's webhooks are journaled on its run's `Accepted`, read back
+    /// from the journal store alone, and the events routes send them with
+    /// the rest of the `Accepted`.
+    #[tokio::test]
+    async fn a_start_with_webhooks_journals_them_on_its_accepted() {
+        let stores = Stores::new();
+        let state = state_posting_to(&["https://*.example.com"], &stores);
+        let summary = accepted_summary(
+            post_start_with_headers(
+                &state,
+                &json!({ "messages": prompt() }),
+                webhook_headers(&[
+                    "https://hooks.example.com/aura?team=sre; events=finished,failed",
+                    "https://audit.example.com/in; events=tool_complete",
+                ]),
+            )
+            .await,
+        )
+        .await;
+        let run = run_in(&summary);
+        ended(&state, run).await;
+
+        assert_eq!(
+            journaled_webhooks(&stores, &session_in(&summary)).await,
+            [vec![
+                webhook_to(
+                    "https://hooks.example.com/aura?team=sre",
+                    &["failed", "finished"]
+                ),
+                webhook_to("https://audit.example.com/in", &["tool_complete"]),
+            ]]
+        );
+        let events = body_text(get(&state, &format!("/aura/runs/{run}/events")).await).await;
+        assert!(
+            events.contains(r#""webhooks":[{"url":"https://hooks.example.com/aura?team=sre","events":["failed","finished"]}"#),
+            "{events}"
+        );
+    }
+
+    /// A client whose HTTP stack joins repeated headers into one line sends
+    /// the same webhooks as one that sends a header each.
+    #[tokio::test]
+    async fn webhooks_joined_into_one_line_journal_as_a_header_each_does() {
+        let separate = webhooks_journaled_for(&[
+            "https://a.example.com/h; events=finished,failed",
+            "http://127.0.0.1:9000/h; events=cancelled",
+        ])
+        .await;
+        assert_eq!(
+            separate,
+            [
+                webhook_to("https://a.example.com/h", &["finished", "failed"]),
+                webhook_to("http://127.0.0.1:9000/h", &["cancelled"]),
+            ]
+        );
+        let joined = webhooks_journaled_for(&[
+            "https://a.example.com/h; events=finished,failed, http://127.0.0.1:9000/h; events=cancelled",
+        ])
+        .await;
+        assert_eq!(joined, separate);
+    }
+
+    /// Each refused webhook is a 400 that never repeats the URL, starts no
+    /// run and writes nothing to the session's journal.
+    #[tokio::test]
+    async fn each_refused_webhook_is_400_and_writes_nothing() {
+        let stores = Stores::new();
+        let state = state_posting_to(&["https://*.example.com"], &stores);
+        let url = "https://hooks.example.com/aura?key=SECRET";
+        for (header, why) in [
+            (format!("{url}; events=text_delta"), "`text_delta`"),
+            (format!("{url}; events=finished,reasoning"), "`reasoning`"),
+            (
+                format!("{url}; events=tool_call_delta"),
+                "`tool_call_delta`, which is not an event type",
+            ),
+            (format!("{url}; events="), "empty name"),
+            (url.to_owned(), "before any webhook's URL"),
+            (
+                "ftp://hooks.example.com/aura?key=SECRET; events=finished".to_owned(),
+                "not an `http` or `https` URL",
+            ),
+            (
+                "https://me:SECRET@hooks.example.com/aura; events=finished".to_owned(),
+                "user or password",
+            ),
+            (
+                "https://hooks.elsewhere.test/aura?key=SECRET; events=finished".to_owned(),
+                "origin `https://hooks.elsewhere.test` matches no pattern in `AURA_WEBHOOK_ALLOWLIST`",
+            ),
+            (
+                "http://hooks.example.com/aura?key=SECRET; events=finished".to_owned(),
+                "origin `http://hooks.example.com` matches no pattern",
+            ),
+        ] {
+            let response = post_start_with_headers(
+                &state,
+                &json!({ "messages": prompt(), "session_id": "refused-webhooks" }),
+                webhook_headers(&[&header]),
+            )
+            .await;
+            let (status, message, kind) = refusal(response).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{header}: {message}");
+            assert_eq!(kind, "invalid_request_error", "{message}");
+            assert!(message.contains(why), "{header}: {message}");
+            assert!(!message.contains("SECRET"), "{message}");
+        }
+        assert_nothing_written(&state, &stores, "refused-webhooks").await;
+    }
+
+    /// The webhooks are read before the body, so a start with both wrong
+    /// gets the webhooks' 400.
+    #[tokio::test]
+    async fn the_webhooks_are_refused_before_the_body_is_read() {
+        let stores = Stores::new();
+        let state = state_posting_to(&["https://*.example.com"], &stores);
+        let mut request = Request::post("/aura/runs")
+            .header("content-type", "application/json")
+            .body(Body::from("not json"))
+            .expect("a request");
+        request.headers_mut().extend(webhook_headers(&[
+            "https://a.example.com/h; events=text_delta",
+        ]));
+        let (status, message, _) = refusal(send(&state, request).await).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(message.contains("`text_delta`"), "{message}");
+    }
+
+    /// With no allowlist, any webhook is a 400 that writes nothing, and a
+    /// start naming none runs.
+    #[tokio::test]
+    async fn with_no_allowlist_any_webhook_is_400() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let body = json!({ "messages": prompt(), "session_id": "webhooks-off" });
+        let (status, message, kind) = refusal(
+            post_start_with_headers(
+                &state,
+                &body,
+                webhook_headers(&["https://hooks.example.com/aura; events=finished"]),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{message}");
+        assert_eq!(kind, "invalid_request_error");
+        assert!(
+            message.contains("sets no `AURA_WEBHOOK_ALLOWLIST`"),
+            "{message}"
+        );
+        assert_nothing_written(&state, &stores, "webhooks-off").await;
+
+        let summary = accepted_summary(post_start(&state, &body).await).await;
+        ended(&state, run_in(&summary)).await;
+        assert_eq!(
+            journaled_webhooks(&stores, &session_in(&summary)).await,
+            [Vec::<Webhook>::new()]
+        );
+    }
+
+    /// A run queued behind another journals its webhooks on its own
+    /// `Accepted`, which is where a reader of its webhooks finds them.
+    #[tokio::test]
+    async fn a_queued_runs_accepted_carries_its_webhooks() {
+        let stores = Stores::new();
+        let gate = Arc::new(Semaphore::new(0));
+        let mut state = Arc::into_inner(gated_state(&stores, &gate)).expect("one holder");
+        state.webhook_allowlist =
+            WebhookAllowlist::new(vec![allowlist_pattern("https://*.example.com").unwrap()]);
+        let state = Arc::new(state);
+        let session = json!("queued-webhooks");
+        let first = accepted_summary(
+            post_start(
+                &state,
+                &json!({ "messages": prompt(), "session_id": session }),
+            )
+            .await,
+        )
+        .await;
+        let queued = accepted_summary(
+            post_start_with_headers(
+                &state,
+                &json!({ "messages": prompt(), "session_id": session, "when_busy": "queue" }),
+                webhook_headers(&["https://hooks.example.com/aura; events=finished"]),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(queued["status"], "queued", "{queued}");
+        gate.add_permits(2);
+        ended(&state, run_in(&first)).await;
+        ended(&state, run_in(&queued)).await;
+        assert_eq!(
+            journaled_webhooks(&stores, &session_in(&queued)).await,
+            [
+                Vec::new(),
+                vec![webhook_to("https://hooks.example.com/aura", &["finished"])],
+            ]
+        );
+    }
+
+    /// No run was started, and the given session's journal holds nothing.
+    async fn assert_nothing_written(state: &Arc<AppState>, stores: &Stores, session: &str) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            state
+                .runtime
+                .list(&RunFilter::default())
+                .await
+                .expect("the run store lists runs")
+                .is_empty()
+        );
+        assert_eq!(
+            stores
+                .journals
+                .latest(&SessionId::from_name(session_id(session)))
+                .await
+                .expect("the journal store answers"),
+            None
+        );
+    }
+}

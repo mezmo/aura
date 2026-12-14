@@ -9,6 +9,7 @@ pub mod orchestration;
 pub mod scratchpad;
 pub mod session_store;
 pub mod skills;
+pub mod url_origin_pattern;
 pub mod writer;
 
 #[cfg(test)]
@@ -30,6 +31,7 @@ pub use session_store::{
     FileSessionStoreConfig, RedisSessionStoreConfig, SessionStoreBackend, SessionStoreConfig,
 };
 pub use skills::SkillName;
+pub use url_origin_pattern::{UrlOriginPattern, UrlOriginPatternError};
 pub use writer::upsert_mcp_server;
 
 use std::collections::HashSet;

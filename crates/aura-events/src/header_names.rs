@@ -15,6 +15,10 @@ pub const CLAIM_TOKEN: &str = "x-aura-claim-token";
 /// as in the IETF's `Idempotency-Key` draft.
 pub const IDEMPOTENCY_KEY: &str = "idempotency-key";
 
+/// A URL a start asks AURA to post its run's events to, with the types of
+/// the events to post.
+pub const WEBHOOK: &str = "x-aura-webhook";
+
 /// The request headers AURA never forwards to another connection, such as
 /// an MCP server or a HITL webhook, whatever a `headers_from_request`
 /// mapping names.

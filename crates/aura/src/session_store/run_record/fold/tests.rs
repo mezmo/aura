@@ -80,6 +80,7 @@ fn accepted_event() -> LifecycleEvent {
         idempotency_key: None,
         prompt: String::new(),
         history: Vec::new(),
+        webhooks: Vec::new(),
     }
 }
 
@@ -666,6 +667,7 @@ fn an_accepted_event_on_a_plain_session_starts_the_run_preparing() {
             idempotency_key: Some("retry-1".parse().unwrap()),
             prompt: String::new(),
             history: Vec::new(),
+            webhooks: Vec::new(),
         },
     );
 
@@ -713,6 +715,7 @@ fn an_accepted_event_on_a_lane_starts_the_run_on_that_lane() {
             String::new(),
             Vec::new(),
             None,
+            Vec::new(),
         ),
     );
 
@@ -779,6 +782,7 @@ fn an_accepted_event_naming_a_lane_past_the_cap_starts_no_facts() {
             idempotency_key: None,
             prompt: String::new(),
             history: Vec::new(),
+            webhooks: Vec::new(),
         },
     );
 
@@ -820,6 +824,7 @@ fn an_accepted_event_naming_a_lane_of_another_session_starts_no_facts() {
                 idempotency_key: None,
                 prompt: String::new(),
                 history: Vec::new(),
+                webhooks: Vec::new(),
             },
         );
 
@@ -916,6 +921,7 @@ fn a_later_accepted_event_changes_nothing() {
             idempotency_key: None,
             prompt: String::new(),
             history: Vec::new(),
+            webhooks: Vec::new(),
         },
     );
 

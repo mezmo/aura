@@ -171,6 +171,8 @@ pub struct AppState {
     /// Whether chat completions are served from the runtime
     /// (`AURA_RUNTIME_CHAT_COMPLETIONS`) or by the request-bound path.
     pub runtime_chat_completions: bool,
+    /// Where AURA may post a run's events (`AURA_WEBHOOK_ALLOWLIST`).
+    pub webhook_allowlist: crate::webhooks::WebhookAllowlist,
 }
 
 /// Builds the runtime for a server or a standalone CLI from its loaded
@@ -228,6 +230,7 @@ impl AppState {
             pending_approvals,
             hitl_webhook_hmac: None,
             session_store,
+            webhook_allowlist: crate::webhooks::WebhookAllowlist::default(),
         }
     }
 

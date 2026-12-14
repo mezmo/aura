@@ -258,6 +258,7 @@ mod tests {
                 idempotency_key: None,
                 prompt: String::new(),
                 history: Vec::new(),
+                webhooks: Vec::new(),
             }),
             ..fixture_event("s1", 1)
         }

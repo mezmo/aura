@@ -29,6 +29,7 @@ pub mod idempotency;
 pub mod orchestration;
 pub mod run;
 pub mod run_turns;
+pub mod webhooks;
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

@@ -212,6 +212,20 @@ pub struct ServerArgs {
     #[arg(long, env = "AURA_ENABLE_A2A", action = clap::ArgAction::SetTrue)]
     pub enable_a2a: bool,
 
+    /// The URLs `POST /aura/runs` may name in `x-aura-webhook` for AURA to
+    /// post a run's events to, as `scheme://host[:port]` patterns separated
+    /// by commas: `http` or `https`, a host glob whose `*` and `?` stay
+    /// within one DNS label, and the scheme's port when none is given.
+    /// Example: `https://*.hooks.example.com,http://127.0.0.1:9000`. When
+    /// unset, a start naming a webhook is refused.
+    #[arg(
+        long,
+        env = "AURA_WEBHOOK_ALLOWLIST",
+        value_delimiter = ',',
+        value_parser = crate::webhooks::allowlist_pattern,
+    )]
+    pub webhook_allowlist: Vec<aura_config::UrlOriginPattern>,
+
     /// Enable the Slack ingress: the server connects to Slack over Socket
     /// Mode and answers @mentions and direct messages in a thread. Needs
     /// --slack-bot-token and --slack-app-token. Disabled by default.
@@ -580,6 +594,16 @@ async fn run(args: ServerArgs) -> std::io::Result<()> {
             "off"
         }
     );
+    if args.webhook_allowlist.is_empty() {
+        info!("Webhooks: off (no AURA_WEBHOOK_ALLOWLIST)");
+    } else {
+        let patterns: Vec<&str> = args
+            .webhook_allowlist
+            .iter()
+            .map(aura_config::UrlOriginPattern::as_str)
+            .collect();
+        info!("Webhooks: AURA may post to {}", patterns.join(", "));
+    }
 
     // HITL webhook HMAC (AURA_HITL_WEBHOOK_SECRET*): fail startup loud on a
     // misconfiguration instead of silently serving unsigned, unverified
@@ -666,6 +690,7 @@ async fn run(args: ServerArgs) -> std::io::Result<()> {
         pending_approvals,
         hitl_webhook_hmac: ingress_hmac.clone(),
         session_store: session_store.clone(),
+        webhook_allowlist: crate::webhooks::WebhookAllowlist::new(args.webhook_allowlist.clone()),
     });
 
     if let Some(api) = slack_api {
@@ -1058,6 +1083,36 @@ mod parse_args_tests {
         );
         assert_eq!(args.metrics_listen.map(|a| a.port()), Some(9464));
         assert!(!args.metrics_otlp);
+    }
+
+    #[test]
+    fn the_webhook_allowlist_is_patterns_separated_by_commas() {
+        let args = parse_args(
+            [
+                "aura",
+                "--webhook-allowlist",
+                "https://*.hooks.example.com, http://127.0.0.1:9000",
+            ],
+            "aura",
+            "aura webserver",
+        );
+        let patterns: Vec<&str> = args
+            .webhook_allowlist
+            .iter()
+            .map(aura_config::UrlOriginPattern::as_str)
+            .collect();
+        assert_eq!(
+            patterns,
+            ["https://*.hooks.example.com", "http://127.0.0.1:9000"]
+        );
+
+        let refused =
+            ServerArgs::try_parse_from(["aura", "--webhook-allowlist", "hooks.example.com"])
+                .expect_err("a pattern needs a scheme");
+        assert!(
+            refused.to_string().contains("AURA_WEBHOOK_ALLOWLIST"),
+            "{refused}"
+        );
     }
 
     #[test]

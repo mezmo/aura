@@ -1104,8 +1104,10 @@ async fn a_run_journals_its_lifecycle_around_the_agents_events() {
             prompt,
             history,
             idempotency_key,
+            webhooks,
         }) => {
             assert_eq!(*idempotency_key, None);
+            assert!(webhooks.is_empty());
             assert_eq!(agent, "a");
             assert_eq!(*liveness, Liveness::default());
             assert_eq!(*lane, None);

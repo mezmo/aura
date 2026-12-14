@@ -56,6 +56,7 @@ use crate::handlers::{
 use crate::refused_starts::{RefusedStart, StartAdmission};
 use crate::streaming::HEARTBEAT_INTERVAL;
 use crate::types::AppState;
+use crate::webhooks::{InvalidWebhook, webhooks_from_headers};
 use events::EventsRoute;
 
 pub use wire::{
@@ -428,6 +429,10 @@ fn events_of_every_run(
 /// - An `Idempotency-Key` header that is not a key, or is sent twice, gets
 ///   [`refused_idempotency_key`]'s 400, before the body is read. A key sent
 ///   goes on the start.
+/// - `x-aura-webhook` headers that [`webhooks_from_headers`] refuses, with
+///   the server's allowlist, get a 400 naming why, before the body is
+///   read. The webhooks go on the start, which journals them on the run's
+///   `Accepted`.
 /// - A bad body gets the error [`refused_body`] gives.
 /// - [`start_for_request`] turns the body into a start. An unknown agent
 ///   gets [`no_agent`]'s 400, and any other problem gets
@@ -466,7 +471,11 @@ async fn start_run(
         Ok(key) => key,
         Err(malformed) => return invalid().on(refused_idempotency_key(malformed)),
     };
-    // The body is read only here, once both headers have been checked.
+    let webhooks = match webhooks_from_headers(&headers, &state.webhook_allowlist) {
+        Ok(webhooks) => webhooks,
+        Err(refusal) => return invalid().on(refused_webhook(&refusal)),
+    };
+    // The body is read only here, once the headers have been checked.
     let Json(request) = match Json::<StartRunRequest>::from_request(request, &()).await {
         Ok(request) => request,
         Err(rejection) => return invalid().on(refused_body(&rejection)),
@@ -477,6 +486,7 @@ async fn start_run(
         Ok(start) => StartRun {
             claim_token,
             idempotency_key,
+            webhooks,
             ..start
         },
         Err(refused) => {
@@ -609,6 +619,7 @@ fn start_for_request(
         target,
         prompt,
         history,
+        webhooks: Vec::new(),
         timeout: timeout_secs
             .map(Duration::from)
             .or_else(|| optional_secs(state.streaming_timeout_secs)),
@@ -1028,6 +1039,16 @@ fn refused_idempotency_key(malformed: MalformedIdempotencyKey) -> Response {
     error_response(
         StatusCode::BAD_REQUEST,
         format!("`{IDEMPOTENCY_KEY}`: {malformed}, sent once"),
+        "invalid_request_error",
+    )
+}
+
+/// A 400 for `x-aura-webhook` headers that name no webhook AURA posts to.
+/// The message never repeats a URL.
+fn refused_webhook(refusal: &InvalidWebhook) -> Response {
+    error_response(
+        StatusCode::BAD_REQUEST,
+        refusal.to_string(),
         "invalid_request_error",
     )
 }

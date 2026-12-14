@@ -9,6 +9,7 @@ use std::fmt;
 use aura_events::SessionId;
 use aura_events::idempotency::IdempotencyKey;
 use aura_events::run::{ChatLane, HistoryMessage, LifecycleEvent, Liveness, RunMetadata};
+use aura_events::webhooks::Webhook;
 use serde::{Deserialize, Serialize};
 
 /// The most lanes one conversation has.
@@ -111,9 +112,10 @@ impl RunSession {
     }
 
     /// The `Accepted` event that opens a run on this session, for a run of
-    /// the given agent with the given liveness, the metadata and
-    /// idempotency key its caller gave, and the prompt and history it
+    /// the given agent with the given liveness, the metadata, idempotency
+    /// key and webhooks its caller gave, and the prompt and history it
     /// answers. On a lane, the event records the lane's chat id and number.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn accepted_event(
         &self,
         agent: &str,
@@ -122,6 +124,7 @@ impl RunSession {
         prompt: String,
         history: Vec<HistoryMessage>,
         idempotency_key: Option<IdempotencyKey>,
+        webhooks: Vec<Webhook>,
     ) -> LifecycleEvent {
         LifecycleEvent::Accepted {
             agent: agent.to_owned(),
@@ -134,6 +137,7 @@ impl RunSession {
             prompt,
             history,
             idempotency_key,
+            webhooks,
         }
     }
 }
@@ -324,6 +328,7 @@ mod tests {
                 "q".to_owned(),
                 Vec::new(),
                 None,
+                Vec::new(),
             )
             else {
                 panic!("expected an `Accepted` that names a lane");
@@ -347,6 +352,7 @@ mod tests {
             String::new(),
             Vec::new(),
             None,
+            Vec::new(),
         ) else {
             panic!("expected an `Accepted`");
         };

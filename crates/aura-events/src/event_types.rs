@@ -3,15 +3,42 @@
 
 use std::collections::BTreeSet;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::agent::AgentEventPayload;
 use crate::run::{LifecycleEvent, SessionEvent, SessionEventPayload};
 
 /// The name of an event's `type` on the wire: the `type` of an
 /// [`AgentEventPayload`] or of a [`LifecycleEvent`] this crate knows.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct EventType(String);
+
+impl TryFrom<String> for EventType {
+    type Error = NotAnEventType;
+
+    fn try_from(name: String) -> Result<Self, NotAnEventType> {
+        Self::known(&name).ok_or(NotAnEventType(name))
+    }
+}
+
+impl From<EventType> for String {
+    fn from(event_type: EventType) -> Self {
+        event_type.0
+    }
+}
+
+/// A name that is not an [`EventType`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotAnEventType(pub String);
+
+impl std::fmt::Display for NotAnEventType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "`{}` is not an event type", self.0)
+    }
+}
+
+impl std::error::Error for NotAnEventType {}
 
 impl EventType {
     /// The given name as an event type, or `None` when neither event enum

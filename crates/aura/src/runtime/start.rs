@@ -6,6 +6,7 @@ use std::time::Duration;
 use aura_events::claim::ClaimToken;
 use aura_events::idempotency::IdempotencyKey;
 use aura_events::run::{Liveness, LivenessPolicy, ObserverId, RunMetadata};
+use aura_events::webhooks::Webhook;
 use aura_events::{RunId, SessionId};
 use rig::completion::Message;
 
@@ -31,6 +32,8 @@ pub struct StartRun {
     pub target: RunTarget,
     pub prompt: String,
     pub history: Vec<Message>,
+    /// The URLs AURA posts the run's events to.
+    pub webhooks: Vec<Webhook>,
     /// The longest the run may take.
     pub timeout: Option<Duration>,
     pub liveness: Liveness,
@@ -95,8 +98,8 @@ impl std::fmt::Debug for Caller {
 impl StartRun {
     /// A run of `prompt` on a new session with the default agent, no
     /// history, no extra tools, no timeout, the default liveness, refused on
-    /// a busy session, with `fail_on_agent_mismatch` off, and no claim
-    /// token or idempotency key.
+    /// a busy session, with `fail_on_agent_mismatch` off, and no webhooks,
+    /// claim token or idempotency key.
     pub fn new(prompt: impl Into<String>) -> Self {
         Self {
             agent: None,
@@ -107,6 +110,7 @@ impl StartRun {
             target: RunTarget::Fresh,
             prompt: prompt.into(),
             history: Vec::new(),
+            webhooks: Vec::new(),
             timeout: None,
             liveness: Liveness::default(),
             when_busy: WhenBusy::Refuse,
@@ -125,6 +129,7 @@ impl std::fmt::Debug for StartRun {
             .field("agent", &self.agent)
             .field("target", &self.target)
             .field("history", &self.history.len())
+            .field("webhooks", &self.webhooks.len())
             .field("timeout", &self.timeout)
             .field("liveness", &self.liveness)
             .field("when_busy", &self.when_busy)

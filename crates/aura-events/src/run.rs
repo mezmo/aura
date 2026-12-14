@@ -82,6 +82,7 @@ use serde::{Deserialize, Serialize};
 use crate::agent::AgentEvent;
 use crate::claim::ClaimTokenHash;
 use crate::idempotency::IdempotencyKey;
+use crate::webhooks::Webhook;
 use crate::{
     nonempty_string_newtype, RunId, SequenceNumber, SessionEventId, SessionId, Timestamp,
     TokenUsage,
@@ -372,6 +373,9 @@ pub enum LifecycleEvent {
         /// The key the run's caller gave its start.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         idempotency_key: Option<IdempotencyKey>,
+        /// The URLs the start asked AURA to post the run's events to.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        webhooks: Vec<Webhook>,
     },
 
     /// The run waits for the session's runs ahead of it to end.
@@ -869,6 +873,7 @@ mod tests {
                     prompt: "hi".to_string(),
                     history: Vec::new(),
                     idempotency_key,
+                    webhooks: Vec::new(),
                 },
             )
         };
@@ -906,6 +911,7 @@ mod tests {
                 prompt: String::new(),
                 history: Vec::new(),
                 idempotency_key: None,
+                webhooks: Vec::new(),
             },
             LifecycleEvent::Accepted {
                 agent: "math".to_string(),
@@ -927,6 +933,15 @@ mod tests {
                     HistoryMessage::from_json(json!({"role": "assistant", "content": "hello"})),
                 ],
                 idempotency_key: Some("retry-1".parse().unwrap()),
+                webhooks: vec![crate::webhooks::Webhook {
+                    url: "https://hooks.example.com/aura".to_owned(),
+                    events: ["finished", "failed"]
+                        .into_iter()
+                        .map(|name| {
+                            crate::event_types::EventType::known(name).expect("an event type")
+                        })
+                        .collect(),
+                }],
             },
             LifecycleEvent::Started {
                 agent: "sre".to_string(),
@@ -1262,6 +1277,7 @@ mod tests {
             prompt: String::new(),
             history: Vec::new(),
             idempotency_key: None,
+            webhooks: Vec::new(),
         };
         let json = serde_json::to_value(&accepted).unwrap();
         assert!(json.get("metadata").is_none(), "{json}");
@@ -1278,6 +1294,61 @@ mod tests {
         assert!(metadata.is_empty());
     }
 
+    /// An `accepted` with no webhooks writes no `webhooks` field, one stored
+    /// before the field existed reads back with none, and one with webhooks
+    /// keeps each one's URL and event types.
+    #[test]
+    fn an_accepted_carries_webhooks_only_when_the_start_named_some() {
+        use crate::event_types::EventType;
+        use crate::webhooks::Webhook;
+
+        let accepted = |webhooks| LifecycleEvent::Accepted {
+            agent: "sre".to_string(),
+            liveness: Liveness::default(),
+            lane: None,
+            metadata: RunMetadata::default(),
+            prompt: "hi".to_string(),
+            history: Vec::new(),
+            idempotency_key: None,
+            webhooks,
+        };
+        let without = serde_json::to_value(accepted(Vec::new())).unwrap();
+        assert!(without.get("webhooks").is_none(), "{without}");
+
+        let read: LifecycleEvent = serde_json::from_value(json!({
+            "type": "accepted",
+            "agent": "sre",
+            "liveness": { "policy": "cancel", "grace_ms": 0 },
+            "prompt": "hi"
+        }))
+        .unwrap();
+        let LifecycleEvent::Accepted { webhooks, .. } = read else {
+            panic!("expected an accept");
+        };
+        assert!(webhooks.is_empty());
+
+        let webhook = Webhook {
+            url: "https://hooks.example.com/aura?team=sre".to_owned(),
+            events: ["finished", "tool_complete"]
+                .into_iter()
+                .map(|name| EventType::known(name).expect("an event type"))
+                .collect(),
+        };
+        let with = serde_json::to_value(accepted(vec![webhook.clone()])).unwrap();
+        assert_eq!(
+            with["webhooks"],
+            json!([{
+                "url": "https://hooks.example.com/aura?team=sre",
+                "events": ["finished", "tool_complete"]
+            }])
+        );
+        let read: LifecycleEvent = serde_json::from_value(with).unwrap();
+        let LifecycleEvent::Accepted { webhooks, .. } = read else {
+            panic!("expected an accept");
+        };
+        assert_eq!(webhooks, [webhook]);
+    }
+
     /// Metadata is a JSON object of its pairs, written in key order.
     #[test]
     fn an_accepteds_metadata_is_an_object_in_key_order() {
@@ -1292,6 +1363,7 @@ mod tests {
             prompt: String::new(),
             history: Vec::new(),
             idempotency_key: None,
+            webhooks: Vec::new(),
         };
         let json = serde_json::to_string(&accepted).unwrap();
         assert!(json.contains(r#""metadata":{"a":"1","b":"2"}"#), "{json}");
@@ -1665,6 +1737,7 @@ mod tests {
                 prompt: String::new(),
                 history: Vec::new(),
                 idempotency_key: None,
+                webhooks: Vec::new(),
             },
             LifecycleEvent::StopRequested {
                 cause: CancelCause::External,
@@ -1730,6 +1803,7 @@ mod tests {
                 prompt: String::new(),
                 history: Vec::new(),
                 idempotency_key: None,
+                webhooks: Vec::new(),
             },
             LifecycleEvent::StopRequested {
                 cause: CancelCause::External,

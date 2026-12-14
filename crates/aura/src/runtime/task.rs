@@ -147,6 +147,7 @@ pub(super) async fn run(
                 start: StartRun {
                     prompt: String::new(),
                     history: Vec::new(),
+                    webhooks: Vec::new(),
                     ..start
                 },
                 preparing,
@@ -617,6 +618,7 @@ async fn accept(
         start.prompt.clone(),
         history,
         idempotency_key,
+        start.webhooks.clone(),
     );
     // The reservation is let go when this returns: by then the run store's
     // projection holds the key, or the run was not accepted.
