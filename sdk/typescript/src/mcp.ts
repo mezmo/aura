@@ -130,6 +130,14 @@ export class McpServer {
   toolNames(): readonly McpToolName[] | undefined {
     return this.#tools;
   }
+
+  /** Its name, its URL as it prints, and its headers' names only (B19.2, B19.3). */
+  toString(): string {
+    return `McpServer(${this.name.text}, ${String(this.url)}, headers: ${String(this.headers)})`;
+  }
+  [INSPECT](): string {
+    return this.toString();
+  }
 }
 
 function compare(left: string, right: string): number {

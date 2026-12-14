@@ -57,7 +57,7 @@ A streaming call (`FollowRun`, `FollowSession`, `WatchSessions`, `WatchRuns`, `W
 
 Each item: `{"call": "FollowRun", "request": <message>}`, with these optional fields:
 
-- `headers`: `{"<name>": <value>}` that the call must carry. A text value means the header comes once with that value, a list means it comes once per item in that order, and `null` means the call must not carry it. `{"bind": "<binding>"}` means the header comes once, holding an idempotency key (1 to 255 visible ASCII characters), with the same value as every header bound to that binding in the case and a value no header bound to another binding has, and with `"not": [<text>, ...]`, a value that is none of those texts.
+- `headers`: `{"<name>": <value>}` that the call must carry. A text value means the header comes once with that value, a list means it comes once per item in that order, and `null` means the call must not carry it. A port whose HTTP client merges repeated fields into one comma-joined line, as `fetch` does, compares the lines joined with `, `, since RFC 9110 5.3 makes the two the same field. `{"bind": "<binding>"}` means the header comes once, holding an idempotency key (1 to 255 visible ASCII characters), with the same value as every header bound to that binding in the case and a value no header bound to another binding has, and with `"not": [<text>, ...]`, a value that is none of those texts.
 - `http_version`: the HTTP version the call came over, `"HTTP/1.1"` or `"HTTP/2.0"`.
 - `at_ms`: on the paused clock, when the call reached the server, counted from the case's start. A call may reach it up to 250ms later, since a busy machine can keep a call in flight over a step or two of the clock, but never earlier.
 

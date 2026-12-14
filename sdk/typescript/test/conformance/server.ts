@@ -25,7 +25,13 @@ import {
   WatchRunsResponseSchema,
   WatchSessionsResponseSchema,
 } from "../../src/gen/aura/runtime/v1/runtime_pb.js";
+import type { Clock } from "../../src/index.js";
 import { framesFile, type Json, type JsonObject } from "./case.js";
+
+/** The clock the server keeps time by, which may want to hear of activity. */
+export interface ServerClock extends Clock {
+  noteActivity?(): void;
+}
 
 /** One call the server was sent. */
 export interface RecordedCall {
@@ -174,16 +180,6 @@ const CALLS = [
 
 const rawRequestKey = createContextKey<IncomingMessage | undefined>(undefined);
 
-function sleep(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    signal.addEventListener("abort", () => {
-      clearTimeout(timer);
-      resolve();
-    });
-  });
-}
-
 function never(signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => signal.addEventListener("abort", () => resolve()));
 }
@@ -196,6 +192,7 @@ export class TestServer {
 
   private constructor(
     private readonly script: { [call: string]: JsonObject[] },
+    private readonly clock: ServerClock,
     private readonly startedAt: number,
   ) {
     for (const call of Object.keys(script)) {
@@ -209,8 +206,9 @@ export class TestServer {
   static async start(
     script: { [call: string]: JsonObject[] },
     unansweredConnections: number,
+    clock: ServerClock,
   ): Promise<TestServer> {
-    const server = new TestServer(script, performance.now());
+    const server = new TestServer(script, clock, clock.now());
     await server.#listen(unansweredConnections);
     return server;
   }
@@ -231,8 +229,9 @@ export class TestServer {
       request,
       headers,
       httpVersion: `HTTP/${raw?.httpVersion ?? "?"}`,
-      atMs: performance.now() - this.startedAt,
+      atMs: this.clock.now() - this.startedAt,
     });
+    this.clock.noteActivity?.();
     return raw;
   }
 
@@ -265,6 +264,7 @@ export class TestServer {
       }
     };
 
+    const clock = this.clock;
     async function* answerStream<M>(queue: Streamed<M>[], call: string, context: HandlerContext): AsyncGenerator<M> {
       const answer = queue.shift();
       if (answer === undefined) {
@@ -284,9 +284,10 @@ export class TestServer {
       }
       for (const step of answer.steps) {
         if (step.kind === "send") {
+          clock.noteActivity?.();
           yield step.message;
         } else {
-          await sleep(step.ms, context.signal);
+          await clock.sleep(step.ms, context.signal);
         }
       }
       switch (answer.end.kind) {

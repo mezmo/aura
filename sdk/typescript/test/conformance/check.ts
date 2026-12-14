@@ -119,7 +119,10 @@ export function checkCalls(caseName: string, expected: ExpectedCall[], actual: r
       }
       const wanted: string[] =
         value === null ? [] : typeof value === "string" ? [value] : (value as Json[]).map((item) => item as string);
-      if (!isDeepStrictEqual(wanted, sent)) {
+      // `fetch` merges repeated request headers into one comma-joined line,
+      // which RFC 9110 5.3 makes the same field, so the lines compare joined.
+      const sameJoined = wanted.length > 0 && wanted.join(", ") === sent.join(", ");
+      if (!isDeepStrictEqual(wanted, sent) && !sameJoined) {
         fail(`header ${name} on call ${number} (${got.call}): expected ${JSON.stringify(wanted)}, sent ${JSON.stringify(sent)}`);
       }
     }

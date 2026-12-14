@@ -22,6 +22,8 @@ npm test           # the conformance cases
 
 ## The conformance cases
 
+Every wait the library makes, before a reopen, a start sent again or a stream found silent, goes through the client's `Clock` (`AuraBuilder.clock`, the platform's `setTimeout` unless given), so the library uses no Node-only API for time. A case on the paused clock runs on `test/conformance/clock.ts`: time stands still, and once the program and the test server have been quiet for 15ms of real time it moves straight to the next wait that is due. The runner notes each call and frame the server sends, and each `fetch` the SDK makes, as activity.
+
 `npm test` reads every case in `sdk/conformance/cases/` from the repo, so the cases are never copied. Each case runs against a stub Connect server in the test process, and the runner compares the results and the calls the server got as the Rust runner does (`crates/aura-sdk/tests/conformance/`).
 
 The test list `npm test` prints is the case list: each case passes, fails, or is skipped with its reason in its name. A case is skipped as `not ported yet` while any rule it names is not ported, with the claims that are not.

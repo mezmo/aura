@@ -1,6 +1,11 @@
 // A run as AURA summarises it (B17), and what a start hands back (B7.5).
 
-import { type Run as RunMessage, RunStatus as RunStatusMessage } from "./gen/aura/runtime/v1/runtime_pb.js";
+import {
+  CancelOutcome as CancelOutcomeMessage,
+  type CancelRunResponse,
+  type Run as RunMessage,
+  RunStatus as RunStatusMessage,
+} from "./gen/aura/runtime/v1/runtime_pb.js";
 import { LabelsError, TextError, TransportError } from "./errors.js";
 import { type Usage, usageFromProto } from "./events.js";
 import { AgentName, isBlank, RunId, SessionId } from "./ids.js";
@@ -120,4 +125,32 @@ export class CancelReason {
   toString(): string {
     return this.text;
   }
+}
+
+/** What a cancel did (B15.2). */
+export type CancelOutcome =
+  /** The cancel stopped the run, with a summary that is stopping or already ended. */
+  | { readonly kind: "stopping"; readonly summary: RunSummary }
+  /** The run had ended before the cancel. */
+  | { readonly kind: "alreadyEnded"; readonly summary: RunSummary };
+
+/**
+ * What the cancel did, read from the response's `outcome`, never the run's
+ * status (B15.2). A stop's summary is stopping or ended, since the run may
+ * end between the stop and the read (B15.3). Any other pair, and an
+ * `outcome` of zero, is an unexpected response (B15.4).
+ */
+export function cancelOutcomeFromProto(response: CancelRunResponse): CancelOutcome {
+  if (response.run === undefined) {
+    throw TransportError.unexpectedResponse("a cancel's answer holds no run");
+  }
+  const summary = runSummaryFromProto(response.run);
+  const status = summary.status;
+  if (response.outcome === CancelOutcomeMessage.STOPPING && (status === "stopping" || isEnded(status))) {
+    return { kind: "stopping", summary };
+  }
+  if (response.outcome === CancelOutcomeMessage.ALREADY_ENDED && isEnded(status)) {
+    return { kind: "alreadyEnded", summary };
+  }
+  throw TransportError.unexpectedResponse("a cancel's answer gives an outcome that does not fit the run's status");
 }

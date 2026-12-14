@@ -13,7 +13,9 @@ import {
 } from "./gen/aura/runtime/v1/runtime_pb.js";
 import { InstructionsError, MessageAuthorError, TextError, TimeoutError } from "./errors.js";
 import { IdempotencyKey } from "./idempotency.js";
-import { type AgentName, isBlank, type SessionName } from "./ids.js";
+import { CLAIM_TOKEN_HEADER, type ClaimToken } from "./claim.js";
+import { type AgentName, isBlank, SessionId, type SessionName } from "./ids.js";
+import type { Reply } from "./reply.js";
 import { Labels } from "./labels.js";
 import { type McpServer, McpServers } from "./mcp.js";
 import type { Webhook } from "./webhook.js";
@@ -122,6 +124,27 @@ export class Conversation {
     return this.#promptAuthor;
   }
 
+  /**
+   * The conversation with the run's reply recorded (B16.1 to B16.4): the
+   * prompt, then the answer, or the partial text marked as cancelled. A
+   * failed or parked run adds the prompt alone.
+   */
+  record(reply: Reply): History {
+    const history = new History(this.messages());
+    switch (reply.kind) {
+      case "answered":
+        history.push(Message.assistant(reply.text));
+        break;
+      case "cancelled":
+        history.push(Message.assistant(cancelledAnswer(reply.partial)));
+        break;
+      case "failed":
+      case "parked":
+        break;
+    }
+    return history;
+  }
+
   /** The earlier messages in order, then the prompt as the last user message (B7.1). */
   messages(): Message[] {
     const prompt =
@@ -130,6 +153,14 @@ export class Conversation {
         : Message.userWithAuthor(this.#promptAuthor, this.prompt.text);
     return [...this.earlier.messages(), prompt];
   }
+}
+
+/** A cancelled run's partial answer, trimmed and marked as cancelled (B16.2). */
+function cancelledAnswer(partial: string): string {
+  const trimmed = partial.trim();
+  return trimmed === ""
+    ? "[Cancelled before any answer]"
+    : `${trimmed}\n\n[Cancelled before the answer was finished]`;
 }
 
 /** What a run does when the last client following it leaves. */
@@ -210,6 +241,7 @@ export class StartRun {
   readonly #mcpServers = new McpServers();
   #whenBusy: WhenBusy | undefined;
   #idempotencyKey: IdempotencyKey | undefined;
+  #claimToken: ClaimToken | undefined;
 
   constructor(readonly conversation: Conversation) {}
 
@@ -255,12 +287,34 @@ export class StartRun {
     return this;
   }
 
+  /** The token the start sends, so it can run on a session the token claims (B20.6). */
+  claimToken(token: ClaimToken): this {
+    this.#claimToken = token;
+    return this;
+  }
+
+  /**
+   * The session the start names by its id, whose kept claim token it sends
+   * (B20.6). AURA hashes any other name, so only a `cs_` id names one.
+   */
+  targetSessionId(): SessionId | undefined {
+    const session = this.#session;
+    if (session.kind === "fresh" || !session.name.text.startsWith("cs_")) {
+      return undefined;
+    }
+    try {
+      return SessionId.parse(session.name.text);
+    } catch {
+      return undefined;
+    }
+  }
+
   /**
    * The request and headers a start sends (B7.1 to B7.4): labels and
    * webhooks in headers, everything else in the body, and an idempotency key
    * on every start (B28.1).
    */
-  intoRequest(): StartRequest {
+  intoRequest(tokenTheClientKeeps?: ClaimToken): StartRequest {
     const session = this.#session;
     const request = create(StartRunRequestSchema, {
       messages: this.conversation.messages().map(chatMessage),
@@ -298,6 +352,10 @@ export class StartRun {
     }
     for (const webhook of this.#webhooks) {
       headers.push(["x-aura-webhook", webhook.headerValue()]);
+    }
+    const token = this.#claimToken ?? tokenTheClientKeeps;
+    if (token !== undefined) {
+      headers.push([CLAIM_TOKEN_HEADER, token.hyphenated()]);
     }
     const keyOrigin: KeyOrigin = this.#idempotencyKey === undefined ? "madeBySdk" : "givenByProgram";
     const key = this.#idempotencyKey ?? IdempotencyKey.random();

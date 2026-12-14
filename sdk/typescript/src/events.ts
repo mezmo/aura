@@ -27,7 +27,11 @@ import {
   ToolCallId,
   ToolName,
 } from "./ids.js";
+import type { Clock } from "./clock.js";
+import { Connection } from "./connection.js";
 import { codeName, neverReachedAura, type Rpc } from "./transport.js";
+
+export { ReopenWait, SILENCE_LIMIT_MS } from "./connection.js";
 
 /** An event type name a program sends: lower snake case ASCII (B4.9). */
 export class EventType {
@@ -356,50 +360,11 @@ export interface ResumePoint {
   readonly after: Position | undefined;
 }
 
-/** A stream with nothing for this long is dropped (B10.1). */
-export const SILENCE_LIMIT_MS = 45_000;
-const FIRST_REOPEN_WAIT_MS = 1_000;
-const LONGEST_REOPEN_WAIT_MS = 30_000;
-
-/** The wait before each reopen: 1s, doubling after each failed try, up to 30s (B9.2). */
-export class ReopenWait {
-  #next = FIRST_REOPEN_WAIT_MS;
-  next(): number {
-    const wait = this.#next;
-    this.#next = Math.min(wait * 2, LONGEST_REOPEN_WAIT_MS);
-    return wait;
-  }
-  reset(): void {
-    this.#next = FIRST_REOPEN_WAIT_MS;
-  }
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-const SILENT = Symbol("silent");
-
-/** The next item of an iterator, or `SILENT` once the limit passes with none. */
-function nextUnlessSilent<T>(
-  iterator: AsyncIterator<T>,
-  limitMs: number,
-): Promise<IteratorResult<T> | typeof SILENT> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const silence = new Promise<typeof SILENT>((resolve) => {
-    timer = setTimeout(() => resolve(SILENT), limitMs);
-  });
-  return Promise.race([iterator.next(), silence]).finally(() => clearTimeout(timer));
-}
-
-/** Why a stream stopped short of its end. */
-type StreamStop =
-  | { readonly kind: "failed"; readonly error: unknown }
-  | { readonly kind: "silent" }
-  | { readonly kind: "closing"; readonly resumeAfter: EventRef | undefined };
-
 /** A refusal no try can change, read by its code alone (B9.3), or none to try again. */
 function streamRefusal(error: unknown): RunStreamError | undefined {
+  if (error === undefined) {
+    return undefined;
+  }
   const connectError = ConnectError.from(error);
   if (neverReachedAura(connectError)) {
     return undefined;
@@ -418,26 +383,31 @@ function streamRefusal(error: unknown): RunStreamError | undefined {
 
 /**
  * A run's events, read after a position or from the run's start. It reopens
- * a stream that drops after the last event read (B9), and ends at the run's
- * ending or a refusal no try can change. A refusal rejects one `next()`, and
- * the stream ends after it.
+ * a stream that drops after the last event read (B9), and ends at the end
+ * of the run's stream or a refusal no try can change. A refusal rejects one
+ * `next()`, and the stream ends after it.
  */
 export class RunEvents implements AsyncIterableIterator<RunEvent> {
-  readonly #rpc: Rpc;
   readonly #run: RunId;
-  readonly #include: EventTypes | undefined;
   #position: Position | undefined;
-  #messages: AsyncIterator<FollowRunResponse> | undefined;
-  #abort: AbortController | undefined;
-  #waitBeforeOpen: number | undefined;
-  #ended = false;
-  readonly #reopenWait = new ReopenWait();
+  readonly #connection: Connection<FollowRunResponse>;
 
-  constructor(rpc: Rpc, run: RunId, after: Position | undefined, include: EventTypes | undefined) {
-    this.#rpc = rpc;
+  constructor(rpc: Rpc, clock: Clock, run: RunId, after: Position | undefined, include: EventTypes | undefined) {
     this.#run = run;
     this.#position = after;
-    this.#include = include;
+    this.#connection = new Connection(clock, (signal) => {
+      const request = create(FollowRunRequestSchema, {
+        runId: run.text,
+        includeTypes: include?.names() ?? [],
+      });
+      if (this.#position !== undefined) {
+        request.after = create(EventRefSchema, {
+          id: this.#position.event.text,
+          seq: this.#position.sequence,
+        });
+      }
+      return rpc.followRun(request, { signal });
+    });
   }
 
   get run(): RunId {
@@ -458,41 +428,49 @@ export class RunEvents implements AsyncIterableIterator<RunEvent> {
   }
 
   async return(): Promise<IteratorResult<RunEvent>> {
-    this.#end();
+    this.#connection.end();
     return { done: true, value: undefined };
   }
 
   async next(): Promise<IteratorResult<RunEvent>> {
     for (;;) {
-      if (this.#ended) {
-        return { done: true, value: undefined };
+      const outcome = await this.#connection.next();
+      switch (outcome.kind) {
+        case "ended":
+          return { done: true, value: undefined };
+        case "endedByAura":
+          this.#connection.end();
+          return { done: true, value: undefined };
+        case "stopped": {
+          const refusal = streamRefusal(outcome.failure);
+          if (refusal !== undefined) {
+            this.#connection.end();
+            throw refusal;
+          }
+          this.#connection.reopen();
+          continue;
+        }
+        case "message":
+          break;
       }
-      const messages = await this.#opened();
-      let read: IteratorResult<FollowRunResponse> | typeof SILENT;
-      try {
-        read = await nextUnlessSilent(messages, SILENCE_LIMIT_MS);
-      } catch (error) {
-        this.#stopped({ kind: "failed", error });
-        continue;
-      }
-      if (read === SILENT) {
-        this.#stopped({ kind: "silent" });
-        continue;
-      }
-      if (read.done) {
-        this.#end();
-        return { done: true, value: undefined };
-      }
-      const item = read.value.item;
+      const item = outcome.message.item;
       switch (item.case) {
         case undefined:
         case "heartbeat":
           continue;
         case "gap":
-          this.#reopenWait.reset();
+          this.#connection.itemGiven();
           return { done: false, value: { kind: "gap" } };
         case "closing":
-          this.#stopped({ kind: "closing", resumeAfter: item.value.resumeAfter });
+          if (item.value.resumeAfter !== undefined) {
+            try {
+              this.#position = positionFromRef(item.value.resumeAfter);
+            } catch (error) {
+              this.#connection.end();
+              throw RunStreamError.transport(error as TransportError);
+            }
+          }
+          this.#connection.reopen();
           continue;
         case "event": {
           let position: Position;
@@ -501,74 +479,14 @@ export class RunEvents implements AsyncIterableIterator<RunEvent> {
             position = eventPosition(item.value);
             event = runEventFromSessionEvent(item.value);
           } catch (error) {
-            this.#end();
+            this.#connection.end();
             throw RunStreamError.transport(error as TransportError);
           }
           this.#position = position;
-          this.#reopenWait.reset();
+          this.#connection.itemGiven();
           return { done: false, value: event };
         }
       }
     }
-  }
-
-  /** The stream open now, opened after the wait a stop set. */
-  async #opened(): Promise<AsyncIterator<FollowRunResponse>> {
-    if (this.#messages !== undefined) {
-      return this.#messages;
-    }
-    if (this.#waitBeforeOpen !== undefined) {
-      await sleep(this.#waitBeforeOpen);
-      this.#waitBeforeOpen = undefined;
-    }
-    const request = create(FollowRunRequestSchema, {
-      runId: this.#run.text,
-      includeTypes: this.#include?.names() ?? [],
-    });
-    if (this.#position !== undefined) {
-      request.after = create(EventRefSchema, {
-        id: this.#position.event.text,
-        seq: this.#position.sequence,
-      });
-    }
-    this.#abort = new AbortController();
-    this.#messages = this.#rpc.followRun(request, { signal: this.#abort.signal })[Symbol.asyncIterator]();
-    return this.#messages;
-  }
-
-  /** Reopens after a stop, or ends with a refusal no try can change. */
-  #stopped(stop: StreamStop): void {
-    this.#abort?.abort();
-    this.#abort = undefined;
-    this.#messages = undefined;
-    let refusal: RunStreamError | undefined;
-    switch (stop.kind) {
-      case "failed":
-        refusal = streamRefusal(stop.error);
-        break;
-      case "silent":
-        break;
-      case "closing":
-        if (stop.resumeAfter !== undefined) {
-          try {
-            this.#position = positionFromRef(stop.resumeAfter);
-          } catch (error) {
-            refusal = RunStreamError.transport(error as TransportError);
-          }
-        }
-        break;
-    }
-    if (refusal !== undefined) {
-      this.#end();
-      throw refusal;
-    }
-    this.#waitBeforeOpen = this.#reopenWait.next();
-  }
-
-  #end(): void {
-    this.#ended = true;
-    this.#abort?.abort();
-    this.#abort = undefined;
-    this.#messages = undefined;
   }
 }

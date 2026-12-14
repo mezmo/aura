@@ -7,7 +7,14 @@ import {
   BaseUrl,
   BearerToken,
   CancelReason,
+  type CancelCause,
   CheckpointRef,
+  ClaimToken,
+  type Clock,
+  type Ending,
+  endingText,
+  NO_USAGE,
+  type Reply,
   Conversation,
   DecisionId,
   EventId,
@@ -212,7 +219,11 @@ function start(spec: JsonObject): StartRun {
   for (const server of (spec["mcp_servers"] as JsonObject[] | undefined) ?? []) {
     given(() => made.mcpServer(given(() => mcpServer(server), "MCP server")), "MCP servers");
   }
-  for (const field of ["claim_token", "client_tools", "client_tool_results"]) {
+  if (typeof spec["claim_token"] === "string") {
+    const token = spec["claim_token"];
+    made.claimToken(given(() => ClaimToken.parse(token), "claim token"));
+  }
+  for (const field of ["client_tools", "client_tool_results"]) {
     if (spec[field] !== undefined) {
       throw new Error(`a start's \`${field}\` is not ported yet`);
     }
@@ -237,6 +248,112 @@ async function read<T>(stream: AsyncIterator<T>, take: number | undefined, show:
       items.push(render.error(thrown));
     }
   }
+}
+
+function cancelCause(value: Json | undefined): CancelCause {
+  switch (value) {
+    case "deadline":
+    case "external":
+    case "unclaimed":
+    case "shutdown":
+      return value;
+    default:
+      return { unknown: text(value as JsonObject, "unknown") };
+  }
+}
+
+function ending(spec: JsonObject): Ending {
+  const usage = NO_USAGE;
+  if (spec["finished"] !== undefined) {
+    return { kind: "finished", usage };
+  }
+  const cancelled = spec["cancelled"] as JsonObject | undefined;
+  if (cancelled !== undefined) {
+    const reason = cancelled["reason"];
+    return {
+      kind: "cancelled",
+      cause: cancelCause(cancelled["cause"]),
+      reason: typeof reason === "string" ? reason : undefined,
+      usage,
+    };
+  }
+  const failed = spec["failed"] as JsonObject | undefined;
+  if (failed !== undefined) {
+    return { kind: "failed", message: text(failed, "message"), usage };
+  }
+  const parked = spec["parked"] as JsonObject;
+  return { kind: "parked", checkpoint: given(() => CheckpointRef.parse(text(parked, "checkpoint")), "checkpoint"), usage };
+}
+
+function reply(spec: JsonObject): Reply {
+  const usage = NO_USAGE;
+  const answered = spec["answered"] as JsonObject | undefined;
+  if (answered !== undefined) {
+    return { kind: "answered", text: text(answered, "text"), usage };
+  }
+  const cancelled = spec["cancelled"] as JsonObject | undefined;
+  if (cancelled !== undefined) {
+    const reason = cancelled["reason"];
+    return {
+      kind: "cancelled",
+      cause: cancelCause(cancelled["cause"]),
+      reason: typeof reason === "string" ? reason : undefined,
+      partial: text(cancelled, "partial"),
+      usage,
+    };
+  }
+  const failed = spec["failed"] as JsonObject | undefined;
+  if (failed !== undefined) {
+    return { kind: "failed", message: text(failed, "message"), usage };
+  }
+  if (spec["client_tool_calls"] !== undefined) {
+    throw new Error("a reply of client tool calls is not ported yet");
+  }
+  return { kind: "parked", partial: text(spec["parked"] as JsonObject, "partial"), usage };
+}
+
+function item(pair: Json | undefined, index: number): string {
+  const value = (pair as Json[])[index];
+  if (typeof value !== "string") {
+    throw new Error(`not a pair of text: ${JSON.stringify(pair)}`);
+  }
+  return value;
+}
+
+/** Prints a value every way it prints (B18, B19). */
+function print(value: JsonObject): Json {
+  if (typeof value["bearer_token"] === "string") {
+    const token = value["bearer_token"];
+    return render.printedForms(given(() => BearerToken.parse(token), "bearer token"));
+  }
+  if (typeof value["claim_token"] === "string") {
+    const token = value["claim_token"];
+    return render.printedForms(given(() => ClaimToken.parse(token), "claim token"));
+  }
+  if (value["extra_header"] !== undefined) {
+    const header = value["extra_header"];
+    return render.printedForms(given(() => ExtraHeader.of(item(header, 0), item(header, 1)), "extra header"));
+  }
+  if (typeof value["base_url"] === "string") {
+    const url = value["base_url"];
+    return render.printedForms(given(() => BaseUrl.parse(url), "base URL"));
+  }
+  if (typeof value["webhook_url"] === "string") {
+    const url = value["webhook_url"];
+    return render.printedForms(given(() => WebhookUrl.parse(url), "webhook URL"));
+  }
+  if (value["mcp_server"] !== undefined) {
+    const spec = value["mcp_server"] as JsonObject;
+    return render.printedForms(given(() => mcpServer(spec), "MCP server"));
+  }
+  if (typeof value["mcp_server_url"] === "string") {
+    const url = value["mcp_server_url"];
+    return render.printedForms(given(() => McpServerUrl.parse(url), "MCP server URL"));
+  }
+  if (value["ending"] !== undefined) {
+    return { printed: [endingText(ending(value["ending"] as JsonObject))] };
+  }
+  throw new Error(`not a value the print operation knows: ${JSON.stringify(value)}`);
 }
 
 /** What `parse` makes of each type of value, and how a made value renders. */
@@ -270,6 +387,7 @@ const MADE_ONLY: { [type: string]: (text: string) => unknown } = {
   BaseUrl: BaseUrl.parse,
   WebhookUrl: WebhookUrl.parse,
   BearerToken: BearerToken.parse,
+  ClaimToken: ClaimToken.parse,
 };
 
 function parse(op: JsonObject): Json {
@@ -303,6 +421,7 @@ export class Program {
   constructor(
     private readonly spec: Case["client"],
     private readonly serverUrl: string,
+    private readonly clock: Clock,
   ) {}
 
   #makeClient(): { aura: Aura } | { refused: Json } {
@@ -318,7 +437,7 @@ export class Program {
         if (token !== null && token !== undefined) {
           variables["AURA_TOKEN"] = token;
         }
-        return { aura: Aura.fromEnv(variables) };
+        return { aura: Aura.fromEnv(variables, this.clock) };
       }
       const builder = this.spec?.builder ?? {};
       const serverAddress = this.serverUrl.slice(this.serverUrl.indexOf("://") + 3);
@@ -335,6 +454,7 @@ export class Program {
       if (typeof builder["unreachable_limit_ms"] === "number") {
         made.unreachableLimit(builder["unreachable_limit_ms"]);
       }
+      made.clock(this.clock);
       return { aura: made.build() };
     } catch (thrown) {
       return { refused: render.error(thrown) };
@@ -364,6 +484,10 @@ export class Program {
           },
           () => "made",
         );
+      case "record":
+        return render.ok(render.history(conversation(op, "earlier").record(reply(op["reply"] as JsonObject))));
+      case "print":
+        return print(op["value"] as JsonObject);
       case "webhook_parse":
         return result(() => webhook.parse(text(op, "body")), render.delivery);
       default:
@@ -401,6 +525,63 @@ export class Program {
         const { items, end } = await read(events, take, render.runEvent);
         await events.return();
         return { items, end, resume_point: render.resumePoint(events.resumePoint()) };
+      }
+      case "reply": {
+        const follow = aura.followRun(given(() => RunId.parse(text(op, "run")), "run id"));
+        if (op["after"] !== undefined) {
+          follow.after(position(op["after"]));
+        }
+        if (op["include"] !== undefined) {
+          follow.include(given(() => eventTypes(op["include"]), "event types"));
+        }
+        return resultOf(() => follow.reply(), render.reply);
+      }
+      case "cancel": {
+        const run = given(() => RunId.parse(text(op, "run")), "run id");
+        const reason = given(() => CancelReason.parse(text(op, "reason")), "cancel reason");
+        return resultOf(() => aura.cancelRun(run, reason), render.cancelOutcome);
+      }
+      case "follow_session": {
+        const follow = aura.followSession(given(() => SessionId.parse(text(op, "session")), "session id"));
+        if (op["after"] !== undefined) {
+          follow.after(position(op["after"]));
+        }
+        const claim = op["claim"];
+        if (claim === true) {
+          follow.claim();
+        } else if (typeof claim === "string") {
+          follow.claimWithToken(given(() => ClaimToken.parse(claim), "claim token"));
+        }
+        if (op["presence"] === true) {
+          follow.presence();
+        }
+        const events = follow.events();
+        const { items, end } = await read(events, take, render.sessionEvent);
+        const at = events.position;
+        const token = events.claimToken;
+        await events.return();
+        return {
+          items,
+          end,
+          position: at === undefined ? null : render.position(at),
+          claim_token: token === undefined ? null : token.hyphenated(),
+        };
+      }
+      case "watch_sessions": {
+        const watch = aura.watchSessions();
+        const { items, end } = await read(watch, take, render.sessions);
+        await watch.return();
+        return { items, end };
+      }
+      case "watch_runs": {
+        const watch = aura.watchRuns(given(() => eventTypes(op["include"]), "event types"));
+        const { items, end } = await read(watch, take, render.runActivity);
+        await watch.return();
+        return { items, end };
+      }
+      case "history": {
+        const session = given(() => SessionId.parse(text(op, "session")), "session id");
+        return resultOf(() => aura.history(session), render.history);
       }
       default:
         throw new Error(`an operation this port does not run yet: ${name}`);

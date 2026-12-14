@@ -5,6 +5,13 @@ import { toJson } from "@bufbuild/protobuf";
 import {
   AuraError,
   type CancelCause,
+  type CancelOutcome,
+  type History,
+  type Reply,
+  type RunActivity,
+  type SessionActivity,
+  type SessionEvent,
+  type SessionsView,
   type Delivery,
   type Ending,
   type Labels,
@@ -134,12 +141,16 @@ export function delivery(delivered: Delivery): Json {
   return { run: delivered.run.text, position: position(delivered.position), event: runEvent(delivered.event) };
 }
 
-/** Every way an error prints, its causes' included. */
+/**
+ * Every way an error prints, its causes' included. The stack's frames are
+ * left out of the inspected form: they name this program's files and lines,
+ * nothing AURA sent, and a line number can hold any digits a case lacks.
+ */
 function printed(error: Error): Json {
   const forms: Json[] = [];
   let next: unknown = error;
   while (next instanceof Error) {
-    forms.push(String(next), inspect(next, { depth: 6 }));
+    forms.push(String(next), inspect(next, { depth: 6 }).replace(/^\s+at .*$\n?/gm, ""));
     next = next.cause;
   }
   return forms;
@@ -180,4 +191,82 @@ function errorBody(thrown: AuraError): JsonObject {
   }
   body["printed"] = printed(thrown);
   return body;
+}
+
+export function reply(answer: Reply): Json {
+  switch (answer.kind) {
+    case "answered":
+      return { answered: { text: answer.text, usage: usage(answer.usage) } };
+    case "cancelled":
+      return {
+        cancelled: {
+          cause: cause(answer.cause),
+          reason: answer.reason ?? null,
+          partial: answer.partial,
+          usage: usage(answer.usage),
+        },
+      };
+    case "failed":
+      return { failed: { message: answer.message, usage: usage(answer.usage) } };
+    case "parked":
+      return { parked: { partial: answer.partial, usage: usage(answer.usage) } };
+  }
+}
+
+export function cancelOutcome(outcome: CancelOutcome): Json {
+  return outcome.kind === "stopping"
+    ? { stopping: summary(outcome.summary) }
+    : { already_ended: summary(outcome.summary) };
+}
+
+function activity(of: SessionActivity): Json {
+  switch (of.kind) {
+    case "ended":
+      return "ended";
+    case "parked":
+      return "parked";
+    case "active":
+      switch (of.run.kind) {
+        case "preparing":
+          return { preparing: { run: of.run.id.text } };
+        case "running":
+          return { running: { run: of.run.id.text, waits_on_approval: of.run.waitsOnApproval } };
+        case "stopping":
+          return { stopping: { run: of.run.id.text } };
+      }
+  }
+}
+
+export function sessions(view: SessionsView): Json {
+  return view.sessions().map((session) => ({
+    id: session.id.text,
+    agent: session.agent.text,
+    activity: activity(session.activity),
+    labels: labelsByKey(session.labels),
+  }));
+}
+
+export function sessionEvent(item: SessionEvent): Json {
+  return { run: item.run?.text ?? null, event: runEvent(item.event) };
+}
+
+export function runActivity(item: RunActivity): Json {
+  return item.kind === "event"
+    ? { event: { run: item.run.text, session: item.session.text, event: runEvent(item.event) } }
+    : { missed: item.missedEvents === undefined ? null : Number(item.missedEvents) };
+}
+
+export function history(made: History): Json {
+  return made.messages().map((message): Json =>
+    message.role === "assistant"
+      ? { assistant: message.text }
+      : message.author === undefined
+        ? { user: message.text }
+        : { user: message.text, author: message.author.text },
+  );
+}
+
+/** Every way a value prints: as text and as Node's inspect shows it. */
+export function printedForms(value: unknown): Json {
+  return { printed: [String(value), inspect(value, { depth: 6 })] };
 }

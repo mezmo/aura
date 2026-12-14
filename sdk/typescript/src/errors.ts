@@ -6,6 +6,19 @@
 /** What every SDK error shares: its type's name and its case. */
 export abstract class AuraError<Case extends string = string> extends Error {
   abstract readonly case: Case;
+
+  /**
+   * How Node's `inspect` shows the error: its stack, then its cause's. Its
+   * fields are left out, since the message already says what they hold.
+   */
+  [Symbol.for("nodejs.util.inspect.custom")](
+    _depth: number,
+    options: unknown,
+    inspect: (value: unknown, options: unknown) => string,
+  ): string {
+    const own = this.stack ?? `${this.name}: ${this.message}`;
+    return this.cause === undefined ? own : `${own}\n[cause]: ${inspect(this.cause, options)}`;
+  }
 }
 
 function define(error: AuraError, name: string): void {
@@ -540,5 +553,176 @@ export class DeliveryError extends AuraError<"DeliveryError"> {
   constructor(diagnostic: string) {
     super(diagnostic);
     define(this, "DeliveryError");
+  }
+}
+
+/** Text that is not a claim token: a UUID in its hyphenated form (B20.1). */
+export class ClaimTokenError extends AuraError<"ClaimTokenError"> {
+  readonly case = "ClaimTokenError";
+  constructor() {
+    super("a claim token is a UUID in its hyphenated form, 8-4-4-4-12 hex digits");
+    define(this, "ClaimTokenError");
+  }
+}
+
+/** A session's events that cannot be read on (B20.8). */
+export class SessionStreamError extends AuraError<
+  "SessionNotFound" | "SessionClaimed" | "Refused" | "Internal" | "Transport"
+> {
+  readonly case: "SessionNotFound" | "SessionClaimed" | "Refused" | "Internal" | "Transport";
+  private constructor(
+    which: "SessionNotFound" | "SessionClaimed" | "Refused" | "Internal" | "Transport",
+    message: string,
+    readonly code?: string,
+    options?: { cause: TransportError },
+  ) {
+    super(message, options);
+    this.case = which;
+    define(this, "SessionStreamError");
+  }
+  static sessionNotFound(): SessionStreamError {
+    return new SessionStreamError("SessionNotFound", "AURA has no such session");
+  }
+  static sessionClaimed(): SessionStreamError {
+    return new SessionStreamError("SessionClaimed", "another token holds the session's claim");
+  }
+  static refused(): SessionStreamError {
+    return new SessionStreamError("Refused", "AURA refused the stream");
+  }
+  static internal(code: string): SessionStreamError {
+    return new SessionStreamError("Internal", `AURA failed with the code ${code}`, code);
+  }
+  static transport(cause: TransportError): SessionStreamError {
+    return new SessionStreamError("Transport", cause.message, undefined, { cause });
+  }
+}
+
+/** The session watch, stopped for good (B9.3, B14.4). */
+export class SessionWatchError extends AuraError<"Internal" | "Transport"> {
+  readonly case: "Internal" | "Transport";
+  private constructor(
+    which: "Internal" | "Transport",
+    message: string,
+    readonly code?: string,
+    options?: { cause: TransportError },
+  ) {
+    super(message, options);
+    this.case = which;
+    define(this, "SessionWatchError");
+  }
+  static internal(code: string): SessionWatchError {
+    return new SessionWatchError("Internal", `AURA failed with the code ${code}`, code);
+  }
+  static transport(cause: TransportError): SessionWatchError {
+    return new SessionWatchError("Transport", cause.message, undefined, { cause });
+  }
+}
+
+/** The run watch, stopped for good (B9.3). */
+export class RunWatchError extends AuraError<"Refused" | "Internal" | "Transport"> {
+  readonly case: "Refused" | "Internal" | "Transport";
+  private constructor(
+    which: "Refused" | "Internal" | "Transport",
+    message: string,
+    readonly code?: string,
+    options?: { cause: TransportError },
+  ) {
+    super(message, options);
+    this.case = which;
+    define(this, "RunWatchError");
+  }
+  static refused(): RunWatchError {
+    return new RunWatchError("Refused", "AURA refused the watch");
+  }
+  static internal(code: string): RunWatchError {
+    return new RunWatchError("Internal", `AURA failed with the code ${code}`, code);
+  }
+  static transport(cause: TransportError): RunWatchError {
+    return new RunWatchError("Transport", cause.message, undefined, { cause });
+  }
+}
+
+/** A cancel AURA refused, or that never reached it (B15.5). */
+export class CancelError extends AuraError<"RunNotFound" | "Unavailable" | "Internal" | "Transport"> {
+  readonly case: "RunNotFound" | "Unavailable" | "Internal" | "Transport";
+  private constructor(
+    which: "RunNotFound" | "Unavailable" | "Internal" | "Transport",
+    message: string,
+    readonly code?: string,
+    options?: { cause: TransportError },
+  ) {
+    super(message, options);
+    this.case = which;
+    define(this, "CancelError");
+  }
+  static runNotFound(): CancelError {
+    return new CancelError("RunNotFound", "AURA has no such run");
+  }
+  static unavailable(): CancelError {
+    return new CancelError("Unavailable", "AURA has not recorded the stop yet");
+  }
+  static internal(code: string): CancelError {
+    return new CancelError("Internal", `AURA failed with the code ${code}`, code);
+  }
+  static transport(cause: TransportError): CancelError {
+    return new CancelError("Transport", cause.message, undefined, { cause });
+  }
+}
+
+/** A run's reply that could not be read (B13.7). */
+export class ReplyError extends AuraError<"LostEvents" | "Unreachable" | "Stream"> {
+  readonly case: "LostEvents" | "Unreachable" | "Stream";
+  private constructor(
+    which: "LostEvents" | "Unreachable" | "Stream",
+    message: string,
+    options?: { cause: RunStreamError },
+  ) {
+    super(message, options);
+    this.case = which;
+    define(this, "ReplyError");
+  }
+  static lostEvents(): ReplyError {
+    return new ReplyError("LostEvents", "events the reply needs are gone from AURA");
+  }
+  static unreachable(): ReplyError {
+    return new ReplyError("Unreachable", "AURA was not reached for the client's unreachable limit");
+  }
+  static stream(cause: RunStreamError): ReplyError {
+    return new ReplyError("Stream", cause.message, { cause });
+  }
+}
+
+/** A session's conversation that could not be rebuilt (B16.6 to B16.9). */
+export class ReadError extends AuraError<
+  "SessionNotFound" | "LostEvents" | "Unreachable" | "ListingRefused" | "Transport" | "Stream"
+> {
+  readonly case: "SessionNotFound" | "LostEvents" | "Unreachable" | "ListingRefused" | "Transport" | "Stream";
+  private constructor(
+    which: "SessionNotFound" | "LostEvents" | "Unreachable" | "ListingRefused" | "Transport" | "Stream",
+    message: string,
+    readonly code?: string,
+    options?: { cause: TransportError | RunStreamError },
+  ) {
+    super(message, options);
+    this.case = which;
+    define(this, "ReadError");
+  }
+  static sessionNotFound(): ReadError {
+    return new ReadError("SessionNotFound", "AURA has no such session");
+  }
+  static lostEvents(): ReadError {
+    return new ReadError("LostEvents", "events the history needs are gone from AURA");
+  }
+  static unreachable(): ReadError {
+    return new ReadError("Unreachable", "AURA was not reached for the client's unreachable limit");
+  }
+  static listingRefused(code: string): ReadError {
+    return new ReadError("ListingRefused", `AURA refused to list the session's runs with the code ${code}`, code);
+  }
+  static transport(cause: TransportError): ReadError {
+    return new ReadError("Transport", cause.message, undefined, { cause });
+  }
+  static stream(cause: RunStreamError): ReadError {
+    return new ReadError("Stream", cause.message, undefined, { cause });
   }
 }

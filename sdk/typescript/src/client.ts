@@ -5,19 +5,37 @@ import { Code, ConnectError, createClient, type Interceptor, type Transport } fr
 import { createConnectTransport, createGrpcWebTransport } from "@connectrpc/connect-web";
 import { RuntimeService } from "./gen/aura/runtime/v1/runtime_pb.js";
 import { CONTRACT_VERSION } from "./gen/contract_version.js";
+import { create } from "@bufbuild/protobuf";
+import { CancelRunRequestSchema, ListRunsRequestSchema } from "./gen/aura/runtime/v1/runtime_pb.js";
+import { ClaimTokens } from "./claim.js";
+import { type Clock, realClock } from "./clock.js";
 import {
+  CancelError,
   ClientBuildError,
   ConfigError,
   HeaderValueError,
+  ReadError,
+  ReplyError,
+  RunStreamError,
   StartError,
   TransportError,
   UrlError,
 } from "./errors.js";
 import { type EventTypes, type ResumePoint, RunEvents } from "./events.js";
 import { BearerToken, type ExtraHeader } from "./headers.js";
-import type { Position, RunId } from "./ids.js";
-import { Run, runSummaryFromProto, type StartOutcome } from "./run.js";
-import type { StartRun } from "./start.js";
+import { type Position, RunId, type SessionId } from "./ids.js";
+import { readWholeRun, type Reply } from "./reply.js";
+import {
+  type CancelOutcome,
+  cancelOutcomeFromProto,
+  type CancelReason,
+  Run,
+  runSummaryFromProto,
+  type StartOutcome,
+} from "./run.js";
+import { FollowSession } from "./session.js";
+import { History, MessageAuthor, Prompt, type StartRun } from "./start.js";
+import { RunWatch, SessionWatch } from "./watch.js";
 import { codeName, neverReachedAura, type Rpc, refusalWord, transportError } from "./transport.js";
 import { type HttpUrl, parseHttpUrl, redactedUrl } from "./url.js";
 
@@ -61,6 +79,7 @@ interface Settings {
   readonly extraHeaders: readonly ExtraHeader[];
   readonly protocol: Protocol;
   readonly unreachableLimitMs: number;
+  readonly clock: Clock;
 }
 
 /** How a client is made. */
@@ -69,6 +88,7 @@ export class AuraBuilder {
   readonly #extraHeaders: ExtraHeader[] = [];
   #protocol: Protocol = "connect";
   #unreachableLimitMs = DEFAULT_UNREACHABLE_LIMIT_MS;
+  #clock: Clock = realClock;
 
   constructor(readonly baseUrl: BaseUrl) {}
 
@@ -94,6 +114,12 @@ export class AuraBuilder {
     return this;
   }
 
+  /** The clock every wait of the client goes by: the platform's unless given. */
+  clock(clock: Clock): this {
+    this.#clock = clock;
+    return this;
+  }
+
   /**
    * Builds the client from values already checked, so it can fail only in
    * the transport (B2.4).
@@ -105,6 +131,7 @@ export class AuraBuilder {
       extraHeaders: [...this.#extraHeaders],
       protocol: this.#protocol,
       unreachableLimitMs: this.#unreachableLimitMs,
+      clock: this.#clock,
     };
     return new Aura(createClient(RuntimeService, transportFor(settings)), settings);
   }
@@ -124,9 +151,28 @@ function headersOnEveryCall(settings: Settings): Interceptor {
   };
 }
 
+/**
+ * The transport's base URL and its `fetch`. `fetch` refuses a URL that holds
+ * a user or password, which HTTP never sends on the wire anyway, so the base
+ * URL goes without them. The base URL's query goes on every call's URL, after
+ * the call's path, so the URL is otherwise sent whole (B19.3).
+ */
+function fetchOptions(url: HttpUrl): { baseUrl: string; fetch: typeof fetch } {
+  const { parsed } = url;
+  const baseUrl = `${parsed.protocol}//${parsed.host}${parsed.pathname.replace(/\/$/, "")}`;
+  const query = parsed.search;
+  return {
+    baseUrl,
+    fetch: (input, init) => {
+      const target = typeof input === "string" || input instanceof URL ? `${String(input)}${query}` : input;
+      return globalThis.fetch(target, init);
+    },
+  };
+}
+
 function transportFor(settings: Settings): Transport {
   const options = {
-    baseUrl: settings.baseUrl.url.text,
+    ...fetchOptions(settings.baseUrl.url),
     useBinaryFormat: true,
     interceptors: [headersOnEveryCall(settings)],
   };
@@ -138,10 +184,6 @@ function transportFor(settings: Settings): Transport {
     case "grpc":
       throw ClientBuildError.clientBuild("gRPC needs HTTP/2 trailers, which fetch does not give");
   }
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 /** A refusal of a start as B7.6 reads it. */
@@ -173,11 +215,18 @@ function startRefusal(error: ConnectError): StartError {
 
 /** A client of AURA's runtime contract. */
 export class Aura {
+  /** @internal The claim token the client keeps for each session it claimed (B20.4). */
+  readonly claimTokens = new ClaimTokens();
+
   /** @internal */
   constructor(
     readonly rpc: Rpc,
     private readonly settings: Settings,
   ) {}
+
+  get clock(): Clock {
+    return this.settings.clock;
+  }
 
   static builder(baseUrl: BaseUrl): AuraBuilder {
     return new AuraBuilder(baseUrl);
@@ -187,7 +236,7 @@ export class Aura {
    * A client from `AURA_URL` and, if set, `AURA_TOKEN` (B1). The environment
    * is the program's to give, since `process.env` is Node's alone.
    */
-  static fromEnv(env: Readonly<Record<string, string | undefined>>): Aura {
+  static fromEnv(env: Readonly<Record<string, string | undefined>>, clock: Clock = realClock): Aura {
     const url = env["AURA_URL"];
     if (url === undefined) {
       throw ConfigError.missingUrl();
@@ -201,7 +250,7 @@ export class Aura {
       }
       throw error;
     }
-    const builder = Aura.builder(baseUrl);
+    const builder = Aura.builder(baseUrl).clock(clock);
     const token = env["AURA_TOKEN"];
     if (token !== undefined) {
       try {
@@ -233,7 +282,10 @@ export class Aura {
    * (B28.3).
    */
   async startRun(start: StartRun): Promise<StartOutcome> {
-    const { request, headers, keyOrigin } = start.intoRequest();
+    const session = start.targetSessionId();
+    const { request, headers, keyOrigin } = start.intoRequest(
+      session === undefined ? undefined : this.claimTokens.tokenForSession(session),
+    );
     const waits = [...WAITS_BEFORE_START_RETRIES_MS];
     let response;
     for (;;) {
@@ -246,7 +298,7 @@ export class Aura {
         if (wait === undefined) {
           throw startRefusal(error);
         }
-        await sleep(wait);
+        await this.settings.clock.sleep(wait);
       }
     }
     if (response.run === undefined) {
@@ -274,6 +326,165 @@ export class Aura {
     const follow = new FollowRun(this, point.run);
     return point.after === undefined ? follow : follow.after(point.after);
   }
+
+  /** A session's events, across its runs (B20.2). */
+  followSession(session: SessionId): FollowSession {
+    return new FollowSession(this, session);
+  }
+
+  /** Cancels a run, with a reason in words for people (B15). */
+  async cancelRun(run: RunId, reason: CancelReason): Promise<CancelOutcome> {
+    let response;
+    try {
+      response = await this.rpc.cancelRun(create(CancelRunRequestSchema, { runId: run.text, reason: reason.text }));
+    } catch (thrown) {
+      throw cancelRefusal(ConnectError.from(thrown));
+    }
+    try {
+      return cancelOutcomeFromProto(response);
+    } catch (error) {
+      throw CancelError.transport(error as TransportError);
+    }
+  }
+
+  /** Every session, as a whole set after each change (B14). */
+  watchSessions(): SessionWatch {
+    return new SessionWatch(this);
+  }
+
+  /** Every run's events of the given types (B11.4). */
+  watchRuns(include: EventTypes): RunWatch {
+    return new RunWatch(this, include);
+  }
+
+  /**
+   * The session's conversation, rebuilt from its runs oldest first (B16.5).
+   * A run with no `started` event and no gap adds nothing: AURA ends a run
+   * without `started` when it stops the run before its agent starts.
+   */
+  async history(session: SessionId): Promise<History> {
+    let history = new History();
+    for (const run of await this.#runsOldestFirst(session)) {
+      let read;
+      try {
+        read = await readWholeRun(new RunEvents(this.rpc, this.clock, run, undefined, undefined));
+      } catch (error) {
+        throw readErrorFromReply(error);
+      }
+      const { transcript, ending } = read;
+      const promptText = transcript.prompt;
+      if (promptText === undefined) {
+        if (transcript.gapSeen) {
+          throw ReadError.lostEvents();
+        }
+        continue;
+      }
+      let prompt: Prompt;
+      try {
+        prompt = Prompt.parse(promptText);
+      } catch {
+        throw ReadError.stream(
+          RunStreamError.transport(TransportError.unexpectedResponse("a run's `started` prompt is blank")),
+        );
+      }
+      const conversation = history.prompt(prompt);
+      const author = transcript.promptAuthor;
+      if (author !== undefined) {
+        try {
+          conversation.withPromptAuthor(MessageAuthor.parse(author));
+        } catch {
+          throw ReadError.stream(
+            RunStreamError.transport(
+              TransportError.unexpectedResponse("a run's `accepted` names a prompt author AURA would refuse"),
+            ),
+          );
+        }
+      }
+      let reply: Reply;
+      try {
+        reply = transcript.intoReply(ending);
+      } catch (error) {
+        throw readErrorFromReply(error);
+      }
+      history = conversation.record(reply);
+    }
+    return history;
+  }
+
+  /** Every run of the session, oldest first: by when it started, then by id (B16.5, B16.8). */
+  async #runsOldestFirst(session: SessionId): Promise<RunId[]> {
+    const runs: { startedAt: bigint; id: RunId }[] = [];
+    let cursor: string | undefined;
+    for (;;) {
+      let page;
+      try {
+        page = await this.rpc.listRuns(create(ListRunsRequestSchema, { sessionId: session.text, cursor }));
+      } catch (thrown) {
+        const error = ConnectError.from(thrown);
+        throw neverReachedAura(error)
+          ? ReadError.transport(transportError(error))
+          : ReadError.listingRefused(codeName(error.code));
+      }
+      for (const run of page.runs) {
+        let id: RunId;
+        try {
+          id = RunId.parse(run.runId);
+        } catch {
+          throw ReadError.transport(TransportError.unexpectedResponse("a listed run's id is blank"));
+        }
+        runs.push({ startedAt: run.startedAtUnixMs, id });
+      }
+      if (page.nextCursor === undefined) {
+        break;
+      }
+      cursor = page.nextCursor;
+    }
+    if (runs.length === 0) {
+      throw ReadError.sessionNotFound();
+    }
+    runs.sort((left, right) =>
+      left.startedAt !== right.startedAt
+        ? left.startedAt < right.startedAt
+          ? -1
+          : 1
+        : left.id.text < right.id.text
+          ? -1
+          : left.id.text > right.id.text
+            ? 1
+            : 0,
+    );
+    return runs.map((run) => run.id);
+  }
+}
+
+/** A reply that could not be read, as a history's error. */
+function readErrorFromReply(error: unknown): unknown {
+  if (!(error instanceof ReplyError)) {
+    return error;
+  }
+  switch (error.case) {
+    case "LostEvents":
+      return ReadError.lostEvents();
+    case "Unreachable":
+      return ReadError.unreachable();
+    case "Stream":
+      return ReadError.stream(error.cause as RunStreamError);
+  }
+}
+
+/** AURA's refusal of a cancel, by its code (B15.5), keeping none of its words (B19.4). */
+function cancelRefusal(error: ConnectError): CancelError {
+  if (neverReachedAura(error)) {
+    return CancelError.transport(transportError(error));
+  }
+  switch (error.code) {
+    case Code.NotFound:
+      return CancelError.runNotFound();
+    case Code.Unavailable:
+      return CancelError.unavailable();
+    default:
+      return CancelError.internal(codeName(error.code));
+  }
 }
 
 /** A read of a run's events, to be set up then opened. */
@@ -299,6 +510,17 @@ export class FollowRun {
   }
 
   events(): RunEvents {
-    return new RunEvents(this.aura.rpc, this.run, this.#after, this.#include);
+    return new RunEvents(this.aura.rpc, this.aura.clock, this.run, this.#after, this.#include);
+  }
+
+  /**
+   * The run's whole reply, once it ends (B13). It reads the run from its
+   * start, whatever position or event types the read was given (B13.6).
+   */
+  async reply(): Promise<Reply> {
+    const { transcript, ending } = await readWholeRun(
+      new RunEvents(this.aura.rpc, this.aura.clock, this.run, undefined, undefined),
+    );
+    return transcript.intoReply(ending);
   }
 }
