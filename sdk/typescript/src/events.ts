@@ -28,7 +28,7 @@ import {
   ToolName,
 } from "./ids.js";
 import type { Clock } from "./clock.js";
-import { Connection } from "./connection.js";
+import { Connection, SILENCE_LIMIT_MS } from "./connection.js";
 import { codeName, neverReachedAura, type Rpc } from "./transport.js";
 
 export { ReopenWait, SILENCE_LIMIT_MS } from "./connection.js";
@@ -72,6 +72,27 @@ export class EventTypes {
   names(): string[] {
     return [...this.#names].sort(byBytes);
   }
+}
+
+/**
+ * Which events a follow reads: every event, only the events of some types,
+ * or every event but those of some types (B11.5).
+ */
+export type EventTypeFilter =
+  | { readonly kind: "every" }
+  | { readonly kind: "only"; readonly types: EventTypes }
+  | { readonly kind: "allBut"; readonly types: EventTypes };
+
+export const EVERY_EVENT: EventTypeFilter = { kind: "every" };
+
+/** The contract's `include_types`, empty unless the filter names the only types to send (B11.5). */
+export function includeTypes(filter: EventTypeFilter): string[] {
+  return filter.kind === "only" ? filter.types.names() : [];
+}
+
+/** The contract's `skip_types`, empty unless the filter names types to leave out (B11.5). */
+export function skipTypes(filter: EventTypeFilter): string[] {
+  return filter.kind === "allBut" ? filter.types.names() : [];
 }
 
 /** Orders text by its UTF-16 code units, which is byte order for ASCII. */
@@ -391,14 +412,23 @@ export class RunEvents implements AsyncIterableIterator<RunEvent> {
   readonly #run: RunId;
   #position: Position | undefined;
   readonly #connection: Connection<FollowRunResponse>;
+  readonly #clock: Clock;
+  /** When AURA last served this read, or when the read was made until it has. */
+  #auraServedAt: number;
+  /** When the stream being read opened, and when AURA had last served the read before it. */
+  #opened: { at: number; auraServedBefore: number } | undefined;
 
-  constructor(rpc: Rpc, clock: Clock, run: RunId, after: Position | undefined, include: EventTypes | undefined) {
+  constructor(rpc: Rpc, clock: Clock, run: RunId, after: Position | undefined, filter: EventTypeFilter) {
     this.#run = run;
     this.#position = after;
+    this.#clock = clock;
+    this.#auraServedAt = clock.now();
     this.#connection = new Connection(clock, (signal) => {
+      this.#opened = { at: clock.now(), auraServedBefore: this.#auraServedAt };
       const request = create(FollowRunRequestSchema, {
         runId: run.text,
-        includeTypes: include?.names() ?? [],
+        includeTypes: includeTypes(filter),
+        skipTypes: skipTypes(filter),
       });
       if (this.#position !== undefined) {
         request.after = create(EventRefSchema, {
@@ -417,6 +447,26 @@ export class RunEvents implements AsyncIterableIterator<RunEvent> {
   /** The last event read, or where the read opened until one is read (B8.4). */
   get position(): Position | undefined {
     return this.#position;
+  }
+
+  /** When AURA last served this read, on the client's clock (B22.1). */
+  get auraServedAt(): number {
+    return this.#auraServedAt;
+  }
+
+  /**
+   * Notes that AURA served the read with the given message (B22.1), unless
+   * it closes a stream that opened less than 45s ago (B22.5). Such a stream
+   * was not served, so the read goes back to when AURA last served it
+   * before the stream opened.
+   */
+  #noteServed(message: FollowRunResponse): void {
+    const now = this.#clock.now();
+    const opened = this.#opened;
+    this.#auraServedAt =
+      message.item.case === "closing" && opened !== undefined && now - opened.at < SILENCE_LIMIT_MS
+        ? opened.auraServedBefore
+        : now;
   }
 
   resumePoint(): ResumePoint {
@@ -453,6 +503,7 @@ export class RunEvents implements AsyncIterableIterator<RunEvent> {
         case "message":
           break;
       }
+      this.#noteServed(outcome.message);
       const item = outcome.message.item;
       switch (item.case) {
         case undefined:

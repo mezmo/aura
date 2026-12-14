@@ -726,3 +726,82 @@ export class ReadError extends AuraError<
     return new ReadError("Stream", cause.message, undefined, { cause });
   }
 }
+
+/** Why AURA refused to start a run: a `StartError` that reached AURA (B21.3). */
+export type StartRefusalCase = Exclude<StartErrorCase, "Transport">;
+
+/** AURA's refusal of a start, as `Aura.startAndReply` gives it (B21.3). */
+export class StartRefusal extends AuraError<StartRefusalCase> {
+  readonly case: StartRefusalCase;
+  private constructor(
+    which: StartRefusalCase,
+    message: string,
+    /** The name of AURA's code, for `Internal`. */
+    readonly code?: string,
+  ) {
+    super(message);
+    this.case = which;
+    define(this, "StartRefusal");
+  }
+  /** The refusal of the same case as the given start error, or its transport error. */
+  static fromStartError(error: StartError): StartRefusal | TransportError {
+    switch (error.case) {
+      case "Transport":
+        return error.cause as TransportError;
+      case "Internal":
+        return new StartRefusal("Internal", error.message, error.code);
+      default:
+        return new StartRefusal(error.case, START_ERROR_WORDS[error.case]);
+    }
+  }
+}
+
+/** Why runs could not be listed by their labels (B24.5, B24.9). */
+export class ListRunsError extends AuraError<"NoLabels" | "Refused" | "Transport"> {
+  readonly case: "NoLabels" | "Refused" | "Transport";
+  private constructor(
+    which: "NoLabels" | "Refused" | "Transport",
+    message: string,
+    /** The name of AURA's code, for `Refused`. */
+    readonly code?: string,
+    options?: { cause: TransportError },
+  ) {
+    super(message, options);
+    this.case = which;
+    define(this, "ListRunsError");
+  }
+  static noLabels(): ListRunsError {
+    return new ListRunsError("NoLabels", "a listing needs at least one label");
+  }
+  static refused(code: string): ListRunsError {
+    return new ListRunsError("Refused", `AURA refused to list the runs with the code ${code}`, code);
+  }
+  static transport(cause: TransportError): ListRunsError {
+    return new ListRunsError("Transport", cause.message, undefined, { cause });
+  }
+}
+
+/** Why runs could not be listed (B26.3, B26.5). */
+export class RunListingError extends AuraError<"UnknownAgent" | "Refused" | "Transport"> {
+  readonly case: "UnknownAgent" | "Refused" | "Transport";
+  private constructor(
+    which: "UnknownAgent" | "Refused" | "Transport",
+    message: string,
+    /** The name of AURA's code, for `Refused`. */
+    readonly code?: string,
+    options?: { cause: TransportError },
+  ) {
+    super(message, options);
+    this.case = which;
+    define(this, "RunListingError");
+  }
+  static unknownAgent(): RunListingError {
+    return new RunListingError("UnknownAgent", "AURA has no agent by that name");
+  }
+  static refused(code: string): RunListingError {
+    return new RunListingError("Refused", `AURA refused to list the runs with the code ${code}`, code);
+  }
+  static transport(cause: TransportError): RunListingError {
+    return new RunListingError("Transport", cause.message, undefined, { cause });
+  }
+}

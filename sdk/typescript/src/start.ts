@@ -96,6 +96,32 @@ export class History {
     return this.#messages;
   }
 
+  /**
+   * The history with only its newest turns, at most the number given (B23).
+   * A new history: this one is left as it is.
+   */
+  newestTurns(turns: number): History {
+    if (!Number.isSafeInteger(turns) || turns < 0) {
+      throw new RangeError("a number of turns is a whole number, 0 or more");
+    }
+    // Every turn but the assistant messages before the first user message
+    // starts at a user message, so the newest turns start at the user
+    // message that many from the end. With fewer user messages than that,
+    // every turn fits, those leading assistant messages included.
+    let firstKept = this.#messages.length;
+    if (turns > 0) {
+      firstKept = 0;
+      let usersSeen = 0;
+      for (let index = this.#messages.length - 1; index >= 0; index--) {
+        if (this.#messages[index]?.role === "user" && ++usersSeen === turns) {
+          firstKept = index;
+          break;
+        }
+      }
+    }
+    return new History(this.#messages.slice(firstKept));
+  }
+
   /** The conversation so far, asked a new prompt. */
   prompt(prompt: Prompt): Conversation {
     return new Conversation(this, prompt);

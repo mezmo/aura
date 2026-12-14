@@ -59,13 +59,59 @@ export function transportError(error: ConnectError): TransportError {
   return TransportError.unexpectedResponse(`a call failed with the code ${codeName(error.code)}`);
 }
 
-/** An error's message and its causes' messages, which the platform wrote. */
+/**
+ * An error's message and its causes' messages, which the platform wrote.
+ * A TLS failure is kept as the name of its kind alone (B25.4): its message
+ * can hold the names on AURA's certificate, which AURA chose (B19.4).
+ */
 function describeCause(error: Error): string {
-  const words = [error.message];
-  let next: unknown = error.cause;
+  const words: string[] = [];
+  let next: unknown = error;
   while (next instanceof Error) {
+    const tlsKind = tlsFailureKind(next);
+    if (tlsKind !== undefined) {
+      words.push(tlsKind);
+      break;
+    }
     words.push(next.message);
     next = next.cause;
   }
   return words.join(": ");
+}
+
+/** The kind of each TLS failure the platform names by its code, as the Rust SDK names it. */
+const TLS_FAILURE_KINDS: Readonly<Record<string, string>> = {
+  ERR_TLS_CERT_ALTNAME_INVALID: "invalid certificate: not valid for name",
+  UNABLE_TO_GET_ISSUER_CERT: "invalid certificate: unknown issuer",
+  UNABLE_TO_GET_ISSUER_CERT_LOCALLY: "invalid certificate: unknown issuer",
+  UNABLE_TO_VERIFY_LEAF_SIGNATURE: "invalid certificate: unknown issuer",
+  SELF_SIGNED_CERT_IN_CHAIN: "invalid certificate: unknown issuer",
+  DEPTH_ZERO_SELF_SIGNED_CERT: "invalid certificate: unknown issuer",
+  CERT_UNTRUSTED: "invalid certificate: unknown issuer",
+  CERT_HAS_EXPIRED: "invalid certificate: expired",
+  CERT_NOT_YET_VALID: "invalid certificate: not valid yet",
+  CERT_REVOKED: "invalid certificate: revoked",
+  CERT_SIGNATURE_FAILURE: "invalid certificate: bad signature",
+  INVALID_PURPOSE: "invalid certificate: invalid purpose",
+};
+
+/**
+ * The kind of a TLS failure, read off the `code` a platform's error carries
+ * (Node's names an OpenSSL check or starts `ERR_TLS_` or `ERR_SSL_`), or
+ * none for an error that is not one. A `fetch` that names no code, as a
+ * browser's does, keeps no words of the certificate to begin with.
+ */
+function tlsFailureKind(error: Error): string | undefined {
+  const code = (error as { code?: unknown }).code;
+  if (typeof code !== "string") {
+    return undefined;
+  }
+  const kind = TLS_FAILURE_KINDS[code];
+  if (kind !== undefined) {
+    return kind;
+  }
+  if (code.startsWith("ERR_TLS_") || code.startsWith("ERR_SSL_") || /^(CERT|UNABLE_TO)_/.test(code)) {
+    return `a TLS failure of another kind (${code})`;
+  }
+  return undefined;
 }

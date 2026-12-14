@@ -1,6 +1,10 @@
 // Ids and names: text values checked once, when the program makes them (B4).
 
 import { IdError, type IdKind, LaneSessionError, SessionIdError } from "./errors.js";
+import { uuid5Digits, uuidBytes } from "./uuid5.js";
+
+/** The namespace AURA hashes a session name under (B24.2). */
+const SESSION_NAME_NAMESPACE = uuidBytes("8832e28e-2d5c-4439-928d-43075c0a00b2");
 
 /** Whether text is empty or only whitespace. */
 export function isBlank(text: string): boolean {
@@ -94,6 +98,26 @@ export class SessionId extends TextValue {
       throw new SessionIdError();
     }
     return new SessionId(text);
+  }
+
+  /**
+   * The id AURA makes from a session name (B24.1 to B24.3), with its ASCII
+   * letters in lower case: a `cs_` id as it is, 32 hex digits with `cs_`, a
+   * hyphenated UUID's 32 hex digits with `cs_`, and any other name, a lane's
+   * `cl_` id included, hashed into a version 5 UUID.
+   */
+  static fromName(name: SessionName): SessionId {
+    const lowered = name.text.replace(/[A-Z]+/g, (letters) => letters.toLowerCase());
+    if (/^cs_[0-9a-f]{32}$/.test(lowered)) {
+      return new SessionId(lowered);
+    }
+    if (/^[0-9a-f]{32}$/.test(lowered)) {
+      return new SessionId(`cs_${lowered}`);
+    }
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(lowered)) {
+      return new SessionId(`cs_${lowered.replace(/-/g, "")}`);
+    }
+    return new SessionId(`cs_${uuid5Digits(SESSION_NAME_NAMESPACE, new TextEncoder().encode(lowered))}`);
   }
 }
 

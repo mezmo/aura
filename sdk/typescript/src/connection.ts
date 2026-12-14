@@ -49,6 +49,8 @@ export class Connection<M> {
   #abort: AbortController | undefined;
   #waitBeforeOpen: number | undefined;
   #ended = false;
+  /** Stops a wait before a reopen once the reader ends. */
+  readonly #endSignal = new AbortController();
 
   constructor(clock: Clock, open: OpenStream<M>) {
     this.#clock = clock;
@@ -67,7 +69,7 @@ export class Connection<M> {
       if (this.#waitBeforeOpen !== undefined) {
         const wait = this.#waitBeforeOpen;
         this.#waitBeforeOpen = undefined;
-        await this.#clock.sleep(wait);
+        await this.#clock.sleep(wait, this.#endSignal.signal);
         if (this.#ended) {
           return { kind: "ended" };
         }
@@ -114,6 +116,7 @@ export class Connection<M> {
   /** Ends the reader: the stream is not opened again. */
   end(): void {
     this.#ended = true;
+    this.#endSignal.abort();
     this.#drop();
   }
 

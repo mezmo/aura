@@ -12,7 +12,17 @@ import { CLAIM_TOKEN_HEADER, type ClaimToken, type ClaimTokens, tokenFromAnswer 
 import type { Clock } from "./clock.js";
 import { Connection } from "./connection.js";
 import { SessionStreamError, TransportError } from "./errors.js";
-import { eventPosition, positionFromRef, type RunEvent, runEventFromSessionEvent } from "./events.js";
+import {
+  EVERY_EVENT,
+  type EventTypeFilter,
+  type EventTypes,
+  eventPosition,
+  includeTypes,
+  positionFromRef,
+  type RunEvent,
+  runEventFromSessionEvent,
+  skipTypes,
+} from "./events.js";
 import { type Position, RunId, type SessionId } from "./ids.js";
 import { codeName, neverReachedAura, type Rpc } from "./transport.js";
 
@@ -41,6 +51,7 @@ export class FollowSession {
   #after: Position | undefined;
   #claim: SessionClaim = { kind: "notClaimed" };
   #presence = false;
+  #filter: EventTypeFilter = EVERY_EVENT;
 
   constructor(
     private readonly context: SessionReadContext,
@@ -71,8 +82,20 @@ export class FollowSession {
     return this;
   }
 
+  /** Reads only the events of these types, in place of any filter set before (B11.5). */
+  include(types: EventTypes): this {
+    this.#filter = { kind: "only", types };
+    return this;
+  }
+
+  /** Reads every event but those of these types, in place of any filter set before (B11.5). */
+  skip(types: EventTypes): this {
+    this.#filter = { kind: "allBut", types };
+    return this;
+  }
+
   events(): SessionEvents {
-    return new SessionEvents(this.context, this.session, this.#after, this.#claim, this.#presence);
+    return new SessionEvents(this.context, this.session, this.#after, this.#claim, this.#presence, this.#filter);
   }
 }
 
@@ -100,12 +123,13 @@ export class SessionEvents implements AsyncIterableIterator<SessionEvent> {
     after: Position | undefined,
     claim: SessionClaim,
     presence: boolean,
+    filter: EventTypeFilter,
   ) {
     this.#context = context;
     this.#session = session;
     this.#position = after;
     this.#claim = claim;
-    this.#connection = new Connection(context.clock, (signal) => this.#open(signal, presence));
+    this.#connection = new Connection(context.clock, (signal) => this.#open(signal, presence, filter));
   }
 
   get session(): SessionId {
@@ -199,8 +223,8 @@ export class SessionEvents implements AsyncIterableIterator<SessionEvent> {
     }
   }
 
-  /** Opens the stream, claiming with the token the claim holds (B20.3, B20.5). */
-  async *#open(signal: AbortSignal, presence: boolean): AsyncGenerator<SessionMessage> {
+  /** Opens the stream, claiming with the token the claim holds (B20.3, B20.5), with the same filter every time (B11.5). */
+  async *#open(signal: AbortSignal, presence: boolean, filter: EventTypeFilter): AsyncGenerator<SessionMessage> {
     let claim = false;
     let token: ClaimToken | undefined;
     switch (this.#claim.kind) {
@@ -220,6 +244,8 @@ export class SessionEvents implements AsyncIterableIterator<SessionEvent> {
       sessionId: this.#session.text,
       claim,
       presence,
+      includeTypes: includeTypes(filter),
+      skipTypes: skipTypes(filter),
     });
     if (this.#position !== undefined) {
       request.after = create(EventRefSchema, {

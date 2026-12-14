@@ -1,8 +1,9 @@
 // The test server: the contract's calls, each answering what the case
 // scripts for it, in order, and recording every call it is sent.
 
-import { createServer, type IncomingMessage, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
+import { createServer, type IncomingMessage } from "node:http";
+import { createSecureServer } from "node:http2";
+import type { AddressInfo, Socket } from "node:net";
 import { isDeepStrictEqual } from "node:util";
 import { fromJson, toJson, type DescMessage, type MessageShape } from "@bufbuild/protobuf";
 import {
@@ -27,6 +28,7 @@ import {
 } from "../../src/gen/aura/runtime/v1/runtime_pb.js";
 import type { Clock } from "../../src/index.js";
 import { framesFile, type Json, type JsonObject } from "./case.js";
+import type { ServerTls } from "./tls.js";
 
 /** The clock the server keeps time by, which may want to hear of activity. */
 export interface ServerClock extends Clock {
@@ -187,7 +189,8 @@ function never(signal: AbortSignal): Promise<void> {
 /** The test server, serving on a local port until it is closed. */
 export class TestServer {
   readonly calls: RecordedCall[] = [];
-  #server: Server | undefined;
+  #server: ReturnType<typeof createServer> | ReturnType<typeof createSecureServer> | undefined;
+  readonly #sockets = new Set<Socket>();
   url = "";
 
   private constructor(
@@ -207,9 +210,10 @@ export class TestServer {
     script: { [call: string]: JsonObject[] },
     unansweredConnections: number,
     clock: ServerClock,
+    tls?: ServerTls,
   ): Promise<TestServer> {
     const server = new TestServer(script, clock, clock.now());
-    await server.#listen(unansweredConnections);
+    await server.#listen(unansweredConnections, tls);
     return server;
   }
 
@@ -235,7 +239,7 @@ export class TestServer {
     return raw;
   }
 
-  async #listen(unansweredConnections: number): Promise<void> {
+  async #listen(unansweredConnections: number, tls: ServerTls | undefined): Promise<void> {
     const startRun = this.#answers("StartRun", (a) => unary(StartRunResponseSchema, a));
     const cancelRun = this.#answers("CancelRun", (a) => unary(CancelRunResponseSchema, a));
     const listRuns = this.#answers("ListRuns", (a) => unary(ListRunsResponseSchema, a));
@@ -343,17 +347,23 @@ export class TestServer {
     });
 
     let stillToClose = unansweredConnections;
-    const server = createServer(handler);
-    server.on("connection", (socket) => {
+    const server =
+      tls === undefined
+        ? createServer(handler)
+        : createSecureServer({ key: tls.key, cert: tls.cert, allowHTTP1: true, ALPNProtocols: tls.alpn }, handler);
+    server.on("connection", (socket: Socket) => {
       if (stillToClose > 0) {
         stillToClose -= 1;
         socket.destroy();
+        return;
       }
+      this.#sockets.add(socket);
+      socket.on("close", () => this.#sockets.delete(socket));
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     this.#server = server;
     const { port } = server.address() as AddressInfo;
-    this.url = `http://127.0.0.1:${port}`;
+    this.url = `${tls === undefined ? "http" : "https"}://127.0.0.1:${port}`;
   }
 
   async close(): Promise<void> {
@@ -361,7 +371,9 @@ export class TestServer {
     if (server === undefined) {
       return;
     }
-    server.closeAllConnections();
+    for (const socket of this.#sockets) {
+      socket.destroy();
+    }
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 }

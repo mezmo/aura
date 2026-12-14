@@ -9,15 +9,32 @@ import { Program } from "./conformance/operations.js";
 import { realClock } from "../src/index.js";
 import { PausedClock } from "./conformance/clock.js";
 import { type ServerClock, TestServer } from "./conformance/server.js";
+import { makeTls, useRootStore } from "./conformance/tls.js";
 
 /** The rules this port carries whole. */
 const PORTED_RULES = new Set([
   "B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8", "B9", "B10",
   "B11", "B12", "B13", "B14", "B15", "B16", "B17", "B18", "B19", "B20",
+  "B21", "B22", "B23", "B24", "B25", "B26",
 ]);
 
 /** Claims of other rules this port carries, as a case names them. */
 const PORTED_CLAIMS = new Set<string>([]);
+
+/** Why a TLS case asks what a `fetch` client cannot give, or nothing for one it can run. */
+function tlsSkipReason(conformanceCase: Case): string | undefined {
+  const tls = conformanceCase.tls;
+  if (tls === undefined) {
+    return undefined;
+  }
+  if (tls["root_store"] === "empty") {
+    return "a fetch client cannot read the platform's root store, so it cannot refuse an empty one when built (B25.3)";
+  }
+  if (conformanceCase.expect.calls?.some((call) => call.http_version === "HTTP/2.0")) {
+    return "Node's fetch offers only HTTP/1.1 by ALPN, and a fetch client cannot ask for HTTP/2 (B25.1)";
+  }
+  return undefined;
+}
 
 /** Why a case is skipped, or nothing for a case that runs. */
 function skipReason(conformanceCase: Case): string | undefined {
@@ -29,13 +46,10 @@ function skipReason(conformanceCase: Case): string | undefined {
   if (notPorted.length > 0) {
     return `not ported yet (${notPorted.join(", ")})`;
   }
-  if (conformanceCase.tls !== undefined) {
-    return "not ported yet (TLS)";
-  }
   if (conformanceCase.client?.builder?.["protocol"] === "grpc") {
     return "gRPC needs HTTP/2 trailers, which fetch does not give";
   }
-  return undefined;
+  return tlsSkipReason(conformanceCase);
 }
 
 /** The paused clock of the case running, which hears of each fetch the SDK makes. */
@@ -54,11 +68,14 @@ async function runCase(conformanceCase: Case): Promise<void> {
   const paused = conformanceCase.clock === "paused" ? new PausedClock() : undefined;
   pausedClock = paused;
   const clock: ServerClock = paused ?? realClock;
+  const tls = conformanceCase.tls === undefined ? undefined : makeTls(conformanceCase.tls);
   const server = await TestServer.start(
     conformanceCase.server ?? {},
     conformanceCase.unanswered_connections ?? 0,
     clock,
+    tls?.server,
   );
+  const restoreRootStore = tls === undefined ? undefined : useRootStore(tls.rootStore);
   try {
     const program = new Program(conformanceCase.client, server.url, clock);
     let actual: Json;
@@ -76,6 +93,7 @@ async function runCase(conformanceCase: Case): Promise<void> {
       checkCalls(conformanceCase.name, conformanceCase.expect.calls, server.calls);
     }
   } finally {
+    restoreRootStore?.();
     paused?.stop();
     pausedClock = undefined;
     await server.close();

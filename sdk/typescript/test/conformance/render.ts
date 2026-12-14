@@ -8,6 +8,7 @@ import {
   type CancelOutcome,
   type History,
   type Reply,
+  type ReplyOutcome,
   type RunActivity,
   type SessionActivity,
   type SessionEvent,
@@ -210,6 +211,19 @@ export function reply(answer: Reply): Json {
       return { failed: { message: answer.message, usage: usage(answer.usage) } };
     case "parked":
       return { parked: { partial: answer.partial, usage: usage(answer.usage) } };
+  }
+}
+
+export function replyOutcome(outcome: ReplyOutcome): Json {
+  switch (outcome.kind) {
+    case "replied":
+      return { replied: { run: summary(outcome.run.summary), reply: reply(outcome.reply) } };
+    case "refused":
+      return { refused: errorBody(outcome.refusal) };
+    case "startUnanswered":
+      return { start_unanswered: { printed: printed(outcome.error) } };
+    case "replyUnread":
+      return { reply_unread: { run: summary(outcome.run.summary), error: errorBody(outcome.error) } };
   }
 }
 

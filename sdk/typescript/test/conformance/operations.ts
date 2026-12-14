@@ -39,6 +39,7 @@ import {
   type Protocol,
   RunEvents,
   RunId,
+  RunListing,
   RunTimeout,
   SessionId,
   SessionName,
@@ -109,6 +110,52 @@ function eventTypes(value: Json | undefined): EventTypes {
     throw new Error("at least one event type");
   }
   return new EventTypes(first, ...rest);
+}
+
+/** A follow that can be told which event types to send. */
+interface Filterable {
+  include(types: EventTypes): unknown;
+  skip(types: EventTypes): unknown;
+}
+
+/**
+ * Makes the filter calls an operation names, in order: those its `filters`
+ * list gives, or `include` and then `skip` when it gives them.
+ */
+function applyFilters(op: JsonObject, follow: Filterable): void {
+  const call = (key: string, types: Json): void => {
+    const parsed = given(() => eventTypes(types), "event types");
+    if (key === "include") {
+      follow.include(parsed);
+    } else if (key === "skip") {
+      follow.skip(parsed);
+    } else {
+      throw new Error(`a filter call is \`include\` or \`skip\`, not \`${key}\`: ${JSON.stringify(op)}`);
+    }
+  };
+  const filters = op["filters"];
+  if (filters === undefined) {
+    for (const key of ["include", "skip"]) {
+      if (op[key] !== undefined) {
+        call(key, op[key]);
+      }
+    }
+    return;
+  }
+  if (op["include"] !== undefined || op["skip"] !== undefined) {
+    throw new Error(`an operation gives \`filters\` or \`include\` and \`skip\`, not both: ${JSON.stringify(op)}`);
+  }
+  if (!Array.isArray(filters)) {
+    throw new Error("`filters` is a list");
+  }
+  for (const filter of filters) {
+    const entries = Object.entries(filter as JsonObject);
+    if (entries.length !== 1) {
+      throw new Error(`a filter is one call and its types: ${JSON.stringify(filter)}`);
+    }
+    const [key, types] = entries[0]!;
+    call(key, types as Json);
+  }
 }
 
 function position(value: Json | undefined): Position {
@@ -379,6 +426,7 @@ const PARSERS: { [type: string]: (text: string) => { text: string } | object } =
   LabelValue: LabelValue.parse,
   IdempotencyKey: IdempotencyKey.parse,
   SessionNameFromSessionId: (given) => SessionName.fromSessionId(SessionId.parse(given)),
+  SessionIdFromName: (given) => SessionId.fromName(SessionName.parse(given)),
 };
 
 /** Values whose print is B19's, which render as `made`. */
@@ -484,6 +532,11 @@ export class Program {
           },
           () => "made",
         );
+      case "build_history": {
+        const history = messages(op["messages"]);
+        const turns = op["newest_turns"];
+        return render.ok(render.history(typeof turns === "number" ? history.newestTurns(turns) : history));
+      }
       case "record":
         return render.ok(render.history(conversation(op, "earlier").record(reply(op["reply"] as JsonObject))));
       case "print":
@@ -505,6 +558,24 @@ export class Program {
     switch (name) {
       case "start_run":
         return resultOf(() => aura.startRun(start(op["start"] as JsonObject)), render.startOutcome);
+      case "start_and_reply":
+        return render.replyOutcome(await aura.startAndReply(start(op["start"] as JsonObject)));
+      case "runs_with_labels": {
+        let pairs: Labels;
+        try {
+          pairs = labels(op["labels"]);
+        } catch (thrown) {
+          return render.error(thrown);
+        }
+        return resultOf(() => aura.runsWithLabels(pairs), (runs) => runs.map((run) => render.summary(run.summary)));
+      }
+      case "runs": {
+        const listing = new RunListing();
+        if (op["agent"] !== undefined) {
+          listing.agent(given(() => AgentName.parse(text(op, "agent")), "agent"));
+        }
+        return resultOf(() => aura.runs(listing), (runs) => runs.map((run) => render.summary(run.summary)));
+      }
       case "follow":
       case "resume": {
         const run = given(() => RunId.parse(text(op, "run")), "run id");
@@ -517,9 +588,7 @@ export class Program {
           if (after !== undefined) {
             follow.after(after);
           }
-          if (op["include"] !== undefined) {
-            follow.include(given(() => eventTypes(op["include"]), "event types"));
-          }
+          applyFilters(op, follow);
           events = follow.events();
         }
         const { items, end } = await read(events, take, render.runEvent);
@@ -555,6 +624,7 @@ export class Program {
         if (op["presence"] === true) {
           follow.presence();
         }
+        applyFilters(op, follow);
         const events = follow.events();
         const { items, end } = await read(events, take, render.sessionEvent);
         const at = events.position;

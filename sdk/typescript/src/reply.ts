@@ -1,5 +1,6 @@
 // A run's reply, read from its events to its ending (B13).
 
+import type { Clock } from "./clock.js";
 import { ReplyError, RunStreamError, TransportError } from "./errors.js";
 import type { CancelCause, Ending, RunEvent, RunEvents, Usage } from "./events.js";
 
@@ -111,14 +112,21 @@ export class RunTranscript {
   }
 }
 
-/** Reads a run's events to its ending (B13.6: from its start). */
-export async function readWholeRun(events: RunEvents): Promise<{ transcript: RunTranscript; ending: Ending }> {
+/**
+ * Reads a run's events to its ending (B13.6: from its start), or ends with
+ * `Unreachable` once AURA has not served the read for the given limit (B22).
+ */
+export async function readWholeRun(
+  events: RunEvents,
+  clock: Clock,
+  unreachableLimitMs: number,
+): Promise<{ transcript: RunTranscript; ending: Ending }> {
   const transcript = new RunTranscript();
   try {
     for (;;) {
       let next: IteratorResult<RunEvent>;
       try {
-        next = await events.next();
+        next = await nextUnlessUnreachable(events, clock, unreachableLimitMs);
       } catch (error) {
         if (error instanceof RunStreamError) {
           throw ReplyError.stream(error);
@@ -135,5 +143,38 @@ export async function readWholeRun(events: RunEvents): Promise<{ transcript: Run
     }
   } finally {
     await events.return();
+  }
+}
+
+const UNREACHABLE: unique symbol = Symbol("unreachable");
+
+/**
+ * The read's next item, or `Unreachable` once AURA has not served the read
+ * for the limit (B22.2). Each time the wait runs out, it is set again to the
+ * limit past when AURA last served the read, since a message that gives the
+ * program no item, a heartbeat, still moves that (B22.1).
+ */
+async function nextUnlessUnreachable(
+  events: RunEvents,
+  clock: Clock,
+  unreachableLimitMs: number,
+): Promise<IteratorResult<RunEvent>> {
+  const next = events.next();
+  for (;;) {
+    const left = events.auraServedAt + unreachableLimitMs - clock.now();
+    if (left <= 0) {
+      // The read is ended by the caller; what the pending read gives then is not wanted.
+      next.catch(() => {});
+      throw ReplyError.unreachable();
+    }
+    const timer = new AbortController();
+    try {
+      const read = await Promise.race([next, clock.sleep(left, timer.signal).then((): typeof UNREACHABLE => UNREACHABLE)]);
+      if (read !== UNREACHABLE) {
+        return read;
+      }
+    } finally {
+      timer.abort();
+    }
   }
 }

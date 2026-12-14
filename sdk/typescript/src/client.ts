@@ -18,12 +18,15 @@ import {
   ReplyError,
   RunStreamError,
   StartError,
+  StartRefusal,
   TransportError,
   UrlError,
 } from "./errors.js";
-import { type EventTypes, type ResumePoint, RunEvents } from "./events.js";
+import { EVERY_EVENT, type EventTypeFilter, type EventTypes, type ResumePoint, RunEvents } from "./events.js";
 import { BearerToken, type ExtraHeader } from "./headers.js";
 import { type Position, RunId, type SessionId } from "./ids.js";
+import type { Labels } from "./labels.js";
+import { type RunListing, runs, runsWithLabels } from "./listing.js";
 import { readWholeRun, type Reply } from "./reply.js";
 import {
   type CancelOutcome,
@@ -213,6 +216,17 @@ function startRefusal(error: ConnectError): StartError {
   }
 }
 
+/** Every way `Aura.startAndReply` can end (B21). */
+export type ReplyOutcome =
+  /** The run ended: the run AURA accepted or found by its key, and its reply (B21.2). */
+  | { readonly kind: "replied"; readonly run: Run; readonly reply: Reply }
+  /** AURA refused the start, and no run is read (B21.3). */
+  | { readonly kind: "refused"; readonly refusal: StartRefusal }
+  /** AURA's answer to the start never came back or could not be read; the run may have started (B21.4). */
+  | { readonly kind: "startUnanswered"; readonly error: TransportError }
+  /** The run started, but its reply could not be read (B21.5, B22.6). */
+  | { readonly kind: "replyUnread"; readonly run: Run; readonly error: ReplyError };
+
 /** A client of AURA's runtime contract. */
 export class Aura {
   /** @internal The claim token the client keeps for each session it claimed (B20.4). */
@@ -316,6 +330,44 @@ export class Aura {
       : { kind: "started", run };
   }
 
+  /**
+   * Starts a run and reads its reply in one call (B21). Every way that can
+   * end is one outcome, never an error beside it, and a started run is in
+   * the outcome whether or not its reply could be read.
+   */
+  async startAndReply(start: StartRun): Promise<ReplyOutcome> {
+    let run: Run;
+    try {
+      run = (await this.startRun(start)).run;
+    } catch (error) {
+      if (!(error instanceof StartError)) {
+        throw error;
+      }
+      const refusal = StartRefusal.fromStartError(error);
+      return refusal instanceof StartRefusal
+        ? { kind: "refused", refusal }
+        : { kind: "startUnanswered", error: refusal };
+    }
+    try {
+      return { kind: "replied", run, reply: await this.followRun(run.id).reply() };
+    } catch (error) {
+      if (!(error instanceof ReplyError)) {
+        throw error;
+      }
+      return { kind: "replyUnread", run, error };
+    }
+  }
+
+  /** Every run whose labels hold every pair given, oldest first (B24.4 to B24.9). */
+  runsWithLabels(labels: Labels): Promise<Run[]> {
+    return runsWithLabels(this.rpc, labels);
+  }
+
+  /** The runs the listing selects, oldest first (B26). */
+  runs(listing: RunListing): Promise<Run[]> {
+    return runs(this.rpc, listing);
+  }
+
   /** A run's events, from its start. */
   followRun(run: RunId): FollowRun {
     return new FollowRun(this, run);
@@ -367,7 +419,11 @@ export class Aura {
     for (const run of await this.#runsOldestFirst(session)) {
       let read;
       try {
-        read = await readWholeRun(new RunEvents(this.rpc, this.clock, run, undefined, undefined));
+        read = await readWholeRun(
+          new RunEvents(this.rpc, this.clock, run, undefined, EVERY_EVENT),
+          this.clock,
+          this.unreachableLimitMs,
+        );
       } catch (error) {
         throw readErrorFromReply(error);
       }
@@ -490,7 +546,7 @@ function cancelRefusal(error: ConnectError): CancelError {
 /** A read of a run's events, to be set up then opened. */
 export class FollowRun {
   #after: Position | undefined;
-  #include: EventTypes | undefined;
+  #filter: EventTypeFilter = EVERY_EVENT;
 
   constructor(
     private readonly aura: Aura,
@@ -503,14 +559,20 @@ export class FollowRun {
     return this;
   }
 
-  /** Reads only these event types (B11.3). */
+  /** Reads only the events of these types, in place of any filter set before (B11.5). */
   include(types: EventTypes): this {
-    this.#include = types;
+    this.#filter = { kind: "only", types };
+    return this;
+  }
+
+  /** Reads every event but those of these types, in place of any filter set before (B11.5). */
+  skip(types: EventTypes): this {
+    this.#filter = { kind: "allBut", types };
     return this;
   }
 
   events(): RunEvents {
-    return new RunEvents(this.aura.rpc, this.aura.clock, this.run, this.#after, this.#include);
+    return new RunEvents(this.aura.rpc, this.aura.clock, this.run, this.#after, this.#filter);
   }
 
   /**
@@ -519,7 +581,9 @@ export class FollowRun {
    */
   async reply(): Promise<Reply> {
     const { transcript, ending } = await readWholeRun(
-      new RunEvents(this.aura.rpc, this.aura.clock, this.run, undefined, undefined),
+      new RunEvents(this.aura.rpc, this.aura.clock, this.run, undefined, EVERY_EVENT),
+      this.aura.clock,
+      this.aura.unreachableLimitMs,
     );
     return transcript.intoReply(ending);
   }
