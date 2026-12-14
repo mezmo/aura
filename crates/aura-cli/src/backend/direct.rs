@@ -29,7 +29,7 @@ use aura_web_server::types::{
     ActiveRequestTracker, AppState, ChatCompletionRequest, ChatMessage, ChatMessageFunctionCall,
     ChatMessageToolCall, ClientFunctionDefinition, ClientToolDefinition, Role,
 };
-use aura_web_server::webhooks::WebhookAllowlist;
+use aura_web_server::webhooks::{WebhookAllowlist, WebhookDelivery};
 
 use crate::api::stream::{StreamHandler, StreamResult, process_sse_events};
 use crate::api::types::{Message, ModelEntry, ToolCallInfo, ToolDefinition};
@@ -155,6 +155,7 @@ impl DirectBackend {
             hitl_webhook_hmac,
             session_store,
             webhook_allowlist: WebhookAllowlist::default(),
+            webhook_delivery: WebhookDelivery::default(),
         });
 
         let headers_map = extra_headers.into_iter().collect();
@@ -327,6 +328,7 @@ impl DirectBackend {
             hitl_webhook_hmac: old.hitl_webhook_hmac.clone(),
             session_store: old.session_store.clone(),
             webhook_allowlist: old.webhook_allowlist.clone(),
+            webhook_delivery: old.webhook_delivery.clone(),
         });
     }
 
@@ -621,6 +623,7 @@ mod tests {
             hitl_webhook_hmac: None,
             session_store,
             webhook_allowlist: WebhookAllowlist::default(),
+            webhook_delivery: WebhookDelivery::default(),
         });
         // Synthetic: these configs were built in memory, not loaded from
         // disk, so point at paths that cannot exist.

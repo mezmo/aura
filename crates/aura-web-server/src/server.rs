@@ -691,6 +691,7 @@ async fn run(args: ServerArgs) -> std::io::Result<()> {
         hitl_webhook_hmac: ingress_hmac.clone(),
         session_store: session_store.clone(),
         webhook_allowlist: crate::webhooks::WebhookAllowlist::new(args.webhook_allowlist.clone()),
+        webhook_delivery: crate::webhooks::WebhookDelivery::default(),
     });
 
     if let Some(api) = slack_api {

@@ -9325,7 +9325,7 @@ mod run_webhooks {
     use aura_events::webhooks::Webhook;
 
     use super::*;
-    use crate::webhooks::{WebhookAllowlist, allowlist_pattern};
+    use crate::webhooks::{DeliveryPolicy, WebhookAllowlist, WebhookDelivery, allowlist_pattern};
 
     /// A state over the one agent `AGENT`, whose runs answer, whose server
     /// may post to the given patterns, and whose runtime keeps its runs and
@@ -9603,6 +9603,444 @@ mod run_webhooks {
                 vec![webhook_to("https://hooks.example.com/aura", &["finished"])],
             ]
         );
+    }
+
+    /// A request the receiver got, and the status it answered with.
+    #[derive(Clone, Debug)]
+    struct Received {
+        /// The request's path and query.
+        path_and_query: String,
+        content_type: Option<String>,
+        body: Value,
+        status: StatusCode,
+    }
+
+    impl Received {
+        fn seq(&self) -> u64 {
+            self.body["seq"]
+                .as_u64()
+                .unwrap_or_else(|| panic!("a posted event has a `seq`: {}", self.body))
+        }
+    }
+
+    /// The status a receiver answers a request with, from the number of
+    /// requests it got before it and the request's body.
+    type Script = dyn Fn(usize, &Value) -> StatusCode + Send + Sync;
+
+    /// A local HTTP server that records every request it gets and answers
+    /// each from its script.
+    struct Receiver {
+        /// The receiver's `http://127.0.0.1:<port>`.
+        origin: String,
+        requests: Arc<std::sync::Mutex<Vec<Received>>>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl Receiver {
+        async fn answering(
+            script: impl Fn(usize, &Value) -> StatusCode + Send + Sync + 'static,
+        ) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("a port");
+            Self::on(listener, script)
+        }
+
+        fn on(
+            listener: tokio::net::TcpListener,
+            script: impl Fn(usize, &Value) -> StatusCode + Send + Sync + 'static,
+        ) -> Self {
+            let origin = format!("http://{}", listener.local_addr().expect("an address"));
+            let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let script: Arc<Script> = Arc::new(script);
+            let app = axum::Router::new().fallback({
+                let requests = Arc::clone(&requests);
+                move |uri: axum::http::Uri, headers: HeaderMap, body: bytes::Bytes| {
+                    let requests = Arc::clone(&requests);
+                    let script = Arc::clone(&script);
+                    async move {
+                        let body: Value =
+                            serde_json::from_slice(&body).expect("a posted body is JSON");
+                        let mut requests = requests.lock().expect("the lock holds");
+                        let status = script(requests.len(), &body);
+                        requests.push(Received {
+                            path_and_query: uri.to_string(),
+                            content_type: headers
+                                .get("content-type")
+                                .map(|value| value.to_str().expect("text").to_owned()),
+                            body,
+                            status,
+                        });
+                        status
+                    }
+                }
+            });
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app)
+                    .await
+                    .expect("the receiver serves");
+            });
+            Self {
+                origin,
+                requests,
+                server,
+            }
+        }
+
+        fn received(&self) -> Vec<Received> {
+            self.requests.lock().expect("the lock holds").clone()
+        }
+
+        /// The `seq` of each event the receiver answered with a 2xx, in
+        /// the order it got them.
+        fn landed(&self) -> Vec<u64> {
+            self.received()
+                .iter()
+                .filter(|received| received.status.is_success())
+                .map(Received::seq)
+                .collect()
+        }
+
+        /// Waits until the receiver has answered `count` events with a
+        /// 2xx, and returns their `seq`s.
+        async fn until_landed(&self, count: usize) -> Vec<u64> {
+            eventually(&format!("{count} events land"), || {
+                self.landed().len() >= count
+            })
+            .await;
+            self.landed()
+        }
+
+        /// A webhook header to this receiver for the given event types.
+        fn webhook(&self, events: &str) -> String {
+            format!("{}/hook?token=SECRET; events={events}", self.origin)
+        }
+    }
+
+    impl Drop for Receiver {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    /// Delivery that tries again after 5ms, then 10ms and 20ms at most,
+    /// gives a delivery up 5s after its first try, and waits 2s for an
+    /// answer.
+    fn quick_policy() -> DeliveryPolicy {
+        DeliveryPolicy {
+            first_wait: Duration::from_millis(5),
+            longest_wait: Duration::from_millis(20),
+            budget: Duration::from_secs(5),
+            try_timeout: Duration::from_secs(2),
+        }
+    }
+
+    /// The given state, posting to the given origins under the given
+    /// policy.
+    fn delivering(state: Arc<AppState>, origins: &[&str], policy: DeliveryPolicy) -> Arc<AppState> {
+        let mut state = Arc::into_inner(state).expect("one holder");
+        state.webhook_allowlist = WebhookAllowlist::new(
+            origins
+                .iter()
+                .map(|origin| allowlist_pattern(origin).expect("a pattern"))
+                .collect(),
+        );
+        state.webhook_delivery = WebhookDelivery::for_tests(policy);
+        Arc::new(state)
+    }
+
+    /// Starts a run of `prompt()` with the given webhook headers, and
+    /// returns its summary. Panics unless the start is a 202.
+    async fn start_with_webhooks(state: &Arc<AppState>, webhooks: &[&str]) -> Value {
+        accepted_summary(
+            post_start_with_headers(
+                state,
+                &json!({ "messages": prompt() }),
+                webhook_headers(webhooks),
+            )
+            .await,
+        )
+        .await
+    }
+
+    /// The data of each message `GET /aura/runs/{run}/events` sends, by its
+    /// `seq`.
+    async fn run_events_by_seq(state: &Arc<AppState>, run: RunId) -> HashMap<u64, Value> {
+        SseReader::new(get(state, &format!("/aura/runs/{run}/events")).await)
+            .rest()
+            .await
+            .into_iter()
+            .map(|message| {
+                let seq = message.data["seq"].as_u64().expect("an event has a `seq`");
+                (seq, message.data)
+            })
+            .collect()
+    }
+
+    /// An answered run is `accepted` (1), `started` (2), `session_info`
+    /// (3), `text_delta` (4), `usage` (5) and `finished` (6). A webhook
+    /// for `started` and `usage` is posted those two and the run's ending,
+    /// in order, each as JSON whose body is what the run events route
+    /// sends for it, to the webhook's URL whole.
+    #[tokio::test]
+    async fn a_webhook_is_posted_its_events_and_the_runs_ending_as_the_run_route_sends_them() {
+        let receiver = Receiver::answering(|_, _| StatusCode::OK).await;
+        let state = delivering(
+            answering_state(&Stores::new()),
+            &[&receiver.origin],
+            quick_policy(),
+        );
+        let summary = start_with_webhooks(&state, &[&receiver.webhook("started,usage")]).await;
+        let run = run_in(&summary);
+
+        assert_eq!(receiver.until_landed(3).await, [2, 5, 6]);
+        let sent_by_route = run_events_by_seq(&state, run).await;
+        for received in receiver.received() {
+            assert_eq!(received.path_and_query, "/hook?token=SECRET");
+            assert_eq!(received.content_type.as_deref(), Some("application/json"));
+            assert!(received.body["id"].is_string(), "{}", received.body);
+            assert_eq!(received.body["run_id"], json!(run.to_string()));
+            assert_eq!(Some(&received.body), sent_by_route.get(&received.seq()));
+        }
+        assert_eq!(
+            receiver.received()[2].body["payload"]["event"]["type"],
+            "finished"
+        );
+        eventually("the follower ends with the run", || {
+            state.webhook_delivery.followers_running() == 0
+        })
+        .await;
+        assert_eq!(receiver.received().len(), 3, "nothing more is posted");
+    }
+
+    /// A receiver that answers 503 for a while is tried again until it
+    /// answers 200, and gets every event, in order, with none lost.
+    #[tokio::test]
+    async fn a_receiver_answering_503_for_a_while_gets_every_event_in_order() {
+        let receiver = Receiver::answering(|before, _| {
+            if before < 4 {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::OK
+            }
+        })
+        .await;
+        let state = delivering(
+            answering_state(&Stores::new()),
+            &[&receiver.origin],
+            quick_policy(),
+        );
+        start_with_webhooks(&state, &[&receiver.webhook("started,usage")]).await;
+
+        assert_eq!(receiver.until_landed(3).await, [2, 5, 6]);
+        let tried: Vec<u64> = receiver.received().iter().map(Received::seq).collect();
+        assert_eq!(tried, [2, 2, 2, 2, 2, 5, 6]);
+    }
+
+    /// A receiver that refuses connections for a while is tried again
+    /// until it takes them, and gets every event, in order.
+    #[tokio::test]
+    async fn a_receiver_refusing_connections_for_a_while_gets_every_event_in_order() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        let address = listener.local_addr().expect("an address");
+        drop(listener);
+        let origin = format!("http://{address}");
+        let state = delivering(answering_state(&Stores::new()), &[&origin], quick_policy());
+        let summary =
+            start_with_webhooks(&state, &[&format!("{origin}/hook; events=session_info")]).await;
+        ended(&state, run_in(&summary)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let receiver = Receiver::on(
+            tokio::net::TcpListener::bind(address)
+                .await
+                .expect("the port is free again"),
+            |_, _| StatusCode::OK,
+        );
+        assert_eq!(receiver.until_landed(2).await, [3, 6]);
+    }
+
+    /// A 400 is not tried again, and the next event still goes.
+    #[tokio::test]
+    async fn a_400_is_not_tried_again_and_the_next_event_goes() {
+        let receiver = Receiver::answering(|before, _| {
+            if before == 0 {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::OK
+            }
+        })
+        .await;
+        let state = delivering(
+            answering_state(&Stores::new()),
+            &[&receiver.origin],
+            quick_policy(),
+        );
+        start_with_webhooks(&state, &[&receiver.webhook("started,usage")]).await;
+
+        assert_eq!(receiver.until_landed(2).await, [5, 6]);
+        eventually("the follower ends with the run", || {
+            state.webhook_delivery.followers_running() == 0
+        })
+        .await;
+        let tried: Vec<u64> = receiver.received().iter().map(Received::seq).collect();
+        assert_eq!(tried, [2, 5, 6]);
+    }
+
+    /// A delivery past its budget is given up, and the next event goes.
+    #[tokio::test]
+    async fn a_delivery_past_its_budget_is_given_up_and_the_next_event_goes() {
+        let receiver = Receiver::answering(|_, body| {
+            if body["seq"] == 2 {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::OK
+            }
+        })
+        .await;
+        let state = delivering(
+            answering_state(&Stores::new()),
+            &[&receiver.origin],
+            DeliveryPolicy {
+                budget: Duration::from_millis(100),
+                ..quick_policy()
+            },
+        );
+        start_with_webhooks(&state, &[&receiver.webhook("started,usage")]).await;
+
+        assert_eq!(receiver.until_landed(2).await, [5, 6]);
+        let tried: Vec<u64> = receiver.received().iter().map(Received::seq).collect();
+        let tries_of_started = tried.iter().take_while(|seq| **seq == 2).count();
+        assert!(tries_of_started > 1, "{tried:?}");
+        assert_eq!(tried[tries_of_started..], [5, 6]);
+    }
+
+    /// Two webhooks of one run are each posted their own events, and one
+    /// that is not answering holds up nothing of the other's.
+    #[tokio::test]
+    async fn two_webhooks_of_a_run_each_get_their_own_events() {
+        let second = Receiver::answering(|_, _| StatusCode::OK).await;
+        let second_requests = Arc::clone(&second.requests);
+        let first = Receiver::answering(move |_, _| {
+            let second_has_all = second_requests.lock().expect("the lock holds").len() >= 3;
+            if second_has_all {
+                StatusCode::OK
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+        })
+        .await;
+        let state = delivering(
+            answering_state(&Stores::new()),
+            &[&first.origin, &second.origin],
+            quick_policy(),
+        );
+        start_with_webhooks(
+            &state,
+            &[
+                &first.webhook("started"),
+                &second.webhook("session_info,usage"),
+            ],
+        )
+        .await;
+
+        assert_eq!(second.until_landed(3).await, [3, 5, 6]);
+        assert_eq!(first.until_landed(2).await, [2, 6]);
+    }
+
+    /// Only a run its start started, with webhooks, has followers: a run
+    /// with none has no follower, and a start answered with the run an
+    /// earlier start with the same key started adds none.
+    #[tokio::test]
+    async fn only_a_run_started_with_webhooks_has_followers() {
+        let receiver = Receiver::answering(|_, _| StatusCode::OK).await;
+        let stores = Stores::new();
+        let gate = Arc::new(Semaphore::new(0));
+        let state = delivering(
+            gated_state(&stores, &gate),
+            &[&receiver.origin],
+            quick_policy(),
+        );
+
+        let without =
+            accepted_summary(post_start(&state, &json!({ "messages": prompt() })).await).await;
+        assert_eq!(state.webhook_delivery.followers_running(), 0);
+
+        let mut headers = webhook_headers(&[&receiver.webhook("started")]);
+        headers.insert("idempotency-key", HeaderValue::from_static("start-1"));
+        let body = json!({ "messages": prompt() });
+        let with =
+            accepted_summary(post_start_with_headers(&state, &body, headers.clone()).await).await;
+        assert_eq!(state.webhook_delivery.followers_running(), 1);
+        let again = post_start_with_headers(&state, &body, headers).await;
+        assert_eq!(again.status(), StatusCode::OK);
+        assert_eq!(run_in(&json_body(again).await), run_in(&with));
+        assert_eq!(state.webhook_delivery.followers_running(), 1);
+
+        gate.add_permits(2);
+        ended(&state, run_in(&without)).await;
+        assert_eq!(receiver.until_landed(2).await, [2, 6]);
+        eventually("the follower ends with the run", || {
+            state.webhook_delivery.followers_running() == 0
+        })
+        .await;
+        assert_eq!(receiver.received().len(), 2, "one follower posted");
+    }
+
+    /// Eight webhooks are taken, and a ninth is a 400 that starts nothing.
+    #[tokio::test]
+    async fn a_ninth_webhook_is_400_and_starts_nothing() {
+        let receiver = Receiver::answering(|_, _| StatusCode::OK).await;
+        let stores = Stores::new();
+        let state = delivering(
+            answering_state(&stores),
+            &[&receiver.origin],
+            quick_policy(),
+        );
+        let webhooks: Vec<String> = (0..9).map(|_| receiver.webhook("finished")).collect();
+        let webhooks: Vec<&str> = webhooks.iter().map(String::as_str).collect();
+
+        let response = post_start_with_headers(
+            &state,
+            &json!({ "messages": prompt(), "session_id": "nine-webhooks" }),
+            webhook_headers(&webhooks),
+        )
+        .await;
+        let (status, message, kind) = refusal(response).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{message}");
+        assert_eq!(kind, "invalid_request_error");
+        assert!(message.contains("at most 8 webhooks"), "{message}");
+        assert_nothing_written(&state, &stores, "nine-webhooks").await;
+        assert_eq!(state.webhook_delivery.followers_running(), 0);
+
+        start_with_webhooks(&state, &webhooks[..8]).await;
+        assert_eq!(receiver.until_landed(8).await, [6; 8]);
+    }
+
+    /// Once the server is shutting down and no run is going, a follower
+    /// still trying a delivery stops, and the event is dropped.
+    #[tokio::test]
+    async fn a_follower_stops_once_shutting_down_with_no_run_going() {
+        let receiver = Receiver::answering(|_, _| StatusCode::SERVICE_UNAVAILABLE).await;
+        let state = delivering(
+            answering_state(&Stores::new()),
+            &[&receiver.origin],
+            DeliveryPolicy {
+                budget: Duration::from_secs(60),
+                ..quick_policy()
+            },
+        );
+        let summary = start_with_webhooks(&state, &[&receiver.webhook("started")]).await;
+        ended(&state, run_in(&summary)).await;
+        eventually("the receiver is tried", || !receiver.received().is_empty()).await;
+        assert_eq!(state.webhook_delivery.followers_running(), 1);
+
+        state.shutdown_token.cancel();
+        eventually("the follower stops", || {
+            state.webhook_delivery.followers_running() == 0
+        })
+        .await;
+        assert!(receiver.landed().is_empty());
     }
 
     /// No run was started, and the given session's journal holds nothing.

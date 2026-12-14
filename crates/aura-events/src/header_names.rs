@@ -21,5 +21,5 @@ pub const WEBHOOK: &str = "x-aura-webhook";
 
 /// The request headers AURA never forwards to another connection, such as
 /// an MCP server or a HITL webhook, whatever a `headers_from_request`
-/// mapping names.
-pub const NEVER_FORWARDED: &[&str] = &[CLAIM_TOKEN];
+/// mapping names. A webhook's URL may hold a token in its path.
+pub const NEVER_FORWARDED: &[&str] = &[CLAIM_TOKEN, WEBHOOK];

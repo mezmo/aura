@@ -173,6 +173,8 @@ pub struct AppState {
     pub runtime_chat_completions: bool,
     /// Where AURA may post a run's events (`AURA_WEBHOOK_ALLOWLIST`).
     pub webhook_allowlist: crate::webhooks::WebhookAllowlist,
+    /// How a run's events are posted to its webhooks.
+    pub webhook_delivery: crate::webhooks::WebhookDelivery,
 }
 
 /// Builds the runtime for a server or a standalone CLI from its loaded
@@ -202,7 +204,8 @@ pub fn build_runtime(
 impl AppState {
     /// A state for tests over `configs`. It has an in-memory session store
     /// and approvals, every setting off or zero, and no default agent. Its
-    /// runtime comes from `build_runtime`, as the server's does.
+    /// runtime comes from `build_runtime`, as the server's does. Its
+    /// webhooks are posted to 127.0.0.1 whatever their host.
     pub(crate) fn for_tests(configs: Vec<aura_config::Config>) -> Self {
         let configs = Arc::new(configs);
         let pending_approvals = aura::hitl::PendingApprovals::new();
@@ -231,6 +234,9 @@ impl AppState {
             hitl_webhook_hmac: None,
             session_store,
             webhook_allowlist: crate::webhooks::WebhookAllowlist::default(),
+            webhook_delivery: crate::webhooks::WebhookDelivery::for_tests(
+                crate::webhooks::DeliveryPolicy::default(),
+            ),
         }
     }
 

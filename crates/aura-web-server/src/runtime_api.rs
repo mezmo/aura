@@ -15,6 +15,7 @@
 mod events;
 mod listing_streams;
 mod runtime_stream;
+mod webhook_follower;
 mod wire;
 
 #[cfg(test)]
@@ -443,7 +444,9 @@ fn events_of_every_run(
 ///   with the summary of the run an earlier start with the same key
 ///   started, and the run id goes on the request's span as
 ///   `http.request_id`. From then on the caller can read, follow or cancel
-///   the run.
+///   the run. A run this start started, with webhooks, gets its followers
+///   ([`webhook_follower::follow_run_for_webhooks`]); a run found by its
+///   key gets none.
 /// - If the runtime refuses the start, the refusal is recorded on the run's
 ///   span and the response comes from [`refused_start`].
 ///
@@ -486,6 +489,8 @@ async fn start_run(
         Ok(start) => StartRun {
             claim_token,
             idempotency_key,
+            // The run's `Accepted` journals the webhooks, and its followers
+            // read them from there.
             webhooks,
             ..start
         },
@@ -526,7 +531,10 @@ async fn start_run(
     match accepted.await {
         Ok(accepted) => {
             let status = match &accepted {
-                AcceptedStart::Started(_) => StatusCode::ACCEPTED,
+                AcceptedStart::Started(snapshot) => {
+                    webhook_follower::follow_run_for_webhooks(&state, snapshot).await;
+                    StatusCode::ACCEPTED
+                }
                 AcceptedStart::FoundByKey(_) => StatusCode::OK,
             };
             let snapshot = accepted.into_snapshot();

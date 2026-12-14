@@ -1,6 +1,7 @@
 //! The URLs a start asks AURA to post its run's events to: the server's
-//! allowlist of where AURA may post, and reading a start's
-//! `x-aura-webhook` headers into the webhooks its run's `Accepted` records.
+//! allowlist of where AURA may post, reading a start's `x-aura-webhook`
+//! headers into the webhooks its run's `Accepted` records, and posting an
+//! event to a webhook ([`WebhookDelivery`]).
 
 use std::collections::BTreeSet;
 
@@ -11,12 +12,20 @@ use aura_events::webhooks::Webhook;
 use axum::http::HeaderMap;
 use reqwest::Url;
 
+mod delivery;
+
+pub(crate) use delivery::WebhookOfRun;
+pub use delivery::{DeliveryPolicy, WebhookDelivery};
+
 /// The setting that lists where AURA may post a run's events.
 pub const ALLOWLIST_SETTING: &str = "AURA_WEBHOOK_ALLOWLIST";
 
 /// The event types no webhook may ask for: a run sends one for every piece
 /// of text or reasoning the model streams.
 const STREAMED_PIECE_TYPES: [&str; 2] = ["text_delta", "reasoning"];
+
+/// The most webhooks one start may name.
+pub const MOST_WEBHOOKS: usize = 8;
 
 /// The `scheme://host[:port]` patterns of the URLs AURA may post a run's
 /// events to.
@@ -75,6 +84,8 @@ pub enum InvalidWebhook {
     UnknownEventType { webhook: usize, name: String },
     #[error("webhook {webhook} names `{name}`, which no webhook is sent: a run sends too many")]
     StreamedPieceType { webhook: usize, name: String },
+    #[error("a start names at most {MOST_WEBHOOKS} webhooks")]
+    TooMany,
     #[error("webhook {webhook}'s URL is not a URL: {reason}")]
     Url { webhook: usize, reason: String },
     #[error("webhook {webhook}'s URL is not an `http` or `https` URL with a host")]
@@ -104,7 +115,8 @@ pub enum InvalidWebhook {
 /// is two webhooks, as are the same two in a header each.
 ///
 /// A header is refused when it is not visible ASCII, starts with an item
-/// that begins no webhook, or holds an item that is neither form. A
+/// that begins no webhook, or holds an item that is neither form. A start
+/// naming more than [`MOST_WEBHOOKS`] webhooks is refused. A
 /// webhook is refused when it names an empty name, a name that is not an
 /// [`EventType`], or `text_delta` or `reasoning`, which a run sends for
 /// every piece the model streams. Its URL is refused when it is not an
@@ -131,6 +143,9 @@ pub fn webhooks_from_headers(
             match item.split_once(';') {
                 Some((url, events)) => {
                     let webhook = webhooks_as_written.len() + 1;
+                    if webhook > MOST_WEBHOOKS {
+                        return Err(InvalidWebhook::TooMany);
+                    }
                     let first_event_name = events
                         .trim_start_matches([' ', '\t'])
                         .strip_prefix("events=")
@@ -301,6 +316,20 @@ mod tests {
         ] {
             assert_eq!(read(&[merged]), Ok(expected.clone()), "{merged}");
         }
+    }
+
+    #[test]
+    fn a_start_names_at_most_eight_webhooks() {
+        let webhooks = |count: usize| {
+            (1..=count)
+                .map(|n| format!("https://a.example.com/{n}; events=finished"))
+                .collect::<Vec<_>>()
+        };
+        let eight = webhooks(MOST_WEBHOOKS);
+        let eight: Vec<&str> = eight.iter().map(String::as_str).collect();
+        assert_eq!(read(&eight).map(|read| read.len()), Ok(MOST_WEBHOOKS));
+        let nine = webhooks(MOST_WEBHOOKS + 1);
+        assert_eq!(read(&[&nine.join(", ")]), Err(InvalidWebhook::TooMany));
     }
 
     #[test]

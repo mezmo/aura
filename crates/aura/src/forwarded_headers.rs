@@ -300,6 +300,7 @@ api_key = "k"
             headers(&[("x-user-token", "t1"), ("x-chat-session-id", "chat-1")])
         );
         assert!(NEVER_FORWARDED.contains(&aura_events::header_names::CLAIM_TOKEN));
+        assert!(NEVER_FORWARDED.contains(&aura_events::header_names::WEBHOOK));
     }
 
     #[test]
