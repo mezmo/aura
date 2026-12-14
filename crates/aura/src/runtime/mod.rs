@@ -122,6 +122,25 @@ pub struct AgentRuntime {
     shared: Arc<Shared>,
 }
 
+/// Why a session is closed for the rest of the process.
+enum ClosedSessionCause {
+    /// The session's journal gave up one of its events with this refusal.
+    EventGivenUp(SessionStoreError),
+    /// The session's journal is fenced (two writers detected) by this
+    /// conflict: another writer appended to it, and this process no longer owns the
+    /// session.
+    OwnershipLost(SessionStoreError),
+}
+
+impl ClosedSessionCause {
+    /// The refusal that closed the session.
+    fn refusal(&self) -> &SessionStoreError {
+        match self {
+            Self::EventGivenUp(refusal) | Self::OwnershipLost(refusal) => refusal,
+        }
+    }
+}
+
 /// What the runtime and its run tasks share.
 struct Shared {
     preparer: Arc<dyn AgentPreparer>,
@@ -146,9 +165,8 @@ struct Shared {
     broadcasts: Broadcasts,
     /// The key claim tokens are hashed under.
     claim_key: ClaimKey,
-    /// The sessions closed for the rest of the process, each with the
-    /// refusal that gave up one of its events.
-    closed_sessions: Mutex<HashMap<SessionId, SessionStoreError>>,
+    /// The sessions closed for the rest of the process, each with why.
+    closed_sessions: Mutex<HashMap<SessionId, ClosedSessionCause>>,
     /// The idempotency keys of starts not yet accepted or refused.
     idempotency_keys: IdempotencyKeyReservations,
     /// The sessions this process has opened.
@@ -647,9 +665,9 @@ impl AgentRuntime {
     ///
     /// For a run this process holds, the stream also reads the run's record
     /// and the refused tries of the journal the run was admitted on, from
-    /// this call (see `follow::follow_run_record`), even after the session
-    /// is reopened on another journal. For any other run, the stream reads
-    /// only the subscription (see `follow::follow_run_without_record`).
+    /// this call (see `follow::follow_run_record`). For any other run, the
+    /// stream reads only the subscription (see
+    /// `follow::follow_run_without_record`).
     pub fn follow_run(&self, run: &RunId, subscription: Subscription) -> FollowedRun {
         FollowedRun::new(*run, subscription, self.shared.run(run))
     }
@@ -768,7 +786,8 @@ impl AgentRuntime {
     /// a run preparing, streaming or writing its ending, or once a drain has
     /// let every run go. A run stops being live when its session is freed
     /// after its ending. That waits until the journal has taken the ending,
-    /// or until the journal is fenced (two writers detected). See
+    /// or until the journal is fenced (two writers detected), which stops
+    /// every run of the session (see `Shared::end_ownership`). See
     /// `task::finish_run`.
     pub async fn idle(&self) {
         let mut live = self.shared.live_runs.subscribe();
@@ -886,7 +905,15 @@ impl AgentRuntime {
     /// out either one. A live run with no facts yet, because its `Accepted`
     /// is not yet journaled, is `Preparing`. A session that has had no run
     /// is `Done`.
+    ///
+    /// A session this process no longer owns (see `Shared::end_ownership`)
+    /// is `None` too, even while its record is held: the run that holds it
+    /// on its stream never ended there, so neither its last run's state nor
+    /// `Done` would be true.
     pub fn session_state(&self, session: &SessionId) -> Option<AgentState> {
+        if !self.shared.owns_session(session) {
+            return None;
+        }
         let session = self.shared.lock_sessions().get(session).cloned()?;
         let state = session.lock();
         if let Some(live) = &state.live {
@@ -1560,9 +1587,7 @@ impl Shared {
     }
 
     /// Takes `admission`, then lets the session `id` go if the record this
-    /// process holds for it is idle. The record is looked up here rather
-    /// than passed in, because the session may have been reopened since the
-    /// caller's write began, and then the replacement is what to let go.
+    /// process holds for it is idle.
     fn let_go_if_idle(&self, id: &SessionId) {
         let _admitted = self.lock_admission();
         // Bound first, so the sessions lock is released before
@@ -1577,8 +1602,8 @@ impl Shared {
     /// journal goes with it, which ends its subscriptions. The store keeps
     /// the session's events and newest sequence number, so a later start
     /// continues the sequence. Only this exact record is removed: if the
-    /// session was reopened since, the newer record stays. The caller holds
-    /// `admission`.
+    /// session was let go and opened again since, the newer record stays.
+    /// The caller holds `admission`.
     fn let_go_if_idle_admitted(&self, session: &Arc<SessionRecord>) {
         if !session.is_idle() {
             return;
@@ -1594,14 +1619,13 @@ impl Shared {
 
     /// Locks `admission` and returns the guard with the session `id`. Fails
     /// once a drain has begun, and for a session closed for the rest of the
-    /// process, with the refusal that closed it (see `close_session`), so a
-    /// closed session is never opened or reopened.
+    /// process, with the refusal that closed it (see `close_session` and
+    /// `end_ownership`), so a closed session is never opened again.
     ///
-    /// The session needs a new journal when this process does not hold it,
-    /// or holds it idle with a journal another writer has fenced. Opening a
-    /// journal reads the store, so the lock is released while it opens.
-    /// Otherwise a slow store would hold up a drain, and every start on
-    /// other sessions.
+    /// The session needs a journal when this process does not hold it.
+    /// Opening a journal reads the store, so the lock is released while it
+    /// opens. Otherwise a slow store would hold up a drain, and every start
+    /// on other sessions.
     ///
     /// One opening of a session's journal runs at a time, on a task of its
     /// own that adds the session's record (see `begin_opening`). The start
@@ -1618,8 +1642,9 @@ impl Shared {
     /// events, the opening journals an `ObserversReset` before anything else
     /// (see `journal_observers_reset_on_first_opening`). If the store refuses
     /// it, the start or attach that began the opening is refused with the
-    /// store's refusal and the session is not added, so the next opening
-    /// tries it again.
+    /// store's refusal and the session is not added. The next opening tries
+    /// it again, unless the refusal was a conflict, which closes the session
+    /// (see `end_ownership`).
     async fn admit(
         self: &Arc<Self>,
         id: &SessionId,
@@ -1632,7 +1657,8 @@ impl Shared {
             if let Some(refusal) = self.refusal_of_closed_session(id) {
                 return Err(Refused::Store(refusal));
             }
-            if let Some(session) = self.usable_session(id) {
+            let held = self.lock_sessions().get(id).cloned();
+            if let Some(session) = held {
                 return Ok((admitted, session));
             }
             let opening = self.begin_opening(id);
@@ -1652,25 +1678,28 @@ impl Shared {
         }
     }
 
-    /// The session `id`, if this process holds it and can keep using its
-    /// journal. An idle session whose journal another writer has fenced needs
-    /// a new journal, so it is not returned. A fenced session that still has
-    /// a live run is returned anyway, so the start is refused for that run
-    /// instead of replacing the session.
-    fn usable_session(&self, id: &SessionId) -> Option<Arc<SessionRecord>> {
-        let session = self.lock_sessions().get(id).cloned()?;
-        let usable = !session.journal.is_fenced() || session.lock().live.is_some();
-        usable.then_some(session)
+    fn lock_closed_sessions(&self) -> MutexGuard<'_, HashMap<SessionId, ClosedSessionCause>> {
+        self.closed_sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The refusal that closed the session `id` for the rest of the process,
     /// or `None` while it is open.
     fn refusal_of_closed_session(&self, id: &SessionId) -> Option<SessionStoreError> {
-        self.closed_sessions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.lock_closed_sessions()
             .get(id)
-            .cloned()
+            .map(|cause| cause.refusal().clone())
+    }
+
+    /// Whether this process owns the session `id`: `false` once a conflict
+    /// has ended its ownership (see `end_ownership`), and `true` otherwise,
+    /// whether or not this process holds the session.
+    fn owns_session(&self, id: &SessionId) -> bool {
+        !matches!(
+            self.lock_closed_sessions().get(id),
+            Some(ClosedSessionCause::OwnershipLost(_))
+        )
     }
 
     /// Closes the session of the given event for the rest of the process.
@@ -1680,11 +1709,12 @@ impl Shared {
     /// nothing more is decided from them:
     ///
     /// - The session is kept among the closed sessions, apart from its
-    ///   record, so neither letting the session go nor a fence opens it
-    ///   again. Every later start and attach on it is refused with the
-    ///   refusal: at admission (`admit`), and at its write's turn
+    ///   record, so letting the session go does not open it again. Every
+    ///   later start and attach on it is refused with the refusal: at
+    ///   admission (`admit`), and at its write's turn
     ///   (`Registered::write_attach`, `task::accept`) for one already
-    ///   waiting in the session's line.
+    ///   waiting in the session's line. A session already closed keeps the
+    ///   cause it was closed with.
     /// - Its subscriptions end with a `JournalItem::StoreUnreadable` once
     ///   they have given the events recorded before the close (see
     ///   `SessionJournal::close`). When the event given up is part of a
@@ -1696,18 +1726,12 @@ impl Shared {
     /// session again.
     fn close_session(&self, event: &EmittedEvent, refusal: &SessionStoreError) {
         let id = &event.session_id;
-        let newly_closed = {
-            let mut closed = self
-                .closed_sessions
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            match closed.entry(id.clone()) {
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(refusal.clone());
-                    true
-                }
-                std::collections::hash_map::Entry::Occupied(_) => false,
+        let newly_closed = match self.lock_closed_sessions().entry(id.clone()) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(ClosedSessionCause::EventGivenUp(refusal.clone()));
+                true
             }
+            std::collections::hash_map::Entry::Occupied(_) => false,
         };
         if newly_closed {
             tracing::error!(session_id = %id, %refusal, "the session journal gave up an event that has happened; the session takes no more starts or attaches in this process");
@@ -1720,6 +1744,78 @@ impl Shared {
         match ending_run {
             Some(record) => self.hand_off(recorder::Chore::CloseSubscriptionsOnceSettled(record)),
             None => self.close_subscriptions(id),
+        }
+    }
+
+    /// Ends this process's ownership of the session `id`, whose journal the
+    /// given conflict fenced (two writers detected). Another writer has
+    /// appended to the session, and a newer number on its journal would not
+    /// show that this process owns it again: the other writer may still be
+    /// writing, or this process's own append may have landed with its answer
+    /// lost. So the session stays closed for the rest of the process, and a
+    /// restart opens it again:
+    ///
+    /// - The session is kept among the closed sessions with the conflict,
+    ///   which a cause it was closed with before gives way to. Every later
+    ///   start and attach on it is refused with the conflict, as on a session
+    ///   closed by `close_session`, whether or not this process still holds
+    ///   its record.
+    /// - Every run the session holds is stopped with no `StopRequested`
+    ///   (see `RunRecord::stop_unjournaled`): the live run, the runs admitted
+    ///   to queue and the queued runs with no task. Each ends on its own task
+    ///   and is let go with nothing written for it, and without handing the
+    ///   session to the next run in its journaled line (see `task::free`).
+    ///   The line is left as the journal holds it.
+    /// - Its subscriptions end with a `JournalItem::StoreUnreadable` once
+    ///   they have given the events recorded before the conflict (see
+    ///   `SessionJournal::close`): once the live run settles when there is
+    ///   one, so a reader following it hears how it ended from its record
+    ///   first (see `follow::final_items`), and at once otherwise.
+    ///
+    /// The session's journal calls this once, at the conflict, under its
+    /// append lock. It takes `admission`, so a start admitted on the session
+    /// is either among the runs stopped here or refused at admission.
+    fn end_ownership(&self, id: &SessionId, conflict: &SessionStoreError) {
+        let _admitted = self.lock_admission();
+        {
+            let mut closed = self.lock_closed_sessions();
+            if matches!(closed.get(id), Some(ClosedSessionCause::OwnershipLost(_))) {
+                return;
+            }
+            closed.insert(
+                id.clone(),
+                ClosedSessionCause::OwnershipLost(conflict.clone()),
+            );
+        }
+        tracing::error!(session_id = %id, %conflict, "another writer appended to the session's journal; this process no longer owns the session, stops its runs and takes no more starts or attaches on it");
+        let Some(session) = self.lock_sessions().get(id).cloned() else {
+            return;
+        };
+        let (live, runs) = {
+            let state = session.lock();
+            let runs: Vec<Arc<RunRecord>> = state
+                .live
+                .iter()
+                .chain(&state.admitted_to_queue)
+                .cloned()
+                .chain(
+                    state
+                        .queued_starts
+                        .values()
+                        .map(|queued| Arc::clone(&queued.record)),
+                )
+                .collect();
+            (state.live.clone(), runs)
+        };
+        for run in &runs {
+            run.stop_unjournaled(
+                CancelCause::External,
+                Some("this process no longer owns the run's session".to_owned()),
+            );
+        }
+        match live.filter(|live| !live.is_settled()) {
+            Some(live) => self.hand_off(recorder::Chore::CloseSubscriptionsOnceSettled(live)),
+            None => session.journal.close(),
         }
     }
 
@@ -1889,8 +1985,8 @@ impl Registered {
                 None => None,
             };
             // A live cursor is pinned to the journal's newest number, so the
-            // subscription can pick up from the same place on a reopened
-            // journal. It is pinned once the run is accepted, so a
+            // subscription can tell which numbers it has passed. It is
+            // pinned once the run is accepted, so a
             // subscription that starts live begins after the run's
             // `Accepted`.
             let from = match from {

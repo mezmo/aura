@@ -1110,17 +1110,14 @@ async fn a_run_followed_after_its_session_closed_ends_as_given_up() {
     );
 }
 
-/// The refused tries a run's record hands a follower come from the journal
-/// the run was admitted on, even once the session is reopened on a new
-/// journal after a fence (two writers detected): a refused try on the new
-/// journal reaches the session's refusals, and not the run's.
+/// Once another writer's append leaves a session's journal fenced (two
+/// writers detected), the session is not opened on a new journal for a later
+/// attach: it is refused with the conflict as well, and the refused tries
+/// of the journal the run was admitted on, which a follower of the run
+/// reads, hear of no further try, since nothing more is written.
 #[tokio::test(start_paused = true)]
-async fn a_runs_journal_refusals_stay_with_its_journal_after_a_reopen() {
-    let (h, refusing) = harness_refusing(
-        TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]),
-        observer_detached,
-        Refusal::Recoverable,
-    );
+async fn a_runs_journal_hears_no_try_after_a_fence() {
+    let h = harness(TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]));
     let s = session("s1");
     let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
     h.ended(run).await;
@@ -1128,7 +1125,8 @@ async fn a_runs_journal_refusals_stay_with_its_journal_after_a_reopen() {
 
     // A second writer appends to the session, so the journal's next append
     // is refused as a conflict, which fences it.
-    h.journals
+    let elsewhere = h
+        .journals
         .append(
             &s,
             h.journals.latest(&s).await.unwrap(),
@@ -1149,37 +1147,26 @@ async fn a_runs_journal_refusals_stay_with_its_journal_after_a_reopen() {
         ),
         "{fenced_attach:?}"
     );
-    let leaving = h
-        .runtime
-        .attach(&s, Attach::collecting())
-        .await
-        .expect("the attach reopens the session on a new journal");
     let mut runs_refusals = record.journal_refusals_from_now();
-    let mut sessions_refusals = h
-        .runtime
-        .shared
-        .lock_sessions()
-        .get(&s)
-        .expect("the runtime holds the session")
-        .journal
-        .refusals();
 
-    refusing.arm(1);
-    drop(leaving);
-
-    let refused = tokio::time::timeout(PATIENCE, sessions_refusals.next())
-        .await
-        .expect("the new journal refuses the detach in time")
-        .expect("the new journal is open");
-    assert_eq!(
-        refused.kind,
-        crate::journal::JournalEventKind::ObserverDetached
+    let later_attach = h.runtime.attach(&s, Attach::collecting()).await;
+    assert!(
+        matches!(
+            later_attach,
+            Err(AttachError::Store(SessionStoreError::Conflict { .. }))
+        ),
+        "the session is not opened on a new journal: {later_attach:?}"
     );
     assert!(
         tokio::time::timeout(Duration::from_secs(1), runs_refusals.next())
             .await
             .is_err(),
-        "the run's journal refused nothing"
+        "the run's journal tries nothing more"
+    );
+    assert_eq!(
+        h.journals.latest(&s).await.unwrap(),
+        Some(elsewhere.seq),
+        "nothing goes on the stream after the other writer's event"
     );
 }
 

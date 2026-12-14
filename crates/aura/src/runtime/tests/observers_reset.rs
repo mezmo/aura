@@ -136,14 +136,12 @@ async fn a_second_opening_after_the_session_is_let_go_journals_no_second_reset()
     );
 }
 
-/// A session reopened once its journal is fenced (two writers detected)
-/// journals no reset, since the other writer may have observers attached.
+/// A session whose journal is fenced (two writers detected) is not opened
+/// again, so it journals no reset: the next start is refused with the
+/// conflict, and the other writer's observers are left as they are.
 #[tokio::test]
-async fn a_fenced_reopen_journals_no_reset() {
-    let h = harness(TestPreparer::new(
-        &["a"],
-        vec![Prepared::Fake(Vec::new()), Prepared::Fake(Vec::new())],
-    ));
+async fn a_fenced_session_journals_no_reset() {
+    let h = harness(TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]));
     let s = session("s1");
     let first = h.runtime.start(on_session("s1", "q")).await.unwrap();
     h.ended(first).await;
@@ -154,11 +152,17 @@ async fn a_fenced_reopen_journals_no_reset() {
     let fenced = h.runtime.start(on_session("s1", "q")).await.unwrap();
     assert_eq!(h.settled(fenced).await, None);
 
-    let reopened = h.runtime.start(on_session("s1", "q")).await.unwrap();
-    assert_eq!(h.ended(reopened).await.run().status, RunStatus::Finished);
+    assert!(
+        matches!(
+            h.runtime.start(on_session("s1", "q")).await,
+            Err(StartError::Store(SessionStoreError::Conflict { .. }))
+        ),
+        "the fenced session takes no start"
+    );
 
     let events = h.journal(&s).await;
     assert_eq!(count_of_resets(&events), 0, "{:?}", kinds(&events));
+    assert_eq!(kinds(&events).last(), Some(&"observer_attached"));
 }
 
 /// A store that refuses the reset refuses the start opening the session as

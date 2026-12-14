@@ -369,19 +369,38 @@ pub(super) struct Freed {
     pub(super) turn_came: Option<QueuedStart>,
 }
 
-/// Takes `record` out of its session's runs, the first time it is called
-/// for the run: out of the live slot, the runs admitted to queue and the
-/// queued starts, and off the runtime's count of runs going. Then, while no
-/// run is live, makes the run that holds the session in its journaled line
-/// the live one (see `RunQueue`): a run admitted to queue goes on with its
-/// own task, and a queued run with no task is returned for the caller to
-/// give it one with `Shared::spawn_queued` once the session's lock is let
-/// go.
+/// Lets go of `record` locally ([`release_run`]), then hands the session to
+/// the run that holds it in its journaled line ([`hand_session_to_holder`]).
+/// A session this process no longer owns (see `Shared::end_ownership`) is
+/// not handed on: its journaled line is left as it is, since the run
+/// holding it there never ended on the stream.
 pub(super) fn free(
     shared: &Shared,
     state: &mut super::record::SessionState,
     record: &RunRecord,
 ) -> Freed {
+    let released = release_run(shared, state, record);
+    let turn_came = if shared.owns_session(&record.session().id()) {
+        hand_session_to_holder(state)
+    } else {
+        None
+    };
+    Freed {
+        released,
+        turn_came,
+    }
+}
+
+/// Takes `record` out of its session's runs, the first time it is called
+/// for the run: out of the live slot, the runs admitted to queue and the
+/// queued starts, and off the runtime's count of runs going. Returns whether
+/// this call did. Nothing is read from the session's journal, so this lets
+/// go of the run's execution whether or not its ending is on the stream.
+pub(super) fn release_run(
+    shared: &Shared,
+    state: &mut super::record::SessionState,
+    record: &RunRecord,
+) -> bool {
     let released = record.mark_released();
     if released {
         if state.live.as_ref().is_some_and(|live| live.id == record.id) {
@@ -393,17 +412,14 @@ pub(super) fn free(
             .live_runs
             .send_modify(|live| *live = live.saturating_sub(1));
     }
-    let turn_came = hand_session_to_holder(state);
-    Freed {
-        released,
-        turn_came,
-    }
+    released
 }
 
 /// Makes the run that holds the session in its journaled line the live run,
 /// when no run is live. A run admitted to queue that holds the session has a
 /// task already, and goes on with it. A queued run with no task is taken out
-/// of the queued starts and returned, for its caller to give it one.
+/// of the queued starts and returned, for its caller to give it one with
+/// `Shared::spawn_queued` once the session's lock is let go.
 pub(super) fn hand_session_to_holder(
     state: &mut super::record::SessionState,
 ) -> Option<QueuedStart> {
@@ -1485,10 +1501,11 @@ pub(super) async fn end_abandoned(
 /// the journal has taken or given up each event of the ending.
 ///
 /// A closing reading given up leaves the terminal event to try, unless the
-/// journal is fenced (two writers detected). Then the rest of the ending is
-/// not written: another writer has the session, and this journal refuses
-/// every later append. The session's next start or attach opens a new
-/// journal after that writer's events (see `Shared::admit`).
+/// journal is fenced (two writers detected). Nothing more of the ending is
+/// tried on that journal, whether the fence came before the ending or while
+/// it is written: another writer has the session, this process no longer owns it
+/// (see `Shared::end_ownership`), and the journal refuses every later
+/// append.
 ///
 /// A run with no facts was never accepted, so it gets no ending. The stream
 /// mentions a run only from the run's `Accepted` on, and that event is what
@@ -1523,18 +1540,18 @@ async fn journal_ending(
     // ending.
     session.session_writes_done().await;
     for reading in emitted_readings {
-        // The journal logs a reading it gives up. A journal fenced (two
-        // writers detected) refuses the rest of the ending as well, so the
-        // rest is not tried. A reading given up for any other refusal leaves
-        // the terminal event worth trying.
-        if let Err(refusal) = journal.append_until_recorded(reading).await
-            && (matches!(refusal, SessionStoreError::Conflict { .. }) || journal.is_fenced())
-        {
+        if journal.is_fenced() {
             return;
         }
+        // The journal logs a reading it gives up. A reading given up for any
+        // refusal but a conflict leaves the terminal event worth trying.
+        let _ = journal.append_until_recorded(reading).await;
     }
     // Also wait for one counted while the closing readings were written.
     session.session_writes_done().await;
+    if journal.is_fenced() {
+        return;
+    }
     let _ = journal.append_until_recorded(emitted_terminal).await;
 }
 
@@ -1554,7 +1571,7 @@ async fn journal_ending(
 /// facts by the time the session is freed. A run whose journal was fenced
 /// (two writers detected) before its ending was written keeps the facts its
 /// journaled events gave it, so its row in the run store still shows it as
-/// live.
+/// live, and its session is not handed on (see [`free`]).
 ///
 /// The session is freed before the approvals, which are keyed by this run's
 /// id, so a client that starts its next turn as soon as it reads the ending

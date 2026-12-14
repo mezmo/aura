@@ -12,6 +12,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 
+use aura_events::SessionId;
 use aura_events::run::{SessionEvent, SessionEventPayload};
 use futures::Stream;
 use tokio::sync::broadcast;
@@ -185,6 +186,14 @@ impl JournalProjection for RuntimeProjection {
     fn given_up(&self, event: &EmittedEvent, refusal: &SessionStoreError) {
         if let Some(shared) = self.shared.upgrade() {
             shared.close_session(event, refusal);
+        }
+    }
+
+    /// Ends this process's ownership of the session (see
+    /// `Shared::end_ownership`).
+    fn fenced(&self, session: &SessionId, conflict: &SessionStoreError) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.end_ownership(session, conflict);
         }
     }
 }

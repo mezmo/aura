@@ -31,8 +31,6 @@ pub(crate) struct SessionRecord {
     pub(super) id: SessionId,
     pub(super) journal: Arc<SessionJournal>,
     state: Mutex<SessionState>,
-    /// Signals that a reopened record has replaced this one.
-    pub(super) superseded: CancellationToken,
     /// The session's observer attaches and detaches, and its runs' stops,
     /// still being written to its stream.
     session_writes: Arc<SessionWrites>,
@@ -173,33 +171,7 @@ impl SessionRecord {
                 admitted_to_queue: Vec::new(),
                 queued_starts: HashMap::new(),
             }),
-            superseded: CancellationToken::new(),
             session_writes: Arc::default(),
-        }
-    }
-
-    /// A record for the same session as the given record, over a new
-    /// journal. The given record's journal is fenced (two writers detected).
-    /// The new record keeps the old one's last run, last accepted agent and
-    /// observers. It also shares the old record's count of writes in
-    /// progress: those writes go to the new journal, and the session must
-    /// not be released until they finish.
-    pub(super) fn reopening(fenced: &Self, journal: SessionJournal) -> Self {
-        let mut from = fenced.lock();
-        Self {
-            id: fenced.id.clone(),
-            journal: Arc::new(journal),
-            state: Mutex::new(SessionState {
-                live: None,
-                last_run: from.last_run,
-                retained: 0,
-                observers: std::mem::take(&mut from.observers),
-                queue: from.queue.keeping_only_the_agent_of_newest_accepted_run(),
-                admitted_to_queue: Vec::new(),
-                queued_starts: HashMap::new(),
-            }),
-            superseded: CancellationToken::new(),
-            session_writes: Arc::clone(&fenced.session_writes),
         }
     }
 
@@ -364,17 +336,13 @@ impl StopRequestedWrite {
             return;
         };
         // The run's ending waits for this write, so its session is still
-        // held while the run is live. A session whose journal is fenced (two
-        // writers detected) can be reopened meanwhile, so the write goes to the
-        // journal the session has once its turn comes.
+        // held while the run is live.
         let session_id = self.record.session().id();
-        let current_journal = || {
-            shared
-                .lock_sessions()
-                .get(&session_id)
-                .map(|session| Arc::clone(&session.journal))
-        };
-        let Some(journal) = current_journal() else {
+        let journal = shared
+            .lock_sessions()
+            .get(&session_id)
+            .map(|session| Arc::clone(&session.journal));
+        let Some(journal) = journal else {
             return;
         };
         let stop_requested = LifecycleEvent::StopRequested {
@@ -386,7 +354,11 @@ impl StopRequestedWrite {
             SessionEventPayload::Lifecycle(stop_requested),
         );
         self.write.turn().await;
-        let journal = current_journal().unwrap_or(journal);
+        // A journal fenced (two writers detected) takes nothing more, since
+        // this process no longer owns the session, so nothing is tried.
+        if journal.is_fenced() {
+            return;
+        }
         // A write given up is logged by the journal.
         let _ = journal.append_until_recorded(emitted).await;
     }
@@ -474,8 +446,7 @@ impl RunRecord {
     }
 
     /// A follower of the refused tries of the journal the run was admitted
-    /// on, from now. It follows that journal even after the session is
-    /// reopened on another, and ends with it.
+    /// on, from now. It ends with that journal.
     pub(super) fn journal_refusals_from_now(&self) -> SessionRefusals {
         self.journal_refusals.follower_from_now()
     }
@@ -654,6 +625,26 @@ impl RunRecord {
             shared.hand_off(Chore::EndQueuedRun(Arc::clone(self)));
         }
         true
+    }
+
+    /// Stops the run for the given cause and reason, as a first
+    /// [`stop`](Self::stop) does, unless the run was stopped already or its
+    /// stream has ended, and journals no `StopRequested` for it: this
+    /// process no longer owns the run's session, whose journal takes
+    /// nothing more (see `Shared::end_ownership`). A queued run with no task
+    /// is given the task that ends it, as for any stop.
+    pub(super) fn stop_unjournaled(self: &Arc<Self>, cause: CancelCause, reason: Option<String>) {
+        {
+            let mut stops = self.stops();
+            if stops.closed {
+                return;
+            }
+            stops.stopped_with.get_or_insert((cause, reason));
+            self.cancel.cancel();
+        }
+        if let Some(shared) = self.runtime.upgrade() {
+            shared.hand_off(Chore::EndQueuedRun(Arc::clone(self)));
+        }
     }
 
     /// Whether a stop would still be taken.

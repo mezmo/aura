@@ -90,17 +90,12 @@ impl Shared {
     /// it needs one, and adds the session's record under `admission`. A
     /// refusal from the store adds nothing.
     ///
-    /// The record is added only while no drain has begun, checked under
-    /// `admission`, since a drain sets `draining` under it before it lets go
-    /// of every session. The opening ends at shutdown, without waiting for a
-    /// store that does not answer.
-    ///
-    /// A reopened record takes over the state of the record whose journal
-    /// was fenced (two writers detected) (see `SessionRecord::reopening`),
-    /// and cancelling that record's `superseded` moves its subscriptions to
-    /// the new journal. The records
-    /// are swapped under the sessions lock, so a failed open changes nothing
-    /// and a concurrent detach lands on exactly one record.
+    /// The record is added only while no drain has begun, and the session is
+    /// not closed for the rest of the process, both checked under
+    /// `admission`: a drain sets `draining` under it before it lets go of
+    /// every session, and a conflict on the opening's own reset closes the
+    /// session under it (see `Shared::end_ownership`). The opening ends at
+    /// shutdown, without waiting for a store that does not answer.
     async fn open_session(
         self: Arc<Self>,
         session_being_opened: SessionBeingOpened,
@@ -118,20 +113,10 @@ impl Shared {
         if let Some(refusal) = self.refusal_of_closed_session(id) {
             return Err(Refused::Store(refusal));
         }
-        let mut sessions = self.lock_sessions();
-        let fenced = sessions.get(id).cloned();
-        let session = Arc::new(match &fenced {
-            Some(fenced) => {
-                tracing::info!(session_id = %id, "another writer fenced the session's journal; reopening it");
-                SessionRecord::reopening(fenced, journal)
-            }
-            None => SessionRecord::new(id.clone(), journal),
-        });
-        sessions.insert(id.clone(), session);
-        drop(sessions);
-        if let Some(fenced) = fenced {
-            fenced.superseded.cancel();
-        }
+        self.lock_sessions().insert(
+            id.clone(),
+            Arc::new(SessionRecord::new(id.clone(), journal)),
+        );
         // Ends the opening while `admission` is still held, so a start or
         // attach that takes it next finds the record.
         drop(session_being_opened);
@@ -170,10 +155,10 @@ impl Shared {
     /// The session counts as opened by this process once the reset lands, or
     /// at once when it needs none. So a session this process let go and
     /// opens again gets no reset, since this process journaled its own
-    /// detaches. Nor does a session it reopens once its journal is
-    /// fenced (two writers detected), since the other writer may have
-    /// observers attached. A refusal is returned, and the next opening tries
-    /// again.
+    /// detaches. A refusal is returned. The next opening tries again, unless
+    /// the refusal was a conflict, which fences the journal (two writers
+    /// detected) and closes the session for the rest of the process (see
+    /// `Shared::end_ownership`).
     async fn journal_observers_reset_on_first_opening(
         &self,
         journal: &SessionJournal,

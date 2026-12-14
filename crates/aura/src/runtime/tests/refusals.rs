@@ -443,69 +443,62 @@ async fn an_attach_while_a_live_runs_ending_is_refused_is_not_refused() {
     assert_eq!(h.ended(run).await.run().status, RunStatus::Finished);
 }
 
-/// A subscriber that has not read the old journal's items when its session
-/// is reopened after a fence (two writers detected) still reads them, then
-/// the other writer's event and the next run's events from the new journal:
-/// every number from its own attach to the next run's ending, in order,
-/// with no gap. The fence comes from a refused attach, which the journal
-/// tries once, so nothing is given up and the session is not closed.
+/// A subscriber that has not read its session's items when the journal is
+/// fenced (two writers detected) still reads them: every number from its
+/// own attach to the run's ending, in order, with no gap, then word that
+/// the store cannot be read, and never the other writer's event. The fence
+/// comes from a refused attach, which the journal tries once. The session
+/// is not opened again: the next start is refused with the conflict.
 #[tokio::test(start_paused = true)]
-async fn a_reopened_session_hands_on_the_old_journals_unread_items() {
+async fn a_fenced_session_hands_its_subscriber_the_events_before_the_fence() {
     let (h, refusing) = harness_refusing(
-        TestPreparer::new(
-            &["a"],
-            vec![Prepared::Fake(Vec::new()), Prepared::Fake(Vec::new())],
-        ),
+        TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]),
         super::observe::observer_attached,
         Refusal::Conflict,
     );
     let s = session("s1");
-    let mut watching = h.runtime.attach(&s, Attach::collecting()).await.unwrap();
-    let fenced = h.runtime.start(on_session("s1", "q")).await.unwrap();
-    h.ended(fenced).await;
+    let watching = h.runtime.attach(&s, Attach::collecting()).await.unwrap();
+    let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    h.ended(run).await;
     refusing.arm(1);
     assert!(
         h.runtime.attach(&s, Attach::collecting()).await.is_err(),
         "a second writer fences the journal under the attach"
     );
-    let next = h.runtime.start(on_session("s1", "q")).await.unwrap();
-    h.ended(next).await;
+    match h.runtime.start(on_session("s1", "q")).await {
+        Err(StartError::Store(SessionStoreError::Conflict { .. })) => {}
+        other => panic!("the start was not refused with the conflict: {other:?}"),
+    }
 
-    let mut read = Vec::new();
-    tokio::time::timeout(PATIENCE, async {
-        while let Some(item) = watching.next().await {
-            let JournalItem::Recorded(event) = item else {
-                panic!("not a recorded event: {item:?}");
-            };
-            let ends_next_run = event.run_id == Some(next) && event.ends_run();
-            read.push(event);
-            if ends_next_run {
-                return;
-            }
-        }
-        panic!("the subscription ended before the next run's ending");
-    })
-    .await
-    .expect("the subscriber reads the next run's ending");
-
-    let numbers: Vec<u64> = read.iter().map(|event| event.seq.get()).collect();
+    let read = read_until_the_end(watching).await;
+    let (last, recorded) = read.split_last().expect("the subscription gave items");
+    assert!(
+        matches!(last, JournalItem::StoreUnreadable { .. }),
+        "{:?}",
+        item_kinds(&read)
+    );
+    let recorded: Vec<&Arc<SessionEvent>> = recorded
+        .iter()
+        .map(|item| match item {
+            JournalItem::Recorded(event) => event,
+            other => panic!("not a recorded event: {other:?}"),
+        })
+        .collect();
+    let numbers: Vec<u64> = recorded.iter().map(|event| event.seq.get()).collect();
     let expected: Vec<u64> = (1..=u64::try_from(numbers.len()).unwrap()).collect();
     assert_eq!(numbers, expected, "every number, in order, with no gap");
-    let last_of_fenced = read
-        .iter()
-        .rposition(|event| event.run_id == Some(fenced))
-        .expect("the fenced run's events");
-    let first_of_next = read
-        .iter()
-        .position(|event| event.run_id == Some(next))
-        .expect("the next run's events");
-    assert!(last_of_fenced < first_of_next, "{:?}", kinds(&read));
+    let last_recorded = recorded.last().expect("the run's events");
     assert!(
-        read[last_of_fenced..first_of_next]
+        last_recorded.run_id == Some(run) && last_recorded.ends_run(),
+        "the run's ending is the last event read: {:?}",
+        item_kinds(&read)
+    );
+    assert!(
+        recorded
             .iter()
-            .any(|event| event.run_id.is_none() && kind(event) == "text_delta"),
-        "the other writer's event comes between: {:?}",
-        kinds(&read)
+            .all(|event| !(event.run_id.is_none() && kind(event) == "text_delta")),
+        "the other writer's event is not read: {:?}",
+        item_kinds(&read)
     );
 }
 
@@ -643,10 +636,10 @@ async fn a_refused_attach_leaves_the_session_open() {
 }
 
 /// A detach refused by a journal fenced (two writers detected) is given
-/// up, so the fenced session is closed and not reopened: a start is
-/// refused with the conflict, and the session keeps its fenced journal.
+/// up, and the conflict closes the session: a start is refused with the
+/// conflict, and the session is not opened on a new journal.
 #[tokio::test(start_paused = true)]
-async fn a_fenced_session_with_a_given_up_detach_is_not_reopened() {
+async fn a_fenced_session_with_a_given_up_detach_refuses_a_later_start() {
     let (h, refusing) = harness_refusing(
         TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]),
         observer_detached,
@@ -670,7 +663,10 @@ async fn a_fenced_session_with_a_given_up_detach_is_not_reopened() {
         .get(&s)
         .cloned()
         .expect("the watcher keeps the session held");
-    assert!(record.journal.is_fenced(), "the session was not reopened");
+    assert!(
+        record.journal.is_fenced(),
+        "the session was opened on a new journal"
+    );
     let read = item_kinds(&read_until_the_end(watching).await);
     assert_eq!(read.last(), Some(&"store_unreadable"), "{read:?}");
 }

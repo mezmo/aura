@@ -17,7 +17,6 @@
 //! observers from the last one.
 
 use std::collections::HashMap;
-use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
@@ -31,7 +30,6 @@ use aura_events::{RunId, SequenceNumber, SessionId};
 use futures::{FutureExt, Stream};
 use serde::Serialize;
 use tokio::sync::oneshot;
-use tokio_util::sync::WaitForCancellationFutureOwned;
 
 use crate::journal::{Cursor, JournalItem, JournalSubscription, PendingAppend};
 use crate::run_context::Attendance;
@@ -331,8 +329,6 @@ pub struct Subscription {
     events: JournalSubscription,
     /// Where `events` would start again: after the last item it delivered.
     next: Cursor,
-    /// The signal that the session record `events` reads from was replaced.
-    superseded: Option<Pin<Box<WaitForCancellationFutureOwned>>>,
     attachment: Option<Attachment>,
 }
 
@@ -354,25 +350,8 @@ impl Subscription {
             observer,
             events,
             next: from,
-            superseded: Some(Box::pin(record.superseded.clone().cancelled_owned())),
             attachment: Some(attachment),
         }
-    }
-
-    /// Moves the stream to the journal of the record that replaced the one
-    /// it was reading, starting after the last item it delivered. The store
-    /// holds everything in between, including what the other writer
-    /// appended. When this process no longer holds the session there is
-    /// nothing to move to, and the old stream ends with its record.
-    fn follow_reopen(&mut self) {
-        let current = self.attachment.as_ref().and_then(|attachment| {
-            let shared = attachment.shared.upgrade()?;
-            shared.lock_sessions().get(&attachment.session).cloned()
-        });
-        self.superseded = current.map(|record| {
-            self.events = record.journal.subscribe(self.next);
-            Box::pin(record.superseded.clone().cancelled_owned())
-        });
     }
 
     pub fn observer(&self) -> &Observer {
@@ -409,26 +388,11 @@ impl Subscription {
 impl Stream for Subscription {
     type Item = JournalItem;
 
-    /// Reads the next item of the session's stream. When the session's
-    /// record has been replaced, the items the old journal already holds for
-    /// this reader go out first, and only then does the stream move to the
-    /// new journal. Every one of them is on the record, and handing them on
-    /// spares the reader a gap when the store no longer holds them.
+    /// Reads the next item of the session's stream, and notes where the
+    /// stream would start again after it.
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        let item = loop {
-            let superseded = this
-                .superseded
-                .as_mut()
-                .is_some_and(|superseded| superseded.as_mut().poll(cx).is_ready());
-            if !superseded {
-                break std::task::ready!(this.events.as_mut().poll_next(cx));
-            }
-            match this.events.as_mut().poll_next(cx) {
-                Poll::Ready(Some(item)) => break Some(item),
-                Poll::Ready(None) | Poll::Pending => this.follow_reopen(),
-            }
-        };
+        let item = std::task::ready!(this.events.as_mut().poll_next(cx));
         if let Some(item) = &item {
             match item {
                 JournalItem::Recorded(event) => this.next = Cursor::After(event.seq),
@@ -582,8 +546,8 @@ impl ObserverProjection {
             tracing::warn!(session_id = %event.session_id, seq = %event.seq, "a claiming attach has no claim token hash; leaving it out of the session's observers");
             return;
         };
-        // The sessions lock is held until the record's own is taken, as a
-        // reopen takes them, so the observer joins the set the session has.
+        // The sessions lock is held until the record's own is taken, so the
+        // observer joins the set of the record the session has.
         let sessions = shared.lock_sessions();
         let Some(session) = sessions.get(&event.session_id).cloned() else {
             return;
@@ -706,8 +670,7 @@ impl Shared {
     /// accepted it has no run id.
     ///
     /// When the detach's turn comes, it takes the append lock of the
-    /// session's current journal (a new one if the session was reopened
-    /// after a fence, two writers detected) and, with the lock held, once:
+    /// session's journal and, with the lock held, once:
     ///
     /// 1. takes the observer out of the session's set;
     /// 2. decides what that did to the claim, against the set as the landed
@@ -735,7 +698,11 @@ impl Shared {
     /// tries.
     ///
     /// An observer that is not in the set, because this process lost track
-    /// of it, is not detached again, and nothing is written.
+    /// of it, is not detached again, and nothing is written. On a journal
+    /// fenced (two writers detected), the observer leaves the set and
+    /// nothing is written or stopped: this process no longer owns the
+    /// session, and has stopped its runs already (see
+    /// `Shared::end_ownership`).
     pub(super) async fn record_detach(&self, pending: PendingDetach, because: DetachCause) {
         let PendingDetach {
             session,
@@ -762,24 +729,13 @@ impl Shared {
         );
         write.turn().await;
 
-        // A reopen may replace the record while the detach waits for its
-        // journal's lock, so the detach is tried on the record that is
-        // current once the lock is held, and again on a newer one.
-        let (record, permit, claim) = loop {
-            let Some(record) = self.lock_sessions().get(&session).cloned() else {
-                return;
-            };
-            let permit = record.journal.append_permit().await;
-            match self.detach_from_current_record(&record, &observer.id) {
-                DetachFromRecord::RecordReplaced => {}
-                DetachFromRecord::ObserverNotInSet => {
-                    drop(permit);
-                    drop(write);
-                    self.let_go_if_idle(&session);
-                    return;
-                }
-                DetachFromRecord::Detached(claim) => break (record, permit, claim),
-            }
+        let permit = record.journal.append_permit().await;
+        let claim = detach_from_record(&record, &observer.id);
+        let Some(claim) = claim.filter(|_| !record.journal.is_fenced()) else {
+            drop(permit);
+            drop(write);
+            self.let_go_if_idle(&session);
+            return;
         };
         stop_if_unclaimed(live.as_ref(), claim);
         // The session's line is read under the journal's lock, so the run
@@ -818,47 +774,18 @@ impl Shared {
         drop(write);
         self.let_go_if_idle(&session);
     }
-
-    /// Takes the given observer out of the set of the given record, and
-    /// writes the set's attendance onto the record's live run, when the
-    /// record is still its session's current one. The check and the change
-    /// are made under one hold of the sessions lock, taken before the
-    /// record's own lock, as a reopen takes them (see `admit` and
-    /// `SessionRecord::reopening`). So a reopen moves the set to the new
-    /// record either with the observer in it, and the detach is tried on
-    /// the new record, or without it.
-    fn detach_from_current_record(
-        &self,
-        record: &Arc<SessionRecord>,
-        observer: &ObserverId,
-    ) -> DetachFromRecord {
-        let sessions = self.lock_sessions();
-        let is_current = sessions
-            .get(&record.id)
-            .is_some_and(|current| Arc::ptr_eq(current, record));
-        if !is_current {
-            return DetachFromRecord::RecordReplaced;
-        }
-        let mut state = record.lock();
-        drop(sessions);
-        let Some((_, claim)) = state.observers.detach(observer) else {
-            return DetachFromRecord::ObserverNotInSet;
-        };
-        if let Some(live) = state.live.as_ref().filter(|live| live.stoppable()) {
-            live.mirror(state.observers.attendance());
-        }
-        DetachFromRecord::Detached(claim)
-    }
 }
 
-/// What trying a detach on one record of its session came to.
-enum DetachFromRecord {
-    /// A reopen replaced the record.
-    RecordReplaced,
-    /// The observer is not in the record's set.
-    ObserverNotInSet,
-    /// The observer left the set, with what that did to the claim.
-    Detached(ClaimAfterDetach),
+/// Takes the given observer out of the set of the given session, and
+/// writes the set's attendance onto the session's live run. Returns what
+/// that did to the claim, or `None` when the observer is not in the set.
+fn detach_from_record(record: &SessionRecord, observer: &ObserverId) -> Option<ClaimAfterDetach> {
+    let mut state = record.lock();
+    let (_, claim) = state.observers.detach(observer)?;
+    if let Some(live) = state.live.as_ref().filter(|live| live.stoppable()) {
+        live.mirror(state.observers.attendance());
+    }
+    Some(claim)
 }
 
 #[cfg(test)]

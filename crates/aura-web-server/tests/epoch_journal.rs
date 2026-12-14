@@ -5,7 +5,6 @@ use std::sync::Arc;
 #[cfg(feature = "session-store-sqlite")]
 use std::time::Duration;
 
-#[cfg(not(feature = "session-store-sqlite"))]
 use aura::session_store::SessionStoreError;
 
 use aura_config::SessionStoreConfig;
@@ -665,4 +664,107 @@ async fn feature_off_factory_refuses_the_sqlite_backend() {
         Err(other) => panic!("expected BackendUnavailable, got {other:?}"),
         Ok(_) => panic!("the factory opened a sqlite store this binary cannot carry"),
     }
+}
+
+/// Two processes over one database file, both running. The first claims the
+/// session, then the second opens it, journaling its reset and its own claim.
+/// The first process's next write to the session meets the second's events,
+/// so the store refuses it with a conflict: the first process no longer owns
+/// the session. It refuses every later attach with that conflict, its open
+/// claim reads its own event and then word that the store cannot be read,
+/// and it writes nothing more, its claim's detach included. The second
+/// process goes on owning the session.
+#[cfg(feature = "session-store-sqlite")]
+#[tokio::test]
+async fn a_second_writer_on_the_file_ends_the_first_processs_ownership() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = session();
+    let (_first_store, first_process) = process_over_the_file(&dir).await;
+    let mut first_claim = first_process
+        .attach(&session, Attach::claiming(ClaimToken::mint()))
+        .await
+        .expect("the first process's claim on a fresh session is granted");
+
+    let (_second_store, second_process) = process_over_the_file(&dir).await;
+    let second_claim = second_process
+        .attach(&session, Attach::claiming(ClaimToken::mint()))
+        .await
+        .expect("the second process's claim is granted after its reset");
+
+    let refused = first_process
+        .attach(&session, Attach::collecting())
+        .await
+        .err();
+    assert!(
+        matches!(
+            refused,
+            Some(aura::runtime::AttachError::Store(
+                SessionStoreError::Conflict { .. }
+            ))
+        ),
+        "the first process's attach was not refused with the conflict: {refused:?}"
+    );
+    let refused_again = first_process
+        .attach(&session, Attach::collecting())
+        .await
+        .err();
+    assert!(
+        matches!(
+            refused_again,
+            Some(aura::runtime::AttachError::Store(
+                SessionStoreError::Conflict { .. }
+            ))
+        ),
+        "a later attach on the first process was not refused with the conflict: {refused_again:?}"
+    );
+
+    let first_claims_event = next_event(&mut first_claim).await;
+    assert_eq!(kind(&first_claims_event), "observer_attached");
+    let after_the_conflict = tokio::time::timeout(READ_DEADLINE, first_claim.next())
+        .await
+        .expect("the first process's claim stalled after its own event");
+    assert!(
+        matches!(
+            after_the_conflict,
+            Some(JournalItem::StoreUnreadable { .. })
+        ),
+        "the first process's claim read on past the conflict: {after_the_conflict:?}"
+    );
+    drop(first_claim);
+    tokio::time::timeout(READ_DEADLINE, async {
+        while first_process.observer_counts(&session).is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the first process never let the session go");
+
+    let second_holder = second_claim.observer().id.clone();
+    assert_eq!(
+        second_process.claimant(&session).as_ref(),
+        Some(&second_holder)
+    );
+    tokio::time::timeout(READ_DEADLINE, second_claim.detach())
+        .await
+        .expect("the second process's detach never reached the session's stream");
+
+    let events = journal_from_a_new_connection(&dir, &session).await;
+    assert_eq!(
+        kinds(&events),
+        [
+            "observer_attached",
+            "observers_reset",
+            "observer_attached",
+            "observer_detached"
+        ],
+        "the first process wrote to the session after the conflict"
+    );
+    assert!(
+        matches!(
+            &events[3].payload,
+            SessionEventPayload::Lifecycle(LifecycleEvent::ObserverDetached { observer, .. })
+                if observer.id == second_holder
+        ),
+        "the last detach is not the second process's"
+    );
 }

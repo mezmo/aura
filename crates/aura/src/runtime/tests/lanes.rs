@@ -566,19 +566,18 @@ async fn a_lane_let_go_after_retention_is_reopened_with_its_sequence_continued()
     h.ended(third).await;
 }
 
-/// When another writer has fenced the journal of an idle lane, the next
-/// start opens that lane's session again and carries on after the other
-/// writer's events.
+/// When another writer's append leaves the journal of an idle lane fenced
+/// (two writers detected), the lane's session is not opened again: the conversation's
+/// next start is refused with the conflict, as a lane that admission
+/// refuses refuses the start, and nothing goes on the lane's stream after
+/// the other writer's event.
 #[tokio::test]
-async fn a_fenced_idle_lane_is_reopened() {
-    // The second run is never prepared, so the preparer's list below has no
-    // entry for it.
+async fn a_fenced_idle_lane_refuses_the_next_start() {
+    // Neither later run is prepared, so the preparer's list below has no
+    // entry for them.
     let h = harness(TestPreparer::new(
         &["a"],
-        vec![
-            Prepared::Scripted(vec![ScriptedTurn::text("one")]),
-            Prepared::Scripted(vec![ScriptedTurn::text("three")]),
-        ],
+        vec![Prepared::Scripted(vec![ScriptedTurn::text("one")])],
     ));
     let home = lane("c1", 0).session_id();
     let first = h.runtime.start(on_chat("c1", "q")).await.unwrap();
@@ -607,11 +606,18 @@ async fn a_fenced_idle_lane_is_reopened() {
         "the old journal is fenced (two writers detected) before it takes the run's `Accepted`"
     );
 
-    let third = h.runtime.start(on_chat("c1", "q")).await.unwrap();
-    let third = h.ended(third).await;
-    assert_eq!(third.run().status, RunStatus::Finished);
-    assert_eq!(third.session_id(), home);
-    assert_eq!(third.run().first_event.seq, elsewhere.seq.next());
+    assert!(
+        matches!(
+            h.runtime.start(on_chat("c1", "q")).await,
+            Err(StartError::Store(SessionStoreError::Conflict { .. }))
+        ),
+        "the fenced lane takes no start"
+    );
+    assert_eq!(
+        h.journals.latest(&home).await.unwrap(),
+        Some(elsewhere.seq),
+        "nothing goes on the lane's stream after the other writer's event"
+    );
 }
 
 /// A drain stops the runs on every lane, refuses later starts, and lets

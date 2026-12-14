@@ -58,7 +58,7 @@ impl Harness {
     }
 
     /// Waits until the given run's facts read the given status.
-    async fn run_reads(&self, run: RunId, status: RunStatus) {
+    pub(super) async fn run_reads(&self, run: RunId, status: RunStatus) {
         eventually(&format!("the run reads {status:?}"), || {
             self.runtime
                 .facts(&run)

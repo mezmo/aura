@@ -114,16 +114,6 @@ impl RunQueue {
         self.agent_of_newest_accepted_run.as_deref()
     }
 
-    /// An empty line that keeps this line's agent of the newest accepted
-    /// run, for a session reopened on a new journal after a fence (two
-    /// writers detected), whose runs are not carried over.
-    pub(crate) fn keeping_only_the_agent_of_newest_accepted_run(&self) -> Self {
-        Self {
-            agent_of_newest_accepted_run: self.agent_of_newest_accepted_run.clone(),
-            ..Self::default()
-        }
-    }
-
     /// The run that holds the session.
     pub(crate) fn holder(&self) -> Option<RunInLine> {
         self.holder
@@ -159,8 +149,8 @@ impl super::Shared {
         if event.run_id.is_none() || !matches!(event.payload, SessionEventPayload::Lifecycle(_)) {
             return;
         }
-        // The sessions lock is held until the record's own is taken, as a
-        // reopen takes them, so the event goes to the line the session has.
+        // The sessions lock is held until the record's own is taken, so the
+        // event goes to the line of the record the session has.
         let sessions = self.lock_sessions();
         let Some(session) = sessions.get(&event.session_id).cloned() else {
             return;

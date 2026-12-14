@@ -50,6 +50,7 @@ mod idempotency;
 mod introspect;
 mod lanes;
 mod lifecycle;
+mod lost_ownership;
 mod observe;
 mod observers_reset;
 mod queue;
@@ -1405,6 +1406,8 @@ struct RefusingOnceArmed {
     refusals_left: std::sync::atomic::AtomicUsize,
     /// How many appends it has refused.
     refusals_made: std::sync::atomic::AtomicUsize,
+    /// How many appends it has been asked for, refused or not.
+    appends_asked: std::sync::atomic::AtomicUsize,
     /// Picks the appends it refuses.
     refuses: fn(&SessionEventPayload) -> bool,
     refusal: Refusal,
@@ -1420,6 +1423,7 @@ impl RefusingOnceArmed {
             inner: Arc::clone(inner),
             refusals_left: std::sync::atomic::AtomicUsize::new(0),
             refusals_made: std::sync::atomic::AtomicUsize::new(0),
+            appends_asked: std::sync::atomic::AtomicUsize::new(0),
             refuses,
             refusal,
         }
@@ -1439,6 +1443,12 @@ impl RefusingOnceArmed {
     fn refusals_made(&self) -> usize {
         self.refusals_made.load(Ordering::SeqCst)
     }
+
+    /// How many appends the runtime has asked the store for, refused or
+    /// not. A second writer's own append is not among them.
+    fn appends_asked(&self) -> usize {
+        self.appends_asked.load(Ordering::SeqCst)
+    }
 }
 
 #[async_trait]
@@ -1455,6 +1465,7 @@ impl JournalStore for RefusingOnceArmed {
         at: aura_events::Timestamp,
         payload: SessionEventPayload,
     ) -> Result<Arc<SessionEvent>, SessionStoreError> {
+        self.appends_asked.fetch_add(1, Ordering::SeqCst);
         let refused = (self.refuses)(&payload)
             && self
                 .refusals_left
@@ -1607,10 +1618,12 @@ async fn a_run_whose_accepted_is_refused_leaves_the_sessions_last_run() {
 /// A second writer fences the journal before a run's ending is journaled.
 /// Once fenced (two writers detected), the journal refuses the ending. The
 /// run keeps the facts built from its journaled events, which have no
-/// ending. The session's last run stays the one before it, so the session's
-/// state comes from that run, which here is parked.
+/// ending. The session's last run stays the one before it, which here is
+/// parked, but the session has no state: this process no longer owns it,
+/// and the run holding it never ended on its stream. One error says so.
 #[tokio::test]
 async fn a_run_whose_ending_is_fenced_leaves_the_sessions_last_run() {
+    let log = CapturedLog::start();
     let (h, refusing) = harness_refusing(
         TestPreparer::new(
             &["a"],
@@ -1635,7 +1648,17 @@ async fn a_run_whose_ending_is_fenced_leaves_the_sessions_last_run() {
     );
 
     assert_eq!(last_run(&h, &session), Some((parked, RunStatus::Parked)));
-    assert_eq!(h.runtime.session_state(&session), Some(AgentState::Parked));
+    assert_eq!(
+        h.runtime.session_state(&session),
+        None,
+        "the session's state is not read from the parked run before it"
+    );
+    let ownership_lost = log.lines_with(OWNERSHIP_LOST_ERROR);
+    assert_eq!(ownership_lost.len(), 1, "{ownership_lost:?}");
+    assert!(
+        ownership_lost[0].contains("ERROR") && ownership_lost[0].contains("s1"),
+        "{ownership_lost:?}"
+    );
 }
 
 /// A run waiting on an approval blocks its session and lists as waiting,
@@ -2860,21 +2883,18 @@ async fn retiring_a_run_keeps_a_session_whose_next_run_is_live() {
     assert_eq!(h.ended(second).await.run().status, RunStatus::Finished);
 }
 
-/// Letting an ended run go leaves the session's record alone once a later
-/// start has reopened the session under a record of its own.
+/// Letting the runs of a session whose journal is fenced (two writers
+/// detected) go after their retention lets the session's record go too, and the session stays
+/// closed: a later start is refused with the conflict and opens no record.
 #[tokio::test(start_paused = true)]
-async fn retiring_a_run_keeps_a_reopened_session_record() {
+async fn retiring_the_runs_of_a_fenced_session_lets_it_go_closed() {
     let retention = Duration::from_secs(60);
-    let gate = Arc::new(Notify::new());
     // The second run is never prepared, so the preparer's list below has no
     // entry for it.
     let h = harness_retaining(
         TestPreparer::new(
             &["a"],
-            vec![
-                Prepared::Scripted(vec![ScriptedTurn::text("one")]),
-                Prepared::Fake(vec![Step::Wait(Arc::clone(&gate))]),
-            ],
+            vec![Prepared::Scripted(vec![ScriptedTurn::text("one")])],
         ),
         retention,
     );
@@ -2899,28 +2919,33 @@ async fn retiring_a_run_keeps_a_reopened_session_record() {
     // detected). The run has no facts.
     let second = h.runtime.start(on_session("s1", "q")).await.unwrap();
     assert_eq!(h.settled(second).await, None);
-    // The third start reopens the session under a record of its own.
-    let third = h.runtime.start(on_session("s1", "q")).await.unwrap();
-    eventually("the third run is running", || {
-        h.runtime
-            .facts(&third)
-            .is_some_and(|facts| facts.run().status == RunStatus::Running)
-    })
-    .await;
+    assert!(
+        matches!(
+            h.runtime.start(on_session("s1", "q")).await,
+            Err(StartError::Store(SessionStoreError::Conflict { .. }))
+        ),
+        "the fenced session takes no start"
+    );
 
     tokio::time::sleep(retention + Duration::from_secs(1)).await;
-    eventually("the first two runs are let go", || {
-        h.runtime.facts(&first).is_none() && h.runtime.facts(&second).is_none()
+    eventually("both runs and the session are let go", || {
+        h.runtime.facts(&first).is_none()
+            && h.runtime.facts(&second).is_none()
+            && h.runtime.shared.lock_sessions().get(&session).is_none()
     })
     .await;
 
-    assert_eq!(
-        h.runtime.session_state(&session),
-        Some(AgentState::Running),
-        "the reopened record stays while its run is live"
+    assert!(
+        matches!(
+            h.runtime.start(on_session("s1", "q")).await,
+            Err(StartError::Store(SessionStoreError::Conflict { .. }))
+        ),
+        "the session stays closed once it is let go"
     );
-    gate.notify_one();
-    assert_eq!(h.ended(third).await.run().status, RunStatus::Finished);
+    assert!(
+        h.runtime.shared.lock_sessions().get(&session).is_none(),
+        "the refused start opens no record"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -3125,18 +3150,16 @@ async fn a_stopped_run_whose_mcp_close_hangs_still_ends() {
     );
 }
 
-/// A session whose journal another writer fenced is reopened for its next
-/// run, continuing from what the other writer wrote.
+/// A session whose journal another writer fenced (two writers detected) is
+/// not opened again for its next run: the start is refused with the
+/// conflict, and nothing goes on the stream after the other writer's event.
 #[tokio::test]
-async fn a_fenced_journal_is_reopened_for_the_next_run() {
-    // The second run is never prepared, so the preparer's list below has no
-    // entry for it.
+async fn a_fenced_journal_refuses_the_next_run() {
+    // Neither later run is prepared, so the preparer's list below has no
+    // entry for them.
     let h = harness(TestPreparer::new(
         &["a"],
-        vec![
-            Prepared::Scripted(vec![ScriptedTurn::text("one")]),
-            Prepared::Scripted(vec![ScriptedTurn::text("three")]),
-        ],
+        vec![Prepared::Scripted(vec![ScriptedTurn::text("one")])],
     ));
     let session = SessionId::new("s1").unwrap();
     let first = h.runtime.start(on_session("s1", "q")).await.unwrap();
@@ -3163,18 +3186,21 @@ async fn a_fenced_journal_is_reopened_for_the_next_run() {
     let second = h.runtime.start(on_session("s1", "q")).await.unwrap();
     assert_eq!(h.settled(second).await, None);
     assert_eq!(h.runs.get(&second).await.unwrap(), None);
-    assert_eq!(h.runtime.session_state(&session), Some(AgentState::Done));
+    assert_eq!(h.runtime.session_state(&session), None);
 
-    let third = h.runtime.start(on_session("s1", "q")).await.unwrap();
-    let third = h.ended(third).await;
-    assert_eq!(third.run().status, RunStatus::Finished);
-    assert_eq!(
-        third.run().first_event.seq,
-        elsewhere.seq.next(),
-        "the reopened journal continues after the other writer"
+    assert!(
+        matches!(
+            h.runtime.start(on_session("s1", "q")).await,
+            Err(StartError::Store(SessionStoreError::Conflict { .. }))
+        ),
+        "the fenced session takes no start"
     );
     let events = h.journal(&session).await;
-    assert_eq!(kinds(&events).last(), Some(&"finished"));
+    assert_eq!(
+        events.last().map(|event| event.id),
+        Some(elsewhere.id),
+        "nothing goes on the stream after the other writer's event"
+    );
 }
 
 /// Two drains at once write one ending: the second to abandon a run finds
@@ -3659,6 +3685,10 @@ const RECORDED_AFTER_REFUSAL_INFO: &str = "the session journal recorded an event
 /// (two writers detected).
 const GIVEN_UP_EVENT_ERROR: &str = "no later try can land it; giving it up";
 
+/// The error logged once a session's journal is fenced (two writers
+/// detected), ending this process's ownership of the session.
+const OWNERSHIP_LOST_ERROR: &str = "this process no longer owns the session";
+
 /// The warning a drain logs for the runs whose endings never landed.
 const ENDINGS_LET_GO_WARNING: &str =
     "runs were still ending when the shutdown grace period ran out; letting them go";
@@ -3825,10 +3855,10 @@ async fn a_run_stopped_by_a_refused_event_fails_once_the_store_takes_appends_aga
 
 /// A second writer fences the session's journal while a run's ending is
 /// written. The ending is not tried again: one error says it cannot be
-/// written, and the session is freed at once. Since its stream will never
-/// hold the run's ending, the session is closed for the rest of the
-/// process: the next start is refused with the conflict, and the session
-/// is not reopened.
+/// written, another that this process no longer owns the session, and the
+/// session is freed at once with no state to show. The session is closed
+/// for the rest of the process: the next start is refused with the
+/// conflict, and the session is not opened again.
 #[tokio::test(start_paused = true)]
 async fn a_fence_while_the_ending_is_written_frees_the_session_without_trying_again() {
     let log = CapturedLog::start();
@@ -3863,7 +3893,9 @@ async fn a_fence_while_the_ending_is_written_frees_the_session_without_trying_ag
         "{given_up_errors:?}"
     );
     assert!(log.lines_with(RETRIED_EVENT_WARNING).is_empty());
-    assert_eq!(h.runtime.session_state(&session), Some(AgentState::Done));
+    let ownership_lost = log.lines_with(OWNERSHIP_LOST_ERROR);
+    assert_eq!(ownership_lost.len(), 1, "{ownership_lost:?}");
+    assert_eq!(h.runtime.session_state(&session), None);
 
     let events = h.journal(&session).await;
     let second_writers = events.last().expect("the second writer's event");

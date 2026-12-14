@@ -349,6 +349,11 @@ pub trait JournalProjection: Send + Sync {
     /// writing with the given refusal, which no later try can get past. The
     /// session's stream will never hold the event.
     fn given_up(&self, _event: &EmittedEvent, _refusal: &SessionStoreError) {}
+
+    /// Hears that the journal of the given session is fenced (two writers
+    /// detected) by the given conflict: another writer appended to the
+    /// session, and the journal appends nothing more.
+    fn fenced(&self, _session: &SessionId, _conflict: &SessionStoreError) {}
 }
 
 /// One session's journal: the sequencer and fan-out in front of its
@@ -1062,9 +1067,9 @@ impl JournalWriter {
         let event = match stored {
             Ok(event) => event,
             Err(error) => {
-                if let SessionStoreError::Conflict { .. } = &error
-                    && self.fenced.set(error.clone()).is_ok()
-                {
+                let newly_fenced = matches!(error, SessionStoreError::Conflict { .. })
+                    && self.fenced.set(error.clone()).is_ok();
+                if newly_fenced {
                     tracing::warn!(
                         session_id = %self.session_id, conflict = %error,
                         "another writer appended to this session; the journal stops appending"
@@ -1080,6 +1085,12 @@ impl JournalWriter {
                 // that is gone.
                 if let Some(refusals) = broadcasts.refusals.upgrade() {
                     let _ = refusals.send(refused.clone());
+                }
+                // After the refused try is sent, so whoever waits on the
+                // session's refusals hears of it before the projection acts
+                // on the fence.
+                if newly_fenced {
+                    self.projection.fenced(&self.session_id, &refused.error);
                 }
                 return Err(refused);
             }

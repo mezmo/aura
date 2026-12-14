@@ -1,5 +1,6 @@
 //! Observer tests: attaching and detaching, claims and attendance, and how
-//! observers fare through reopens, drains and stalled journal writes.
+//! observers fare through fences (two writers detected), drains and stalled
+//! journal writes.
 
 use aura_events::SessionEventId;
 use aura_events::claim::ClaimTokenHash;
@@ -474,20 +475,15 @@ async fn drain_ends_subscriptions_and_refuses_new_ones() {
     ));
 }
 
-/// A session reopened after another writer fenced it keeps its observers.
-/// The claim still holds, a run started afterwards sees it, the claimant's
-/// stream moves to the new journal with the other writer's events in it,
-/// and the observer's detach is recorded on the new journal.
+/// Once another writer fences a session's journal (two writers detected),
+/// its claimant's stream ends after the events recorded before the fence,
+/// a later claim and start are refused with the conflict, and the
+/// claimant's detach writes nothing to the journal.
 #[tokio::test]
-async fn a_reopened_fenced_session_keeps_its_observers() {
+async fn a_fenced_session_ends_its_observers_streams() {
     // The journal is fenced (two writers detected) before the run starts,
-    // so the run is never prepared, and the preparer's list below has no
-    // entry for it.
-    let gate = Arc::new(Notify::new());
-    let h = harness(TestPreparer::new(
-        &["a"],
-        vec![Prepared::Fake(vec![Step::Wait(gate)])],
-    ));
+    // so the run is never prepared, and the preparer's list is empty.
+    let h = harness(TestPreparer::new(&["a"], vec![]));
     let s = session("s1");
 
     let mut claim = h
@@ -495,7 +491,8 @@ async fn a_reopened_fenced_session_keeps_its_observers() {
         .attach(&s, Attach::claiming(ClaimToken::mint()))
         .await
         .unwrap();
-    h.journals
+    let elsewhere = h
+        .journals
         .append(
             &s,
             h.journals.latest(&s).await.unwrap(),
@@ -515,43 +512,40 @@ async fn a_reopened_fenced_session_keeps_its_observers() {
         "the journal, fenced (two writers detected), refused the run's `Accepted`"
     );
 
-    match h
+    match next_item(&mut claim).await {
+        JournalItem::Recorded(event) => assert_eq!(kind(&event), "observer_attached"),
+        other => panic!("not the claimant's attach: {other:?}"),
+    }
+    match next_item(&mut claim).await {
+        JournalItem::StoreUnreadable { .. } => {}
+        other => panic!("the stream did not end at the fence: {other:?}"),
+    }
+
+    let later_claim = h
         .runtime
         .attach(&s, Attach::claiming(ClaimToken::mint()))
-        .await
-    {
-        Err(AttachError::AlreadyClaimed { by }) => assert_eq!(by, claim.observer().id),
-        other => panic!("the claim did not survive the reopen: {other:?}"),
-    }
-    let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
-    let context = h.context(run).await;
-    assert!(context.attendance().claimed);
-
-    let mut seen = Vec::new();
-    while seen.last() != Some(&"started") {
-        match next_item(&mut claim).await {
-            JournalItem::Recorded(event) => seen.push(kind(&event)),
-            other => panic!("not an event: {other:?}"),
-        }
-    }
-    assert_eq!(
-        seen,
-        ["observer_attached", "text_delta", "accepted", "started"]
+        .await;
+    assert!(
+        matches!(
+            later_claim,
+            Err(AttachError::Store(SessionStoreError::Conflict { .. }))
+        ),
+        "{later_claim:?}"
+    );
+    let later_start = h.runtime.start(on_session("s1", "q")).await;
+    assert!(
+        matches!(
+            later_start,
+            Err(StartError::Store(SessionStoreError::Conflict { .. }))
+        ),
+        "{later_start:?}"
     );
 
     claim.detach().await;
-    assert_eq!(h.ended(run).await.run().status, RunStatus::Cancelled);
-    let events = h.journal(&s).await;
-    let tail: Vec<_> = kinds(&events).into_iter().rev().take(5).collect();
     assert_eq!(
-        tail,
-        [
-            "cancelled",
-            "usage",
-            "stop_requested",
-            "claims_exhausted",
-            "observer_detached"
-        ]
+        h.journals.latest(&s).await.unwrap(),
+        Some(elsewhere.seq),
+        "the detach writes nothing after the other writer's event"
     );
 }
 
@@ -1720,17 +1714,18 @@ async fn a_stalled_detach_does_not_outlive_a_drain() {
     assert!(ended.is_ok(), "the subscription ends after the drain");
 }
 
-/// A detach still being written when its session is reopened keeps its
-/// place: an attach that reopens the session waits behind it, so the new
-/// journal shows the detach first, and the reopened session goes once both
-/// are written and its observer has left.
+/// A detach still pending when another writer fences its session's journal
+/// (two writers detected) does not hold up a later attach, which is refused
+/// at once with the conflict, and writes nothing to the journal. The
+/// session goes once the detach is done.
 #[tokio::test]
-async fn a_detach_pending_across_a_reopen_keeps_its_place() {
+async fn a_detach_pending_on_a_fenced_session_writes_nothing() {
     let h = harness(TestPreparer::new(&["a"], vec![]));
     let s = session("s1");
 
     let leaving = h.runtime.attach(&s, Attach::collecting()).await.unwrap();
-    h.journals
+    let elsewhere = h
+        .journals
         .append(
             &s,
             h.journals.latest(&s).await.unwrap(),
@@ -1756,13 +1751,15 @@ async fn a_detach_pending_across_a_reopen_keeps_its_place() {
         .count_detach(&s, leaving.observer())
         .expect("the session is held");
 
-    let reopening = h.runtime.attach(&s, Attach::collecting());
-    tokio::pin!(reopening);
+    let later = tokio::time::timeout(PATIENCE, h.runtime.attach(&s, Attach::collecting()))
+        .await
+        .expect("the later attach does not wait behind the pending detach");
     assert!(
-        tokio::time::timeout(Duration::from_millis(20), reopening.as_mut())
-            .await
-            .is_err(),
-        "the reopening attach waits behind the pending detach"
+        matches!(
+            later,
+            Err(AttachError::Store(SessionStoreError::Conflict { .. }))
+        ),
+        "{later:?}"
     );
     assert!(
         h.runtime.observer_counts(&s).is_some(),
@@ -1773,31 +1770,26 @@ async fn a_detach_pending_across_a_reopen_keeps_its_place() {
         .shared
         .record_detach(pending, DetachCause::Released)
         .await;
-    let reopened = tokio::time::timeout(PATIENCE, reopening)
-        .await
-        .expect("the attach goes ahead once the detach is written")
-        .unwrap();
-    let events = h.journal(&s).await;
-    let tail: Vec<_> = kinds(&events).into_iter().rev().take(2).collect();
-    assert_eq!(tail, ["observer_attached", "observer_detached"]);
-
-    reopened.detach().await;
+    assert_eq!(
+        h.journals.latest(&s).await.unwrap(),
+        Some(elsewhere.seq),
+        "the detach writes nothing after the other writer's event"
+    );
     assert_eq!(
         h.runtime.observer_counts(&s),
         None,
-        "the reopened session goes once its writes are done and its observer has left"
+        "the session goes once the detach is done"
     );
     drop(leaving);
 }
 
 /// A claim holder's detach waits for the append lock of its session's
-/// fenced journal (two writers detected) while the session is reopened on
-/// a new journal, which takes over the session's observers, the holder
-/// included. Once it has the old journal's lock, the detach finds its
-/// record replaced and is made on the new one: the holder leaves the new
-/// record's set, and the claim is gone.
+/// journal, which is fenced (two writers detected). The session is not opened on a
+/// new journal meanwhile: admitting it is refused with the conflict. Once
+/// the detach has the lock, the holder leaves the record's observers and
+/// the claim is gone, with nothing written to the journal.
 #[tokio::test]
-async fn a_detach_waiting_through_a_reopen_takes_its_holder_out_of_the_new_record() {
+async fn a_detach_waiting_on_a_fenced_journal_takes_its_holder_out_of_the_record() {
     let h = harness(TestPreparer::new(&["a"], vec![]));
     let s = session("s1");
     let holder = h
@@ -1805,7 +1797,8 @@ async fn a_detach_waiting_through_a_reopen_takes_its_holder_out_of_the_new_recor
         .attach(&s, Attach::claiming(ClaimToken::mint()))
         .await
         .unwrap();
-    h.journals
+    let elsewhere = h
+        .journals
         .append(
             &s,
             h.journals.latest(&s).await.unwrap(),
@@ -1848,24 +1841,26 @@ async fn a_detach_waiting_through_a_reopen_takes_its_holder_out_of_the_new_recor
         "the detach waits for the fenced journal's lock"
     );
 
-    let Ok((admitted, reopened)) = h.runtime.shared.admit(&s).await else {
-        panic!("the session is not reopened");
-    };
-    drop(admitted);
-    assert!(!Arc::ptr_eq(&fenced, &reopened), "a new record");
+    assert!(
+        matches!(
+            h.runtime.shared.admit(&s).await,
+            Err(Refused::Store(SessionStoreError::Conflict { .. }))
+        ),
+        "the session is not opened on a new journal"
+    );
     assert_eq!(h.runtime.claimant(&s).as_ref(), Some(&holder.observer().id));
     drop(fenced_lock);
 
     tokio::time::timeout(PATIENCE, detaching)
         .await
-        .expect("the detach is written")
+        .expect("the detach is done")
         .unwrap();
-    assert_eq!(reopened.lock().observers.counts().claiming, 0);
+    assert_eq!(fenced.lock().observers.counts().claiming, 0);
     assert_eq!(h.runtime.claimant(&s), None);
     assert_eq!(
-        kinds(&h.journal(&s).await).last(),
-        Some(&"observer_detached"),
-        "the detach is written to the new journal"
+        h.journals.latest(&s).await.unwrap(),
+        Some(elsewhere.seq),
+        "the detach writes nothing to the fenced journal"
     );
     drop(holder);
 }
@@ -1952,68 +1947,6 @@ async fn a_single_agent_hands_its_context_to_the_runtime() {
         }
     );
     drop(claim);
-}
-
-/// When the attach that reopened a session gives up while waiting behind a
-/// pending detach, finishing that detach lets the reopened session go.
-#[tokio::test]
-async fn a_pending_detach_lets_a_reopened_session_go_when_it_finishes() {
-    let h = harness(TestPreparer::new(&["a"], vec![]));
-    let s = session("s1");
-
-    let leaving = h.runtime.attach(&s, Attach::collecting()).await.unwrap();
-    h.journals
-        .append(
-            &s,
-            h.journals.latest(&s).await.unwrap(),
-            SessionEventId::mint(),
-            None,
-            aura_events::Timestamp::now(),
-            SessionEventPayload::Agent(AgentEvent::single_agent(AgentEventPayload::TextDelta {
-                content: "from another writer".to_owned(),
-            })),
-        )
-        .await
-        .unwrap();
-    assert!(
-        matches!(
-            h.runtime.attach(&s, Attach::collecting()).await,
-            Err(AttachError::Store(SessionStoreError::Conflict { .. }))
-        ),
-        "the attach finds the journal fenced"
-    );
-    let pending = h
-        .runtime
-        .shared
-        .count_detach(&s, leaving.observer())
-        .expect("the session is held");
-
-    let mut reopening = Box::pin(h.runtime.attach(&s, Attach::collecting()));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(20), reopening.as_mut())
-            .await
-            .is_err(),
-        "the reopening attach waits behind the pending detach"
-    );
-    drop(reopening);
-    for _ in 0..10 {
-        tokio::task::yield_now().await;
-    }
-    assert!(
-        h.runtime.observer_counts(&s).is_some(),
-        "the reopened session is held while the detach is pending"
-    );
-
-    h.runtime
-        .shared
-        .record_detach(pending, DetachCause::Released)
-        .await;
-    assert_eq!(
-        h.runtime.observer_counts(&s),
-        None,
-        "the reopened session goes once the detach is written"
-    );
-    drop(leaving);
 }
 
 /// A detach counted behind an attach still waiting its turn reaches the
