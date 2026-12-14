@@ -4,6 +4,7 @@ use crate::lenient_bool;
 use crate::lenient_int;
 use crate::orchestration::OrchestrationConfig;
 use crate::scratchpad::{ScratchpadConfig, ScratchpadRules};
+use crate::tool_limits::ToolLimits;
 use crate::url_origin_pattern::UrlOriginPattern;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -1019,6 +1020,9 @@ pub struct AgentConfig {
     /// variable without being committed to the config file.
     #[serde(default)]
     pub instance_seed: Option<String>,
+    /// The most calls one run may make to the tools each pattern matches.
+    #[serde(default, skip_serializing_if = "ToolLimits::is_empty")]
+    pub tool_limits: ToolLimits,
 }
 
 fn default_turn_depth() -> Option<usize> {
@@ -1056,6 +1060,7 @@ impl Default for AgentConfig {
             nudge_last_turn: false,
             nudge_turns_remaining: None,
             instance_seed: None,
+            tool_limits: ToolLimits::default(),
         }
     }
 }
@@ -1113,6 +1118,9 @@ pub struct AgentSettings {
     /// before the turn-depth limit. `None` disables wrap-up nudging.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nudge_turns_remaining: Option<usize>,
+    /// The most calls one run may make to the tools each pattern matches.
+    #[serde(default, skip_serializing_if = "ToolLimits::is_empty")]
+    pub tool_limits: ToolLimits,
 }
 
 impl Default for AgentSettings {
@@ -1129,6 +1137,7 @@ impl Default for AgentSettings {
             skills: Vec::new(),
             nudge_last_turn: false,
             nudge_turns_remaining: None,
+            tool_limits: ToolLimits::default(),
         }
     }
 }

@@ -49,6 +49,7 @@ pub(crate) mod string_utils;
 pub mod test_span_capture;
 pub mod tool_call_observer;
 pub mod tool_error_detection;
+pub mod tool_limits;
 pub mod tool_middleware;
 pub mod tool_wrapper;
 pub mod tools;

@@ -9,6 +9,7 @@ pub mod orchestration;
 pub mod scratchpad;
 pub mod session_store;
 pub mod skills;
+pub mod tool_limits;
 pub mod url_origin_pattern;
 pub mod writer;
 
@@ -31,6 +32,7 @@ pub use session_store::{
     FileSessionStoreConfig, RedisSessionStoreConfig, SessionStoreBackend, SessionStoreConfig,
 };
 pub use skills::SkillName;
+pub use tool_limits::{ToolLimit, ToolLimits};
 pub use url_origin_pattern::{UrlOriginPattern, UrlOriginPatternError};
 pub use writer::upsert_mcp_server;
 

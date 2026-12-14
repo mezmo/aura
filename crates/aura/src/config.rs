@@ -115,6 +115,9 @@ pub struct AgentBuildContext {
     /// The `[hitl]` config gate as a tool middleware layer.
     pub hitl_gate_layer: Option<Arc<dyn ToolMiddleware>>,
 
+    /// The `[agent.tool_limits]` layer.
+    pub tool_limit_layer: Option<Arc<dyn ToolMiddleware>>,
+
     /// The run this build serves.
     pub run_id: Option<RunId>,
 
@@ -164,6 +167,7 @@ impl Clone for AgentBuildContext {
             orchestration_submit_result: self.orchestration_submit_result.clone(),
             hitl: self.hitl.clone(),
             hitl_gate_layer: self.hitl_gate_layer.clone(),
+            tool_limit_layer: self.tool_limit_layer.clone(),
             run_id: self.run_id,
             forwarded_headers: self.forwarded_headers.clone(),
             instance_id: self.instance_id.clone(),
@@ -218,6 +222,10 @@ impl std::fmt::Debug for AgentBuildContext {
                 "hitl_gate_layer",
                 &self.hitl_gate_layer.as_ref().map(|_| "<gate>"),
             )
+            .field(
+                "tool_limit_layer",
+                &self.tool_limit_layer.as_ref().map(|_| "<limits>"),
+            )
             .field("run_id", &self.run_id)
             .field("forwarded_headers", &self.forwarded_headers)
             .field("instance_id", &self.instance_id)
@@ -269,6 +277,30 @@ impl AgentBuildContext {
             Some(stack) => stack.wrapped_by(layer),
             None => MiddlewareStack::new(vec![layer]),
         });
+    }
+
+    /// Hold the agent's MCP and native run tools to its tool limits, counted
+    /// on the run `run` holds. The layer goes outside every layer already
+    /// placed, the HITL gate included, so a call past a limit never asks
+    /// for an approval. Places nothing for an agent with no limits.
+    pub fn add_tool_limit_layer(&mut self, run: &Arc<crate::run_context::BoundRun>) {
+        if let Some(layer) =
+            crate::tool_limits::ToolLimitLayer::for_agent(&self.agent.tool_limits, run)
+        {
+            self.add_outer_tool_layer(Arc::clone(&layer));
+            self.tool_limit_layer = Some(layer);
+        }
+    }
+
+    /// The layers a native run tool runs through: the tool limits outside
+    /// the HITL gate, each when placed.
+    pub fn native_tool_layers(&self) -> Option<MiddlewareStack> {
+        let layers: Vec<Arc<dyn ToolMiddleware>> = [&self.tool_limit_layer, &self.hitl_gate_layer]
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
+        (!layers.is_empty()).then(|| MiddlewareStack::new(layers))
     }
 
     /// Check if orchestration mode is enabled.

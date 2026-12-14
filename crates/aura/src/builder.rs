@@ -714,6 +714,12 @@ impl PreparedAgent {
             build_context_owned.hitl_request_approval_tool = Some(approval_tool);
         }
 
+        // Tool limits for single-agent mode; orchestration workers wire their
+        // own in `create_worker`, on the run they share.
+        if !build_context_owned.orchestration_enabled() {
+            build_context_owned.add_tool_limit_layer(&run);
+        }
+
         // Scratchpad bonus only applies when scratchpad was actually wired up
         // (enabled + context_window + a matching MCP tool).
         let base_depth = build_context_owned
@@ -1684,17 +1690,15 @@ impl PreparedAgent {
             builder_state = builder_state.add_tool(submit_tool);
         }
 
-        // Native run tools (the Slack tools) run through the HITL gate layer
-        // alone: a `[hitl]` pattern naming one parks it as it
-        // would an MCP tool, without the MCP-only layers (scratchpad,
-        // persistence) changing what the tool returns. They carry no
-        // namespace, so a namespace-scoped pattern never matches them.
-        let additional_tools: Vec<Box<dyn rig::tool::ToolDyn>> = match &build_context
-            .hitl_gate_layer
-        {
-            Some(gate) if !additional_tools.is_empty() => {
-                let stack = crate::tool_middleware::MiddlewareStack::new(vec![Arc::clone(gate)]);
-                additional_tools
+        // Native run tools (the Slack tools) run through the tool limits and
+        // the HITL gate layer alone: a `[hitl]` pattern or a tool limit
+        // naming one applies to it as it would to an MCP tool, without the
+        // MCP-only layers (scratchpad, persistence) changing what the tool
+        // returns. They carry no namespace, so a namespace-scoped pattern
+        // never matches them.
+        let additional_tools: Vec<Box<dyn rig::tool::ToolDyn>> =
+            match build_context.native_tool_layers() {
+                Some(stack) if !additional_tools.is_empty() => additional_tools
                     .into_iter()
                     .map(|tool| {
                         wrapped_tools.push((None, tool.name()));
@@ -1704,10 +1708,9 @@ impl PreparedAgent {
                             build_context.tool_context_factory.clone(),
                         )) as Box<dyn rig::tool::ToolDyn>
                     })
-                    .collect()
-            }
-            _ => additional_tools,
-        };
+                    .collect(),
+                _ => additional_tools,
+            };
 
         // Attach the agent-callable request_approval tool when HITL pre-built one
         // for this build (orchestration workers set it in `create_worker`; the
@@ -3445,6 +3448,138 @@ timeout_secs = 60
                 0,
                 "the gated native tool must not run without a decision",
             );
+        }
+
+        /// The tool limits `prepare` places reach a native run tool, and
+        /// count on the run `begin_run` binds. Nothing here sets
+        /// `tool_limit_layer`, so this fails if `prepare` stops placing the
+        /// layer.
+        #[tokio::test]
+        async fn prepare_limits_a_native_run_tool_named_by_tool_limits() {
+            let config = aura_config::load_config_from_str(
+                r#"
+[agent]
+name = "Test"
+system_prompt = "Test"
+
+[agent.llm]
+provider = "openai"
+api_key = "test"
+model = "gpt-4o"
+
+[agent.tool_limits]
+slack_post_message = 1
+"#,
+            )
+            .expect("config parses");
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let tool = CountingNativeTool {
+                name: "slack_post_message",
+                calls: Arc::clone(&calls),
+            };
+            let prepared = crate::rig_builder::RigBuilder::new(config, PendingApprovals::new())
+                .prepare_agent(None, vec![Box::new(tool)], None, None)
+                .await
+                .expect("agent prepares");
+            let agent = prepared
+                .begin_run(
+                    crate::run_context::named_run_id("req_limits_prepare"),
+                    None,
+                    None,
+                )
+                .unwrap();
+
+            prepared
+                .inner
+                .call_tool("slack_post_message", "{}")
+                .await
+                .expect("the call within the limit runs");
+            let refused = prepared
+                .inner
+                .call_tool("slack_post_message", "{}")
+                .await
+                .expect_err("the call past the limit is refused");
+
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert!(
+                refused
+                    .to_string()
+                    .contains("tool limit `slack_post_message` allows 1 call per run"),
+                "{refused}"
+            );
+            drop(agent);
+        }
+
+        /// The tool limits sit outside the HITL gate: a call past a limit is
+        /// refused without asking for an approval, while the call within it
+        /// asked for one as usual.
+        #[tokio::test]
+        async fn a_call_past_a_tool_limit_never_reaches_the_hitl_gate() {
+            let config = aura_config::load_config_from_str(
+                r#"
+[agent]
+name = "Test"
+system_prompt = "Test"
+
+[agent.llm]
+provider = "openai"
+api_key = "test"
+model = "gpt-4o"
+
+[agent.tool_limits]
+slack_post_message = 1
+
+[hitl]
+require_approval = ["slack_post_message"]
+
+[hitl.route]
+mode = "conversational"
+timeout_secs = 1
+"#,
+            )
+            .expect("config parses");
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let tool = CountingNativeTool {
+                name: "slack_post_message",
+                calls: Arc::clone(&calls),
+            };
+            let prepared = crate::rig_builder::RigBuilder::new(config, PendingApprovals::new())
+                .prepare_agent(None, vec![Box::new(tool)], None, None)
+                .await
+                .expect("agent prepares");
+            let agent = prepared
+                .begin_run(
+                    crate::run_context::named_run_id("req_limits_before_gate"),
+                    None,
+                    None,
+                )
+                .unwrap();
+            let mut events = agent.events.lock().unwrap().take().unwrap();
+
+            // The call within the limit asks for an approval nobody gives,
+            // so it does not run.
+            let _ = prepared.inner.call_tool("slack_post_message", "{}").await;
+            let refused = prepared
+                .inner
+                .call_tool("slack_post_message", "{}")
+                .await
+                .expect_err("the call past the limit is refused");
+
+            assert!(
+                refused
+                    .to_string()
+                    .contains("tool limit `slack_post_message`"),
+                "{refused}"
+            );
+            let mut approvals_asked = 0;
+            while let Ok(event) = events.try_recv() {
+                if matches!(event.payload, AgentEventPayload::ApprovalRequested(_)) {
+                    approvals_asked += 1;
+                }
+            }
+            assert_eq!(approvals_asked, 1, "only the call within the limit asked");
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+            drop(agent);
         }
 
         /// `mcp_filter` reaches tool namespaces through the same `is_match`

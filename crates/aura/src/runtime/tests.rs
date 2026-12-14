@@ -60,6 +60,7 @@ mod operator_events;
 mod queue;
 mod refusals;
 mod starts;
+mod tool_limits;
 
 // ---------------------------------------------------------------------------
 // Test agents
@@ -273,6 +274,8 @@ impl StreamingAgent for FakeAgent {
 enum Prepared {
     /// A prepared agent over a model playing these turns.
     Scripted(Vec<ScriptedTurn>),
+    /// A prepared agent the test built itself.
+    Ready(Arc<crate::builder::PreparedAgent>),
     /// A fake agent following these steps, attributed to the coordinator.
     Fake(Vec<Step>),
     /// A fake agent built from a `Fake`.
@@ -460,6 +463,7 @@ impl AgentPreparer for TestPreparer {
                 prepared.turn_nudge = None;
                 Ok(PreparedForRun::Prepared(Arc::new(prepared)))
             }
+            Prepared::Ready(prepared) => Ok(PreparedForRun::Prepared(prepared)),
             Prepared::Fake(steps) => Ok(self.fake(request.run_id, Fake::coordinator(steps))),
             Prepared::Described(fake) => Ok(self.fake(request.run_id, fake)),
             Prepared::Fail(error) => Err(BuilderError::AgentError(error)),

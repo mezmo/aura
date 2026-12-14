@@ -100,6 +100,7 @@ impl RigBuilder {
             skills: Vec::new(),
             nudge_last_turn: self.config.agent.nudge_last_turn,
             nudge_turns_remaining: self.config.agent.nudge_turns_remaining,
+            tool_limits: self.config.agent.tool_limits.clone(),
         };
 
         AgentBuildContext {

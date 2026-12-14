@@ -26,6 +26,7 @@ use aura_events::{RunId, ToolCallId};
 
 use crate::scratchpad::ContextBudget;
 use crate::skill_tool::SkillInvocationRecorder;
+use crate::tool_limits::CallsPerToolLimit;
 use crate::turn_nudge::TurnNudgeState;
 
 /// Events a run may buffer before its observer reads them.
@@ -87,6 +88,8 @@ pub struct RunContext {
     turn_nudge: Option<Arc<TurnNudgeState>>,
     /// Where the run's skill-tool invocations are recorded.
     skill_recorder: Option<Arc<SkillInvocationRecorder>>,
+    /// The run's calls to tools under each tool limit.
+    calls_per_tool_limit: Arc<CallsPerToolLimit>,
 }
 
 /// Pending tool ids before warning, in case results never arrive to pop them.
@@ -127,6 +130,7 @@ impl RunContext {
             scratchpad_budget,
             turn_nudge,
             skill_recorder,
+            calls_per_tool_limit: Arc::default(),
         });
         (run, receiver)
     }
@@ -137,7 +141,9 @@ impl RunContext {
     /// state. Its tool-call queue stays empty, because the agent streams
     /// under its own key rather than the run's id. Attendance is shared, not
     /// copied, because presence and claims belong to the session, so a
-    /// worker's tools see the same value as the run's.
+    /// worker's tools see the same value as the run's. The calls under each
+    /// tool limit are shared too, because a limit is per run, so every
+    /// worker of the run spends one count.
     pub fn child(
         parent: &Arc<Self>,
         scratchpad_budget: Option<ContextBudget>,
@@ -153,6 +159,7 @@ impl RunContext {
             scratchpad_budget,
             turn_nudge,
             skill_recorder,
+            calls_per_tool_limit: Arc::clone(&parent.calls_per_tool_limit),
         })
     }
 
@@ -194,6 +201,11 @@ impl RunContext {
     /// Where the run's skill-tool invocations are recorded.
     pub fn skill_recorder(&self) -> Option<&Arc<SkillInvocationRecorder>> {
         self.skill_recorder.as_ref()
+    }
+
+    /// The run's calls to tools under each tool limit.
+    pub fn calls_per_tool_limit(&self) -> &CallsPerToolLimit {
+        &self.calls_per_tool_limit
     }
 
     /// Hands an event to whoever is observing the run. `false` when nothing is

@@ -1267,8 +1267,8 @@ impl Orchestrator {
         // HITL config gate. When `[hitl]` is configured, gate matching worker
         // tool calls behind the decision route, and pre-build the agent-callable
         // `request_approval` tool with the same scope/route (attached by
-        // `add_all_tools` via `hitl_request_approval_tool`). The gate is the
-        // outermost layer so its `pre_call` runs before every other layer and
+        // `add_all_tools` via `hitl_request_approval_tool`). The gate goes
+        // outside the layers above so its `pre_call` runs before theirs and
         // a denial short-circuits the call. The gate only implements
         // `pre_call`, so placing it outside leaves the documented
         // `transform_output` ordering above untouched.
@@ -1322,6 +1322,17 @@ impl Orchestrator {
                 .metered_as(worker_build_context.agent_labels())
                 .with_gated_patterns(hitl.patterns.clone()),
             );
+        }
+
+        // Tool limits go outside the gate, so a call past a limit never asks
+        // for an approval. The worker's run is a child of the orchestration's,
+        // so every worker of the run counts against the same limits.
+        if let Some(limit_layer) = crate::tool_limits::ToolLimitLayer::for_agent(
+            &worker_build_context.agent.tool_limits,
+            &run,
+        ) {
+            layers.insert(0, Arc::clone(&limit_layer));
+            worker_build_context.tool_limit_layer = Some(limit_layer);
         }
 
         let stack = MiddlewareStack::new(layers);
@@ -9916,6 +9927,142 @@ mod tests {
         assert!(
             run_tool_invocations.lock().unwrap().is_empty(),
             "the gated run tool must never have run"
+        );
+    }
+
+    /// Two workers of one orchestrated run spend one count under a tool
+    /// limit: the first worker's calls use two of the run's three, the
+    /// second worker's first call uses the last, and its second gets a tool
+    /// error naming the limit while both tasks still complete. Every call is
+    /// announced to the observer, which the run journals as `ToolStart`, the
+    /// refused one included.
+    #[tokio::test]
+    async fn two_workers_of_one_run_share_its_tool_limit() {
+        let _serial = WORKER_OVERRIDE_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let workers = std::collections::HashMap::from([(
+            "operations".to_string(),
+            crate::orchestration::WorkerConfig {
+                description: "Runs the scripted tool".to_string(),
+                preamble: "You apply changes with the echo tool.".to_string(),
+                mcp_filter: Some(vec![]),
+                vector_stores: vec![],
+                turn_depth: Some(4),
+                llm: None,
+                scratchpad: None,
+                skills: None,
+            },
+        )]);
+        let run_id = aura_events::RunId::mint();
+        let mut build_context = AgentBuildContext {
+            memory_dir: Some(dir.path().to_string_lossy().into_owned()),
+            session_id: Some(crate::config::SessionId::new("limits-sess").unwrap()),
+            run_id: Some(run_id),
+            orchestration: Some(OrchestrationConfig {
+                enabled: true,
+                workers,
+                ..Default::default()
+            }),
+            ..AgentBuildContext::default()
+        };
+        build_context.agent.tool_limits = toml::from_str::<
+            std::collections::BTreeMap<String, aura_config::ToolLimits>,
+        >("[tool_limits]\necho_tool = 3")
+        .expect("the limits parse")
+        .remove("tool_limits")
+        .expect("the table is there");
+        let orchestrator = Orchestrator::new(build_context).await.unwrap();
+        let mut announced = orchestrator.tool_call_observer.subscribe();
+        let (run, _events) = crate::run_context::RunContext::channel(run_id);
+
+        let invocations: Arc<std::sync::Mutex<Vec<test_rig::ToolInvocation>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let worker = |prefix: &str| WorkerOverride {
+            model: test_rig::ScriptedCompletionModel::new(vec![
+                ScriptedTurn::tool_calls(vec![
+                    ScriptedToolCall::new(
+                        format!("{prefix}_0"),
+                        test_rig::ECHO_TOOL_NAME,
+                        serde_json::json!({"n": 0}),
+                    ),
+                    ScriptedToolCall::new(
+                        format!("{prefix}_1"),
+                        test_rig::ECHO_TOOL_NAME,
+                        serde_json::json!({"n": 1}),
+                    ),
+                ]),
+                ScriptedTurn::tool_calls(vec![ScriptedToolCall::new(
+                    format!("{prefix}_submit"),
+                    "submit_result",
+                    serde_json::json!({
+                        "summary": "echoed",
+                        "result": "echoed",
+                        "confidence": "high",
+                    }),
+                )]),
+            ]),
+            extra_tools: vec![
+                Box::new(test_rig::RecordingTool::new(Arc::clone(&invocations)))
+                    as Box<dyn rig::tool::ToolDyn>,
+            ],
+        };
+        test_rig::install_worker_overrides(vec![worker("first"), worker("second")]);
+
+        let params = TaskExecutionParams {
+            task_description: "echo twice",
+            task_context: &None,
+            worker_name: Some("operations"),
+        };
+        let (emitter, _items) = unobserved_emitter(256);
+        let (first, second) = crate::run_context::with_run(Arc::clone(&run), async {
+            let first = orchestrator
+                .execute_task(0, &params, Some(&emitter), None, None)
+                .await;
+            let second = orchestrator
+                .execute_task(1, &params, Some(&emitter), None, None)
+                .await;
+            (first, second)
+        })
+        .await;
+
+        assert!(
+            matches!(first, Ok(TaskOutcome::Completed(_))),
+            "first task completes"
+        );
+        assert!(
+            matches!(second, Ok(TaskOutcome::Completed(_))),
+            "second task completes"
+        );
+        assert_eq!(
+            invocations.lock().unwrap().len(),
+            3,
+            "only the calls within the run's limit ran"
+        );
+        assert_eq!(run.calls_per_tool_limit().calls_under("echo_tool"), 4);
+
+        let mut started = 0;
+        let mut refusals = Vec::new();
+        while let Ok(event) = announced.try_recv() {
+            match event {
+                crate::tool_call_observer::ToolEvent::CallStarted { tool_name, .. }
+                    if tool_name == test_rig::ECHO_TOOL_NAME =>
+                {
+                    started += 1;
+                }
+                crate::tool_call_observer::ToolEvent::CallCompleted {
+                    tool_name,
+                    result: aura_events::agent::ToolOutcome::Failure { error },
+                    ..
+                } if tool_name == test_rig::ECHO_TOOL_NAME => refusals.push(error),
+                _ => {}
+            }
+        }
+        assert_eq!(started, 4, "every call is announced, the refused one too");
+        assert_eq!(refusals.len(), 1, "{refusals:?}");
+        assert!(
+            refusals[0].contains("tool limit `echo_tool` allows 3 calls per run"),
+            "{}",
+            refusals[0]
         );
     }
 
