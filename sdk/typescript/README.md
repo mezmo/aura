@@ -16,9 +16,20 @@ The library uses only `fetch` and other web APIs at runtime, so it runs in Node 
 npm install
 npm run generate   # src/gen/ from the proto, with buf and protoc-gen-es from node_modules
 npm run build      # dist/
-npm run typecheck  # the library and the tests
+npm run typecheck  # the library, the tests and the example
 npm test           # the conformance cases
+npm run cases      # CASES.md, from a run of the conformance cases
 ```
+
+## Example
+
+`examples/terminal-chat.ts` is the Rust SDK's `terminal_chat` example written against this package. Each line typed is a prompt, and the answer prints as it is written. [Ctrl-C] cancels the run. Killed mid-answer and started again, it shows the rest of that answer, then picks the conversation up, from its place saved in `.aura-chat.json`. It offers the agent one client tool, the directory it runs in, and asks at the terminal for an approval a run waits on.
+
+```bash
+AURA_URL=http://localhost:8080 npm run example
+```
+
+The server needs the runtime service on (`AURA_RUNTIME_SERVICE=true`), and `[agent].enable_client_tools = true` for the tool. The example runs on Node, which strips its types, against `dist/`, which `npm run example` builds first.
 
 ## The conformance cases
 
@@ -26,6 +37,6 @@ Every wait the library makes, before a reopen, a start sent again or a stream fo
 
 `npm test` reads every case in `sdk/conformance/cases/` from the repo, so the cases are never copied. Each case runs against a stub Connect server in the test process, and the runner compares the results and the calls the server got as the Rust runner does (`crates/aura-sdk/tests/conformance/`).
 
-The test list `npm test` prints is the case list: each case passes, fails, or is skipped with its reason in its name. A case is skipped as `not ported yet` while any rule it names is not ported, with the claims that are not.
+The test list `npm test` prints is the case list: each case passes, fails, or is skipped with its reason in its name. `npm run cases` (`scripts/cases.mjs`) runs them and writes that list to `CASES.md`, by rule. A case is skipped as `not ported yet` while any rule it names is not ported, with the claims that are not.
 
 A case with `tls` runs against an `https` server whose CA the runner makes with the `openssl` command, so `openssl` must be on the `PATH`. A `fetch` client has no root store of its own, so for the case the runner sets the process's default one with `tls.setDefaultCACertificates`. What `fetch` cannot do is skipped with the reason: Node's `fetch` offers only HTTP/1.1, and a `fetch` client cannot read the root store to refuse an empty one when it is built (B25.3).

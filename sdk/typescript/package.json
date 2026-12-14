@@ -21,7 +21,9 @@
     "generate": "node scripts/generate.mjs",
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "example": "npm run build && node examples/terminal-chat.ts",
+    "cases": "node scripts/cases.mjs"
   },
   "dependencies": {
     "@bufbuild/protobuf": "^2.17.0",

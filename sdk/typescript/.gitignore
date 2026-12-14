@@ -1,2 +1,4 @@
 node_modules/
 dist/
+# The terminal-chat example's saved place, written where `npm run example` runs.
+.aura-chat.json
