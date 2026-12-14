@@ -23,8 +23,11 @@ use aura::session_store::{JournalEntry, JournalStore};
 #[cfg(feature = "session-store-sqlite")]
 use aura_events::agent::{AgentEvent, AgentEventPayload};
 #[cfg(feature = "session-store-sqlite")]
+use aura_events::claim::ClaimToken;
+#[cfg(feature = "session-store-sqlite")]
 use aura_events::run::{
-    DetachCause, LifecycleEvent, Liveness, ObserverKind, SessionEvent, SessionEventPayload,
+    DetachCause, LifecycleEvent, Liveness, ObserverId, ObserverKind, SessionEvent,
+    SessionEventPayload,
 };
 #[cfg(feature = "session-store-sqlite")]
 use aura_events::{
@@ -258,14 +261,29 @@ async fn configured_factory_runtime_replays_after_reopen() {
         assert_event(&event, expected, "a seeded event replayed after the reopen");
     }
 
+    // This process has not opened the session before and its journal holds
+    // events, so its opening journals a reset of the session's observers
+    // first.
+    let reset = next_event(&mut subscription).await;
+    assert_eq!(
+        reset.seq,
+        seq(4),
+        "the reset lands at the stored head plus one"
+    );
+    assert_eq!(reset.run_id, None, "the reset belongs to no run");
+    assert!(
+        matches!(
+            reset.payload,
+            SessionEventPayload::Lifecycle(LifecycleEvent::ObserversReset)
+        ),
+        "expected the observers' reset at seq 4, got {:?}",
+        reset.payload
+    );
+
     // The attach's clock and observer id are the runtime's. Everything
     // else is the session's stream shape.
     let attached = next_event(&mut subscription).await;
-    assert_eq!(
-        attached.seq,
-        seq(4),
-        "the attach lands at the stored head plus one"
-    );
+    assert_eq!(attached.seq, seq(5), "the attach lands after the reset");
     assert_eq!(
         attached.session_id, session,
         "the attach stays on the same session"
@@ -275,7 +293,7 @@ async fn configured_factory_runtime_replays_after_reopen() {
         SessionEventPayload::Lifecycle(LifecycleEvent::ObserverAttached { observer, .. }) => {
             observer.clone()
         }
-        other => panic!("expected the observer's attach at seq 4, got {other:?}"),
+        other => panic!("expected the observer's attach at seq 5, got {other:?}"),
     };
     assert_eq!(observer.kind, ObserverKind::Collecting);
     assert!(!observer.presence);
@@ -294,8 +312,8 @@ async fn configured_factory_runtime_replays_after_reopen() {
         .expect("the runtime's attach and detach reached the store");
     assert_eq!(
         head,
-        seq(5),
-        "the head is the seeded three plus the attach and the detach"
+        seq(6),
+        "the head is the seeded three plus the reset, the attach and the detach"
     );
 
     drop(store);
@@ -309,7 +327,7 @@ async fn configured_factory_runtime_replays_after_reopen() {
         session_id: session.clone(),
         run_id: Some(continuation_run()),
         id: SessionEventId::mint(),
-        seq: seq(6),
+        seq: seq(7),
         at: at(1_700_000_000_003),
         payload: SessionEventPayload::Lifecycle(LifecycleEvent::Started {
             agent: "sre".to_owned(),
@@ -331,7 +349,7 @@ async fn configured_factory_runtime_replays_after_reopen() {
         .expect("the append continues the stream at the captured head");
     assert_eq!(
         stored.seq,
-        seq(6),
+        seq(7),
         "the continuation lands at the head plus one"
     );
     let continuation = SessionEvent {
@@ -341,10 +359,14 @@ async fn configured_factory_runtime_replays_after_reopen() {
     assert_event(&stored, &continuation, "the continuation event as stored");
 
     let entries = handle
-        .read(&session, seq(1), seq(6), 64)
+        .read(&session, seq(1), seq(7), 64)
         .await
         .expect("the reopened store replays the whole session");
-    assert_eq!(entries.len(), 6, "the stream holds exactly the six events");
+    assert_eq!(
+        entries.len(),
+        7,
+        "the stream holds exactly the seven events"
+    );
     let mut expected_seq = SequenceNumber::FIRST;
     for entry in &entries {
         assert_eq!(
@@ -356,8 +378,8 @@ async fn configured_factory_runtime_replays_after_reopen() {
     }
     assert_eq!(
         expected_seq,
-        seq(7),
-        "the six events run from 1 through 6 with no gap"
+        seq(8),
+        "the seven events run from 1 through 7 with no gap"
     );
 
     for (entry, expected) in entries.iter().zip(&seeded) {
@@ -370,8 +392,13 @@ async fn configured_factory_runtime_replays_after_reopen() {
         assert_event(event, expected, "a seeded event after both reopens");
     }
 
-    let JournalEntry::Event(persisted_attach) = &entries[3] else {
-        panic!("the attach event came back undecodable at seq 4");
+    let JournalEntry::Event(persisted_reset) = &entries[3] else {
+        panic!("the reset came back undecodable at seq 4");
+    };
+    assert_event(persisted_reset, &reset, "the reset the runtime appended");
+
+    let JournalEntry::Event(persisted_attach) = &entries[4] else {
+        panic!("the attach event came back undecodable at seq 5");
     };
     assert_event(
         persisted_attach,
@@ -379,10 +406,10 @@ async fn configured_factory_runtime_replays_after_reopen() {
         "the attach event the runtime appended",
     );
 
-    let JournalEntry::Event(persisted_detach) = &entries[4] else {
-        panic!("the detach event came back undecodable at seq 5");
+    let JournalEntry::Event(persisted_detach) = &entries[5] else {
+        panic!("the detach event came back undecodable at seq 6");
     };
-    assert_eq!(persisted_detach.seq, seq(5));
+    assert_eq!(persisted_detach.seq, seq(6));
     assert_eq!(persisted_detach.session_id, session);
     assert_eq!(
         persisted_detach.run_id, None,
@@ -396,17 +423,230 @@ async fn configured_factory_runtime_replays_after_reopen() {
             assert_eq!(gone, &observer, "the same observer leaves as arrived");
             assert_eq!(*because, DetachCause::Released);
         }
-        other => panic!("expected the observer's detach at seq 5, got {other:?}"),
+        other => panic!("expected the observer's detach at seq 6, got {other:?}"),
     }
 
-    let JournalEntry::Event(persisted_last) = &entries[5] else {
-        panic!("the continuation event came back undecodable at seq 6");
+    let JournalEntry::Event(persisted_last) = &entries[6] else {
+        panic!("the continuation event came back undecodable at seq 7");
     };
     assert_event(
         persisted_last,
         &continuation,
         "the continuation event after the reopen",
     );
+}
+
+/// A short name for the given event, as the restart tests compare them.
+#[cfg(feature = "session-store-sqlite")]
+fn kind(event: &SessionEvent) -> &'static str {
+    match &event.payload {
+        SessionEventPayload::Lifecycle(LifecycleEvent::ObserverAttached { .. }) => {
+            "observer_attached"
+        }
+        SessionEventPayload::Lifecycle(LifecycleEvent::ObserverDetached { .. }) => {
+            "observer_detached"
+        }
+        SessionEventPayload::Lifecycle(LifecycleEvent::ObserversReset) => "observers_reset",
+        _ => "other",
+    }
+}
+
+#[cfg(feature = "session-store-sqlite")]
+fn kinds(events: &[Arc<SessionEvent>]) -> Vec<&'static str> {
+    events.iter().map(|event| kind(event)).collect()
+}
+
+/// The holders of the session's claim as a reader folds them from the given
+/// events alone: each claiming attach joins, each detach leaves, and a reset
+/// leaves none.
+#[cfg(feature = "session-store-sqlite")]
+fn claim_holders_folded_from(events: &[Arc<SessionEvent>]) -> Vec<ObserverId> {
+    let mut holders = Vec::new();
+    for event in events {
+        let SessionEventPayload::Lifecycle(lifecycle) = &event.payload else {
+            continue;
+        };
+        match lifecycle {
+            LifecycleEvent::ObserverAttached { observer, .. }
+                if observer.kind == ObserverKind::Claiming =>
+            {
+                holders.push(observer.id.clone());
+            }
+            LifecycleEvent::ObserverDetached { observer, .. } => {
+                holders.retain(|holder| *holder != observer.id);
+            }
+            LifecycleEvent::ObserversReset => holders.clear(),
+            _ => {}
+        }
+    }
+    holders
+}
+
+/// The session's whole journal as a new connection to the database file
+/// reads it.
+#[cfg(feature = "session-store-sqlite")]
+async fn journal_from_a_new_connection(
+    dir: &tempfile::TempDir,
+    session: &SessionId,
+) -> Vec<Arc<SessionEvent>> {
+    let store = build_session_store(&sqlite_config(dir))
+        .await
+        .expect("the sqlite store opens over the same database file");
+    let journals = store.journals();
+    let newest = journals
+        .latest(session)
+        .await
+        .expect("the store reads the session's head")
+        .expect("the session's journal holds events");
+    journals
+        .read(session, SequenceNumber::FIRST, newest, 64)
+        .await
+        .expect("the store reads the session's journal")
+        .into_iter()
+        .map(|entry| match entry {
+            JournalEntry::Event(event) => event,
+            other => panic!("an entry the store cannot decode sat at {}", other.seq()),
+        })
+        .collect()
+}
+
+/// A runtime over a new connection to the database file, as a server
+/// process builds one, with no agent config. Its run store is the new
+/// connection's, in memory as on every backend.
+#[cfg(feature = "session-store-sqlite")]
+async fn process_over_the_file(
+    dir: &tempfile::TempDir,
+) -> (
+    Arc<dyn aura_web_server::session_store::SessionStore>,
+    Arc<aura::runtime::AgentRuntime>,
+) {
+    let store = build_session_store(&sqlite_config(dir))
+        .await
+        .expect("the sqlite store opens over the database file");
+    let runtime = build_runtime(
+        &Arc::new(Vec::new()),
+        None,
+        &PendingApprovals::new(),
+        None,
+        &store,
+    );
+    (store, runtime)
+}
+
+/// A process that claims the given session and then stops without warning,
+/// and the holder of its claim. It writes no detach: its runtime goes before
+/// the claim's subscription, so the subscription's drop finds no runtime to
+/// write one through, as a process that stopped writes none. Its connection
+/// to the database file is closed once it is gone.
+#[cfg(feature = "session-store-sqlite")]
+async fn claim_and_stop_without_warning(
+    dir: &tempfile::TempDir,
+    session: &SessionId,
+) -> ObserverId {
+    let (store, runtime) = process_over_the_file(dir).await;
+    let connection = Arc::downgrade(&store.journals());
+    let claim = runtime
+        .attach(session, Attach::claiming(ClaimToken::mint()))
+        .await
+        .expect("the claim on a fresh session is granted");
+    let holder = claim.observer().id.clone();
+
+    drop(runtime);
+    drop(claim);
+    drop(store);
+    assert!(
+        connection.upgrade().is_none(),
+        "the stopped process still holds its connection to the database file"
+    );
+    holder
+}
+
+/// A process that stops while a client holds a session's claim writes no
+/// detach. The process started after it, over a new connection to the same
+/// database file, journals a reset before its own first write, so the
+/// journal alone folds to the new claim's holder, and the new claim is
+/// granted.
+#[cfg(feature = "session-store-sqlite")]
+#[tokio::test]
+async fn a_restarted_runtime_journals_that_no_earlier_observer_is_attached() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = session();
+    let holder_before_restart = claim_and_stop_without_warning(&dir, &session).await;
+
+    let (_store, after_restart) = process_over_the_file(&dir).await;
+    let claim_after_restart = after_restart
+        .attach(&session, Attach::claiming(ClaimToken::mint()))
+        .await
+        .expect("the claim is granted");
+    let holder_after_restart = claim_after_restart.observer().id.clone();
+    assert_eq!(
+        after_restart.claimant(&session).as_ref(),
+        Some(&holder_after_restart)
+    );
+
+    let events = journal_from_a_new_connection(&dir, &session).await;
+    assert_eq!(
+        kinds(&events),
+        ["observer_attached", "observers_reset", "observer_attached"]
+    );
+    assert_eq!(events[1].run_id, None, "the reset names no run");
+    assert_eq!(
+        claim_holders_folded_from(&events[..1]),
+        [holder_before_restart],
+        "the journal folds to the stopped process's claim before the reset"
+    );
+    assert_eq!(
+        claim_holders_folded_from(&events),
+        [holder_after_restart],
+        "the journal alone folds to the claim held after the restart"
+    );
+    drop(claim_after_restart);
+}
+
+/// A session the restarted process opened, journaling its reset, and then
+/// let go, is opened again with no second reset: this process journaled its
+/// own detaches.
+#[cfg(feature = "session-store-sqlite")]
+#[tokio::test]
+async fn a_second_opening_after_the_session_is_let_go_journals_no_second_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = session();
+    claim_and_stop_without_warning(&dir, &session).await;
+
+    let (_store, after_restart) = process_over_the_file(&dir).await;
+    let first_claim = after_restart
+        .attach(&session, Attach::claiming(ClaimToken::mint()))
+        .await
+        .expect("the claim is granted");
+    tokio::time::timeout(READ_DEADLINE, first_claim.detach())
+        .await
+        .expect("the claim's detach never reached the session's stream");
+    tokio::time::timeout(READ_DEADLINE, async {
+        while after_restart.observer_counts(&session).is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the runtime never let the session go");
+    let second_claim = after_restart
+        .attach(&session, Attach::claiming(ClaimToken::mint()))
+        .await
+        .expect("the second claim is granted");
+    let holder = second_claim.observer().id.clone();
+
+    let events = journal_from_a_new_connection(&dir, &session).await;
+    assert_eq!(
+        kinds(&events),
+        [
+            "observer_attached",
+            "observers_reset",
+            "observer_attached",
+            "observer_detached",
+            "observer_attached"
+        ]
+    );
+    assert_eq!(claim_holders_folded_from(&events), [holder]);
+    drop(second_claim);
 }
 
 /// The path could never open, so a factory that tried the filesystem

@@ -288,6 +288,7 @@ mod tests {
             )),
             SessionEventPayload::Lifecycle(LifecycleEvent::Queued),
             SessionEventPayload::Lifecycle(LifecycleEvent::ClaimsExhausted),
+            SessionEventPayload::Lifecycle(LifecycleEvent::ObserversReset),
             finished(),
         ];
         let mut names = Vec::new();
@@ -304,6 +305,7 @@ mod tests {
                 "usage_recorded",
                 "queued",
                 "claims_exhausted",
+                "observers_reset",
                 "finished"
             ]
         );

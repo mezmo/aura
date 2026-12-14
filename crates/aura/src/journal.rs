@@ -159,6 +159,7 @@ pub(crate) enum JournalEventKind {
     ObserverAttached,
     ObserverDetached,
     ClaimsExhausted,
+    ObserversReset,
     LivenessDecided,
     /// A lifecycle event this binary has no kind for.
     UnlistedLifecycleEvent,
@@ -180,6 +181,7 @@ impl JournalEventKind {
             | Self::Started
             | Self::AgentOutput
             | Self::ObserverAttached
+            | Self::ObserversReset
             | Self::LivenessDecided
             | Self::UnlistedLifecycleEvent => false,
         }
@@ -200,6 +202,7 @@ impl JournalEventKind {
             | Self::Started
             | Self::AgentOutput
             | Self::ObserverAttached
+            | Self::ObserversReset
             | Self::LivenessDecided
             | Self::UnlistedLifecycleEvent => false,
         }
@@ -222,6 +225,7 @@ impl JournalEventKind {
             LifecycleEvent::ObserverAttached { .. } => Self::ObserverAttached,
             LifecycleEvent::ObserverDetached { .. } => Self::ObserverDetached,
             LifecycleEvent::ClaimsExhausted => Self::ClaimsExhausted,
+            LifecycleEvent::ObserversReset => Self::ObserversReset,
             LifecycleEvent::LivenessDecided { .. } => Self::LivenessDecided,
             LifecycleEvent::StopRequested { .. } => Self::StopRequested,
             // `LifecycleEvent` is `#[non_exhaustive]`; its endings are

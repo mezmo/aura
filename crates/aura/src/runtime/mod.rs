@@ -25,6 +25,7 @@ mod history;
 mod idempotency;
 mod lanes;
 mod observe;
+mod opening;
 mod otel;
 mod prepare;
 mod projection;
@@ -39,7 +40,7 @@ mod task;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
@@ -59,7 +60,7 @@ use crate::conversation::Conversation;
 use crate::hitl::PendingApprovals;
 use crate::journal::{
     self, Cursor, EmittedEvent, JournalEventKind, JournalItem, JournalSubscription, PendingAppend,
-    RefusedWrite, SessionJournal, SessionRefusals,
+    RefusedWrite, SessionRefusals,
 };
 use crate::session_store::{
     InMemoryJournalStore, InMemoryRunStore, InMemorySkillInvocationStore, JournalEntry,
@@ -67,16 +68,16 @@ use crate::session_store::{
     SessionRuns, SessionStoreError, SkillInvocationStore,
 };
 
-use broadcasts::{Broadcasts, RuntimeProjection};
+use broadcasts::Broadcasts;
 use claim_key::ClaimKey;
 use idempotency::{IdempotencyKeyReservation, IdempotencyKeyReservations};
-use projection::RunProjection;
+use opening::SessionOpening;
 
 pub use crate::conversation::RunSession;
 pub use broadcasts::{BroadcastEvents, BroadcastItem, LIFECYCLE_CAPACITY, RUN_EVENTS_CAPACITY};
 pub use follow::{FollowedRun, FollowedRunItem};
+use observe::AttachingObserver;
 pub use observe::{Attach, AttachError, ObserverCounts, Subscription};
-use observe::{AttachingObserver, ObserverProjection};
 pub use otel::record_ending;
 #[cfg(feature = "test-support")]
 pub use prepare::AgentForRun;
@@ -150,6 +151,11 @@ struct Shared {
     closed_sessions: Mutex<HashMap<SessionId, SessionStoreError>>,
     /// The idempotency keys of starts not yet accepted or refused.
     idempotency_keys: IdempotencyKeyReservations,
+    /// The sessions this process has opened.
+    sessions_this_process_opened: Mutex<HashSet<SessionId>>,
+    /// The sessions whose journal is being opened, each with the signal that
+    /// its opening is over.
+    sessions_being_opened: Mutex<HashMap<SessionId, CancellationToken>>,
 }
 
 impl AgentRuntime {
@@ -195,6 +201,8 @@ impl AgentRuntime {
                 claim_key: ClaimKey::new(),
                 closed_sessions: Mutex::new(HashMap::new()),
                 idempotency_keys: IdempotencyKeyReservations::default(),
+                sessions_this_process_opened: Mutex::new(HashSet::new()),
+                sessions_being_opened: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -1595,69 +1603,53 @@ impl Shared {
     /// Otherwise a slow store would hold up a drain, and every start on
     /// other sessions.
     ///
-    /// After opening, the lock is taken again and both checks run again. A
-    /// drain may have begun in the meantime. Another start may also have
-    /// opened the session, and then its journal is used and this one is
-    /// dropped.
+    /// One opening of a session's journal runs at a time, on a task of its
+    /// own that adds the session's record (see `begin_opening`). The start
+    /// or attach that begins it waits, without the lock, for its outcome:
+    /// once it has added the record, the start or attach begins again and
+    /// finds the session, and a refusal refuses it. Another that needs the
+    /// session meanwhile waits until that opening is over, and then begins
+    /// again: it finds the session that opening added, or opens it itself
+    /// when that opening failed. The wait ends at shutdown. A start or
+    /// attach that goes away while it waits leaves the opening to run to its
+    /// end.
     ///
-    /// A reopened record takes over the fenced one's state (see
-    /// `SessionRecord::reopening`), and cancelling the fenced record's
-    /// `superseded` moves its subscriptions to the new journal. The records
-    /// are swapped under the sessions lock, so a failed open changes nothing
-    /// and a concurrent detach lands on exactly one record.
+    /// The first time this process opens a session whose journal holds
+    /// events, the opening journals an `ObserversReset` before anything else
+    /// (see `journal_observers_reset_on_first_opening`). If the store refuses
+    /// it, the start or attach that began the opening is refused with the
+    /// store's refusal and the session is not added, so the next opening
+    /// tries it again.
     async fn admit(
         self: &Arc<Self>,
         id: &SessionId,
     ) -> Result<(MutexGuard<'_, ()>, Arc<SessionRecord>), Refused> {
-        let admitted = self.lock_admission();
-        if self.draining.load(Ordering::Acquire) {
-            return Err(Refused::ShuttingDown);
-        }
-        if let Some(refusal) = self.refusal_of_closed_session(id) {
-            return Err(Refused::Store(refusal));
-        }
-        if let Some(session) = self.usable_session(id) {
-            return Ok((admitted, session));
-        }
-        drop(admitted);
-
-        let journal = SessionJournal::open(
-            id.clone(),
-            Arc::clone(&self.journal_store),
-            Box::new(RuntimeProjection::new(
-                self,
-                ObserverProjection::new(self),
-                RunProjection::new(self),
-                self.broadcasts.clone(),
-            )),
-        )
-        .await?;
-
-        let admitted = self.lock_admission();
-        if self.draining.load(Ordering::Acquire) {
-            return Err(Refused::ShuttingDown);
-        }
-        if let Some(refusal) = self.refusal_of_closed_session(id) {
-            return Err(Refused::Store(refusal));
-        }
-        if let Some(session) = self.usable_session(id) {
-            return Ok((admitted, session));
-        }
-        let mut sessions = self.lock_sessions();
-        let fenced = sessions.get(id).cloned();
-        let session = Arc::new(match &fenced {
-            Some(fenced) => {
-                tracing::info!(session_id = %id, "another writer fenced the session's journal; reopening it");
-                SessionRecord::reopening(fenced, journal)
+        loop {
+            let admitted = self.lock_admission();
+            if self.draining.load(Ordering::Acquire) {
+                return Err(Refused::ShuttingDown);
             }
-            None => SessionRecord::new(id.clone(), journal),
-        });
-        sessions.insert(id.clone(), Arc::clone(&session));
-        drop(sessions);
-        if let Some(fenced) = fenced {
-            fenced.superseded.cancel();
+            if let Some(refusal) = self.refusal_of_closed_session(id) {
+                return Err(Refused::Store(refusal));
+            }
+            if let Some(session) = self.usable_session(id) {
+                return Ok((admitted, session));
+            }
+            let opening = self.begin_opening(id);
+            drop(admitted);
+            match opening {
+                SessionOpening::Begun { outcome } => match outcome.await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(refused)) => return Err(refused),
+                    Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+                    Err(_) => return Err(Refused::ShuttingDown),
+                },
+                SessionOpening::AlreadyUnderWay { over } => tokio::select! {
+                    () = over.cancelled() => {}
+                    () = self.shut_down.cancelled() => return Err(Refused::ShuttingDown),
+                },
+            }
         }
-        Ok((admitted, session))
     }
 
     /// The session `id`, if this process holds it and can keep using its

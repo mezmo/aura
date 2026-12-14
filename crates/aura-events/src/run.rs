@@ -409,6 +409,9 @@ pub enum LifecycleEvent {
     /// The last claiming observer detached.
     ClaimsExhausted,
 
+    /// No observer attached before this event is attached any more.
+    ObserversReset,
+
     LivenessDecided {
         policy: LivenessPolicy,
     },
@@ -948,6 +951,7 @@ mod tests {
                 because: DetachCause::Displaced,
             },
             LifecycleEvent::ClaimsExhausted,
+            LifecycleEvent::ObserversReset,
             LifecycleEvent::Queued,
             LifecycleEvent::LivenessDecided {
                 policy: LivenessPolicy::Park,
@@ -1056,6 +1060,30 @@ mod tests {
             parsed.payload,
             SessionEventPayload::Lifecycle(LifecycleEvent::ClaimsExhausted)
         ));
+    }
+
+    /// The reset of a session's observers is its tag alone, and names no
+    /// run.
+    #[test]
+    fn observers_reset_carries_only_its_tag() {
+        let reset = envelope(
+            2,
+            None,
+            SessionEventPayload::Lifecycle(LifecycleEvent::ObserversReset),
+        );
+        let json = serde_json::to_value(&reset).unwrap();
+        assert_eq!(
+            json["payload"],
+            json!({ "kind": "lifecycle", "event": { "type": "observers_reset" } })
+        );
+        assert_eq!(json.get("run_id"), None);
+
+        let parsed: SessionEvent = serde_json::from_value(json).unwrap();
+        assert!(matches!(
+            parsed.payload,
+            SessionEventPayload::Lifecycle(LifecycleEvent::ObserversReset)
+        ));
+        assert!(!parsed.ends_run());
     }
 
     /// The cancel cause flattens under the event the way a tool outcome
@@ -1657,6 +1685,7 @@ mod tests {
                 because: DetachCause::Released,
             },
             LifecycleEvent::ClaimsExhausted,
+            LifecycleEvent::ObserversReset,
             LifecycleEvent::LivenessDecided {
                 policy: LivenessPolicy::Continue,
             },
@@ -1721,6 +1750,7 @@ mod tests {
                 because: DetachCause::Released,
             },
             LifecycleEvent::ClaimsExhausted,
+            LifecycleEvent::ObserversReset,
             LifecycleEvent::Queued,
             LifecycleEvent::LivenessDecided {
                 policy: LivenessPolicy::Continue,

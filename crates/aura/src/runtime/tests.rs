@@ -51,6 +51,7 @@ mod introspect;
 mod lanes;
 mod lifecycle;
 mod observe;
+mod observers_reset;
 mod queue;
 mod refusals;
 mod starts;
@@ -868,6 +869,7 @@ fn payload_kind(payload: &SessionEventPayload) -> &'static str {
             LifecycleEvent::ObserverAttached { .. } => "observer_attached",
             LifecycleEvent::ObserverDetached { .. } => "observer_detached",
             LifecycleEvent::ClaimsExhausted => "claims_exhausted",
+            LifecycleEvent::ObserversReset => "observers_reset",
             LifecycleEvent::StopRequested { .. } => "stop_requested",
             _ => "lifecycle",
         },
@@ -2582,7 +2584,8 @@ async fn a_stalled_journal_store_does_not_block_other_starts_or_a_drain() {
 }
 
 /// Two starts racing to open the same new session admit one run between
-/// them; the other is refused for that run.
+/// them; the other is refused for that run. One opens the session's journal,
+/// and the other waits for it and finds the session it opened.
 #[tokio::test(start_paused = true)]
 async fn two_starts_racing_on_a_new_session_admit_one_run() {
     let (h, journals, gate) = harness_stalling_on("new", vec![Prepared::Fake(Vec::new())]);
@@ -2591,10 +2594,17 @@ async fn two_starts_racing_on_a_new_session_admit_one_run() {
         tokio::spawn(async move { runtime.start(on_session("new", "q")).await })
     };
     let (first, second) = (start(), start());
-    eventually("both starts are opening the session's journal", || {
-        journals.stalled.load(Ordering::SeqCst) == 2
+    eventually("a start is opening the session's journal", || {
+        journals.stalled.load(Ordering::SeqCst) == 1
     })
     .await;
+    // Lets the other start reach its wait for the opening.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(
+        journals.stalled.load(Ordering::SeqCst),
+        1,
+        "the other start waits for the opening rather than opening the journal too"
+    );
 
     gate.notify_waiters();
     let (first, second) = (first.await.unwrap(), second.await.unwrap());

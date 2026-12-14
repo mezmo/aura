@@ -172,6 +172,7 @@ impl RunFacts {
                 LifecycleEvent::ObserverAttached { .. }
                 | LifecycleEvent::ObserverDetached { .. }
                 | LifecycleEvent::ClaimsExhausted
+                | LifecycleEvent::ObserversReset
                 | LifecycleEvent::LivenessDecided { .. }
                 | LifecycleEvent::Unknown => false,
                 // A lifecycle event this build does not know only moves the

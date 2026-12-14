@@ -12,7 +12,9 @@
 //! events and of the detaches that have happened: an observer joins it when
 //! its `ObserverAttached` lands (see [`ObserverProjection`]), and leaves it
 //! when its subscription is dropped or detached, before its
-//! `ObserverDetached`, recorded as [`DetachCause::Released`], is written.
+//! `ObserverDetached`, recorded as [`DetachCause::Released`], is written. An
+//! `ObserversReset` empties it, so a reader of the journal folds the
+//! observers from the last one.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -554,18 +556,23 @@ impl ObserverProjection {
     /// writes the set's attendance onto the session's live run. It runs
     /// inside the journal's serialization of appends, so the attach that
     /// checked the claim under the journal's lock (see `write_attach`) is in
-    /// the set before any other attach checks it. Any other event changes
-    /// nothing here: a detach takes its observer off the set under the same
-    /// lock, just before its event is written (see `Shared::record_detach`).
-    /// A claiming attach with no hash, or one the set refuses, is logged and
-    /// left out.
+    /// the set before any other attach checks it. An `ObserversReset` empties
+    /// the set, and writes the empty set's attendance onto the live run. Any
+    /// other event changes nothing here: a detach takes its observer off the
+    /// set under the same lock, just before its event is written (see
+    /// `Shared::record_detach`). A claiming attach with no hash, or one the
+    /// set refuses, is logged and left out.
     pub(super) fn apply(&self, event: &SessionEvent) {
-        let SessionEventPayload::Lifecycle(LifecycleEvent::ObserverAttached {
-            observer,
-            claim_token_hash,
-        }) = &event.payload
-        else {
-            return;
+        let (observer, claim_token_hash) = match &event.payload {
+            SessionEventPayload::Lifecycle(LifecycleEvent::ObserverAttached {
+                observer,
+                claim_token_hash,
+            }) => (observer, claim_token_hash),
+            SessionEventPayload::Lifecycle(LifecycleEvent::ObserversReset) => {
+                self.reset_observers(&event.session_id);
+                return;
+            }
+            _ => return,
         };
         let Some(shared) = self.shared.upgrade() else {
             return;
@@ -588,6 +595,26 @@ impl ObserverProjection {
             return;
         }
         // A run whose stream has ended is past what the observer declares.
+        if let Some(live) = state.live.as_ref().filter(|live| live.stoppable()) {
+            live.mirror(state.observers.attendance());
+        }
+    }
+
+    /// Empties the observer set of the given session, when this process
+    /// holds it, and writes the empty set's attendance onto its live run.
+    fn reset_observers(&self, session: &SessionId) {
+        let Some(shared) = self.shared.upgrade() else {
+            return;
+        };
+        // Taken as `apply` takes them, so the set emptied is the one the
+        // session has.
+        let sessions = shared.lock_sessions();
+        let Some(record) = sessions.get(session).cloned() else {
+            return;
+        };
+        let mut state = record.lock();
+        drop(sessions);
+        state.observers = ObserverSet::default();
         if let Some(live) = state.live.as_ref().filter(|live| live.stoppable()) {
             live.mirror(state.observers.attendance());
         }

@@ -843,11 +843,12 @@ fn ask_for_handoff_when_idle(last_ask: &mut Option<(Option<RunId>, Instant)>) {
 }
 
 /// The count of claiming observers after the given event, starting from
-/// the count before it.
+/// the count before it. A reset of the session's observers leaves none.
 ///
 /// `None` when the event does not change a claim.
 fn claimants_after(event: &SessionEvent, claimants: usize) -> Option<usize> {
     match &event.payload {
+        SessionEventPayload::Lifecycle(LifecycleEvent::ObserversReset) => Some(0),
         SessionEventPayload::Lifecycle(LifecycleEvent::ObserverAttached { observer, .. })
             if observer.kind == ObserverKind::Claiming =>
         {
@@ -1328,5 +1329,21 @@ mod tests {
             claimants_after(&observer_event("observer_attached", "collecting"), 1),
             None
         );
+    }
+
+    /// A reset of the session's observers leaves no claimant, whatever the
+    /// count before it.
+    #[test]
+    fn a_reset_of_the_observers_leaves_no_claimant() {
+        let reset: SessionEvent = serde_json::from_value(json!({
+            "session_id": "cs_1",
+            "id": "0193b1a0-0000-7000-8000-000000000001",
+            "seq": 7,
+            "at": 1_765_195_200_000_u64,
+            "payload": { "kind": "lifecycle", "event": { "type": "observers_reset" } },
+        }))
+        .expect("a session event");
+        assert_eq!(claimants_after(&reset, 2), Some(0));
+        assert_eq!(claimants_after(&reset, 0), Some(0));
     }
 }

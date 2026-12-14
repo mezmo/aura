@@ -149,4 +149,11 @@ mod tests {
             Some("a claiming observer attached, someone present")
         );
     }
+
+    #[test]
+    fn a_reset_of_the_observers_has_no_note() {
+        let event = lifecycle_event(serde_json::json!({ "type": "observers_reset" }));
+        assert_eq!(lifecycle_note(&event, NoteScope::Turn), None);
+        assert_eq!(lifecycle_note(&event, NoteScope::Watch), None);
+    }
 }
