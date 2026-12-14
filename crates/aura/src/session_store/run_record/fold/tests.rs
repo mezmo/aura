@@ -77,6 +77,7 @@ fn accepted_event() -> LifecycleEvent {
         liveness: Liveness::default(),
         lane: None,
         metadata: RunMetadata::default(),
+        idempotency_key: None,
         prompt: String::new(),
         history: Vec::new(),
     }
@@ -177,6 +178,7 @@ fn details_at_acceptance(run_id: RunId, accepted: &SessionEvent) -> RunDetails {
         pending_approvals: Vec::new(),
         checkpoint: None,
         metadata: RunMetadata::default(),
+        idempotency_key: None,
     }
 }
 
@@ -661,6 +663,7 @@ fn an_accepted_event_on_a_plain_session_starts_the_run_preparing() {
             liveness,
             lane: None,
             metadata: thread_metadata(),
+            idempotency_key: Some("retry-1".parse().unwrap()),
             prompt: String::new(),
             history: Vec::new(),
         },
@@ -683,6 +686,7 @@ fn an_accepted_event_on_a_plain_session_starts_the_run_preparing() {
                 pending_approvals: Vec::new(),
                 checkpoint: None,
                 metadata: thread_metadata(),
+                idempotency_key: Some("retry-1".parse().unwrap()),
             }
         )
     );
@@ -708,6 +712,7 @@ fn an_accepted_event_on_a_lane_starts_the_run_on_that_lane() {
             RunMetadata::default(),
             String::new(),
             Vec::new(),
+            None,
         ),
     );
 
@@ -771,6 +776,7 @@ fn an_accepted_event_naming_a_lane_past_the_cap_starts_no_facts() {
                 number: cap,
             }),
             metadata: RunMetadata::default(),
+            idempotency_key: None,
             prompt: String::new(),
             history: Vec::new(),
         },
@@ -811,6 +817,7 @@ fn an_accepted_event_naming_a_lane_of_another_session_starts_no_facts() {
                 liveness: Liveness::default(),
                 lane: Some(lane_two.clone()),
                 metadata: RunMetadata::default(),
+                idempotency_key: None,
                 prompt: String::new(),
                 history: Vec::new(),
             },
@@ -906,6 +913,7 @@ fn a_later_accepted_event_changes_nothing() {
             },
             lane: None,
             metadata: thread_metadata(),
+            idempotency_key: None,
             prompt: String::new(),
             history: Vec::new(),
         },

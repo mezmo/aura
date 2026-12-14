@@ -27,13 +27,14 @@ use std::time::Duration;
 use aura::claim_token_from_headers;
 use aura::journal::{Cursor, JournalItem, JournalSubscription};
 use aura::runtime::{
-    AttachError, Caller, RunQuery, RunSnapshot, RunTarget, SessionQuery, StartError, StartRun,
-    StopOutcome, WhenBusy,
+    AcceptedStart, AttachError, Caller, RunQuery, RunSnapshot, RunTarget, SessionQuery, StartError,
+    StartRun, StopOutcome, WhenBusy,
 };
 use aura::session_store::SessionStoreError;
 use aura_events::claim::{ClaimToken, MalformedClaimToken};
 use aura_events::events_stream::StreamClosingReason;
-use aura_events::header_names::CLAIM_TOKEN;
+use aura_events::header_names::{CLAIM_TOKEN, IDEMPOTENCY_KEY};
+use aura_events::idempotency::MalformedIdempotencyKey;
 use aura_events::run::{CancelCause, Liveness, LivenessPolicy, SessionEvent, SessionEventRef};
 use aura_events::{RunId, SequenceNumber, SessionId};
 use axum::body::{Body, HttpBody as _};
@@ -57,7 +58,7 @@ use events::EventsRoute;
 pub use wire::{
     CancelRunRequest, ListRunsQuery, ListRunsResponse, ListSessionsQuery, ListSessionsResponse,
     MetadataInput, RunEventsQuery, RunMetadataError, RunSummary, RunTimeout, SessionEventsQuery,
-    SessionSummary, StartRunRequest, metadata_from_headers,
+    SessionSummary, StartRunRequest, idempotency_key_from_headers, metadata_from_headers,
 };
 
 /// The last event a reader saw on a session's stream, and whether the
@@ -347,15 +348,20 @@ async fn list_runs(
 ///   before anything else is read. A token sent goes on the start that
 ///   [`start_for_request`] makes, which lets the run start on a session
 ///   whose claim it holds.
+/// - An `Idempotency-Key` header that is not a key, or is sent twice, gets
+///   [`refused_idempotency_key`]'s 400, before the body is read. A key sent
+///   goes on the start.
 /// - A bad body gets the error [`refused_body`] gives.
 /// - [`start_for_request`] turns the body into a start. An unknown agent
 ///   gets [`no_agent`]'s 400, and any other problem gets
 ///   [`PrepareError::into_http_response`].
 /// - The start goes to
 ///   [`AgentRuntime::start_accepted`](aura::runtime::AgentRuntime::start_accepted).
-///   On success the response is 202 with the run's [`RunSummary`], and the
-///   run id goes on the request's span as `http.request_id`. From then on
-///   the caller can read, follow or cancel the run.
+///   On success the response is 202 with the run's [`RunSummary`], or 200
+///   with the summary of the run an earlier start with the same key
+///   started, and the run id goes on the request's span as
+///   `http.request_id`. From then on the caller can read, follow or cancel
+///   the run.
 /// - If the runtime refuses the start, the refusal is recorded on the run's
 ///   span and the response comes from [`refused_start`].
 ///
@@ -365,19 +371,25 @@ async fn list_runs(
 async fn start_run(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    request: Result<Json<StartRunRequest>, JsonRejection>,
+    request: Request,
 ) -> Response {
     let claim_token = match claim_token_from_headers(&headers) {
         Ok(token) => token,
         Err(malformed) => return refused_claim_token(malformed),
     };
-    let Json(request) = match request {
+    let idempotency_key = match idempotency_key_from_headers(&headers) {
+        Ok(key) => key,
+        Err(malformed) => return refused_idempotency_key(malformed),
+    };
+    // The body is read only here, once both headers have been checked.
+    let Json(request) = match Json::<StartRunRequest>::from_request(request, &()).await {
         Ok(request) => request,
         Err(rejection) => return refused_body(&rejection),
     };
     let start = match start_for_request(&state, &headers, request) {
         Ok(start) => StartRun {
             claim_token,
+            idempotency_key,
             ..start
         },
         Err(PrepareError::NotFound(name)) => return no_agent(&name),
@@ -391,13 +403,18 @@ async fn start_run(
     let accepted =
         tracing::Instrument::instrument(state.runtime.start_accepted(start), run_span.clone());
     match accepted.await {
-        Ok(snapshot) => {
+        Ok(accepted) => {
+            let status = match &accepted {
+                AcceptedStart::Started(_) => StatusCode::ACCEPTED,
+                AcceptedStart::FoundByKey(_) => StatusCode::OK,
+            };
+            let snapshot = accepted.into_snapshot();
             aura::logging::set_span_attribute(
                 &tracing::Span::current(),
                 "http.request_id",
                 snapshot.facts().run().run_id.to_string(),
             );
-            (StatusCode::ACCEPTED, Json(RunSummary::from(&snapshot))).into_response()
+            (status, Json(RunSummary::from(&snapshot))).into_response()
         }
         Err(refused) => {
             record_refused_start(&run_span, &refused);
@@ -487,6 +504,7 @@ fn start_for_request(
         }),
         metadata,
         claim_token: None,
+        idempotency_key: None,
         when_busy: when_busy.map_or(WhenBusy::Refuse, WhenBusy::from),
         span: agent_stream_span(),
     })
@@ -859,6 +877,16 @@ fn refused_claim_token(malformed: MalformedClaimToken) -> Response {
     error_response(
         StatusCode::BAD_REQUEST,
         format!("`{CLAIM_TOKEN}`: {malformed}"),
+        "invalid_request_error",
+    )
+}
+
+/// The 400 for an `Idempotency-Key` header that is not a key or is sent
+/// more than once. The message never repeats the value.
+fn refused_idempotency_key(malformed: MalformedIdempotencyKey) -> Response {
+    error_response(
+        StatusCode::BAD_REQUEST,
+        format!("`{IDEMPOTENCY_KEY}`: {malformed}, sent once"),
         "invalid_request_error",
     )
 }

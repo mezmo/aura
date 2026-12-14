@@ -388,6 +388,7 @@ mod tests {
             pending_approvals: Vec::new(),
             checkpoint: None,
             metadata: RunMetadata::default(),
+            idempotency_key: None,
         }
     }
 

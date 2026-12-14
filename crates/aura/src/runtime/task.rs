@@ -32,6 +32,7 @@ use crate::streaming::{RunOptions, StreamingAgent, tee_run_events};
 use crate::streaming_request_hook::{BilledUsage, UsageState, resolve_billed_usage};
 
 use super::history::{QueuedInputPlace, history_from_message, queued_run_input};
+use super::idempotency::IdempotencyKeyReservation;
 use super::otel::{RunMode, RunSpan};
 use super::prepare::{PrepareRequest, PreparedForRun};
 use super::record::{EmittedEnding, RefusalThatStoppedRun, RunRecord, SessionRecord, SessionWrite};
@@ -559,17 +560,25 @@ async fn accept(
         .map_err(|error| {
             Outcome::failed(format!("the run's history cannot be journaled: {error}"))
         })?;
+    let idempotency_key = turn_for_accepted
+        .idempotency_key
+        .as_ref()
+        .map(|reservation| reservation.key().clone());
     let accepted = record.session().accepted_event(
         config.agent_id(),
         start.liveness,
         start.metadata.clone(),
         start.prompt.clone(),
         history,
+        idempotency_key,
     );
+    // The reservation is let go when this returns: by then the run store's
+    // projection holds the key, or the run was not accepted.
     let TurnForAccepted {
         write,
         mut refusals,
         claim_check,
+        idempotency_key: _reservation,
     } = turn_for_accepted;
     tokio::select! {
         biased;
@@ -969,11 +978,14 @@ async fn session_writes_done_unless_refused(
 
 /// What a run's `Accepted` waits for and is checked against: the run's
 /// place in its session's line of writes, counted when the run is admitted,
-/// the session's refusals, followed from then, and the claim check.
+/// the session's refusals, followed from then, and the claim check. It also
+/// holds the start's reservation of its idempotency key, the key the
+/// `Accepted` records.
 pub(super) struct TurnForAccepted {
     pub(super) write: SessionWrite,
     pub(super) refusals: SessionRefusals,
     pub(super) claim_check: AcceptedClaimCheck,
+    pub(super) idempotency_key: Option<IdempotencyKeyReservation>,
 }
 
 /// How the given run ends before its `Started`, after a wait for its

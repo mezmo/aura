@@ -2428,13 +2428,17 @@ async fn the_observers_are_the_fold_of_the_sessions_attach_and_detach_events() {
         ..on_session("s1", "q")
     };
     assert!(matches!(
-        h.runtime.start_accepted(continuing(None)).await,
+        h.runtime
+            .start_accepted(continuing(None))
+            .await
+            .map(AcceptedStart::into_snapshot),
         Err(StartError::AlreadyClaimed { .. })
     ));
     check("a start without the claim's token writes nothing", 0).await;
     h.runtime
         .start_accepted(continuing(Some(other_token.clone())))
         .await
+        .map(AcceptedStart::into_snapshot)
         .expect("a start with the claim's token is accepted");
     check("a start with the claim's token is accepted", 1)
         .await

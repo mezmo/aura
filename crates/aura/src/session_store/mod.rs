@@ -27,6 +27,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use aura_events::idempotency::IdempotencyKey;
 use aura_events::run::{SessionEvent, SessionEventPayload};
 use aura_events::{RunId, SequenceNumber, SessionEventId};
 use bytes::Bytes;
@@ -333,6 +334,13 @@ pub trait RunStore: Send + Sync {
     /// When [`RunFilter::after`] is set, only runs after that id are listed,
     /// so the last id of one page gets the next page.
     async fn list(&self, filter: &RunFilter) -> Result<Vec<RunFacts>, SessionStoreError>;
+
+    /// The run whose facts hold the given idempotency key, or `None` when
+    /// the store holds no such run. A key goes with its run's row.
+    async fn run_with_idempotency_key(
+        &self,
+        key: &IdempotencyKey,
+    ) -> Result<Option<RunFacts>, SessionStoreError>;
 
     /// Lists sessions, one row for each session id, each with its newest
     /// run.

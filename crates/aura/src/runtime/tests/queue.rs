@@ -109,12 +109,14 @@ async fn queued_starts_run_in_turn_after_the_run_ahead_ends() {
         .runtime
         .start_accepted(queued_on("s1", "q2"))
         .await
+        .map(AcceptedStart::into_snapshot)
         .unwrap();
     assert_eq!(second.facts().run().status, RunStatus::Queued);
     let third = h
         .runtime
         .start_accepted(queued_on("s1", "q3"))
         .await
+        .map(AcceptedStart::into_snapshot)
         .unwrap();
     assert_eq!(third.facts().run().status, RunStatus::Queued);
     let (second, third) = (second.facts().run().run_id, third.facts().run().run_id);

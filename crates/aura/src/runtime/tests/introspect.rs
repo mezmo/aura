@@ -905,6 +905,13 @@ impl RunStore for RunStorePausingAfterSessionRead {
         self.inner.list(filter).await
     }
 
+    async fn run_with_idempotency_key(
+        &self,
+        key: &aura_events::idempotency::IdempotencyKey,
+    ) -> Result<Option<RunFacts>, SessionStoreError> {
+        self.inner.run_with_idempotency_key(key).await
+    }
+
     /// Reads the rows. A read that is to pause then signals that it has
     /// them, and returns them once the gate opens.
     async fn newest_per_session(
@@ -1021,6 +1028,13 @@ impl RunStore for CountingRunStore {
 
     async fn list(&self, filter: &RunFilter) -> Result<Vec<RunFacts>, SessionStoreError> {
         self.inner.list(filter).await
+    }
+
+    async fn run_with_idempotency_key(
+        &self,
+        key: &aura_events::idempotency::IdempotencyKey,
+    ) -> Result<Option<RunFacts>, SessionStoreError> {
+        self.inner.run_with_idempotency_key(key).await
     }
 
     async fn newest_per_session(

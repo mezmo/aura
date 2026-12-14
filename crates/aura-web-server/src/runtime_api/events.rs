@@ -237,13 +237,14 @@ pub(super) fn opened_with_gap(
 }
 
 /// The given item as the events routes send it. An `observer_attached`
-/// event goes without its claim token hash. In a run's `failed` event, the
+/// event goes without its claim token hash, and an `accepted` without its
+/// idempotency key. In a run's `failed` event, the
 /// run's own error is replaced by the [`client_error_message`] that chat
 /// completions send for that error, for the model of the run's agent and
 /// under the server's `debug_provider_errors`. When the run's agent is not
 /// known, the message gives [`UNKNOWN_MODEL`] as the model. Every other item
-/// is returned unchanged. The journal keeps the hash and the run's own
-/// error.
+/// is returned unchanged. The journal keeps the hash, the key and the run's
+/// own error.
 pub(super) async fn item_for_clients(state: &AppState, item: JournalItem) -> JournalItem {
     match item {
         JournalItem::Recorded(event) => {
@@ -254,9 +255,11 @@ pub(super) async fn item_for_clients(state: &AppState, item: JournalItem) -> Jou
 }
 
 /// The given event as the runtime's routes send it: an attach without its
-/// claim token hash ([`SessionEvent::without_claim_token_hash`]), a run's
-/// `failed` event with its error replaced, as [`item_for_clients`]
-/// describes, and any other event unchanged.
+/// claim token hash ([`SessionEvent::without_claim_token_hash`]), an
+/// `accepted` without its idempotency key
+/// ([`SessionEvent::without_idempotency_key`]), a run's `failed` event with
+/// its error replaced, as [`item_for_clients`] describes, and any other
+/// event unchanged.
 pub(super) async fn event_for_clients(
     state: &AppState,
     event: Arc<SessionEvent>,
@@ -266,6 +269,11 @@ pub(super) async fn event_for_clients(
         Cow::Borrowed(_) => None,
     };
     let event = without_hash.map_or(event, Arc::new);
+    let without_key = match event.without_idempotency_key() {
+        Cow::Owned(without_key) => Some(without_key),
+        Cow::Borrowed(_) => None,
+    };
+    let event = without_key.map_or(event, Arc::new);
     let SessionEventPayload::Lifecycle(LifecycleEvent::Failed { error, usage }) = &event.payload
     else {
         return event;

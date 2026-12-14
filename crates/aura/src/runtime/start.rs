@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use aura_events::claim::ClaimToken;
+use aura_events::idempotency::IdempotencyKey;
 use aura_events::run::{Liveness, LivenessPolicy, ObserverId, RunMetadata};
 use aura_events::{RunId, SessionId};
 use rig::completion::Message;
@@ -13,6 +14,7 @@ use crate::conversation::{Conversation, LANES_PER_CONVERSATION, LaneNumber, RunS
 use crate::session_store::SessionStoreError;
 
 use super::observe::Subscription;
+use super::snapshot::RunSnapshot;
 
 /// A run to start: which agent, where, with what input.
 pub struct StartRun {
@@ -40,6 +42,8 @@ pub struct StartRun {
     pub caller: Option<Caller>,
     /// The token the caller presents to show it holds the session's claim.
     pub claim_token: Option<ClaimToken>,
+    /// The key the caller gives a start it may send again.
+    pub idempotency_key: Option<IdempotencyKey>,
     /// The run's `agent.stream` span, which the caller creates, or
     /// `Span::none()` for an untraced run.
     pub span: tracing::Span,
@@ -92,7 +96,7 @@ impl StartRun {
     /// A run of `prompt` on a new session with the default agent, no
     /// history, no extra tools, no timeout, the default liveness, refused on
     /// a busy session, with `fail_on_agent_mismatch` off, and no claim
-    /// token.
+    /// token or idempotency key.
     pub fn new(prompt: impl Into<String>) -> Self {
         Self {
             agent: None,
@@ -109,6 +113,7 @@ impl StartRun {
             metadata: RunMetadata::default(),
             caller: None,
             claim_token: None,
+            idempotency_key: None,
             span: tracing::Span::none(),
         }
     }
@@ -123,6 +128,7 @@ impl std::fmt::Debug for StartRun {
             .field("timeout", &self.timeout)
             .field("liveness", &self.liveness)
             .field("when_busy", &self.when_busy)
+            .field("idempotency_key", &self.idempotency_key)
             .finish_non_exhaustive()
     }
 }
@@ -225,6 +231,29 @@ fn busy_lanes(lanes: &[BusyLane]) -> String {
         .map(|(number, busy)| format!("lane {number} {busy}"))
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+/// The run a start that waits for its `Accepted` answers with.
+#[derive(Debug)]
+pub enum AcceptedStart {
+    /// The run this start started.
+    Started(RunSnapshot),
+    /// The run an earlier start with the same idempotency key started.
+    FoundByKey(RunSnapshot),
+}
+
+impl AcceptedStart {
+    pub fn snapshot(&self) -> &RunSnapshot {
+        match self {
+            Self::Started(snapshot) | Self::FoundByKey(snapshot) => snapshot,
+        }
+    }
+
+    pub fn into_snapshot(self) -> RunSnapshot {
+        match self {
+            Self::Started(snapshot) | Self::FoundByKey(snapshot) => snapshot,
+        }
+    }
 }
 
 /// A run started with an observer attached to its session.

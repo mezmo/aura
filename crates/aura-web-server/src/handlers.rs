@@ -406,6 +406,7 @@ pub(crate) async fn start_run(
                 metadata: RunMetadata::default(),
                 caller: Some(Caller { user, metadata }),
                 claim_token: None,
+                idempotency_key: None,
                 when_busy: WhenBusy::Refuse,
                 span: span.clone(),
             },

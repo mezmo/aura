@@ -11,6 +11,8 @@ use aura::runtime::{
 };
 use aura::session_store::{RunDetails, RunStatus};
 use aura_events::claim::ClaimToken;
+use aura_events::header_names::IDEMPOTENCY_KEY;
+use aura_events::idempotency::{IdempotencyKey, MalformedIdempotencyKey};
 use aura_events::run::{
     CheckpointRef, Liveness, LivenessPolicy, MetadataPairsError, RunMetadata, SessionEvent,
     SessionEventRef,
@@ -329,6 +331,8 @@ impl<'a> From<&'a RunSnapshot> for RunSummary<'a> {
             pending_approvals,
             checkpoint,
             metadata,
+            // A key is not a secret, but no reader needs it on a summary.
+            idempotency_key: _,
         } = run.facts().run();
         let session = run.facts().session();
         Self {
@@ -644,6 +648,25 @@ pub fn metadata_from_headers(headers: &HeaderMap) -> Result<RunMetadata, RunMeta
         .map(|header| header.to_str().map_err(|_| RunMetadataError::NotText))
         .collect::<Result<Vec<_>, _>>()?;
     metadata_from_lists(lists, MetadataInput::Header)
+}
+
+/// Reads the `Idempotency-Key` header. No header gives no key. A header
+/// sent twice, or one that is not a key, is an error.
+pub fn idempotency_key_from_headers(
+    headers: &HeaderMap,
+) -> Result<Option<IdempotencyKey>, MalformedIdempotencyKey> {
+    let mut values = headers.get_all(IDEMPOTENCY_KEY).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(MalformedIdempotencyKey);
+    }
+    value
+        .to_str()
+        .map_err(|_| MalformedIdempotencyKey)?
+        .parse()
+        .map(Some)
 }
 
 /// Reads the given lists of pairs from the given input, naming the input

@@ -90,6 +90,13 @@ impl RunStore for RunStoreListingNoSessions {
         self.inner.list(filter).await
     }
 
+    async fn run_with_idempotency_key(
+        &self,
+        key: &aura_events::idempotency::IdempotencyKey,
+    ) -> Result<Option<RunFacts>, SessionStoreError> {
+        self.inner.run_with_idempotency_key(key).await
+    }
+
     async fn newest_per_session(
         &self,
         _filter: &SessionFilter,
@@ -115,6 +122,13 @@ impl RunStore for RunStoreFailingToListSessions {
 
     async fn list(&self, filter: &RunFilter) -> Result<Vec<RunFacts>, SessionStoreError> {
         self.inner.list(filter).await
+    }
+
+    async fn run_with_idempotency_key(
+        &self,
+        key: &aura_events::idempotency::IdempotencyKey,
+    ) -> Result<Option<RunFacts>, SessionStoreError> {
+        self.inner.run_with_idempotency_key(key).await
     }
 
     async fn newest_per_session(
@@ -161,6 +175,13 @@ impl RunStore for RunStoreListingStaleSessions {
 
     async fn list(&self, filter: &RunFilter) -> Result<Vec<RunFacts>, SessionStoreError> {
         self.inner.list(filter).await
+    }
+
+    async fn run_with_idempotency_key(
+        &self,
+        key: &aura_events::idempotency::IdempotencyKey,
+    ) -> Result<Option<RunFacts>, SessionStoreError> {
+        self.inner.run_with_idempotency_key(key).await
     }
 
     async fn newest_per_session(
@@ -608,7 +629,8 @@ async fn a_run_never_accepted_leaves_the_sessions_agent() {
             agent: Some("b".to_owned()),
             ..on_session("s1", "q")
         })
-        .await;
+        .await
+        .map(AcceptedStart::into_snapshot);
     assert!(matches!(&refused, Err(StartError::Store(_))), "{refused:?}");
     eventually("the refused run has let the session go", || {
         live_run(&h, &s).is_none()
@@ -728,6 +750,7 @@ async fn start_accepted_returns_the_run_once_its_accepted_is_journaled() {
         .runtime
         .start_accepted(on_session("s1", "q"))
         .await
+        .map(AcceptedStart::into_snapshot)
         .unwrap();
 
     let events = h.journal(&s).await;
@@ -756,7 +779,11 @@ async fn start_accepted_answers_the_stores_refusal_of_the_accepted() {
     );
     refusing.arm(1);
 
-    let refused = h.runtime.start_accepted(on_session("s1", "q")).await;
+    let refused = h
+        .runtime
+        .start_accepted(on_session("s1", "q"))
+        .await
+        .map(AcceptedStart::into_snapshot);
     assert!(
         matches!(
             &refused,
@@ -774,7 +801,11 @@ async fn start_accepted_after_a_drain_is_refused_as_shutting_down() {
     let h = harness(TestPreparer::new(&["a"], Vec::new()));
     h.runtime.drain(PATIENCE).await;
 
-    let refused = h.runtime.start_accepted(on_session("s1", "q")).await;
+    let refused = h
+        .runtime
+        .start_accepted(on_session("s1", "q"))
+        .await
+        .map(AcceptedStart::into_snapshot);
     assert!(
         matches!(refused, Err(StartError::ShuttingDown)),
         "{refused:?}"
@@ -796,7 +827,12 @@ async fn a_drain_while_the_accepted_is_held_back_ends_the_wait_as_shutting_down(
     let s = session("s1");
     let waiting = tokio::spawn({
         let runtime = Arc::clone(&h.runtime);
-        async move { runtime.start_accepted(on_session("s1", "q")).await }
+        async move {
+            runtime
+                .start_accepted(on_session("s1", "q"))
+                .await
+                .map(AcceptedStart::into_snapshot)
+        }
     });
     eventually("the run is admitted", || live_run(&h, &s).is_some()).await;
 
@@ -830,7 +866,11 @@ async fn start_accepted_answers_a_run_that_ended_before_its_accepted() {
         journals,
     );
 
-    let refused = h.runtime.start_accepted(on_session("s1", "q")).await;
+    let refused = h
+        .runtime
+        .start_accepted(on_session("s1", "q"))
+        .await
+        .map(AcceptedStart::into_snapshot);
     let held: Vec<RunId> = h
         .runtime
         .shared
@@ -889,7 +929,11 @@ async fn start_accepted_on_a_claimed_session_is_refused_with_the_claimant() {
     let journaled = kinds(&h.journal(&s).await);
     assert_eq!(journaled, ["observer_attached"]);
 
-    let refused = h.runtime.start_accepted(on_session("s1", "q")).await;
+    let refused = h
+        .runtime
+        .start_accepted(on_session("s1", "q"))
+        .await
+        .map(AcceptedStart::into_snapshot);
     assert!(
         matches!(&refused, Err(StartError::AlreadyClaimed { by }) if by == &claimant.observer().id),
         "{refused:?}"
@@ -940,6 +984,7 @@ async fn a_claim_landing_before_a_starts_accepted_refuses_it_unless_it_has_the_t
                         ..on_session("s1", "q")
                     })
                     .await
+                    .map(AcceptedStart::into_snapshot)
             }
         });
         eventually("the start is admitted", || live_run(&h, &s).is_some()).await;
@@ -1004,7 +1049,12 @@ async fn a_start_waits_behind_a_refused_detach_and_goes_ahead_once_it_lands() {
     refusing.arm(0);
     let start = tokio::spawn({
         let runtime = Arc::clone(&h.runtime);
-        async move { runtime.start_accepted(on_session("s1", "q")).await }
+        async move {
+            runtime
+                .start_accepted(on_session("s1", "q"))
+                .await
+                .map(AcceptedStart::into_snapshot)
+        }
     });
     eventually("the start is admitted", || {
         h.runtime.session_state(&s) == Some(AgentState::Preparing)
@@ -1092,7 +1142,12 @@ async fn a_start_behind_the_last_holders_held_detach_runs_once_the_detach_lands(
     drop(holder);
     let start = tokio::spawn({
         let runtime = Arc::clone(&h.runtime);
-        async move { runtime.start_accepted(on_session("s1", "q")).await }
+        async move {
+            runtime
+                .start_accepted(on_session("s1", "q"))
+                .await
+                .map(AcceptedStart::into_snapshot)
+        }
     });
     eventually("the start is admitted", || live_run(&h, &s).is_some()).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1146,7 +1201,12 @@ async fn a_start_behind_a_held_detach_is_refused_while_another_holder_remains() 
     drop(holders.remove(0));
     let start = tokio::spawn({
         let runtime = Arc::clone(&h.runtime);
-        async move { runtime.start_accepted(on_session("s1", "q")).await }
+        async move {
+            runtime
+                .start_accepted(on_session("s1", "q"))
+                .await
+                .map(AcceptedStart::into_snapshot)
+        }
     });
     eventually("the start is admitted", || live_run(&h, &s).is_some()).await;
     gate.notify_one();
@@ -1212,7 +1272,12 @@ async fn a_stop_of_a_run_the_claim_refused_finishing_last_lets_the_session_go() 
     assert!(matches!(collector_detach, Chore::Detach { .. }));
     let start = tokio::spawn({
         let runtime = Arc::clone(&h.runtime);
-        async move { runtime.start_accepted(on_session("s1", "q")).await }
+        async move {
+            runtime
+                .start_accepted(on_session("s1", "q"))
+                .await
+                .map(AcceptedStart::into_snapshot)
+        }
     });
     eventually("the start is admitted", || live_run(&h, &s).is_some()).await;
     let run = live_run(&h, &s).unwrap();
@@ -1309,6 +1374,7 @@ async fn a_drain_after_the_claim_refused_a_start_still_answers_already_claimed()
                         runtime
                             .start_accepted(on_session("s1", "q"))
                             .await
+                            .map(AcceptedStart::into_snapshot)
                             .map(|snapshot| snapshot.facts().run().run_id)
                     }
                 })
@@ -1351,6 +1417,7 @@ async fn start_accepted_runs_on_a_session_whose_only_observer_collects() {
         .runtime
         .start_accepted(on_session("s1", "q"))
         .await
+        .map(AcceptedStart::into_snapshot)
         .unwrap();
     assert_eq!(
         h.ended(snapshot.facts().run().run_id).await.run().status,
@@ -1378,7 +1445,11 @@ async fn start_accepted_on_a_claimed_busy_session_gets_the_live_run_or_the_agent
     let live = h.runtime.start(on_session("s1", "q")).await.unwrap();
     wait_for_row(&h, live, "is accepted", |_| true).await;
 
-    let busy = h.runtime.start_accepted(on_session("s1", "q")).await;
+    let busy = h
+        .runtime
+        .start_accepted(on_session("s1", "q"))
+        .await
+        .map(AcceptedStart::into_snapshot);
     assert!(
         matches!(busy, Err(StartError::RunInProgress(run)) if run == live),
         "{busy:?}"
@@ -1387,6 +1458,7 @@ async fn start_accepted_on_a_claimed_busy_session_gets_the_live_run_or_the_agent
         .runtime
         .start_accepted(matching_agent_on("s1", Some("b")))
         .await
+        .map(AcceptedStart::into_snapshot)
         .map(|snapshot| snapshot.facts().run().run_id);
     assert_agent_mismatch(&other_agent, &s, "a", "b");
 
@@ -1405,7 +1477,11 @@ async fn start_accepted_runs_once_the_claimant_has_detached() {
         .attach(&s, Attach::claiming(ClaimToken::mint()))
         .await
         .unwrap();
-    let refused = h.runtime.start_accepted(on_session("s1", "q")).await;
+    let refused = h
+        .runtime
+        .start_accepted(on_session("s1", "q"))
+        .await
+        .map(AcceptedStart::into_snapshot);
     assert!(
         matches!(refused, Err(StartError::AlreadyClaimed { .. })),
         "{refused:?}"
@@ -1416,6 +1492,7 @@ async fn start_accepted_runs_once_the_claimant_has_detached() {
         .runtime
         .start_accepted(on_session("s1", "q"))
         .await
+        .map(AcceptedStart::into_snapshot)
         .unwrap();
     assert_eq!(
         h.ended(snapshot.facts().run().run_id).await.run().status,
@@ -1443,7 +1520,8 @@ async fn start_accepted_with_the_claims_token_runs_on_the_claimed_session() {
             claim_token: Some(ClaimToken::mint()),
             ..on_session("s1", "q")
         })
-        .await;
+        .await
+        .map(AcceptedStart::into_snapshot);
     assert!(
         matches!(&other_token, Err(StartError::AlreadyClaimed { by }) if by == &claimant.observer().id),
         "{other_token:?}"
@@ -1456,6 +1534,7 @@ async fn start_accepted_with_the_claims_token_runs_on_the_claimed_session() {
             ..on_session("s1", "q")
         })
         .await
+        .map(AcceptedStart::into_snapshot)
         .unwrap();
     let run = snapshot.facts().run().run_id;
     assert_eq!(h.ended(run).await.run().status, RunStatus::Finished);
@@ -1480,6 +1559,7 @@ async fn start_accepted_with_a_token_on_an_unclaimed_session_takes_no_claim() {
             ..on_session("s1", "q")
         })
         .await
+        .map(AcceptedStart::into_snapshot)
         .unwrap();
     let run = snapshot.facts().run().run_id;
     assert_eq!(h.ended(run).await.run().status, RunStatus::Finished);

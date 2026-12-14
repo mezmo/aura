@@ -7,6 +7,7 @@
 use std::fmt;
 
 use aura_events::SessionId;
+use aura_events::idempotency::IdempotencyKey;
 use aura_events::run::{ChatLane, HistoryMessage, LifecycleEvent, Liveness, RunMetadata};
 use serde::{Deserialize, Serialize};
 
@@ -110,9 +111,9 @@ impl RunSession {
     }
 
     /// The `Accepted` event that opens a run on this session, for a run of
-    /// the given agent with the given liveness, the metadata its caller
-    /// gave, and the prompt and history it answers. On a lane, the event
-    /// records the lane's chat id and number.
+    /// the given agent with the given liveness, the metadata and
+    /// idempotency key its caller gave, and the prompt and history it
+    /// answers. On a lane, the event records the lane's chat id and number.
     pub(crate) fn accepted_event(
         &self,
         agent: &str,
@@ -120,6 +121,7 @@ impl RunSession {
         metadata: RunMetadata,
         prompt: String,
         history: Vec<HistoryMessage>,
+        idempotency_key: Option<IdempotencyKey>,
     ) -> LifecycleEvent {
         LifecycleEvent::Accepted {
             agent: agent.to_owned(),
@@ -131,6 +133,7 @@ impl RunSession {
             metadata,
             prompt,
             history,
+            idempotency_key,
         }
     }
 }
@@ -320,6 +323,7 @@ mod tests {
                 RunMetadata::from_iter([("thread".to_owned(), "t1".to_owned())]),
                 "q".to_owned(),
                 Vec::new(),
+                None,
             )
             else {
                 panic!("expected an `Accepted` that names a lane");
@@ -342,6 +346,7 @@ mod tests {
             RunMetadata::default(),
             String::new(),
             Vec::new(),
+            None,
         ) else {
             panic!("expected an `Accepted`");
         };

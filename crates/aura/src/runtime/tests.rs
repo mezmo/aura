@@ -45,6 +45,7 @@ use crate::streaming_request_hook::UsageState;
 use aura_events::McpServerStatus;
 
 mod follow;
+mod idempotency;
 mod introspect;
 mod lanes;
 mod lifecycle;
@@ -584,6 +585,13 @@ impl RunStore for GatedRunStore {
         self.inner.list(filter).await
     }
 
+    async fn run_with_idempotency_key(
+        &self,
+        key: &aura_events::idempotency::IdempotencyKey,
+    ) -> Result<Option<RunFacts>, SessionStoreError> {
+        self.inner.run_with_idempotency_key(key).await
+    }
+
     async fn newest_per_session(
         &self,
         filter: &SessionFilter,
@@ -616,6 +624,13 @@ impl RunStore for PanickingRunStore {
 
     async fn list(&self, filter: &RunFilter) -> Result<Vec<RunFacts>, SessionStoreError> {
         self.inner.list(filter).await
+    }
+
+    async fn run_with_idempotency_key(
+        &self,
+        key: &aura_events::idempotency::IdempotencyKey,
+    ) -> Result<Option<RunFacts>, SessionStoreError> {
+        self.inner.run_with_idempotency_key(key).await
     }
 
     async fn newest_per_session(
@@ -1047,7 +1062,9 @@ async fn a_run_journals_its_lifecycle_around_the_agents_events() {
             metadata,
             prompt,
             history,
+            idempotency_key,
         }) => {
+            assert_eq!(*idempotency_key, None);
             assert_eq!(agent, "a");
             assert_eq!(*liveness, Liveness::default());
             assert_eq!(*lane, None);

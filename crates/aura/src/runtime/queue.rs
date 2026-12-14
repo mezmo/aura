@@ -202,6 +202,7 @@ mod tests {
                     liveness: Liveness::default(),
                     lane: None,
                     metadata: RunMetadata::default(),
+                    idempotency_key: None,
                     prompt: "q".to_owned(),
                     history: Vec::new(),
                 },

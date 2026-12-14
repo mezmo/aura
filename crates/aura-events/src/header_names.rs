@@ -11,6 +11,10 @@ pub const SESSION_ID: &str = "x-aura-session-id";
 /// The token a session's claim is held with, in its hyphenated form.
 pub const CLAIM_TOKEN: &str = "x-aura-claim-token";
 
+/// The key a client gives a start so it can send the start again, named
+/// as in the IETF's `Idempotency-Key` draft.
+pub const IDEMPOTENCY_KEY: &str = "idempotency-key";
+
 /// The request headers AURA never forwards to another connection, such as
 /// an MCP server or a HITL webhook, whatever a `headers_from_request`
 /// mapping names.

@@ -255,6 +255,7 @@ mod tests {
                 liveness: Liveness::default(),
                 lane: None,
                 metadata,
+                idempotency_key: None,
                 prompt: String::new(),
                 history: Vec::new(),
             }),

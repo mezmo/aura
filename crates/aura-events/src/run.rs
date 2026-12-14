@@ -81,6 +81,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::AgentEvent;
 use crate::claim::ClaimTokenHash;
+use crate::idempotency::IdempotencyKey;
 use crate::{
     nonempty_string_newtype, RunId, SequenceNumber, SessionEventId, SessionId, Timestamp,
     TokenUsage,
@@ -368,6 +369,9 @@ pub enum LifecycleEvent {
         /// The conversation before the prompt, as the start gave it.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         history: Vec<HistoryMessage>,
+        /// The key the run's caller gave its start.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idempotency_key: Option<IdempotencyKey>,
     },
 
     /// The run waits for the session's runs ahead of it to end.
@@ -570,6 +574,35 @@ impl SessionEvent {
                 observer: observer.clone(),
                 claim_token_hash: None,
             }),
+        })
+    }
+
+    /// The event without the idempotency key an `Accepted` keeps, and any
+    /// other event as it is.
+    pub fn without_idempotency_key(&self) -> Cow<'_, SessionEvent> {
+        let SessionEventPayload::Lifecycle(
+            accepted @ LifecycleEvent::Accepted {
+                idempotency_key: Some(_),
+                ..
+            },
+        ) = &self.payload
+        else {
+            return Cow::Borrowed(self);
+        };
+        let mut accepted = accepted.clone();
+        if let LifecycleEvent::Accepted {
+            idempotency_key, ..
+        } = &mut accepted
+        {
+            *idempotency_key = None;
+        }
+        Cow::Owned(SessionEvent {
+            session_id: self.session_id.clone(),
+            run_id: self.run_id,
+            id: self.id,
+            seq: self.seq,
+            at: self.at,
+            payload: SessionEventPayload::Lifecycle(accepted),
         })
     }
 
@@ -818,6 +851,43 @@ mod tests {
         ));
     }
 
+    /// An `Accepted` with no key writes no `idempotency_key` field. The
+    /// stored form keeps a key, and the form a client reads has none.
+    #[test]
+    fn the_form_a_client_reads_has_no_idempotency_key() {
+        let accepted = |idempotency_key| {
+            lifecycle(
+                1,
+                LifecycleEvent::Accepted {
+                    agent: "sre".to_string(),
+                    liveness: Liveness::default(),
+                    lane: None,
+                    metadata: RunMetadata::default(),
+                    prompt: "hi".to_string(),
+                    history: Vec::new(),
+                    idempotency_key,
+                },
+            )
+        };
+        let unkeyed = accepted(None);
+        let json = serde_json::to_value(&unkeyed).unwrap();
+        assert!(
+            json["payload"]["event"].get("idempotency_key").is_none(),
+            "{json}"
+        );
+        assert!(matches!(
+            unkeyed.without_idempotency_key(),
+            Cow::Borrowed(_)
+        ));
+
+        let keyed = accepted(Some("retry-1".parse().unwrap()));
+        let stored = serde_json::to_value(&keyed).unwrap();
+        assert_eq!(stored["payload"]["event"]["idempotency_key"], "retry-1");
+        let for_client = keyed.without_idempotency_key();
+        assert!(matches!(for_client, Cow::Owned(_)));
+        assert_eq!(serde_json::to_value(&*for_client).unwrap(), json);
+    }
+
     /// Every lifecycle variant, every cancel cause and every detach cause
     /// survives a roundtrip. A field named after a tag — `type` on a lifecycle
     /// variant, `cause` beside a flattened cancel cause — serializes as a
@@ -832,6 +902,7 @@ mod tests {
                 metadata: RunMetadata::default(),
                 prompt: String::new(),
                 history: Vec::new(),
+                idempotency_key: None,
             },
             LifecycleEvent::Accepted {
                 agent: "math".to_string(),
@@ -852,6 +923,7 @@ mod tests {
                     HistoryMessage::from_json(json!({"role": "user", "content": "hi"})),
                     HistoryMessage::from_json(json!({"role": "assistant", "content": "hello"})),
                 ],
+                idempotency_key: Some("retry-1".parse().unwrap()),
             },
             LifecycleEvent::Started {
                 agent: "sre".to_string(),
@@ -1161,6 +1233,7 @@ mod tests {
             metadata: RunMetadata::default(),
             prompt: String::new(),
             history: Vec::new(),
+            idempotency_key: None,
         };
         let json = serde_json::to_value(&accepted).unwrap();
         assert!(json.get("metadata").is_none(), "{json}");
@@ -1190,6 +1263,7 @@ mod tests {
             ]),
             prompt: String::new(),
             history: Vec::new(),
+            idempotency_key: None,
         };
         let json = serde_json::to_string(&accepted).unwrap();
         assert!(json.contains(r#""metadata":{"a":"1","b":"2"}"#), "{json}");
@@ -1562,6 +1636,7 @@ mod tests {
                 metadata: RunMetadata::default(),
                 prompt: String::new(),
                 history: Vec::new(),
+                idempotency_key: None,
             },
             LifecycleEvent::StopRequested {
                 cause: CancelCause::External,
@@ -1625,6 +1700,7 @@ mod tests {
                 metadata: RunMetadata::default(),
                 prompt: String::new(),
                 history: Vec::new(),
+                idempotency_key: None,
             },
             LifecycleEvent::StopRequested {
                 cause: CancelCause::External,
