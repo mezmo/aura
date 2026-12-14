@@ -3,6 +3,12 @@
 
 use std::time::Duration;
 
+use super::InvalidAcceptedEvent;
+use crate::conversation::{
+    Conversation, LANES_PER_CONVERSATION, Lane, LaneNumber, LaneOutOfRange, RunSession,
+};
+use crate::hitl::DecisionId;
+use crate::session_store::{RunDetails, RunFacts, RunStatus};
 use aura_events::agent::{AgentEvent, AgentEventPayload};
 use aura_events::run::{
     CancelCause, ChatLane, CheckpointRef, DetachCause, LifecycleEvent, Liveness, LivenessPolicy,
@@ -12,14 +18,6 @@ use aura_events::{
     AgentScopeWire, ApprovalCompleted, ApprovalOriginWire, ApprovalOutcomeWire, ApprovalRequested,
     RunId, SequenceNumber, SessionEventId, SessionId, Timestamp, TokenCount, TokenUsage,
 };
-use serde_json::json;
-
-use super::InvalidAcceptedEvent;
-use crate::conversation::{
-    Conversation, LANES_PER_CONVERSATION, Lane, LaneNumber, LaneOutOfRange, RunSession,
-};
-use crate::hitl::DecisionId;
-use crate::session_store::{RunDetails, RunFacts, RunStatus};
 
 /// The agent every run here is accepted for, unless a test names another.
 const AGENT: &str = "math";
@@ -76,7 +74,6 @@ fn accepted_event() -> LifecycleEvent {
     LifecycleEvent::Accepted {
         agent: AGENT.to_owned(),
         liveness: Liveness::default(),
-        continues: None,
         lane: None,
     }
 }
@@ -87,7 +84,6 @@ fn started_event() -> LifecycleEvent {
         prompt: "what is 2 + 2".to_owned(),
         timeout: None,
         liveness: Liveness::default(),
-        continues: None,
     }
 }
 
@@ -157,7 +153,7 @@ fn observer() -> Observer {
 }
 
 /// A run's details built from the given `Accepted` alone, for a run of
-/// [`AGENT`] with the default liveness that continues no run.
+/// [`AGENT`] with the default liveness.
 fn details_at_acceptance(run_id: RunId, accepted: &SessionEvent) -> RunDetails {
     RunDetails {
         run_id,
@@ -171,7 +167,6 @@ fn details_at_acceptance(run_id: RunId, accepted: &SessionEvent) -> RunDetails {
         latest_event: SessionEventRef::from(accepted),
         pending_approvals: Vec::new(),
         checkpoint: None,
-        continues: None,
     }
 }
 
@@ -644,7 +639,6 @@ fn an_ending_other_than_parked_clears_the_pending_approvals() {
 #[test]
 fn an_accepted_event_on_a_plain_session_starts_the_run_preparing() {
     let run_id = RunId::mint();
-    let continued_run = RunId::mint();
     let liveness = Liveness {
         policy: LivenessPolicy::Continue,
         grace: Duration::from_secs(30),
@@ -655,7 +649,6 @@ fn an_accepted_event_on_a_plain_session_starts_the_run_preparing() {
         LifecycleEvent::Accepted {
             agent: "sre".to_owned(),
             liveness,
-            continues: Some(continued_run),
             lane: None,
         },
     );
@@ -676,7 +669,6 @@ fn an_accepted_event_on_a_plain_session_starts_the_run_preparing() {
                 latest_event: SessionEventRef::from(&accepted),
                 pending_approvals: Vec::new(),
                 checkpoint: None,
-                continues: Some(continued_run),
             }
         )
     );
@@ -687,7 +679,6 @@ fn an_accepted_event_on_a_plain_session_starts_the_run_preparing() {
 #[test]
 fn an_accepted_event_on_a_lane_starts_the_run_on_that_lane() {
     let run_id = RunId::mint();
-    let continued_run = RunId::mint();
     let liveness = Liveness {
         policy: LivenessPolicy::Park,
         grace: Duration::from_secs(5),
@@ -699,9 +690,7 @@ fn an_accepted_event_on_a_lane_starts_the_run_on_that_lane() {
     let mut events = SessionEvents::on(lane_session.id());
     let accepted = events.lifecycle(
         run_id,
-        lane_session
-            .accepted_event("a:b", liveness, Some(continued_run))
-            .unwrap(),
+        lane_session.accepted_event("a:b", liveness).unwrap(),
     );
 
     assert_eq!(
@@ -711,7 +700,6 @@ fn an_accepted_event_on_a_lane_starts_the_run_on_that_lane() {
             RunDetails {
                 agent: "a:b".to_owned(),
                 liveness,
-                continues: Some(continued_run),
                 ..details_at_acceptance(run_id, &accepted)
             }
         )
@@ -760,7 +748,6 @@ fn an_accepted_event_naming_a_lane_past_the_cap_starts_no_facts() {
         LifecycleEvent::Accepted {
             agent: AGENT.to_owned(),
             liveness: Liveness::default(),
-            continues: None,
             lane: Some(ChatLane {
                 chat: SessionId::new("chat-1").unwrap(),
                 number: cap,
@@ -794,7 +781,6 @@ fn an_accepted_event_naming_a_lane_of_another_session_starts_no_facts() {
             LifecycleEvent::Accepted {
                 agent: agent.to_owned(),
                 liveness: Liveness::default(),
-                continues: None,
                 lane: Some(lane_two.clone()),
             },
         );
@@ -806,48 +792,6 @@ fn an_accepted_event_naming_a_lane_of_another_session_starts_no_facts() {
                 event_session: SessionId::new(envelope_session).unwrap(),
             }),
             "an `Accepted` for {agent} on {envelope_session}"
-        );
-    }
-}
-
-/// Checks both an event built here and one read from JSON, as a journal
-/// store would return it.
-#[test]
-fn an_accepted_event_continuing_its_own_run_starts_no_facts() {
-    let run_id = RunId::mint();
-    let mut events = SessionEvents::on(plain_session().id());
-    let built = events.lifecycle(
-        run_id,
-        LifecycleEvent::Accepted {
-            agent: AGENT.to_owned(),
-            liveness: Liveness::default(),
-            continues: Some(run_id),
-            lane: None,
-        },
-    );
-    let read_from_json: SessionEvent = serde_json::from_value(json!({
-        "session_id": "sess-1",
-        "run_id": run_id,
-        "id": SessionEventId::mint(),
-        "seq": 1,
-        "at": 1_000,
-        "payload": {
-            "kind": "lifecycle",
-            "event": {
-                "type": "accepted",
-                "agent": AGENT,
-                "liveness": { "policy": "cancel", "grace_ms": 0 },
-                "continues": run_id
-            }
-        }
-    }))
-    .unwrap();
-
-    for accepted in [built, read_from_json] {
-        assert_eq!(
-            RunFacts::from_accepted_event(&accepted),
-            Err(InvalidAcceptedEvent::SelfContinuation),
-            "{accepted:?}"
         );
     }
 }
@@ -928,7 +872,6 @@ fn a_later_accepted_event_changes_nothing() {
                 policy: LivenessPolicy::Continue,
                 grace: Duration::from_secs(30),
             },
-            continues: Some(RunId::mint()),
             lane: None,
         },
     );
@@ -949,7 +892,7 @@ fn a_later_accepted_event_changes_nothing() {
 }
 
 #[test]
-fn a_started_event_keeps_the_agent_liveness_and_continued_run_of_the_accepted() {
+fn a_started_event_keeps_the_agent_and_liveness_of_the_accepted() {
     let run_id = RunId::mint();
     let mut events = SessionEvents::on(plain_session().id());
     let accepted = events.lifecycle(run_id, accepted_event());
@@ -963,7 +906,6 @@ fn a_started_event_keeps_the_agent_liveness_and_continued_run_of_the_accepted() 
                 policy: LivenessPolicy::Park,
                 grace: Duration::from_secs(10),
             },
-            continues: Some(RunId::mint()),
         },
     );
 

@@ -50,8 +50,6 @@ pub struct RunDetails {
     pub pending_approvals: Vec<DecisionId>,
     /// Where a parked run's checkpoint is.
     pub checkpoint: Option<CheckpointRef>,
-    /// The run this one continues.
-    pub continues: Option<RunId>,
 }
 
 impl RunFacts {
@@ -357,7 +355,6 @@ mod tests {
             },
             pending_approvals: vec![DecisionId::generate()],
             checkpoint: Some(CheckpointRef::new("run:abc").unwrap()),
-            continues: Some(RunId::mint()),
         };
         let on_lane = RunFacts::from_parts(
             RunSession::Lane(Lane::new(
@@ -418,7 +415,6 @@ mod tests {
                 latest_event: accepted,
                 pending_approvals: Vec::new(),
                 checkpoint: None,
-                continues: None,
             },
         }
     }

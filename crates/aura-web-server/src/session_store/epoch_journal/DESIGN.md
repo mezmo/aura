@@ -6,6 +6,16 @@ records the storage rules and the scope the backend claims; the
 module's code and tests own the detailed behavior, and the
 server-wide storage design lives in `docs/design/session-storage.md`.
 
+## Adoption status
+
+SQLite is the first store to persist session journal events.
+This adapter is WIP. The default session store remains in memory.
+The `session-store-sqlite` Cargo feature makes the adapter available;
+`AURA_SESSION_STORE=sqlite` selects it at runtime.
+
+An all-features lint build checks SQLite code without selecting it at runtime,
+so that build is not evidence of live adoption.
+
 ## Storage rules
 
 | Type | Implementation rule |

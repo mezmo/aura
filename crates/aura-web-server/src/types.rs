@@ -475,18 +475,7 @@ pub struct ChatCompletionResponse {
     pub metadata: Option<HashMap<String, String>>,
 }
 
-/// Error response structure
-#[derive(Debug, Serialize)]
-pub struct ErrorResponse {
-    pub error: ErrorDetail,
-}
-
-#[derive(Debug, Serialize)]
-pub struct ErrorDetail {
-    pub message: String,
-    #[serde(rename = "type")]
-    pub error_type: String,
-}
+pub use aura_events::error_response::{ErrorDetail, ErrorResponse};
 
 #[cfg(test)]
 mod tests {

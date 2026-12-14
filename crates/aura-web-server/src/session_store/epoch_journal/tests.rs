@@ -273,7 +273,6 @@ fn started(prompt: &str) -> SessionEventPayload {
         prompt: prompt.to_owned(),
         timeout: None,
         liveness: Liveness::default(),
-        continues: None,
     })
 }
 

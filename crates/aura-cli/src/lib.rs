@@ -2,6 +2,7 @@ pub mod agent_config;
 pub mod api;
 pub mod aura_dir;
 pub mod backend;
+pub mod chat_path;
 pub mod cli;
 pub mod config;
 pub mod event_names;

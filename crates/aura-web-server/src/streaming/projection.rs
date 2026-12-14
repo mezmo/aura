@@ -1660,7 +1660,6 @@ mod tests {
                     prompt: "q".to_string(),
                     timeout: None,
                     liveness: Liveness::default(),
-                    continues: None,
                 },
                 LifecycleEvent::ObserverAttached {
                     observer: observer.clone(),

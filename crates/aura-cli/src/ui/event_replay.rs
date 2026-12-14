@@ -32,18 +32,50 @@ use super::status_bar::{
     set_status_bar_tokens,
 };
 
+/// Where a replay of the recorded events is printed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplayPlace {
+    /// On a cleared screen, under the welcome banner.
+    ClearedScreen,
+    /// Below what the screen already shows.
+    BelowOutput,
+}
+
 /// Clear the terminal and replay all recorded events.
 pub fn replay_event_log_global() {
+    replay_event_log(ReplayPlace::ClearedScreen);
+}
+
+/// Replay all recorded events below what the screen shows. The screen is
+/// not cleared, so what it showed stays in the scrollback.
+pub fn replay_event_log_below_output() {
+    replay_event_log(ReplayPlace::BelowOutput);
+}
+
+/// Draws the given events below what the screen shows, as a replay of the
+/// recorded events draws them. The status line's counters are rebuilt from
+/// these events.
+pub fn replay_display_events_below_output(events: &[DisplayEvent]) {
+    replay_events(events, ReplayPlace::BelowOutput);
+}
+
+fn replay_event_log(place: ReplayPlace) {
     let event_log = EVENT_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    replay_events(&event_log, place);
+}
+
+fn replay_events(events: &[DisplayEvent], place: ReplayPlace) {
     let expanded = EXPANDED_OUTPUT.load(Ordering::Relaxed);
     let welcome = WELCOME_STATE.lock().unwrap_or_else(|e| e.into_inner());
 
     let mut stdout = io::stdout();
-    let _ = execute!(
-        stdout,
-        terminal::Clear(terminal::ClearType::All),
-        cursor::MoveTo(0, 0)
-    );
+    if place == ReplayPlace::ClearedScreen {
+        let _ = execute!(
+            stdout,
+            terminal::Clear(terminal::ClearType::All),
+            cursor::MoveTo(0, 0)
+        );
+    }
     // While a turn is streaming, the live counters are authoritative: the
     // in-flight turn's usage is still buffered per-turn, absent from both
     // this log and the usage ledger, so a rebuild here would erase it (and
@@ -54,7 +86,9 @@ pub fn replay_event_log_global() {
         reset_status_bar_tokens();
     }
 
-    if let Some(ref w) = *welcome {
+    if place == ReplayPlace::ClearedScreen
+        && let Some(ref w) = *welcome
+    {
         w.print_static();
     }
 
@@ -63,7 +97,6 @@ pub fn replay_event_log_global() {
         println!();
     }
 
-    let events = &*event_log;
     if events.iter().any(|e| {
         matches!(
             e,
@@ -175,6 +208,15 @@ pub fn replay_event_log_global() {
                 println!();
                 i += 1;
             }
+            DisplayEvent::SessionNote(note) => {
+                crate::ui::session_notes::print_note(note);
+                // A blank line closes a run of notes, as it does where
+                // they were first shown.
+                if !matches!(events.get(i + 1), Some(DisplayEvent::SessionNote(_))) {
+                    println!();
+                }
+                i += 1;
+            }
             DisplayEvent::Cancelled => {
                 println!(
                     "{} {}",
@@ -190,17 +232,7 @@ pub fn replay_event_log_global() {
                 i += 1;
             }
             DisplayEvent::Error(msg) => {
-                println!(
-                    "{} {}",
-                    "●".with(random_bullet_color()).attribute(Attribute::Bold),
-                    "Error".themed(AuraStyle::Error),
-                );
-                println!(
-                    "{} {}",
-                    "└─".themed(AuraStyle::Connector),
-                    msg.as_str().themed(AuraStyle::Warning),
-                );
-                println!();
+                print_error(msg);
                 i += 1;
             }
             DisplayEvent::Usage {
@@ -849,17 +881,50 @@ pub fn print_fields_tree(fields: &BTreeMap<String, serde_json::Value>) {
     }
 }
 
+/// Draws an error as a turn's error: an `Error` bullet with the message
+/// under it.
+pub fn print_error(message: &str) {
+    println!(
+        "{} {}",
+        "●".with(random_bullet_color()).attribute(Attribute::Bold),
+        "Error".themed(AuraStyle::Error),
+    );
+    println!(
+        "{} {}",
+        "└─".themed(AuraStyle::Connector),
+        message.themed(AuraStyle::Warning),
+    );
+    println!();
+}
+
 /// Echo the user's prompt with a dark background bar.
 pub fn print_user_echo(input: &str) {
     let (width, _) = super::state::term_size();
-    let content = format!("❯ {}", input);
-    let padded = format!("{:<width$}", content, width = width as usize);
+    let padded = user_echo_line(input, width);
     println!(
         "{}",
         padded
             .themed(AuraStyle::UserEchoFg)
             .on(theme().user_echo_bg),
     );
+}
+
+/// The echo of a prompt, padded to the terminal's width.
+fn user_echo_line(input: &str, width: u16) -> String {
+    let content = format!("❯ {}", input);
+    format!("{:<width$}", content, width = usize::from(width))
+}
+
+/// How many terminal rows `print_user_echo` takes for the given prompt.
+pub fn user_echo_rows(input: &str) -> u16 {
+    use unicode_width::UnicodeWidthStr;
+    let (width, _) = super::state::term_size();
+    let columns = usize::from(width.max(1));
+    let rows: usize = user_echo_line(input, width)
+        .split('\n')
+        .map(|line| line.width().div_ceil(columns).max(1))
+        .sum();
+    u16::try_from(rows).unwrap_or(u16::MAX)
 }
 
 // ---------------------------------------------------------------------------
@@ -977,14 +1042,13 @@ pub fn print_tool_call_expanded(
 }
 
 pub fn print_help() {
-    use crate::repl::registry::COMMANDS;
+    use crate::repl::registry::commands;
     println!("Available commands:");
-    let width = COMMANDS
-        .iter()
+    let width = commands()
         .map(|c| c.name.len() + c.usage_hint.map_or(0, |h| h.len() + 1))
         .max()
         .unwrap_or(0);
-    for cmd in COMMANDS {
+    for cmd in commands() {
         let cell = match cmd.usage_hint {
             Some(hint) => format!("{} {}", cmd.name, hint),
             None => cmd.name.to_string(),
@@ -1002,7 +1066,7 @@ pub fn list_conversations() {
     println!("Saved conversations:");
     println!();
     for (uuid, name) in &convos {
-        let short_id = &uuid[..8.min(uuid.len())];
+        let short_id = crate::repl::conversations::short_conversation_id(uuid);
         let display_name = if name.is_empty() {
             "(untitled)"
         } else {

@@ -11,9 +11,11 @@ use bytes::Bytes;
 use futures_util::stream::BoxStream;
 use futures_util::{FutureExt, Stream, StreamExt};
 
-use super::wire::{StreamClosing, StreamClosingReason, UnknownEvent};
 use crate::streaming::{HEARTBEAT_FRAME, client_error_message, tick};
 use crate::types::AppState;
+use aura_events::events_stream::{
+    Gap, StreamClosing, StreamClosingReason, UnknownEvent, message_names,
+};
 
 /// The model named in a failed run's error message when the run's agent is
 /// not known.
@@ -212,7 +214,7 @@ pub(super) fn stream_closing_message(
     };
     let data =
         serde_json::to_string(&closing).expect("a reason and an event reference always serialize");
-    message(Some("stream_closing"), data.as_bytes())
+    message(Some(message_names::STREAM_CLOSING), data.as_bytes())
 }
 
 /// The given items with one gap put in front of them, resuming at the
@@ -376,7 +378,7 @@ pub(super) fn envelope_frame(item: &JournalItem) -> Option<Bytes> {
                     "an event could not be written as JSON; sending it as `unknown`"
                 );
                 let marker = serde_json::to_string(&UnknownEvent::from(&**event)).ok()?;
-                Some(message(Some("unknown"), marker.as_bytes()))
+                Some(message(Some(message_names::UNKNOWN), marker.as_bytes()))
             }
         },
         JournalItem::Gap { resumed_at } => Some(gap_message(*resumed_at)),
@@ -388,8 +390,9 @@ pub(super) fn envelope_frame(item: &JournalItem) -> Option<Bytes> {
 /// An SSE message named `gap` whose data is `{"resumed_at": <seq>}`, the
 /// number the stream resumes at.
 pub(super) fn gap_message(resumed_at: SequenceNumber) -> Bytes {
-    let data = serde_json::json!({ "resumed_at": resumed_at }).to_string();
-    message(Some("gap"), data.as_bytes())
+    let data =
+        serde_json::to_string(&Gap { resumed_at }).expect("a sequence number always serializes");
+    message(Some(message_names::GAP), data.as_bytes())
 }
 
 /// One SSE message: an `event:` line when `name` is given, then a `data:`

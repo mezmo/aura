@@ -58,6 +58,19 @@ pub fn find_header_value<'a>(extra_headers: &'a [(String, String)], name: &str) 
         .map(|(_, v)| v.as_str())
 }
 
+/// Returns the session name that `x-chat-session-id` sets in the given headers.
+///
+/// A blank value sets no name, matching [`resolve_chat_session_id`]. A value
+/// too long for a session id is an error.
+pub fn session_name_from_headers(
+    extra_headers: &[(String, String)],
+) -> Result<Option<SessionId>, aura_events::InvalidSessionId> {
+    find_header_value(extra_headers, CHAT_SESSION_HEADER)
+        .filter(|value| !value.trim().is_empty())
+        .map(SessionId::new)
+        .transpose()
+}
+
 /// Resolve the `x-chat-session-id` value to use for a request.
 ///
 /// Precedence:
@@ -236,6 +249,23 @@ mod tests {
         let (s, rest) = split_first_line_summary("");
         assert_eq!(s, "");
         assert_eq!(rest, "");
+    }
+
+    #[test]
+    fn x_chat_session_id_sets_a_session_name_unless_blank_or_too_long() {
+        let name =
+            |value: &str| session_name_from_headers(&headers(&[("X-Chat-Session-Id", value)]));
+        assert_eq!(
+            name("team-session")
+                .unwrap()
+                .as_ref()
+                .map(SessionId::as_str),
+            Some("team-session")
+        );
+        assert_eq!(name("  ").unwrap(), None);
+        assert_eq!(session_name_from_headers(&[]).unwrap(), None);
+        let overlong = "x".repeat(SessionId::MAX_CHARS + 1);
+        assert_eq!(name(&overlong), Err(aura_events::InvalidSessionId::TooLong));
     }
 
     #[test]

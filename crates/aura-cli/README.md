@@ -271,7 +271,7 @@ log_file = "/tmp/aura.log"  # append-only; see Logging section below
 [status_line]
 # Segments shown under the input box, in display order. Omit the block for
 # the default set; use an empty list to hide the line's segments entirely.
-segments = ["model", "server", "cwd", "git", "context", "tokens", "scratchpad", "mcp"]
+segments = ["model", "server", "cwd", "git", "context", "tokens", "scratchpad", "mcp", "claim"]
 ```
 
 The status line is rendered locally from state the CLI already holds — no
@@ -283,7 +283,11 @@ model's context; becomes a meter with a percentage when the agent's
 `[agent.llm]` config sets `context_window`, e.g. `context_window = 200000`;
 hidden in orchestrated conversations, which span many agent contexts), `tokens` (cumulative prompt/completion as `in`/`out`), `scratchpad`
 (`in` = tokens diverted into the scratchpad, `out` = tokens read back into
-context; shown once any were intercepted), and `mcp` (connected/configured MCP servers). Segments with
+context; shown once any were intercepted), `mcp` (connected/configured MCP servers), and `claim`
+(who claims the server session the conversation runs on, with the runtime
+API: `claimed by you` during your turn, `claimed by another client`
+otherwise; it alone reads the server, watching the session's events once a
+run has gone on it). Segments with
 nothing to show are omitted; on narrow terminals the cwd is shortened
 first, then trailing segments are dropped. Which of `server`, `cwd`, and
 `git` appear depends on the mode: standalone mode shows `cwd` and `git`;

@@ -44,6 +44,13 @@ impl AgentEvent {
     }
 }
 
+/// Marker string returned by passthrough tools.
+///
+/// The streaming layer checks tool results for this value to detect that a
+/// client-side tool was called. Chosen to be unlikely to collide with real
+/// tool output.
+pub const PASSTHROUGH_MARKER: &str = "__AURA_CLIENT_TOOL_PENDING__";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum ToolOutcome {
