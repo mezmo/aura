@@ -40,7 +40,7 @@ import {
 } from "./run.js";
 import { FollowSession, type SessionReadContext } from "./session.js";
 import { History, MessageAuthor, Prompt, type StartRun, startRequest } from "./start.js";
-import { RunWatch, SessionWatch } from "./watch.js";
+import { SessionWatch, WatchRuns } from "./watch.js";
 import { codeName, neverReachedAura, type Rpc, refusalWord, transportError } from "./transport.js";
 import { type HttpUrl, parseHttpUrl, parsedUrl, redactedUrl } from "./url.js";
 
@@ -431,9 +431,9 @@ export class Aura {
     return new SessionWatch(this);
   }
 
-  /** Every run's events of the given types (B11.4). */
-  watchRuns(include: EventTypes): RunWatch {
-    return new RunWatch(this, include);
+  /** Every run's events, across sessions, with a filter by type (B11.4, B11.5). */
+  watchRuns(): WatchRuns {
+    return new WatchRuns(this);
   }
 
   /**

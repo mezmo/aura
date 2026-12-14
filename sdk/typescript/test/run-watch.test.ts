@@ -9,7 +9,7 @@ import {
   type WatchRunsResponse,
   WatchRunsResponseSchema,
 } from "../src/gen/aura/runtime/v1/runtime_pb.js";
-import { EventType, EventTypes, RunWatch } from "../src/index.js";
+import { EventType, EventTypes, WatchRuns } from "../src/index.js";
 import type { Rpc } from "../src/transport.js";
 import { ManualClock, settle } from "./manual-clock.js";
 
@@ -32,7 +32,7 @@ describe("run watch", () => {
         yield* streams.shift() ?? [];
       },
     } as unknown as Rpc;
-    const watch = new RunWatch({ rpc, clock }, new EventTypes(EventType.parse("started")));
+    const watch = new WatchRuns({ rpc, clock }).include(new EventTypes(EventType.parse("started"))).events();
 
     const first = watch.next();
     await settle();

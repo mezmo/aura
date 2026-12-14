@@ -16,7 +16,15 @@ import {
 import type { Clock } from "./clock.js";
 import { Connection } from "./connection.js";
 import { RunWatchError, SessionWatchError, TransportError } from "./errors.js";
-import { type EventTypes, type RunEvent, runEventFromSessionEvent } from "./events.js";
+import {
+  EVERY_EVENT,
+  type EventTypeFilter,
+  type EventTypes,
+  includeTypes,
+  type RunEvent,
+  runEventFromSessionEvent,
+  skipTypes,
+} from "./events.js";
 import { AgentName, RunId, SessionId } from "./ids.js";
 import { Labels } from "./labels.js";
 import { runSummaryFromProto, type RunSummary } from "./run.js";
@@ -292,8 +300,35 @@ export type RunActivity =
 /** Whether the run watch owes the program a `Missed` (B9.6). */
 type MissedEvents = "nothingSentYet" | "allTold" | "untold";
 
+/** A watch of every run's events, to be set up then opened. */
+export class WatchRuns {
+  #filter: EventTypeFilter = EVERY_EVENT;
+  readonly #context: WatchContext;
+
+  /** @internal */
+  constructor(context: WatchContext) {
+    this.#context = context;
+  }
+
+  /** Reads only the events of these types, in place of any filter set before (B11.5). */
+  include(types: EventTypes): this {
+    this.#filter = { kind: "only", types };
+    return this;
+  }
+
+  /** Reads every event but those of these types, in place of any filter set before (B11.5). */
+  skip(types: EventTypes): this {
+    this.#filter = { kind: "allBut", types };
+    return this;
+  }
+
+  events(): RunWatch {
+    return new RunWatch(this.#context, this.#filter);
+  }
+}
+
 /**
- * The run watch: every run's events of the given types. It reopens a
+ * The run watch: every run's events, with a filter by type. It reopens a
  * stream that drops, yielding one `Missed` before the first item after a
  * stop once AURA has sent anything (B9.6), and ends at a refusal no try can
  * change (B9.3).
@@ -303,9 +338,14 @@ export class RunWatch implements AsyncIterableIterator<RunActivity> {
   #missed: MissedEvents = "nothingSentYet";
   #itemAfterMissed: RunActivity | undefined;
 
-  constructor(context: WatchContext, include: EventTypes) {
+  /** @internal */
+  constructor(context: WatchContext, filter: EventTypeFilter) {
+    // Every open sends the same filter, a reopen included (B11.5).
     this.#connection = new Connection(context.clock, (signal) =>
-      context.rpc.watchRuns(create(WatchRunsRequestSchema, { includeTypes: include.names() }), { signal }),
+      context.rpc.watchRuns(
+        create(WatchRunsRequestSchema, { includeTypes: includeTypes(filter), skipTypes: skipTypes(filter) }),
+        { signal },
+      ),
     );
   }
 

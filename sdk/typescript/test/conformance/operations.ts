@@ -119,7 +119,7 @@ function eventTypes(value: Json | undefined): EventTypes {
   return new EventTypes(first, ...rest);
 }
 
-/** A follow that can be told which event types to send. */
+/** A follow or the run watch, which can be told which event types to send. */
 interface Filterable {
   include(types: EventTypes): unknown;
   skip(types: EventTypes): unknown;
@@ -733,7 +733,9 @@ export class Program {
         return { items, end };
       }
       case "watch_runs": {
-        const watch = aura.watchRuns(given(() => eventTypes(op["include"]), "event types"));
+        const watchRuns = aura.watchRuns();
+        applyFilters(op, watchRuns);
+        const watch = watchRuns.events();
         const { items, end } = await read(watch, take, render.runActivity);
         await watch.return();
         return { items, end };
