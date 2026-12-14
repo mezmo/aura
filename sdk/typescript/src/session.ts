@@ -52,11 +52,15 @@ export class FollowSession {
   #claim: SessionClaim = { kind: "notClaimed" };
   #presence = false;
   #filter: EventTypeFilter = EVERY_EVENT;
+  readonly #context: SessionReadContext;
 
+  /** @internal */
   constructor(
-    private readonly context: SessionReadContext,
+    context: SessionReadContext,
     readonly session: SessionId,
-  ) {}
+  ) {
+    this.#context = context;
+  }
 
   /** Opens the read after this position (B8). */
   after(position: Position): this {
@@ -95,7 +99,7 @@ export class FollowSession {
   }
 
   events(): SessionEvents {
-    return new SessionEvents(this.context, this.session, this.#after, this.#claim, this.#presence, this.#filter);
+    return new SessionEvents(this.#context, this.session, this.#after, this.#claim, this.#presence, this.#filter);
   }
 }
 
@@ -250,7 +254,7 @@ export class SessionEvents implements AsyncIterableIterator<SessionEvent> {
     if (this.#position !== undefined) {
       request.after = create(EventRefSchema, {
         id: this.#position.event.text,
-        seq: this.#position.sequence,
+        seq: this.#position.sequence.value,
       });
     }
     const headers: [string, string][] = token === undefined ? [] : [[CLAIM_TOKEN_HEADER, token.hyphenated()]];

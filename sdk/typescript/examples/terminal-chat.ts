@@ -28,6 +28,7 @@ import {
   DenialReason,
   endingText,
   EventId,
+  Sequence,
   History,
   Prompt,
   type ResumePoint,
@@ -258,7 +259,7 @@ function loadSavedChat(): SavedChat {
             after:
               unfinished.after === null
                 ? undefined
-                : { event: EventId.parse(unfinished.after.event), sequence: BigInt(unfinished.after.sequence) },
+                : { event: EventId.parse(unfinished.after.event), sequence: Sequence.of(unfinished.after.sequence) },
           },
   };
 }
@@ -275,7 +276,7 @@ function storeSavedChat(): void {
             after:
               unfinished.after === undefined
                 ? null
-                : { event: unfinished.after.event.text, sequence: Number(unfinished.after.sequence) },
+                : { event: unfinished.after.event.text, sequence: Number(unfinished.after.sequence.value) },
           },
   };
   writeFileSync(SAVED_CHAT, JSON.stringify(json));

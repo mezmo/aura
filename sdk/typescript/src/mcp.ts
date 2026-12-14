@@ -1,9 +1,9 @@
 // MCP servers a start names for its run alone (B31).
 
 import { IdError, McpServerNameError, McpServersError, McpServerUrlError, UrlError } from "./errors.js";
-import { secretHeaderValue } from "./headers.js";
+import { headerName, secretHeaderValue } from "./headers.js";
 import { isBlank } from "./ids.js";
-import { type HttpUrl, parseHttpUrl, redactedUrl } from "./url.js";
+import { type HttpUrl, parseHttpUrl, redactedUrl, wholeUrlText } from "./url.js";
 
 const INSPECT = Symbol.for("nodejs.util.inspect.custom");
 const LONGEST_MCP_SERVER_NAME = 64;
@@ -49,9 +49,20 @@ export class McpToolName {
   }
 }
 
+let urlOfMcpServer: (url: McpServerUrl) => HttpUrl;
+let valuesOfSecretHeaders: (headers: SecretHeaders) => ReadonlyMap<string, string>;
+
 /** An MCP server's URL, with no user or password (B31.5). It prints without its query (B19.3). */
 export class McpServerUrl {
-  private constructor(readonly url: HttpUrl) {}
+  readonly #url: HttpUrl;
+
+  static {
+    urlOfMcpServer = (url) => url.#url;
+  }
+
+  private constructor(url: HttpUrl) {
+    this.#url = url;
+  }
 
   static parse(text: string): McpServerUrl {
     let url: HttpUrl;
@@ -71,7 +82,7 @@ export class McpServerUrl {
   }
 
   toString(): string {
-    return redactedUrl(this.url);
+    return redactedUrl(this.#url);
   }
   toJSON(): string {
     return this.toString();
@@ -85,13 +96,22 @@ export class McpServerUrl {
 export class SecretHeaders {
   readonly #values = new Map<string, string>();
 
-  /** Sets a header, refusing a value a header cannot carry (B4.10). */
-  insert(name: string, value: string): void {
-    this.#values.set(name.toLowerCase(), secretHeaderValue(value));
+  static {
+    valuesOfSecretHeaders = (headers) => headers.#values;
   }
 
-  entries(): IterableIterator<[string, string]> {
-    return this.#values.entries();
+  /**
+   * Sets a header, refusing a name HTTP does not allow and a value a header
+   * cannot carry (B4.1, B4.10), and leaving the headers as they were then.
+   */
+  insert(name: string, value: string): void {
+    const lowerName = headerName(name);
+    this.#values.set(lowerName, secretHeaderValue(value));
+  }
+
+  /** The headers' names, in lower case. */
+  names(): string[] {
+    return [...this.#values.keys()];
   }
 
   toString(): string {
@@ -166,4 +186,14 @@ export class McpServers {
   get size(): number {
     return this.#servers.size;
   }
+}
+
+/** The MCP server's URL whole, as a start sends it (B31.2). */
+export function mcpServerUrlText(url: McpServerUrl): string {
+  return wholeUrlText(urlOfMcpServer(url));
+}
+
+/** The headers' names and values, as a start sends them and nowhere else (B31.2). */
+export function secretHeaderEntries(headers: SecretHeaders): [string, string][] {
+  return [...valuesOfSecretHeaders(headers).entries()];
 }

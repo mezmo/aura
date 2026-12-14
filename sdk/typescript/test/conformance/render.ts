@@ -85,7 +85,7 @@ export function startOutcome(outcome: StartOutcome): Json {
 }
 
 export function position(at: Position): Json {
-  return { id: at.event.text, seq: Number(at.sequence) };
+  return { id: at.event.text, seq: Number(at.sequence.value) };
 }
 
 export function resumePoint(point: ResumePoint): Json {

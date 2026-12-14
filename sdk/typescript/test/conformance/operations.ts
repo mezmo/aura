@@ -48,6 +48,7 @@ import {
   RunListing,
   RunTimeout,
   SessionId,
+  Sequence,
   SessionName,
   SessionTarget,
   StartRun,
@@ -168,7 +169,7 @@ function position(value: Json | undefined): Position {
   const spec = value as JsonObject;
   return {
     event: given(() => EventId.parse(text(spec, "id")), "event id"),
-    sequence: BigInt(spec["seq"] as number),
+    sequence: given(() => Sequence.of(BigInt(spec["seq"] as number)), "sequence"),
   };
 }
 

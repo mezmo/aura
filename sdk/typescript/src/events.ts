@@ -24,6 +24,7 @@ import {
   EventId,
   type Position,
   type RunId,
+  Sequence,
   ToolCallId,
   ToolName,
 } from "./ids.js";
@@ -372,7 +373,7 @@ function positionFrom(id: string, seq: bigint, blankId: string, zeroSeq: string)
   if (seq === 0n) {
     throw unexpected(zeroSeq);
   }
-  return { event, sequence: seq };
+  return { event, sequence: Sequence.of(seq) };
 }
 
 /** A run and the last event read of it: where a later read opens (B8.5). */
@@ -433,7 +434,7 @@ export class RunEvents implements AsyncIterableIterator<RunEvent> {
       if (this.#position !== undefined) {
         request.after = create(EventRefSchema, {
           id: this.#position.event.text,
-          seq: this.#position.sequence,
+          seq: this.#position.sequence.value,
         });
       }
       return rpc.followRun(request, { signal });

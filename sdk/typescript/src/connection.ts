@@ -37,15 +37,19 @@ const SILENT: unique symbol = Symbol("silent");
 export type OpenStream<M> = (signal: AbortSignal) => AsyncIterable<M>;
 
 /**
- * One reader's stream. Each message restarts the silence timer, which also
- * covers the open, since a call that never answers is as silent as a stream
- * that stops sending. After a stop the reader calls `reopen` or `end`.
+ * One reader's stream. The stream is silent once 45s pass with no message
+ * since it opened or since its last message, whenever the reader reads: the
+ * open counts, since a call that never answers is as silent as a stream that
+ * stops sending, and the time a reader spends between reads counts too.
+ * After a stop the reader calls `reopen` or `end`.
  */
 export class Connection<M> {
   readonly #clock: Clock;
   readonly #open: OpenStream<M>;
   readonly #reopenWait = new ReopenWait();
   #messages: AsyncIterator<M> | undefined;
+  /** On the clock, when the open stream is silent unless a message comes first. */
+  #silentAt = 0;
   #abort: AbortController | undefined;
   #waitBeforeOpen: number | undefined;
   #ended = false;
@@ -75,15 +79,21 @@ export class Connection<M> {
         }
       }
       this.#abort = new AbortController();
+      this.#silentAt = this.#clock.now() + SILENCE_LIMIT_MS;
       this.#messages = this.#open(this.#abort.signal)[Symbol.asyncIterator]();
     }
     const messages = this.#messages;
+    const untilSilent = this.#silentAt - this.#clock.now();
+    if (untilSilent <= 0) {
+      this.#drop();
+      return { kind: "stopped", failure: undefined };
+    }
     const silence = new AbortController();
     let read: IteratorResult<M> | typeof SILENT;
     try {
       read = await Promise.race([
         messages.next(),
-        this.#clock.sleep(SILENCE_LIMIT_MS, silence.signal).then((): typeof SILENT => SILENT),
+        this.#clock.sleep(untilSilent, silence.signal).then((): typeof SILENT => SILENT),
       ]);
     } catch (failure) {
       this.#drop();
@@ -99,6 +109,7 @@ export class Connection<M> {
       this.#drop();
       return { kind: "endedByAura" };
     }
+    this.#silentAt = this.#clock.now() + SILENCE_LIMIT_MS;
     return { kind: "message", message: read.value };
   }
 

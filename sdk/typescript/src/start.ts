@@ -18,8 +18,8 @@ import { CLAIM_TOKEN_HEADER, type ClaimToken } from "./claim.js";
 import { type AgentName, isBlank, SessionId, type SessionName } from "./ids.js";
 import type { Reply } from "./reply.js";
 import { Labels } from "./labels.js";
-import { type McpServer, McpServers } from "./mcp.js";
-import type { Webhook } from "./webhook.js";
+import { type McpServer, mcpServerUrlText, McpServers, secretHeaderEntries } from "./mcp.js";
+import { type Webhook, webhookHeaderValue } from "./webhook.js";
 
 const LONGEST_MESSAGE_AUTHOR = 64;
 const LONGEST_INSTRUCTIONS_BYTES = 32 * 1024;
@@ -290,6 +290,8 @@ export interface StartRequest {
   readonly keyOrigin: KeyOrigin;
 }
 
+let requestOfStart: (start: StartRun, tokenTheClientKeeps: ClaimToken | undefined) => StartRequest;
+
 /** A run to start: its conversation and settings. */
 export class StartRun {
   #session: SessionTarget = SessionTarget.fresh();
@@ -304,6 +306,10 @@ export class StartRun {
   #whenBusy: WhenBusy | undefined;
   #idempotencyKey: IdempotencyKey | undefined;
   #claimToken: ClaimToken | undefined;
+
+  static {
+    requestOfStart = (start, tokenTheClientKeeps) => start.#request(tokenTheClientKeeps);
+  }
 
   constructor(readonly conversation: Conversation) {}
 
@@ -381,7 +387,7 @@ export class StartRun {
    * webhooks in headers, everything else in the body, and an idempotency key
    * on every start (B28.1).
    */
-  intoRequest(tokenTheClientKeeps?: ClaimToken): StartRequest {
+  #request(tokenTheClientKeeps: ClaimToken | undefined): StartRequest {
     const session = this.#session;
     const request = create(StartRunRequestSchema, {
       messages: this.conversation.messages().flatMap(chatMessagesOf),
@@ -419,7 +425,7 @@ export class StartRun {
       headers.push(["x-aura-metadata", labels]);
     }
     for (const webhook of this.#webhooks) {
-      headers.push(["x-aura-webhook", webhook.headerValue()]);
+      headers.push(["x-aura-webhook", webhookHeaderValue(webhook)]);
     }
     const token = this.#claimToken ?? tokenTheClientKeeps;
     if (token !== undefined) {
@@ -430,6 +436,15 @@ export class StartRun {
     headers.push(["idempotency-key", key.text]);
     return { request, headers, keyOrigin };
   }
+}
+
+/**
+ * The request and headers the given start sends (B7.1 to B7.4), with the
+ * claim token the client keeps for its session, if any. Inside the SDK
+ * alone: they carry the start's secrets whole (B19.6, B31.2).
+ */
+export function startRequest(start: StartRun, tokenTheClientKeeps: ClaimToken | undefined): StartRequest {
+  return requestOfStart(start, tokenTheClientKeeps);
 }
 
 /** The messages a start sends for one message of the conversation (B7.1, B30.3, B32.7). */
@@ -452,8 +467,8 @@ function chatMessagesOf(message: Message): ChatMessage[] {
 function mcpServerMessage(server: McpServer) {
   return create(McpServerSchema, {
     name: server.name.text,
-    url: server.url.url.text,
-    headers: Object.fromEntries(server.headers.entries()),
+    url: mcpServerUrlText(server.url),
+    headers: Object.fromEntries(secretHeaderEntries(server.headers)),
     tools: server.toolNames()?.map((tool) => tool.text) ?? [],
   });
 }

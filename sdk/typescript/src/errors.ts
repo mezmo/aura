@@ -157,6 +157,15 @@ export class TimeoutError extends AuraError<"TimeoutError"> {
   }
 }
 
+/** An event's sequence number that is not a whole number from 1 to 2^64 - 1. */
+export class SequenceError extends AuraError<"SequenceError"> {
+  readonly case = "SequenceError";
+  constructor() {
+    super("an event's sequence number is outside 1 to 18446744073709551615");
+    define(this, "SequenceError");
+  }
+}
+
 /** An event type name that is not lower snake case ASCII. */
 export class EventTypeNameError extends AuraError<"EventTypeNameError"> {
   readonly case = "EventTypeNameError";

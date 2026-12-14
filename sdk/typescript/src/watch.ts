@@ -315,10 +315,15 @@ export class RunWatch implements AsyncIterableIterator<RunActivity> {
 
   async return(): Promise<IteratorResult<RunActivity>> {
     this.#connection.end();
+    this.#itemAfterMissed = undefined;
     return { done: true, value: undefined };
   }
 
   async next(): Promise<IteratorResult<RunActivity>> {
+    if (this.#connection.ended) {
+      this.#itemAfterMissed = undefined;
+      return { done: true, value: undefined };
+    }
     if (this.#itemAfterMissed !== undefined) {
       const item = this.#itemAfterMissed;
       this.#itemAfterMissed = undefined;

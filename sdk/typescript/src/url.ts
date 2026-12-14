@@ -1,12 +1,38 @@
 // URLs a program gives the SDK: AURA's, a webhook's and an MCP server's.
+// The index exports nothing from here, so the whole URL is read inside the
+// SDK alone.
 
 import { UrlError } from "./errors.js";
 
-/** A URL as given, and what of it may print. */
-export interface HttpUrl {
-  /** The URL whole, as it is sent. */
-  readonly text: string;
-  readonly parsed: URL;
+const INSPECT = Symbol.for("nodejs.util.inspect.custom");
+
+let textOf: (url: HttpUrl) => string;
+let parsedOf: (url: HttpUrl) => URL;
+
+/** A URL as given. It prints as `redactedUrl` gives it (B19.3). */
+export class HttpUrl {
+  readonly #text: string;
+  readonly #parsed: URL;
+
+  static {
+    textOf = (url) => url.#text;
+    parsedOf = (url) => url.#parsed;
+  }
+
+  constructor(text: string, parsed: URL) {
+    this.#text = text;
+    this.#parsed = parsed;
+  }
+
+  toString(): string {
+    return redactedUrl(this);
+  }
+  toJSON(): string {
+    return this.toString();
+  }
+  [INSPECT](): string {
+    return this.toString();
+  }
 }
 
 /**
@@ -29,7 +55,17 @@ export function parseHttpUrl(text: string): HttpUrl {
   if (parsed.host === "") {
     throw UrlError.notAbsolute();
   }
-  return { text, parsed };
+  return new HttpUrl(text, parsed);
+}
+
+/** The URL whole, as it is sent (B19.3). */
+export function wholeUrlText(url: HttpUrl): string {
+  return textOf(url);
+}
+
+/** The URL parsed, its userinfo and query included, for the transport. */
+export function parsedUrl(url: HttpUrl): URL {
+  return new URL(parsedOf(url).href);
 }
 
 /**
@@ -37,7 +73,7 @@ export function parseHttpUrl(text: string): HttpUrl {
  * userinfo or its query, either of which may hold a key.
  */
 export function redactedUrl(url: HttpUrl): string {
-  const { parsed } = url;
+  const parsed = parsedOf(url);
   const port = parsed.port === "" ? "" : `:${parsed.port}`;
   return `${parsed.protocol}//${parsed.hostname}${port}${parsed.pathname}`;
 }

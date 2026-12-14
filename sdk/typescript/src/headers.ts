@@ -33,9 +33,16 @@ export function secretHeaderValue(text: string): string {
   return text;
 }
 
+let authorizationOf: (token: BearerToken) => string;
+let valueOfExtraHeader: (header: ExtraHeader) => string;
+
 /** A bearer token, sent as `Authorization: Bearer <token>` on every call. It prints as `<redacted>` (B19.1). */
 export class BearerToken {
   readonly #headerValue: string;
+
+  static {
+    authorizationOf = (token) => token.#headerValue;
+  }
 
   private constructor(headerValue: string) {
     this.#headerValue = headerValue;
@@ -47,11 +54,6 @@ export class BearerToken {
       throw new HeaderValueError();
     }
     return new BearerToken(secretHeaderValue(`Bearer ${token}`));
-  }
-
-  /** The `Authorization` header's value. */
-  headerValue(): string {
-    return this.#headerValue;
   }
 
   toString(): string {
@@ -68,9 +70,21 @@ export class BearerToken {
 /** A header's name, as HTTP's `token` rule allows one. */
 const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
+/** A header's name in lower case, refusing one HTTP's `token` rule does not allow (B4.10). */
+export function headerName(name: string): string {
+  if (!HEADER_NAME.test(name)) {
+    throw new HeaderNameError();
+  }
+  return name.toLowerCase();
+}
+
 /** A header the program adds to every call. It prints its name only (B19.2). */
 export class ExtraHeader {
   readonly #value: string;
+
+  static {
+    valueOfExtraHeader = (header) => header.#value;
+  }
 
   private constructor(
     /** The header's name, in lower case. */
@@ -81,10 +95,15 @@ export class ExtraHeader {
   }
 
   static of(name: string, value: string): ExtraHeader {
-    if (!HEADER_NAME.test(name)) {
-      throw ExtraHeaderError.badName(new HeaderNameError());
+    let lowerName: string;
+    try {
+      lowerName = headerName(name);
+    } catch (error) {
+      if (error instanceof HeaderNameError) {
+        throw ExtraHeaderError.badName(error);
+      }
+      throw error;
     }
-    const lowerName = name.toLowerCase();
     if (RESERVED_HEADERS.includes(lowerName)) {
       throw ExtraHeaderError.reserved(lowerName);
     }
@@ -98,11 +117,6 @@ export class ExtraHeader {
     }
   }
 
-  /** The header's value, as it is sent. */
-  value(): string {
-    return this.#value;
-  }
-
   toString(): string {
     return `ExtraHeader(${this.name})`;
   }
@@ -112,4 +126,14 @@ export class ExtraHeader {
   [INSPECT](): string {
     return this.toString();
   }
+}
+
+/** The `Authorization` header's value a bearer token sends. */
+export function authorizationValue(token: BearerToken): string {
+  return authorizationOf(token);
+}
+
+/** An extra header's value, as it is sent. */
+export function extraHeaderValue(header: ExtraHeader): string {
+  return valueOfExtraHeader(header);
 }

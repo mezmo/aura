@@ -23,7 +23,7 @@ import {
   UrlError,
 } from "./errors.js";
 import { EVERY_EVENT, type EventTypeFilter, type EventTypes, type ResumePoint, RunEvents } from "./events.js";
-import { BearerToken, type ExtraHeader } from "./headers.js";
+import { authorizationValue, BearerToken, type ExtraHeader, extraHeaderValue } from "./headers.js";
 import { type DecisionId, type Position, RunId, type SessionId } from "./ids.js";
 import type { Labels } from "./labels.js";
 import { type RunListing, runs, runsWithLabels } from "./listing.js";
@@ -38,11 +38,11 @@ import {
   runSummaryFromProto,
   type StartOutcome,
 } from "./run.js";
-import { FollowSession } from "./session.js";
-import { History, MessageAuthor, Prompt, type StartRun } from "./start.js";
+import { FollowSession, type SessionReadContext } from "./session.js";
+import { History, MessageAuthor, Prompt, type StartRun, startRequest } from "./start.js";
 import { RunWatch, SessionWatch } from "./watch.js";
 import { codeName, neverReachedAura, type Rpc, refusalWord, transportError } from "./transport.js";
-import { type HttpUrl, parseHttpUrl, redactedUrl } from "./url.js";
+import { type HttpUrl, parseHttpUrl, parsedUrl, redactedUrl } from "./url.js";
 
 const INSPECT = Symbol.for("nodejs.util.inspect.custom");
 
@@ -51,9 +51,19 @@ const WAITS_BEFORE_START_RETRIES_MS = [500, 1_000];
 
 const DEFAULT_UNREACHABLE_LIMIT_MS = 60_000;
 
+let urlOfBase: (baseUrl: BaseUrl) => HttpUrl;
+
 /** Where AURA serves the contract. It prints without its userinfo or query (B19.3). */
 export class BaseUrl {
-  private constructor(readonly url: HttpUrl) {}
+  readonly #url: HttpUrl;
+
+  static {
+    urlOfBase = (baseUrl) => baseUrl.#url;
+  }
+
+  private constructor(url: HttpUrl) {
+    this.#url = url;
+  }
 
   /** An absolute `http` or `https` URL (B2.1). */
   static parse(text: string): BaseUrl {
@@ -61,7 +71,7 @@ export class BaseUrl {
   }
 
   toString(): string {
-    return redactedUrl(this.url);
+    return redactedUrl(this.#url);
   }
   toJSON(): string {
     return this.toString();
@@ -147,10 +157,10 @@ function headersOnEveryCall(settings: Settings): Interceptor {
   return (next) => (request) => {
     request.header.set("x-aura-contract-version", String(CONTRACT_VERSION));
     if (settings.bearerToken !== undefined) {
-      request.header.set("authorization", settings.bearerToken.headerValue());
+      request.header.set("authorization", authorizationValue(settings.bearerToken));
     }
     for (const header of settings.extraHeaders) {
-      request.header.append(header.name, header.value());
+      request.header.append(header.name, extraHeaderValue(header));
     }
     return next(request);
   };
@@ -163,7 +173,7 @@ function headersOnEveryCall(settings: Settings): Interceptor {
  * the call's path, so the URL is otherwise sent whole (B19.3).
  */
 function fetchOptions(url: HttpUrl): { baseUrl: string; fetch: typeof fetch } {
-  const { parsed } = url;
+  const parsed = parsedUrl(url);
   const baseUrl = `${parsed.protocol}//${parsed.host}${parsed.pathname.replace(/\/$/, "")}`;
   const query = parsed.search;
   return {
@@ -177,7 +187,7 @@ function fetchOptions(url: HttpUrl): { baseUrl: string; fetch: typeof fetch } {
 
 function transportFor(settings: Settings): Transport {
   const options = {
-    ...fetchOptions(settings.baseUrl.url),
+    ...fetchOptions(urlOfBase(settings.baseUrl)),
     useBinaryFormat: true,
     interceptors: [headersOnEveryCall(settings)],
   };
@@ -231,17 +241,21 @@ export type ReplyOutcome =
 
 /** A client of AURA's runtime contract. */
 export class Aura {
-  /** @internal The claim token the client keeps for each session it claimed (B20.4). */
-  readonly claimTokens = new ClaimTokens();
+  readonly #settings: Settings;
+  /** What a session's read needs: the claim token the client keeps for each session it claimed (B20.4) among them. */
+  readonly #sessionReadContext: SessionReadContext;
 
   /** @internal */
   constructor(
     readonly rpc: Rpc,
-    private readonly settings: Settings,
-  ) {}
+    settings: Settings,
+  ) {
+    this.#settings = settings;
+    this.#sessionReadContext = { rpc, clock: settings.clock, claimTokens: new ClaimTokens() };
+  }
 
   get clock(): Clock {
-    return this.settings.clock;
+    return this.#settings.clock;
   }
 
   static builder(baseUrl: BaseUrl): AuraBuilder {
@@ -289,7 +303,7 @@ export class Aura {
   }
 
   get unreachableLimitMs(): number {
-    return this.settings.unreachableLimitMs;
+    return this.#settings.unreachableLimitMs;
   }
 
   /**
@@ -299,8 +313,9 @@ export class Aura {
    */
   async startRun(start: StartRun): Promise<StartOutcome> {
     const session = start.targetSessionId();
-    const { request, headers, keyOrigin } = start.intoRequest(
-      session === undefined ? undefined : this.claimTokens.tokenForSession(session),
+    const { request, headers, keyOrigin } = startRequest(
+      start,
+      session === undefined ? undefined : this.#sessionReadContext.claimTokens.tokenForSession(session),
     );
     const waits = [...WAITS_BEFORE_START_RETRIES_MS];
     let response;
@@ -314,7 +329,7 @@ export class Aura {
         if (wait === undefined) {
           throw startRefusal(error);
         }
-        await this.settings.clock.sleep(wait);
+        await this.#settings.clock.sleep(wait);
       }
     }
     if (response.run === undefined) {
@@ -383,7 +398,7 @@ export class Aura {
 
   /** A session's events, across its runs (B20.2). */
   followSession(session: SessionId): FollowSession {
-    return new FollowSession(this, session);
+    return new FollowSession(this.#sessionReadContext, session);
   }
 
   /** Cancels a run, with a reason in words for people (B15). */
@@ -565,10 +580,15 @@ export class FollowRun {
   #after: Position | undefined;
   #filter: EventTypeFilter = EVERY_EVENT;
 
+  readonly #aura: Aura;
+
+  /** @internal */
   constructor(
-    private readonly aura: Aura,
+    aura: Aura,
     readonly run: RunId,
-  ) {}
+  ) {
+    this.#aura = aura;
+  }
 
   /** Opens the read after this position (B8.1). */
   after(position: Position): this {
@@ -589,7 +609,7 @@ export class FollowRun {
   }
 
   events(): RunEvents {
-    return new RunEvents(this.aura.rpc, this.aura.clock, this.run, this.#after, this.#filter);
+    return new RunEvents(this.#aura.rpc, this.#aura.clock, this.run, this.#after, this.#filter);
   }
 
   /**
@@ -598,9 +618,9 @@ export class FollowRun {
    */
   async reply(): Promise<Reply> {
     const { transcript, ending } = await readWholeRun(
-      new RunEvents(this.aura.rpc, this.aura.clock, this.run, undefined, EVERY_EVENT),
-      this.aura.clock,
-      this.aura.unreachableLimitMs,
+      new RunEvents(this.#aura.rpc, this.#aura.clock, this.run, undefined, EVERY_EVENT),
+      this.#aura.clock,
+      this.#aura.unreachableLimitMs,
     );
     return transcript.intoReply(ending);
   }

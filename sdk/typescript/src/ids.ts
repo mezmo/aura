@@ -1,6 +1,6 @@
 // Ids and names: text values checked once, when the program makes them (B4).
 
-import { IdError, type IdKind, LaneSessionError, SessionIdError } from "./errors.js";
+import { IdError, type IdKind, LaneSessionError, SequenceError, SessionIdError } from "./errors.js";
 import { uuid5Digits, uuidBytes } from "./uuid5.js";
 
 /** The namespace AURA hashes a session name under (B24.2). */
@@ -139,9 +139,45 @@ export class SessionName extends TextValue {
   }
 }
 
+const LARGEST_SEQUENCE = 2n ** 64n - 1n;
+
+/** An event's place on its session's stream, counted from 1: a number AURA keeps as a `u64`. */
+export class Sequence {
+  readonly #value: bigint;
+
+  private constructor(value: bigint) {
+    this.#value = value;
+  }
+
+  /** Refuses a number below 1, above 2^64 - 1, or not whole (B4.1). */
+  static of(value: bigint | number): Sequence {
+    if (typeof value === "number" && !Number.isSafeInteger(value)) {
+      throw new SequenceError();
+    }
+    const whole = BigInt(value);
+    if (whole < 1n || whole > LARGEST_SEQUENCE) {
+      throw new SequenceError();
+    }
+    return new Sequence(whole);
+  }
+
+  get value(): bigint {
+    return this.#value;
+  }
+
+  equals(other: Sequence): boolean {
+    return other.#value === this.#value;
+  }
+  toString(): string {
+    return this.#value.toString();
+  }
+  toJSON(): string {
+    return this.toString();
+  }
+}
+
 /** An event's place on its session's stream (B8.1): its id and number, together. */
 export interface Position {
   readonly event: EventId;
-  /** The event's sequence number, from 1. */
-  readonly sequence: bigint;
+  readonly sequence: Sequence;
 }

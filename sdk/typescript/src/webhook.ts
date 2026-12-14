@@ -5,13 +5,23 @@ import { DeliveryError, WebhookUrlError, UrlError } from "./errors.js";
 import { eventPosition, type EventTypes, type RunEvent, runEventFromSessionEvent } from "./events.js";
 import { type Position, RunId } from "./ids.js";
 import { SessionEventSchema } from "./gen/aura/runtime/v1/runtime_pb.js";
-import { type HttpUrl, parseHttpUrl, redactedUrl } from "./url.js";
+import { type HttpUrl, parseHttpUrl, redactedUrl, wholeUrlText } from "./url.js";
 
 const INSPECT = Symbol.for("nodejs.util.inspect.custom");
 
+let urlOfWebhook: (url: WebhookUrl) => HttpUrl;
+
 /** A URL AURA posts events to. It prints without its userinfo or query (B19.3). */
 export class WebhookUrl {
-  private constructor(readonly url: HttpUrl) {}
+  readonly #url: HttpUrl;
+
+  static {
+    urlOfWebhook = (url) => url.#url;
+  }
+
+  private constructor(url: HttpUrl) {
+    this.#url = url;
+  }
 
   /** Refuses `;`, `,`, a space or a character outside visible ASCII (B6.2). */
   static parse(text: string): WebhookUrl {
@@ -29,7 +39,7 @@ export class WebhookUrl {
   }
 
   toString(): string {
-    return redactedUrl(this.url);
+    return redactedUrl(this.#url);
   }
   toJSON(): string {
     return this.toString();
@@ -46,10 +56,11 @@ export class Webhook {
     readonly events: EventTypes,
   ) {}
 
-  /** The `x-aura-webhook` header's value (B6.1). */
-  headerValue(): string {
-    return `${this.url.url.text}; events=${this.events.names().join(",")}`;
-  }
+}
+
+/** The `x-aura-webhook` header's value, the URL whole (B6.1, B19.3). */
+export function webhookHeaderValue(webhook: Webhook): string {
+  return `${wholeUrlText(urlOfWebhook(webhook.url))}; events=${webhook.events.names().join(",")}`;
 }
 
 /** One event AURA posted (B6.4). */
