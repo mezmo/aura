@@ -759,6 +759,7 @@ const LIFECYCLE_KINDS = new Map<string, LifecycleKindWriter>([
     }),
   ],
   ["claims_exhausted", () => ({ case: "claimsExhausted", value: {} })],
+  ["observers_reset", () => ({ case: "observersReset", value: {} })],
   [
     "liveness_decided",
     (event, notWritten) => ({

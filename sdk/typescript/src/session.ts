@@ -112,7 +112,9 @@ interface SessionMessage {
 /**
  * A session's events. It reopens a stream that drops or that AURA ends
  * (B20.7), after the last event read, rejoining its own claim (B20.5), and
- * ends at a refusal no try can change (B20.8).
+ * ends at a refusal no try can change (B20.8). A reset of the session's
+ * observers passes on in its place and leaves the claim's token as it was
+ * (B35.2, B35.4).
  */
 export class SessionEvents implements AsyncIterableIterator<SessionEvent> {
   readonly #context: SessionReadContext;

@@ -303,6 +303,10 @@ function readAgentEvent(agent: AgentEvent, event: SessionEvent): RunEvent {
   }
 }
 
+/**
+ * Reads a lifecycle event as B12, B27 and B35 say: `queued` and the four
+ * endings are read, every other kind kept whole, `observers_reset` among them.
+ */
 function readLifecycleEvent(lifecycle: LifecycleEvent, event: SessionEvent): RunEvent {
   const kind = lifecycle.kind;
   switch (kind.case) {
