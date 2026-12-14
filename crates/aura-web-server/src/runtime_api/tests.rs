@@ -8942,13 +8942,13 @@ mod run_mcp_servers {
     }
 
     /// The MCP stand-in and the model stand-in a test runs against.
-    struct StandIns {
+    pub(super) struct StandIns {
         mcp: MockServer,
         model: MockServer,
     }
 
     impl StandIns {
-        async fn start() -> Self {
+        pub(super) async fn start() -> Self {
             let mcp = MockServer::start().await;
             Mock::given(any())
                 .respond_with(McpStandIn)
@@ -8962,13 +8962,13 @@ mod run_mcp_servers {
             Self { mcp, model }
         }
 
-        fn mcp_url(&self) -> String {
+        pub(super) fn mcp_url(&self) -> String {
             format!("{}/mcp", self.mcp.uri())
         }
 
         /// The config of an agent whose model is the model stand-in, with
         /// the given lines added to `[agent]`.
-        fn config(&self, agent_lines: &str) -> aura_config::Config {
+        pub(super) fn config(&self, agent_lines: &str) -> aura_config::Config {
             aura_config::load_config_from_str(&format!(
                 r#"
 [agent]
@@ -9013,7 +9013,7 @@ base_url = "{uri}/v1"
                 .expect("the stand-in records requests")
         }
 
-        async fn model_requests(&self) -> Vec<Value> {
+        pub(super) async fn model_requests(&self) -> Vec<Value> {
             self.model
                 .received_requests()
                 .await
@@ -9024,7 +9024,7 @@ base_url = "{uri}/v1"
         }
 
         /// The JSON-RPC requests the MCP stand-in got with the given method.
-        async fn mcp_calls(&self, method: &str) -> Vec<wiremock::Request> {
+        pub(super) async fn mcp_calls(&self, method: &str) -> Vec<wiremock::Request> {
             self.mcp_requests()
                 .await
                 .into_iter()
@@ -10282,6 +10282,222 @@ base_url = "{uri}/v1"
         assert!(journal(&stores, session.as_str()).await.is_empty());
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(model_requests(&model).await.is_empty());
+    }
+}
+
+/// A run started with `POST /aura/runs` on an agent with a `[hitl]` section,
+/// with no observer: the approval its gated call asks for is on the run's
+/// events, `POST /v1/approvals/{decision_id}` answers it, and the run goes
+/// on.
+mod run_approvals {
+    use axum::routing::post;
+
+    use super::run_mcp_servers::{StandIns, state_with};
+    use super::*;
+
+    /// The reason the deny test answers with.
+    const DENIAL_REASON: &str = "not on a friday";
+
+    /// The config of an agent whose own MCP server is the stand-in, named
+    /// `tickets`, and whose calls to its `echo` tool wait for an approval
+    /// answered over HTTP.
+    fn config_with_echo_needing_approval(stand_ins: &StandIns) -> aura_config::Config {
+        let mut config = stand_ins.config("");
+        config.mcp = Some(aura_config::McpConfig {
+            servers: [(
+                "tickets".to_owned(),
+                aura_config::McpServerConfig::HttpStreamable {
+                    url: stand_ins.mcp_url(),
+                    headers: HashMap::new(),
+                    description: None,
+                    headers_from_request: HashMap::new(),
+                    scratchpad: aura_config::ScratchpadRules::default(),
+                    user_agent: None,
+                },
+            )]
+            .into(),
+            ..aura_config::McpConfig::default()
+        });
+        config.hitl = Some(aura_config::HitlConfig {
+            require_approval: vec![
+                aura_config::GlobPattern::new("tickets:echo").expect("the pattern parses"),
+            ],
+            route: aura_config::DecisionRouteConfig::Conversational { timeout_secs: 30 },
+            park: aura_config::ParkConfig::default(),
+        });
+        config
+    }
+
+    /// `POST /v1/approvals/{decision_id}` with the given body, on the
+    /// server's approvals route with no HMAC configured.
+    async fn answer(state: &Arc<AppState>, decision_id: &str, body: &Value) -> Response {
+        crate::runtime_api::routes()
+            .route(
+                "/v1/approvals/{decision_id}",
+                post(crate::handlers::resolve_approval),
+            )
+            .layer(axum::extract::Extension(crate::handlers::IngressHmac(None)))
+            .with_state(Arc::clone(state))
+            .oneshot(
+                Request::post(format!("/v1/approvals/{decision_id}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .expect("a request"),
+            )
+            .await
+            .expect("the router answers")
+    }
+
+    /// The agent event of the given type in an events route message.
+    fn agent_event<'a>(message: &'a SseMessage, kind: &str) -> Option<&'a Value> {
+        let event = message.data.pointer("/payload/event/payload")?;
+        (message.data["payload"]["kind"] == "agent" && event["type"] == kind).then_some(event)
+    }
+
+    /// Starts a run on the gated agent, reads its events from
+    /// `GET /aura/runs/{id}/events` until the approval it waits on, checks
+    /// that the run's summary names it, and returns the run, the reader and
+    /// the approval's `approval_pending` event.
+    async fn run_waiting_on_an_approval(state: &Arc<AppState>) -> (RunId, SseReader, Value) {
+        let summary =
+            accepted_summary(post_start(state, &json!({ "messages": prompt() })).await).await;
+        let run = run_in(&summary);
+        // Wait for the ask before reading the run's events, so the reader
+        // replays `approval_pending` from the journal rather than catching
+        // it live.
+        let run_summary = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let run_summary = json_body(get(state, &format!("/aura/runs/{run}")).await).await;
+                if run_summary["pending_approvals"]
+                    .as_array()
+                    .is_some_and(|pending| !pending.is_empty())
+                {
+                    break run_summary;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the run asks for the approval within 10s");
+        let mut reader = SseReader::new(get(state, &format!("/aura/runs/{run}/events")).await);
+        let pending = loop {
+            let message = reader
+                .next()
+                .await
+                .expect("the run's events go on until the approval");
+            if let Some(pending) = agent_event(&message, "approval_pending") {
+                break pending.clone();
+            }
+        };
+        assert_eq!(pending["tool_name"], "echo", "{pending}");
+        assert_eq!(pending["tool_namespace"], "tickets", "{pending}");
+        assert_eq!(pending["arguments"], json!({}), "{pending}");
+        assert_eq!(
+            pending["origin"]["matched_pattern"], "tickets:echo",
+            "{pending}"
+        );
+        assert_eq!(
+            pending["scope"],
+            json!({ "kind": "single", "session_id": session_in(&summary) }),
+            "{pending}"
+        );
+        let decision_id = pending["decision_id"]
+            .as_str()
+            .expect("the pending approval names its decision");
+        assert_eq!(
+            run_summary["pending_approvals"],
+            json!([decision_id]),
+            "{run_summary}"
+        );
+        (run, reader, pending)
+    }
+
+    /// The `approval_completed` and `tool_complete` events among the given
+    /// messages.
+    fn completed_and_tool_result(messages: &[SseMessage]) -> (Value, Value) {
+        let completed = messages
+            .iter()
+            .find_map(|message| agent_event(message, "approval_completed"))
+            .expect("the approval's completion is on the run's events")
+            .clone();
+        let tool_result = messages
+            .iter()
+            .find_map(|message| agent_event(message, "tool_complete"))
+            .expect("the gated call's result is on the run's events")
+            .clone();
+        (completed, tool_result)
+    }
+
+    /// An approval answered allow lets the gated call run, and the run
+    /// finishes with the tool's result read by the model.
+    #[tokio::test]
+    async fn an_approval_answered_allow_runs_the_call_and_the_run_finishes() {
+        let stand_ins = StandIns::start().await;
+        let state = state_with(
+            config_with_echo_needing_approval(&stand_ins),
+            &Stores::new(),
+        );
+        let (run, mut reader, pending) = run_waiting_on_an_approval(&state).await;
+        assert!(stand_ins.mcp_calls("tools/call").await.is_empty());
+
+        let decision_id = pending["decision_id"].as_str().expect("a decision id");
+        let response = answer(&state, decision_id, &json!({ "approved": true })).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let rest = reader.rest().await;
+        let (completed, tool_result) = completed_and_tool_result(&rest);
+        assert_eq!(completed["decision_id"], decision_id, "{completed}");
+        assert_eq!(completed["outcome"]["kind"], "approved", "{completed}");
+        assert_eq!(tool_result["outcome"], "success", "{tool_result}");
+        assert_eq!(ended(&state, run).await.run().status, RunStatus::Finished);
+        assert!(
+            ended(&state, run).await.run().pending_approvals.is_empty(),
+            "the answered approval no longer waits"
+        );
+        assert_eq!(stand_ins.mcp_calls("tools/call").await.len(), 1);
+        let model_requests = stand_ins.model_requests().await;
+        assert_eq!(model_requests.len(), 2);
+        assert!(
+            model_requests[1].to_string().contains("echoed"),
+            "the tool's result reaches the model"
+        );
+    }
+
+    /// An approval answered deny keeps the gated call from running: the
+    /// model reads the denial and its reason as the call's error, and the
+    /// run goes on to its ending.
+    #[tokio::test]
+    async fn an_approval_answered_deny_errors_the_call_and_the_run_goes_on() {
+        let stand_ins = StandIns::start().await;
+        let state = state_with(
+            config_with_echo_needing_approval(&stand_ins),
+            &Stores::new(),
+        );
+        let (run, mut reader, pending) = run_waiting_on_an_approval(&state).await;
+
+        let decision_id = pending["decision_id"].as_str().expect("a decision id");
+        let response = answer(
+            &state,
+            decision_id,
+            &json!({ "approved": false, "reason": DENIAL_REASON }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let rest = reader.rest().await;
+        let (completed, tool_result) = completed_and_tool_result(&rest);
+        assert_eq!(completed["decision_id"], decision_id, "{completed}");
+        assert_eq!(completed["outcome"]["kind"], "denied", "{completed}");
+        assert_eq!(completed["outcome"]["reason"], DENIAL_REASON, "{completed}");
+        assert_eq!(tool_result["outcome"], "failure", "{tool_result}");
+        assert_eq!(ended(&state, run).await.run().status, RunStatus::Finished);
+        assert!(stand_ins.mcp_calls("tools/call").await.is_empty());
+        let model_requests = stand_ins.model_requests().await;
+        assert_eq!(model_requests.len(), 2, "the run goes on after the denial");
+        assert!(
+            model_requests[1].to_string().contains(DENIAL_REASON),
+            "the denial's reason reaches the model"
+        );
     }
 }
 
