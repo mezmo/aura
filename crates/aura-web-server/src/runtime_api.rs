@@ -29,8 +29,8 @@ use std::time::Duration;
 use aura::claim_token_from_headers;
 use aura::journal::{Cursor, JournalItem, JournalSubscription};
 use aura::runtime::{
-    AcceptedStart, AttachError, Caller, RunQuery, RunSnapshot, RunTarget, SessionQuery, StartError,
-    StartRefusalReason, StartRun, StopOutcome, WhenBusy,
+    AcceptedStart, AttachError, Caller, EarlierMessage, RunQuery, RunSnapshot, RunTarget,
+    SessionQuery, StartError, StartRefusalReason, StartRun, StopOutcome, WhenBusy,
 };
 use aura::session_store::SessionStoreError;
 use aura_events::claim::{ClaimToken, MalformedClaimToken};
@@ -38,6 +38,7 @@ use aura_events::event_types::EventTypeFilter;
 use aura_events::events_stream::StreamClosingReason;
 use aura_events::header_names::{CLAIM_TOKEN, IDEMPOTENCY_KEY};
 use aura_events::idempotency::MalformedIdempotencyKey;
+use aura_events::message_author::MessageAuthor;
 use aura_events::run::{CancelCause, Liveness, LivenessPolicy, SessionEvent, SessionEventRef};
 use aura_events::{RunId, SequenceNumber, SessionId};
 use axum::body::{Body, HttpBody as _};
@@ -51,8 +52,8 @@ use futures_util::stream::BoxStream;
 use futures_util::{Stream, StreamExt};
 
 use crate::handlers::{
-    PrepareError, agent_stream_span, convert_chat_messages, error_response, optional_secs,
-    record_refused_start, shutting_down_response, store_refused_write_response,
+    PrepareError, agent_stream_span, convert_history, error_response, extract_query_and_history,
+    optional_secs, record_refused_start, shutting_down_response, store_refused_write_response,
 };
 use crate::refused_starts::{RefusedStart, StartAdmission};
 use crate::streaming::HEARTBEAT_INTERVAL;
@@ -63,7 +64,7 @@ use events::EventsRoute;
 pub use wire::{
     CancelRunRequest, EveryRunEventsQuery, ListRunsQuery, ListRunsResponse, ListSessionsQuery,
     ListSessionsResponse, MetadataInput, OperatorEventTypeFilter, RunEventsQuery, RunMetadataError,
-    RunSummary, RunTimeout, RuntimeEventsQuery, SessionEventsQuery, SessionSummary,
+    RunSummary, RunTimeout, RuntimeEventsQuery, SessionEventsQuery, SessionSummary, StartMessage,
     StartRunRequest, idempotency_key_from_headers, metadata_from_headers,
 };
 
@@ -569,8 +570,10 @@ async fn start_run(
 ///   [`AppState::resolve_config`] picks, or [`PrepareError::BadRequest`]
 ///   when it picks none.
 /// - Messages: the last message is the prompt and the rest is history,
-///   parsed the same way as chat completions ([`convert_chat_messages`]).
-///   Client tools are off, since no client is there to run them.
+///   parsed the same way as chat completions, with client tools off, since
+///   no client is there to run them (see [`input_from_messages`]). A user
+///   message's `name`, parsed into its author as the body was read, goes
+///   with its message.
 /// - Instructions: `instructions` from the request, already parsed into
 ///   [`RunInstructions`](aura_events::instructions::RunInstructions) as the
 ///   body was read, or none.
@@ -615,7 +618,7 @@ fn start_for_request(
         })?,
     };
     let serves_skills = !config.agent.skills.local.is_empty();
-    let (prompt, history) = convert_chat_messages(&messages, false, serves_skills)?;
+    let (prompt, prompt_author, history) = input_from_messages(&messages, serves_skills)?;
     let target = match session_id {
         Some(name) => RunTarget::Session(SessionId::from_name(name)),
         None => RunTarget::Fresh,
@@ -630,6 +633,7 @@ fn start_for_request(
         run_tools: state.run_tools(&config),
         target,
         prompt,
+        prompt_author,
         history,
         instructions,
         webhooks: Vec::new(),
@@ -651,6 +655,32 @@ fn start_for_request(
         when_busy: when_busy.map_or(WhenBusy::Refuse, WhenBusy::from),
         span: agent_stream_span(),
     })
+}
+
+/// The prompt, its author and the history of a start's messages, converted
+/// as chat completions convert theirs
+/// ([`convert_chat_messages`](crate::handlers::convert_chat_messages)) with client
+/// tools off, so the prompt is the last message. A message that names its
+/// author is kept as its text and author apart, for the runtime to journal.
+fn input_from_messages(
+    messages: &[StartMessage],
+    serves_skills: bool,
+) -> Result<(String, Option<MessageAuthor>, Vec<EarlierMessage>), PrepareError> {
+    let (prompt, history) = extract_query_and_history(messages, false)?;
+    let prompt_author = messages.last().and_then(StartMessage::author).cloned();
+    let history = convert_history(history, false, serves_skills)
+        .into_iter()
+        .map(
+            |(source, message)| match (source.author(), &source.as_ref().content) {
+                (Some(author), Some(text)) => EarlierMessage::Authored {
+                    author: author.clone(),
+                    text: text.clone(),
+                },
+                _ => EarlierMessage::Plain(message),
+            },
+        )
+        .collect();
+    Ok((prompt, prompt_author, history))
 }
 
 /// `GET /aura/runs/{id}`: the run's [`RunSummary`], or 404 for a run neither

@@ -83,6 +83,7 @@ use crate::agent::AgentEvent;
 use crate::claim::ClaimTokenHash;
 use crate::idempotency::IdempotencyKey;
 use crate::instructions::RunInstructions;
+use crate::message_author::MessageAuthor;
 use crate::webhooks::Webhook;
 use crate::{
     nonempty_string_newtype, RunId, SequenceNumber, SessionEventId, SessionId, Timestamp,
@@ -368,6 +369,9 @@ pub enum LifecycleEvent {
         /// The prompt the run answers.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         prompt: String,
+        /// Who wrote the prompt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_author: Option<MessageAuthor>,
         /// The conversation before the prompt, as the start gave it.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         history: Vec<HistoryMessage>,
@@ -478,19 +482,87 @@ pub enum LifecycleEvent {
 }
 
 /// One message of the conversation a run was started with, as JSON in the
-/// shape the runtime's model client reads and writes.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct HistoryMessage(serde_json::Value);
+/// shape the runtime's model client reads and writes, and who wrote it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HistoryMessage {
+    message: serde_json::Value,
+    author: Option<MessageAuthor>,
+}
 
 impl HistoryMessage {
     pub fn from_json(message: serde_json::Value) -> Self {
-        Self(message)
+        Self {
+            message,
+            author: None,
+        }
     }
 
-    pub fn as_json(&self) -> &serde_json::Value {
-        &self.0
+    /// The given message, a JSON object, written by the given author.
+    pub fn by_author(
+        message: serde_json::Map<String, serde_json::Value>,
+        author: MessageAuthor,
+    ) -> Self {
+        Self {
+            message: serde_json::Value::Object(message),
+            author: Some(author),
+        }
     }
+
+    /// The message, without its author.
+    pub fn as_json(&self) -> &serde_json::Value {
+        &self.message
+    }
+
+    pub fn author(&self) -> Option<&MessageAuthor> {
+        self.author.as_ref()
+    }
+}
+
+/// A message with no author is its JSON alone. An authored one is
+/// `{"author", "message"}`, the message's JSON under `message`, so the
+/// author never shares an object with the message's own keys.
+impl Serialize for HistoryMessage {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match &self.author {
+            Some(author) => AuthoredHistoryMessage {
+                author: author.clone(),
+                message: self.message.clone(),
+            }
+            .serialize(serializer),
+            None => self.message.serialize(serializer),
+        }
+    }
+}
+
+/// Reads the form [`Serialize`] writes. A model client's message always
+/// has a `role` key, so an object with `message` and no `role` is an
+/// authored message, and anything else is a message's JSON alone, kept
+/// whole.
+impl<'de> Deserialize<'de> for HistoryMessage {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let stored = serde_json::Value::deserialize(deserializer)?;
+        let is_authored = stored
+            .as_object()
+            .is_some_and(|keys| keys.contains_key("message") && !keys.contains_key("role"));
+        if is_authored {
+            let AuthoredHistoryMessage { author, message } =
+                serde_json::from_value(stored).map_err(serde::de::Error::custom)?;
+            Ok(Self {
+                message,
+                author: Some(author),
+            })
+        } else {
+            Ok(Self::from_json(stored))
+        }
+    }
+}
+
+/// The stored form of an authored [`HistoryMessage`].
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthoredHistoryMessage {
+    author: MessageAuthor,
+    message: serde_json::Value,
 }
 
 /// Reads `null` as the field's default, as a missing field already is.
@@ -876,6 +948,7 @@ mod tests {
                     lane: None,
                     metadata: RunMetadata::default(),
                     prompt: "hi".to_string(),
+                    prompt_author: None,
                     history: Vec::new(),
                     idempotency_key,
                     instructions: None,
@@ -915,6 +988,7 @@ mod tests {
                 lane: None,
                 metadata: RunMetadata::default(),
                 prompt: String::new(),
+                prompt_author: None,
                 history: Vec::new(),
                 idempotency_key: None,
                 instructions: None,
@@ -935,8 +1009,15 @@ mod tests {
                     ("team".to_owned(), String::new()),
                 ]),
                 prompt: "and then?".to_string(),
+                prompt_author: Some("U2".parse().unwrap()),
                 history: vec![
-                    HistoryMessage::from_json(json!({"role": "user", "content": "hi"})),
+                    HistoryMessage::by_author(
+                        serde_json::Map::from_iter([
+                            ("role".to_owned(), json!("user")),
+                            ("content".to_owned(), json!("hi")),
+                        ]),
+                        "U1".parse().unwrap(),
+                    ),
                     HistoryMessage::from_json(json!({"role": "assistant", "content": "hello"})),
                 ],
                 idempotency_key: Some("retry-1".parse().unwrap()),
@@ -1283,6 +1364,7 @@ mod tests {
             lane: None,
             metadata: RunMetadata::default(),
             prompt: String::new(),
+            prompt_author: None,
             history: Vec::new(),
             idempotency_key: None,
             instructions: None,
@@ -1314,6 +1396,7 @@ mod tests {
             lane: None,
             metadata: RunMetadata::default(),
             prompt: "hi".to_string(),
+            prompt_author: None,
             history: Vec::new(),
             idempotency_key: None,
             instructions,
@@ -1347,6 +1430,84 @@ mod tests {
         );
     }
 
+    /// An `accepted` whose start named no authors writes no `prompt_author`
+    /// and no `author` on its history messages, so it is the same JSON as
+    /// one stored before authors existed, which reads back with none. With
+    /// authors, each is kept apart from its message's text and reads back.
+    #[test]
+    fn an_accepted_keeps_each_author_apart_from_its_messages_text() {
+        let message = json!({"role": "user", "content": [{"type": "text", "text": "hi"}]});
+        let stored_before_authors = json!({
+            "type": "accepted",
+            "agent": "sre",
+            "liveness": { "policy": "cancel", "grace_ms": 0 },
+            "prompt": "and then?",
+            "history": [message.clone()]
+        });
+        let read: LifecycleEvent = serde_json::from_value(stored_before_authors.clone()).unwrap();
+        let LifecycleEvent::Accepted {
+            prompt_author,
+            history,
+            ..
+        } = &read
+        else {
+            panic!("expected an accept");
+        };
+        assert_eq!(*prompt_author, None);
+        assert_eq!(history[0].author(), None);
+        assert_eq!(history[0].as_json(), &message);
+        assert_eq!(serde_json::to_value(&read).unwrap(), stored_before_authors);
+
+        let serde_json::Value::Object(keys) = message.clone() else {
+            unreachable!("the message is an object");
+        };
+        let with = serde_json::to_value(LifecycleEvent::Accepted {
+            agent: "sre".to_string(),
+            liveness: Liveness::default(),
+            lane: None,
+            metadata: RunMetadata::default(),
+            prompt: "and then?".to_string(),
+            prompt_author: Some("U2".parse().unwrap()),
+            history: vec![HistoryMessage::by_author(keys, "U1".parse().unwrap())],
+            idempotency_key: None,
+            instructions: None,
+            webhooks: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(with["prompt"], "and then?");
+        assert_eq!(with["prompt_author"], "U2");
+        assert_eq!(
+            with["history"][0],
+            json!({"author": "U1", "message": {"role": "user", "content": [{"type": "text", "text": "hi"}]}})
+        );
+        let read: LifecycleEvent = serde_json::from_value(with).unwrap();
+        let LifecycleEvent::Accepted {
+            prompt_author,
+            history,
+            ..
+        } = read
+        else {
+            panic!("expected an accept");
+        };
+        assert_eq!(
+            prompt_author.as_ref().map(MessageAuthor::as_str),
+            Some("U2")
+        );
+        assert_eq!(history[0].author().map(MessageAuthor::as_str), Some("U1"));
+        assert_eq!(history[0].as_json(), &message);
+
+        let bad_author = json!({"author": "", "message": {"role": "user", "content": "hi"}});
+        assert!(serde_json::from_value::<HistoryMessage>(bad_author).is_err());
+
+        // A message's own `author` key, should a model client ever write
+        // one, stays part of the message and is no author.
+        let own_author_key = json!({"role": "user", "content": "hi", "author": "U9"});
+        let read: HistoryMessage = serde_json::from_value(own_author_key.clone()).unwrap();
+        assert_eq!(read.author(), None);
+        assert_eq!(read.as_json(), &own_author_key);
+        assert_eq!(serde_json::to_value(&read).unwrap(), own_author_key);
+    }
+
     /// An `accepted` with no webhooks writes no `webhooks` field, one stored
     /// before the field existed reads back with none, and one with webhooks
     /// keeps each one's URL and event types.
@@ -1361,6 +1522,7 @@ mod tests {
             lane: None,
             metadata: RunMetadata::default(),
             prompt: "hi".to_string(),
+            prompt_author: None,
             history: Vec::new(),
             idempotency_key: None,
             instructions: None,
@@ -1415,6 +1577,7 @@ mod tests {
                 ("a".to_owned(), "1".to_owned()),
             ]),
             prompt: String::new(),
+            prompt_author: None,
             history: Vec::new(),
             idempotency_key: None,
             instructions: None,
@@ -1790,6 +1953,7 @@ mod tests {
                 lane: None,
                 metadata: RunMetadata::default(),
                 prompt: String::new(),
+                prompt_author: None,
                 history: Vec::new(),
                 idempotency_key: None,
                 instructions: None,
@@ -1857,6 +2021,7 @@ mod tests {
                 lane: None,
                 metadata: RunMetadata::default(),
                 prompt: String::new(),
+                prompt_author: None,
                 history: Vec::new(),
                 idempotency_key: None,
                 instructions: None,

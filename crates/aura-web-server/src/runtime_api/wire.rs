@@ -17,6 +17,7 @@ use aura_events::event_types::{EventTypeFilter, InvalidEventTypes};
 use aura_events::header_names::IDEMPOTENCY_KEY;
 use aura_events::idempotency::{IdempotencyKey, MalformedIdempotencyKey};
 use aura_events::instructions::RunInstructions;
+use aura_events::message_author::{InvalidMessageAuthor, MessageAuthor};
 use aura_events::run::{
     CheckpointRef, Liveness, LivenessPolicy, MetadataPairsError, RunMetadata, SessionEvent,
     SessionEventRef,
@@ -25,7 +26,7 @@ use aura_events::{RunId, SequenceNumber, SessionEventId, SessionId, Timestamp, T
 use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
 
-use crate::types::ChatMessage;
+use crate::types::{ChatMessage, Role};
 
 /// The request header that carries a run's metadata as `key:value` pairs.
 /// The runtime keeps a run's metadata and shows it, values included, to
@@ -647,13 +648,69 @@ pub struct StartRunRequest {
     /// Instructions for this run, beside its agent's own system prompt.
     pub instructions: Option<RunInstructions>,
     /// The conversation so far, ending with the prompt.
-    pub messages: Vec<ChatMessage>,
+    pub messages: Vec<StartMessage>,
     /// The session to run on, by id or by any name.
     pub session_id: Option<SessionId>,
     /// How long the run may take.
     pub timeout_secs: Option<RunTimeout>,
     /// What the start does on a session with a run going.
     pub when_busy: Option<StartWhenBusy>,
+}
+
+/// One message of a start's `messages`, and who wrote it.
+#[derive(Debug, Deserialize)]
+#[serde(try_from = "ChatMessage")]
+pub struct StartMessage {
+    message: ChatMessage,
+    author: Option<MessageAuthor>,
+}
+
+impl StartMessage {
+    pub fn author(&self) -> Option<&MessageAuthor> {
+        self.author.as_ref()
+    }
+}
+
+impl AsRef<ChatMessage> for StartMessage {
+    fn as_ref(&self) -> &ChatMessage {
+        &self.message
+    }
+}
+
+/// A chat message that is not a message of a start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum InvalidStartMessage {
+    #[error(transparent)]
+    Author(#[from] InvalidMessageAuthor),
+    /// The role of the message that has a `name`.
+    #[error(
+        "a message's `name` says who wrote it, and only a user message names one; \
+         this message is `{0}`"
+    )]
+    NameOffUserMessage(Role),
+}
+
+impl TryFrom<ChatMessage> for StartMessage {
+    type Error = InvalidStartMessage;
+
+    /// A user message's `name` is parsed as its author. A tool message's
+    /// `name` is its tool's, as OpenAI has it, and is left on the message.
+    /// Any other message with a `name` is refused.
+    fn try_from(mut message: ChatMessage) -> Result<Self, InvalidStartMessage> {
+        let author = match message.role {
+            Role::User => message
+                .name
+                .take()
+                .map(MessageAuthor::try_from)
+                .transpose()?,
+            Role::Tool => None,
+            role if message.name.is_some() => {
+                return Err(InvalidStartMessage::NameOffUserMessage(role));
+            }
+            _ => None,
+        };
+        Ok(Self { message, author })
+    }
 }
 
 /// What a start over HTTP can do on a busy session: be refused, or queue

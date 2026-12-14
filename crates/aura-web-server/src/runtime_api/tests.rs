@@ -8406,7 +8406,7 @@ mod run_instructions {
 
     /// The config of an agent whose model is the given stand-in, at
     /// `{uri}/v1`, with no MCP servers.
-    fn config_against(stand_in: &wiremock::MockServer) -> aura_config::Config {
+    pub(super) fn config_against(stand_in: &wiremock::MockServer) -> aura_config::Config {
         aura_config::load_config_from_str(&format!(
             r#"
 [agent]
@@ -8427,7 +8427,7 @@ base_url = "{uri}/v1"
     /// The body of the first request the model stand-in gets for a start
     /// with the given body, as the bytes it was sent. The stand-in answers
     /// 404 to everything, so the run fails once its model is asked.
-    async fn model_request_for(body: &Value) -> String {
+    pub(super) async fn model_request_for(body: &Value) -> String {
         let stand_in = wiremock::MockServer::start().await;
         let state = Arc::new(AppState::for_tests(vec![config_against(&stand_in)]));
         let summary = accepted_summary(post_start(&state, body).await).await;
@@ -8571,6 +8571,214 @@ base_url = "{uri}/v1"
             sent,
             r#"{"messages":[{"content":[{"text":"You answer.","type":"text"}],"role":"system"},{"content":[{"text":"q","type":"text"}],"role":"user"}],"model":"gpt-4o-mini","stream":true,"stream_options":{"include_usage":true}}"#
         );
+    }
+}
+
+mod message_authors {
+    use super::*;
+
+    /// The JSON of the run's `Accepted` as the journal store holds it.
+    async fn journaled_accepted(stores: &Stores, summary: &Value) -> Value {
+        let run = run_in(summary);
+        let journal = stores
+            .journals
+            .read(
+                &session_id(&session_in(summary)),
+                seq(1),
+                seq(u64::MAX),
+                usize::MAX,
+            )
+            .await
+            .expect("the journal store reads");
+        journal
+            .iter()
+            .find_map(|entry| match entry {
+                JournalEntry::Event(event)
+                    if event.run_id == Some(run)
+                        && matches!(
+                            event.payload,
+                            SessionEventPayload::Lifecycle(LifecycleEvent::Accepted { .. })
+                        ) =>
+                {
+                    Some(serde_json::to_value(&event.payload).expect("the event serializes"))
+                }
+                _ => None,
+            })
+            .expect("the run's `Accepted` is in the journal store")["event"]
+            .clone()
+    }
+
+    /// A start whose prompt and first history message name who wrote them.
+    fn authored_messages() -> Value {
+        json!([
+            { "role": "user", "content": "before", "name": "U1" },
+            { "role": "assistant", "content": "earlier" },
+            { "role": "user", "content": "q", "name": "U2" },
+        ])
+    }
+
+    /// The author of the prompt and of a user message of the history reach
+    /// the model at the start of their text, as `<author>: <text>`, and the
+    /// rest of the request is as it is without them.
+    #[tokio::test]
+    async fn the_authors_reach_the_model_at_the_start_of_their_messages() {
+        let sent = super::run_instructions::model_request_for(&json!({
+            "messages": authored_messages(),
+        }))
+        .await;
+        assert_eq!(
+            sent,
+            r#"{"messages":[{"content":[{"text":"You answer.","type":"text"}],"role":"system"},{"content":[{"text":"U1: before","type":"text"}],"role":"user"},{"content":[{"text":"earlier","type":"text"}],"role":"assistant"},{"content":[{"text":"U2: q","type":"text"}],"role":"user"}],"model":"gpt-4o-mini","stream":true,"stream_options":{"include_usage":true}}"#
+        );
+    }
+
+    /// Messages that name no author ask the model exactly what they asked
+    /// before authors existed. The expected body was captured from the code
+    /// before them.
+    #[tokio::test]
+    async fn messages_without_authors_send_the_same_model_request() {
+        let sent = super::run_instructions::model_request_for(&json!({
+            "messages": [
+                { "role": "user", "content": "before" },
+                { "role": "assistant", "content": "earlier" },
+                { "role": "user", "content": "q" },
+            ],
+        }))
+        .await;
+        assert_eq!(
+            sent,
+            r#"{"messages":[{"content":[{"text":"You answer.","type":"text"}],"role":"system"},{"content":[{"text":"before","type":"text"}],"role":"user"},{"content":[{"text":"earlier","type":"text"}],"role":"assistant"},{"content":[{"text":"q","type":"text"}],"role":"user"}],"model":"gpt-4o-mini","stream":true,"stream_options":{"include_usage":true}}"#
+        );
+    }
+
+    /// A `name` on an assistant or a system message, and a `name` that is
+    /// empty, longer than 64 characters, holds a control character or a
+    /// newline, or is not text, are a 400 that starts nothing.
+    #[tokio::test]
+    async fn a_name_off_a_user_message_or_a_malformed_name_is_400_and_starts_nothing() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let user_named = |name: Value| json!([{ "role": "user", "content": "q", "name": name }]);
+        let past_the_limit = "\u{e9}".repeat(65);
+        for (messages, why) in [
+            (
+                json!([
+                    { "role": "assistant", "content": "earlier", "name": "bot" },
+                    { "role": "user", "content": "q" },
+                ]),
+                "only a user message",
+            ),
+            (
+                json!([
+                    { "role": "system", "content": "be brief", "name": "ops" },
+                    { "role": "user", "content": "q" },
+                ]),
+                "only a user message",
+            ),
+            (user_named(json!("")), "empty"),
+            (user_named(json!("   ")), "empty or blank"),
+            (user_named(json!(past_the_limit)), "more than 64"),
+            (user_named(json!("U1\nU2")), "control character"),
+            (user_named(json!("U1\u{7}")), "control character"),
+            (user_named(json!(5)), "invalid type"),
+        ] {
+            let response = post_start(&state, &json!({ "messages": messages })).await;
+            let (status, message, kind) = refusal(response).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{messages}: {message}");
+            assert_eq!(kind, "invalid_request_error", "{message}");
+            assert!(message.contains(why), "{messages}: {message}");
+        }
+        assert!(
+            state
+                .runtime
+                .list(&RunFilter::default())
+                .await
+                .expect("the run store lists runs")
+                .is_empty()
+        );
+    }
+
+    /// A name of 64 characters, counted as characters rather than bytes, is
+    /// an author.
+    #[tokio::test]
+    async fn a_name_of_64_characters_is_an_author() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let at_the_limit = "\u{e9}".repeat(64);
+        let summary = accepted_summary(
+            post_start(
+                &state,
+                &json!({ "messages": [{ "role": "user", "content": "q", "name": at_the_limit }] }),
+            )
+            .await,
+        )
+        .await;
+        ended(&state, run_in(&summary)).await;
+        assert_eq!(
+            journaled_accepted(&stores, &summary).await["prompt_author"],
+            json!(at_the_limit)
+        );
+    }
+
+    /// The run's `Accepted` in the journal store holds each author apart
+    /// from its message's text: the prompt's beside the prompt, and a
+    /// history message's beside the message. The events routes send them
+    /// as they send the prompt.
+    #[tokio::test]
+    async fn the_authors_are_journaled_on_the_accepted_apart_from_the_text() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let summary =
+            accepted_summary(post_start(&state, &json!({ "messages": authored_messages() })).await)
+                .await;
+        let run = run_in(&summary);
+        ended(&state, run).await;
+
+        let accepted = journaled_accepted(&stores, &summary).await;
+        assert_eq!(accepted["prompt"], "q");
+        assert_eq!(accepted["prompt_author"], "U2");
+        assert_eq!(
+            accepted["history"],
+            json!([
+                {
+                    "author": "U1",
+                    "message": { "role": "user", "content": [{ "type": "text", "text": "before" }] },
+                },
+                { "role": "assistant", "id": null, "content": [{ "text": "earlier" }] },
+            ])
+        );
+
+        let events = SseReader::new(get(&state, &format!("/aura/runs/{run}/events")).await)
+            .rest()
+            .await;
+        let sent = events
+            .iter()
+            .find(|message| message.data["payload"]["event"]["type"] == "accepted")
+            .expect("the run's events hold its accepted");
+        assert_eq!(sent.data["payload"]["event"]["prompt_author"], "U2");
+        assert_eq!(sent.data["payload"]["event"]["history"][0]["author"], "U1");
+    }
+
+    /// A start whose messages name no author journals none.
+    #[tokio::test]
+    async fn a_start_without_authors_journals_none() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let summary = accepted_summary(
+            post_start(
+                &state,
+                &json!({ "messages": [
+                    { "role": "user", "content": "before" },
+                    { "role": "user", "content": "q" },
+                ] }),
+            )
+            .await,
+        )
+        .await;
+        ended(&state, run_in(&summary)).await;
+        let accepted = journaled_accepted(&stores, &summary).await;
+        assert!(accepted.get("prompt_author").is_none(), "{accepted}");
+        assert!(accepted["history"][0].get("author").is_none(), "{accepted}");
     }
 }
 

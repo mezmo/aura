@@ -44,6 +44,7 @@ use crate::streaming::{AgentRun, RunOptions, StreamingAgent};
 use crate::streaming_request_hook::UsageState;
 use aura_events::McpServerStatus;
 
+mod authors;
 mod completion;
 mod events_of_every_run;
 mod follow;
@@ -1110,11 +1111,13 @@ async fn a_run_journals_its_lifecycle_around_the_agents_events() {
             lane,
             metadata,
             prompt,
+            prompt_author,
             history,
             idempotency_key,
             instructions,
             webhooks,
         }) => {
+            assert_eq!(*prompt_author, None);
             assert_eq!(*idempotency_key, None);
             assert_eq!(*instructions, None);
             assert!(webhooks.is_empty());
@@ -4269,7 +4272,10 @@ async fn a_run_opens_with_session_info_then_rehydrated_skills_then_mcp_status() 
     let run = h
         .runtime
         .start(StartRun {
-            history: vec![Message::user("deploy it"), Message::assistant("deployed")],
+            history: vec![
+                Message::user("deploy it").into(),
+                Message::assistant("deployed").into(),
+            ],
             ..on_session("s1", "again")
         })
         .await
@@ -4869,7 +4875,7 @@ mod spans {
 
         let request = tracing::info_span!("chat_completions");
         let start = StartRun {
-            history: vec![Message::user("earlier")],
+            history: vec![Message::user("earlier").into()],
             caller: Some(Caller {
                 user: Some("u-1".to_owned()),
                 metadata: RunMetadata::from_iter([("team".to_owned(), "sre".to_owned())]),

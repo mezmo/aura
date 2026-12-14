@@ -94,8 +94,8 @@ pub use snapshot::{
     SessionSnapshot, StopOutcome,
 };
 pub use start::{
-    AcceptedStart, Admitted, BusyLane, Caller, FailureAfterAccepted, RunTarget, StartError,
-    StartRun, WhenBusy,
+    AcceptedStart, Admitted, BusyLane, Caller, EarlierMessage, FailureAfterAccepted, RunTarget,
+    StartError, StartRun, WhenBusy,
 };
 pub use state::{AgentState, AgentStateKind, BlockReason};
 use task::{AcceptedClaimCheck, TurnForAccepted};

@@ -257,6 +257,7 @@ mod tests {
                 metadata,
                 idempotency_key: None,
                 prompt: String::new(),
+                prompt_author: None,
                 history: Vec::new(),
                 instructions: None,
                 webhooks: Vec::new(),

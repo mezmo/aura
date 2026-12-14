@@ -196,6 +196,7 @@ mod tests {
                     metadata: RunMetadata::default(),
                     idempotency_key: None,
                     prompt: "q".to_owned(),
+                    prompt_author: None,
                     history: Vec::new(),
                     instructions: None,
                     webhooks: Vec::new(),

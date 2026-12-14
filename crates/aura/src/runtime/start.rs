@@ -6,6 +6,7 @@ use std::time::Duration;
 use aura_events::claim::ClaimToken;
 use aura_events::idempotency::IdempotencyKey;
 use aura_events::instructions::RunInstructions;
+use aura_events::message_author::MessageAuthor;
 use aura_events::run::{Liveness, LivenessPolicy, ObserverId, RunMetadata};
 use aura_events::webhooks::Webhook;
 use aura_events::{RunId, SessionId};
@@ -32,7 +33,10 @@ pub struct StartRun {
     pub run_tools: RunToolFactory,
     pub target: RunTarget,
     pub prompt: String,
-    pub history: Vec<Message>,
+    /// Who wrote the prompt.
+    pub prompt_author: Option<MessageAuthor>,
+    /// The conversation before the prompt.
+    pub history: Vec<EarlierMessage>,
     /// Instructions for this run, beside its agent's own system prompt.
     pub instructions: Option<RunInstructions>,
     /// The URLs AURA posts the run's events to.
@@ -53,6 +57,21 @@ pub struct StartRun {
     /// The run's `agent.stream` span, which the caller creates, or
     /// `Span::none()` for an untraced run.
     pub span: tracing::Span,
+}
+
+/// One message of the conversation before a run's prompt.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EarlierMessage {
+    /// A message that names no author.
+    Plain(Message),
+    /// A user's text, and who wrote it.
+    Authored { author: MessageAuthor, text: String },
+}
+
+impl From<Message> for EarlierMessage {
+    fn from(message: Message) -> Self {
+        Self::Plain(message)
+    }
 }
 
 /// What a start does on a session that has a run going.
@@ -99,8 +118,8 @@ impl std::fmt::Debug for Caller {
 }
 
 impl StartRun {
-    /// A run of `prompt` on a new session with the default agent, no
-    /// history, no extra tools, no timeout, the default liveness, refused on
+    /// A run of `prompt`, by no named author, on a new session with the
+    /// default agent, no history, no extra tools, no timeout, the default liveness, refused on
     /// a busy session, with `fail_on_agent_mismatch` off, and no
     /// instructions or webhooks of its own, claim token or idempotency key.
     pub fn new(prompt: impl Into<String>) -> Self {
@@ -112,6 +131,7 @@ impl StartRun {
             run_tools: no_run_tools(),
             target: RunTarget::Fresh,
             prompt: prompt.into(),
+            prompt_author: None,
             history: Vec::new(),
             instructions: None,
             webhooks: Vec::new(),
@@ -132,6 +152,7 @@ impl std::fmt::Debug for StartRun {
         f.debug_struct("StartRun")
             .field("agent", &self.agent)
             .field("target", &self.target)
+            .field("prompt_author", &self.prompt_author.is_some())
             .field("history", &self.history.len())
             .field("instructions", &self.instructions.is_some())
             .field("webhooks", &self.webhooks.len())

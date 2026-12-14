@@ -186,7 +186,10 @@ async fn a_queued_run_starts_with_the_turns_of_the_runs_ahead_of_it() {
     let second = h
         .runtime
         .start(StartRun {
-            history: vec![Message::user("before"), Message::assistant("earlier")],
+            history: vec![
+                Message::user("before").into(),
+                Message::assistant("earlier").into(),
+            ],
             ..queued_on("s1", "q2")
         })
         .await

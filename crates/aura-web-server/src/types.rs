@@ -327,6 +327,12 @@ pub struct ChatMessage {
     pub name: Option<String>,
 }
 
+impl AsRef<ChatMessage> for ChatMessage {
+    fn as_ref(&self) -> &ChatMessage {
+        self
+    }
+}
+
 /// A tool call emitted by an assistant message (OpenAI shape).
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ChatMessageToolCall {

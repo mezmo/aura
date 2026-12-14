@@ -40,7 +40,10 @@ use crate::skill_tool::SkillInvocationRecorder;
 use crate::streaming::{RunOptions, StreamingAgent, tee_run_events};
 use crate::streaming_request_hook::{BilledUsage, UsageState, resolve_billed_usage};
 
-use super::history::{QueuedInputPlace, QueuedRunInput, history_from_message, queued_run_input};
+use super::history::{
+    QueuedInputPlace, QueuedRunInput, history_from_message, message_for_model, queued_run_input,
+    text_for_model,
+};
 use super::idempotency::IdempotencyKeyReservation;
 use super::otel::{RunMode, RunSpan};
 use super::prepare::{PrepareRequest, PreparedForRun, config_with_instructions};
@@ -146,6 +149,7 @@ pub(super) async fn run(
                 config,
                 start: StartRun {
                     prompt: String::new(),
+                    prompt_author: None,
                     history: Vec::new(),
                     instructions: None,
                     webhooks: Vec::new(),
@@ -206,10 +210,12 @@ pub(super) async fn run_queued(
     match queued_run_input(&shared.journal_store, &session.id, record.id, place).await {
         Ok(QueuedRunInput {
             prompt,
+            prompt_author,
             history,
             instructions,
         }) => {
             start.prompt = prompt;
+            start.prompt_author = prompt_author;
             start.history = history;
             start.instructions = instructions;
             execute_to_end(shared, session, record, config, start, preparing).await;
@@ -472,8 +478,8 @@ pub(super) fn hand_session_to_holder(
 pub(crate) struct QueuedStart {
     pub(super) record: Arc<RunRecord>,
     pub(super) config: Config,
-    /// The start, without its prompt, history and instructions, which the
-    /// run's `Accepted` holds.
+    /// The start, without its prompt, the prompt's author, its history and
+    /// instructions, which the run's `Accepted` holds.
     pub(super) start: StartRun,
     /// The span the run's agent is prepared under.
     pub(super) preparing: tracing::Span,
@@ -561,16 +567,17 @@ enum Accepted {
 /// outcome of a run that was not.
 ///
 /// The `Accepted` is the run's first event. It holds the run's prompt, and
-/// the history and instructions its start gave. It waits its turn in the session's line of
+/// the prompt's author, history and instructions its start gave, each author
+/// apart from its message's text. It waits its turn in the session's line of
 /// writes, behind every attach, detach and stop counted before the run was
 /// admitted. An attach, detach or stop counted after that names the run and
 /// waits for its `Accepted`, so it is behind the run in the line and never
 /// holds the `Accepted` up. A refused write that holds up the line while the
 /// run waits ends the run with no `Accepted`, as does a refused `Accepted` or
-/// an event that cannot be built because the lane's conversation runs
-/// another agent. In each case the run fails without preparing its agent. A
-/// run stopped while it waits is accepted at its turn and then ends as its
-/// stop says; a drain that gives up on it aborts its task.
+/// an event that cannot be built because the lane's conversation runs another
+/// agent. In each case the run fails without preparing its agent. A run
+/// stopped while it waits is accepted at its turn and then ends as its stop
+/// says; a drain that gives up on it aborts its task.
 ///
 /// At its turn the run holds the session's order of writes, and the checks
 /// below and the appends are made in that one turn:
@@ -622,6 +629,7 @@ async fn accept(
         start.liveness,
         start.metadata.clone(),
         start.prompt.clone(),
+        start.prompt_author.clone(),
         history,
         idempotency_key,
         start.instructions.clone(),
@@ -759,7 +767,8 @@ async fn execute_accepted(
         client_tools,
         run_tools,
         prompt,
-        mut history,
+        prompt_author,
+        history,
         instructions,
         timeout,
         liveness,
@@ -769,6 +778,10 @@ async fn execute_accepted(
     } = start;
     let config = config_with_instructions(config, instructions.as_ref());
     let config = config.as_ref();
+    // The model reads each author at the start of their message's text. The
+    // run's `Started` and its span keep the prompt as the start gave it.
+    let prompt_for_model = text_for_model(prompt_author.as_ref(), prompt.clone());
+    let mut history: Vec<_> = history.into_iter().map(message_for_model).collect();
     let agent_id = config.agent_id().to_owned();
     // The agent, the skill log and the span see the chat id, not the lane's
     // session id, so all lanes of a conversation share them. The journal,
@@ -934,7 +947,7 @@ async fn execute_accepted(
         let attendance = session.lock().observers.attendance();
         let mut run = agent
             .stream(
-                &prompt,
+                &prompt_for_model,
                 history,
                 RunOptions::bounded(timeout)
                     .cancelled_by(&record.cancel)

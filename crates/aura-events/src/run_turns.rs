@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use crate::agent::AgentEventPayload;
+use crate::message_author::MessageAuthor;
 use crate::run::{LifecycleEvent, RunEnding, SessionEvent, SessionEventPayload};
 use crate::{RunId, SequenceNumber};
 
@@ -12,6 +13,8 @@ use crate::{RunId, SequenceNumber};
 pub struct RunTurn {
     pub run_id: RunId,
     pub prompt: String,
+    /// Who wrote the prompt.
+    pub prompt_author: Option<MessageAuthor>,
     pub answer: String,
     /// The number of the run's terminal event.
     pub ended_at: SequenceNumber,
@@ -21,6 +24,7 @@ pub struct RunTurn {
 #[derive(Default)]
 struct RunRead {
     prompt: Option<String>,
+    prompt_author: Option<MessageAuthor>,
     /// The run's text deltas, joined.
     text: String,
     /// The content of the run's newest `Completed` that has any.
@@ -30,8 +34,9 @@ struct RunRead {
 /// The turns of the runs that both started and ended among the given
 /// events, in the order they ended.
 ///
-/// A run's prompt is the one its `Started` gives. Its answer depends on how
-/// it ended:
+/// A run's prompt is the one its `Started` gives, and the prompt's author
+/// the one its `Accepted` names, when the events hold its `Accepted`. Its
+/// answer depends on how it ended:
 ///
 /// - Finished or parked: the content of its newest `Completed` that has
 ///   any, or else its text deltas joined.
@@ -51,6 +56,9 @@ pub fn ended_run_turns<'a>(events: impl IntoIterator<Item = &'a SessionEvent>) -
             continue;
         };
         match &event.payload {
+            SessionEventPayload::Lifecycle(LifecycleEvent::Accepted { prompt_author, .. }) => {
+                runs.entry(run_id).or_default().prompt_author = prompt_author.clone();
+            }
             SessionEventPayload::Lifecycle(LifecycleEvent::Started { prompt, .. }) => {
                 runs.entry(run_id).or_default().prompt = Some(prompt.clone());
             }
@@ -68,6 +76,7 @@ pub fn ended_run_turns<'a>(events: impl IntoIterator<Item = &'a SessionEvent>) -
                 turns.push(RunTurn {
                     run_id,
                     prompt,
+                    prompt_author: read.prompt_author,
                     answer: answer_for(&ending, text),
                     ended_at: event.seq,
                 });
@@ -271,6 +280,48 @@ mod tests {
                 .iter()
                 .any(|turn| turn.answer.contains("timed out")),
             "a failed run's error stays out of its answer"
+        );
+    }
+
+    /// A turn's prompt names the author its run's `Accepted` gave, and none
+    /// when the `Accepted` named none or is not among the events.
+    #[test]
+    fn a_turns_prompt_names_the_author_its_runs_accepted_gave() {
+        let (named, unnamed, accepted_earlier) = (RunId::mint(), RunId::mint(), RunId::mint());
+        let accepted = |author: Option<&str>| LifecycleEvent::Accepted {
+            agent: "a".to_owned(),
+            liveness: Liveness::default(),
+            lane: None,
+            metadata: crate::run::RunMetadata::default(),
+            prompt: "p".to_owned(),
+            prompt_author: author.map(|author| author.parse().unwrap()),
+            history: Vec::new(),
+            idempotency_key: None,
+            instructions: None,
+            webhooks: Vec::new(),
+        };
+        let mut stream = Stream::new();
+        stream
+            .lifecycle(named, accepted(Some("U1")))
+            .started(named, "p1")
+            .lifecycle(named, finished())
+            .lifecycle(unnamed, accepted(None))
+            .started(unnamed, "p2")
+            .lifecycle(unnamed, finished())
+            .started(accepted_earlier, "p3")
+            .lifecycle(accepted_earlier, finished());
+
+        let authors: Vec<_> = ended_run_turns(&stream.events)
+            .into_iter()
+            .map(|turn| (turn.prompt, turn.prompt_author.map(String::from)))
+            .collect();
+        assert_eq!(
+            authors,
+            [
+                ("p1".to_owned(), Some("U1".to_owned())),
+                ("p2".to_owned(), None),
+                ("p3".to_owned(), None),
+            ]
         );
     }
 

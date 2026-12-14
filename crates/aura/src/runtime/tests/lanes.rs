@@ -490,7 +490,10 @@ async fn a_run_on_lane_1_rehydrates_skills_recorded_by_lane_0s_run() {
     let second = h
         .runtime
         .start(StartRun {
-            history: vec![Message::user("deploy it"), Message::assistant("deployed")],
+            history: vec![
+                Message::user("deploy it").into(),
+                Message::assistant("deployed").into(),
+            ],
             ..on_chat("c1", "again")
         })
         .await

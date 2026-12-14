@@ -19,8 +19,8 @@ use uuid::Uuid;
 
 use aura::journal::JournalItem;
 use aura::runtime::{
-    Admitted, Attach, AttachError, Caller, FailureAfterAccepted, FollowedRun, FollowedRunItem,
-    RunTarget, StartError, StartRefusalReason, StartRun, WhenBusy,
+    Admitted, Attach, AttachError, Caller, EarlierMessage, FailureAfterAccepted, FollowedRun,
+    FollowedRunItem, RunTarget, StartError, StartRefusalReason, StartRun, WhenBusy,
 };
 use aura::session_store::SessionStoreError;
 use aura_events::run::{
@@ -467,7 +467,10 @@ pub(crate) async fn start_run(
                 run_tools: state.run_tools(&config),
                 target: RunTarget::Conversation { chat: chat.clone() },
                 prompt,
-                history,
+                // A chat request's `name` on a message is not read as its
+                // author.
+                prompt_author: None,
+                history: history.into_iter().map(EarlierMessage::from).collect(),
                 // A chat request's system messages are its instructions.
                 instructions: None,
                 // A chat request's events go back on its own response.
@@ -1895,16 +1898,33 @@ pub(crate) fn convert_chat_messages(
     serves_skills: bool,
 ) -> Result<(String, Vec<aura::Message>), PrepareError> {
     let (query, history_msgs) = extract_query_and_history(messages, client_tools_enabled)?;
+    let chat_history = convert_history(history_msgs, client_tools_enabled, serves_skills)
+        .into_iter()
+        .map(|(_, message)| message)
+        .collect();
+    Ok((query, chat_history))
+}
+
+/// Converts the given history messages as [`convert_chat_messages`] does,
+/// each paired with the message it came from. A message that converts to
+/// nothing is left out.
+pub(crate) fn convert_history<M: AsRef<ChatMessage>>(
+    history: Vec<&M>,
+    client_tools_enabled: bool,
+    serves_skills: bool,
+) -> Vec<(&M, aura::Message)> {
     let skill_call_ids = if serves_skills {
-        echoed_skill_call_ids(&history_msgs)
+        echoed_skill_call_ids(&history)
     } else {
         HashSet::new()
     };
-    let chat_history = history_msgs
+    history
         .into_iter()
-        .filter_map(|msg| convert_message(msg, client_tools_enabled, &skill_call_ids))
-        .collect();
-    Ok((query, chat_history))
+        .filter_map(|source| {
+            convert_message(source.as_ref(), client_tools_enabled, &skill_call_ids)
+                .map(|message| (source, message))
+        })
+        .collect()
 }
 
 /// Ids of `load_skill` / `read_skill_file` calls the client echoed back inside
@@ -1920,9 +1940,10 @@ pub(crate) fn convert_chat_messages(
 /// twice. Both the echoed call and any tool message addressed to it are
 /// dropped from the converted history. An agent with no skills configured
 /// does not own the names, so a client tool may use them freely.
-fn echoed_skill_call_ids(history: &[&ChatMessage]) -> HashSet<String> {
+fn echoed_skill_call_ids<M: AsRef<ChatMessage>>(history: &[&M]) -> HashSet<String> {
     history
         .iter()
+        .map(|m| m.as_ref())
         .filter(|m| m.role == Role::Assistant)
         .flat_map(|m| m.tool_calls.iter().flatten())
         .filter(|tc| aura::skill_tool::is_skill_tool(&tc.function.name))
@@ -1939,24 +1960,29 @@ fn echoed_skill_call_ids(history: &[&ChatMessage]) -> HashSet<String> {
 /// - **Normal** (last msg is `Role::User`): query is the last message's content,
 ///   history is everything before it.
 /// - **Empty input or other terminal role**: returns an error.
-fn extract_query_and_history(
-    messages: &[ChatMessage],
+pub(crate) fn extract_query_and_history<M: AsRef<ChatMessage>>(
+    messages: &[M],
     client_tools_enabled: bool,
-) -> Result<(String, Vec<&ChatMessage>), PrepareError> {
+) -> Result<(String, Vec<&M>), PrepareError> {
     let last_msg = messages
         .last()
-        .ok_or_else(|| PrepareError::BadRequest("messages array is empty".to_string()))?;
+        .ok_or_else(|| PrepareError::BadRequest("messages array is empty".to_string()))?
+        .as_ref();
 
     if last_msg.role == Role::Tool && client_tools_enabled {
         let last_user_idx = messages
             .iter()
-            .rposition(|m| m.role == Role::User)
+            .rposition(|m| m.as_ref().role == Role::User)
             .ok_or_else(|| {
                 PrepareError::BadRequest(
                     "tool result messages require a preceding user message".to_string(),
                 )
             })?;
-        let query = messages[last_user_idx].content.clone().unwrap_or_default();
+        let query = messages[last_user_idx]
+            .as_ref()
+            .content
+            .clone()
+            .unwrap_or_default();
         let history = messages
             .iter()
             .enumerate()
