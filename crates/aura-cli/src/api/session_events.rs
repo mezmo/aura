@@ -90,8 +90,7 @@ pub enum SessionStreamItem {
     Unreadable(SessionEventRef),
     /// The server no longer holds the events before this sequence number.
     Gap { resumed_at: u64 },
-    /// The server is ending the stream because it is shutting down. Nothing
-    /// follows it.
+    /// The server is ending the stream because it is shutting down.
     ServerShuttingDown,
 }
 
@@ -430,6 +429,8 @@ impl SessionEventStream {
                         }
                         self.frames = None;
                         if reason == Some(StreamClosingReason::ServerShuttingDown) {
+                            // The stream is not reopened, so this is its
+                            // last item.
                             self.is_over = true;
                             return Some(Ok(SessionStreamItem::ServerShuttingDown));
                         }
