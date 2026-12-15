@@ -38,8 +38,7 @@ const RESPONSE_WAIT: Duration = if cfg!(test) {
 /// Why a runtime API request got no answer the CLI can use.
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeApiError {
-    /// The server has no runtime API, for example because `AURA_RUNTIME_API`
-    /// is off. It answered 404 with no error body.
+    /// The server has no runtime API.
     #[error("the server at {api_url} has no runtime API (start it with AURA_RUNTIME_API=true)")]
     NotServed { api_url: String },
     /// The server refused the request with an error of its own.
@@ -440,6 +439,9 @@ impl RuntimeClient {
                 status,
                 message: error.message,
             }),
+            // The runtime API sends an error body with its own 404s. A 404
+            // without one means the route is missing, for example because
+            // `AURA_RUNTIME_API` is off.
             Err(_) if status == StatusCode::NOT_FOUND => Err(RuntimeApiError::NotServed {
                 api_url: self.api_url.as_str().to_owned(),
             }),
