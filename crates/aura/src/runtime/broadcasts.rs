@@ -17,7 +17,7 @@ use aura_events::run::{LifecycleEvent, SessionEvent, SessionEventPayload};
 use futures::Stream;
 use tokio::sync::broadcast;
 
-use crate::journal::{EmittedEvent, JournalProjection};
+use crate::journal::JournalProjection;
 use crate::session_store::SessionStoreError;
 
 use super::{ClosedSessionCause, Shared};
@@ -192,13 +192,6 @@ impl JournalProjection for RuntimeProjection {
         }
         self.runs.apply(event).await;
         self.broadcasts.send(event);
-    }
-
-    /// Closes the event's session (see `Shared::close_session`).
-    fn given_up(&self, event: &EmittedEvent, refusal: &SessionStoreError) {
-        if let Some(shared) = self.shared.upgrade() {
-            shared.close_session(event, refusal);
-        }
     }
 
     /// Ends this process's ownership of the session (see

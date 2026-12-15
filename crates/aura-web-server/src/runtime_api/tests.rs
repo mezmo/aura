@@ -5559,13 +5559,28 @@ mod store_refusals {
     const STORE_TEXT: &str = "disk on fire";
 
     /// A journal store that refuses with the given refusal every append the
-    /// given check picks, and fails every read with `read_refusal` while it
-    /// holds one.
+    /// given check picks while `refusing` is set, and fails every read with
+    /// `read_refusal` while it holds one.
     struct RefusingJournalStore {
         inner: InMemoryJournalStore,
         refuses: fn(&SessionEventPayload) -> bool,
         refusal: SessionStoreError,
         read_refusal: std::sync::Mutex<Option<SessionStoreError>>,
+        refusing: std::sync::atomic::AtomicBool,
+        /// How many appends it has refused.
+        refusals_made: std::sync::atomic::AtomicUsize,
+    }
+
+    impl RefusingJournalStore {
+        /// Takes every append from now on.
+        fn recover(&self) {
+            self.refusing
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn refusals_made(&self) -> usize {
+            self.refusals_made.load(std::sync::atomic::Ordering::SeqCst)
+        }
     }
 
     #[async_trait::async_trait]
@@ -5579,7 +5594,9 @@ mod store_refusals {
             at: Timestamp,
             payload: SessionEventPayload,
         ) -> Result<Arc<SessionEvent>, SessionStoreError> {
-            if (self.refuses)(&payload) {
+            if self.refusing.load(std::sync::atomic::Ordering::SeqCst) && (self.refuses)(&payload) {
+                self.refusals_made
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 return Err(self.refusal.clone());
             }
             self.inner
@@ -5621,6 +5638,8 @@ mod store_refusals {
             refuses,
             refusal,
             read_refusal: std::sync::Mutex::new(None),
+            refusing: std::sync::atomic::AtomicBool::new(true),
+            refusals_made: std::sync::atomic::AtomicUsize::new(0),
         });
         let gate = Arc::clone(gate);
         let state = state_over_runtime_stores(
@@ -5643,6 +5662,14 @@ mod store_refusals {
 
     fn store_recoverable() -> SessionStoreError {
         SessionStoreError::Recoverable(StoreFault::new(std::io::Error::other(STORE_TEXT)))
+    }
+
+    /// The refusal of a journal fenced (two writers detected).
+    fn store_conflict() -> SessionStoreError {
+        SessionStoreError::Conflict {
+            expected: None,
+            actual: None,
+        }
     }
 
     fn stop_requested(payload: &SessionEventPayload) -> bool {
@@ -5685,11 +5712,8 @@ mod store_refusals {
             .await
             .expect("the holder claims the session");
         drop(holder);
-        eventually("the holder's detach has taken its turn", || {
-            state
-                .runtime
-                .observer_counts(&session)
-                .is_some_and(|counts| counts.claiming == 0)
+        eventually("the store has refused the holder's detach", || {
+            store.refusals_made() >= 1
         })
         .await;
 
@@ -5773,8 +5797,9 @@ mod store_refusals {
     }
 
     /// A cancel whose `StopRequested` the store refuses with a refusal no
-    /// later try can get through is a 500 that says the stop could not be
-    /// recorded, without the store's words: the stop is given up.
+    /// later try can get through is the 500 of a store that failed, without
+    /// the store's words. The stop stays owed, and is written once the
+    /// store takes it.
     #[tokio::test]
     async fn a_cancel_whose_stop_the_store_refuses_for_good_is_500_without_the_store_text() {
         let gate = Arc::new(Semaphore::new(0));
@@ -5786,43 +5811,51 @@ mod store_refusals {
 
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(kind, "internal_error");
-        assert_eq!(message, "The session store could not record the stop");
+        assert_eq!(message, "The session store failed");
         state.runtime.drain(Duration::ZERO).await;
     }
 
     /// A reader following a live run on the run route, whose ending the
-    /// store refuses with a refusal no later try can get through, is told
-    /// the store is unavailable, after the run's recorded events.
+    /// store refuses with a refusal no later try can get through, waits
+    /// with the stream open while the ending is owed, and reads it once the
+    /// store takes it, with no `stream_closing`.
     #[tokio::test]
-    async fn a_run_read_whose_ending_is_given_up_closes_as_unavailable() {
+    async fn a_run_read_whose_ending_the_store_refuses_ends_at_the_ending_once_it_lands() {
         let gate = Arc::new(Semaphore::new(0));
-        let (state, _store) = refusing_state(run_ending, store_request_failed(), &gate);
+        let (state, store) = refusing_state(run_ending, store_request_failed(), &gate);
         let run = start(&state, on_session("s1")).await;
         running(&state, run).await;
         let mut reader = SseReader::new(get(&state, &format!("/aura/runs/{run}/events")).await);
 
         gate.add_permits(1);
+        eventually("the store has refused the run's ending", || {
+            store.refusals_made() >= 1
+        })
+        .await;
+        store.recover();
         let messages = reader.rest().await;
 
-        let closing = messages.last().expect("the body sends a message");
-        assert_eq!(closing.event.as_deref(), Some("stream_closing"));
-        assert_eq!(closing.data["reason"], "store_unavailable");
         assert!(
-            messages[..messages.len() - 1]
-                .iter()
-                .all(|message| message.event.is_none()),
+            messages.iter().all(|message| message.event.is_none()),
             "{messages:?}"
+        );
+        assert_eq!(
+            messages
+                .last()
+                .map(|ending| ending.data["payload"]["event"]["type"].clone()),
+            Some(json!("finished"))
         );
     }
 
-    /// A reader that comes to a live run after its ending was given up
-    /// never sees that refusal, and another observer keeps the session's
-    /// journal open. The read ends anyway once the run settles with no
-    /// ending, with `stream_closing` and `store_unavailable`.
+    /// A reader that comes to a live run after a journal fenced (two writers
+    /// detected) gave its ending up never sees that refusal, and another
+    /// observer keeps the session held. The read ends anyway once the run
+    /// settles with no ending, with `stream_closing` and
+    /// `store_unavailable`.
     #[tokio::test]
     async fn a_late_run_read_whose_ending_was_given_up_closes_as_unavailable() {
         let gate = Arc::new(Semaphore::new(0));
-        let (state, _store) = refusing_state(run_ending, store_request_failed(), &gate);
+        let (state, _store) = refusing_state(run_ending, store_conflict(), &gate);
         let run = start(&state, on_session("s1")).await;
         running(&state, run).await;
         let s1 = session_id("s1");
@@ -5833,10 +5866,9 @@ mod store_refusals {
             .expect("the observer attaches");
 
         gate.add_permits(1);
-        eventually("the run settles with no ending", || {
-            state.runtime.session_state(&s1) == Some(AgentState::Done)
-        })
-        .await;
+        tokio::time::timeout(PATIENCE, state.runtime.idle())
+            .await
+            .expect("the run settles with no ending");
         let mut reader = SseReader::new(get(&state, &format!("/aura/runs/{run}/events")).await);
         let messages = reader.rest().await;
 
@@ -5845,20 +5877,19 @@ mod store_refusals {
         assert_eq!(closing.data["reason"], "store_unavailable");
     }
 
-    /// A run read from the run store whose ending was given up ends its
-    /// replay at the run's last event, then says the store is unavailable.
+    /// A run read from the run store whose ending a journal fenced (two
+    /// writers detected) gave up ends its replay at the run's last event,
+    /// then says the store is unavailable.
     #[tokio::test]
     async fn a_replay_of_a_run_whose_ending_was_given_up_closes_as_unavailable() {
         let gate = Arc::new(Semaphore::new(0));
-        let (state, _store) = refusing_state(run_ending, store_request_failed(), &gate);
+        let (state, _store) = refusing_state(run_ending, store_conflict(), &gate);
         let run = start(&state, on_session("s1")).await;
         running(&state, run).await;
         gate.add_permits(1);
-        let s1 = session_id("s1");
-        eventually("the run settles with no ending", || {
-            state.runtime.session_state(&s1) == Some(AgentState::Done)
-        })
-        .await;
+        tokio::time::timeout(PATIENCE, state.runtime.idle())
+            .await
+            .expect("the run settles with no ending");
         state.runtime.drain(Duration::ZERO).await;
 
         let mut reader = SseReader::new(get(&state, &format!("/aura/runs/{run}/events")).await);
@@ -5879,23 +5910,22 @@ mod store_refusals {
         );
     }
 
-    /// A reader that has read every recorded event of a run whose ending was
-    /// given up, and that the runtime no longer follows live, comes back
+    /// A reader that has read every recorded event of a run whose ending a
+    /// journal fenced (two writers detected) gave up, and that the runtime
+    /// no longer follows live, comes back
     /// naming the run's last recorded event. The stream is one
     /// `stream_closing` with `store_unavailable` that names that event to
     /// resume after.
     #[tokio::test]
     async fn a_read_past_the_last_event_of_a_run_whose_ending_was_given_up_closes_as_unavailable() {
         let gate = Arc::new(Semaphore::new(0));
-        let (state, _store) = refusing_state(run_ending, store_request_failed(), &gate);
+        let (state, _store) = refusing_state(run_ending, store_conflict(), &gate);
         let run = start(&state, on_session("s1")).await;
         running(&state, run).await;
         gate.add_permits(1);
-        let s1 = session_id("s1");
-        eventually("the run settles with no ending", || {
-            state.runtime.session_state(&s1) == Some(AgentState::Done)
-        })
-        .await;
+        tokio::time::timeout(PATIENCE, state.runtime.idle())
+            .await
+            .expect("the run settles with no ending");
         state.runtime.drain(Duration::ZERO).await;
         let last_event = stored_facts(&state, run)
             .await
@@ -5994,18 +6024,39 @@ mod store_refusals {
 
     /// A reader following a live run on the run route, whose closing
     /// reading the store refuses with a refusal no later try can get
-    /// through, is not closed by that refusal: the run's terminal event is
-    /// still recorded and ends the read, with no `stream_closing`.
+    /// through, is not closed by that refusal: once the store takes the
+    /// reading, the run's terminal event lands after it and ends the read,
+    /// with no `stream_closing`.
     #[tokio::test]
-    async fn a_run_read_whose_closing_reading_is_given_up_ends_at_the_runs_ending() {
+    async fn a_run_read_whose_closing_reading_is_refused_ends_at_the_runs_ending() {
         let gate = Arc::new(Semaphore::new(0));
-        let (state, _store) = refusing_state(usage_reading, store_request_failed(), &gate);
+        let (state, store) = refusing_state(usage_reading, store_request_failed(), &gate);
         let run = start(&state, on_session("s1")).await;
         running(&state, run).await;
         let mut reader = SseReader::new(get(&state, &format!("/aura/runs/{run}/events")).await);
 
         gate.add_permits(1);
+        eventually("the store has refused the closing reading", || {
+            store.refusals_made() >= 1
+        })
+        .await;
+        store.recover();
         let messages = reader.rest().await;
+        let types: Vec<Value> = messages
+            .iter()
+            .map(|message| {
+                let payload = &message.data["payload"];
+                match payload["kind"].as_str() {
+                    Some("agent") => payload["event"]["payload"]["type"].clone(),
+                    _ => payload["event"]["type"].clone(),
+                }
+            })
+            .collect();
+        assert_eq!(
+            types[types.len() - 2..],
+            [json!("usage"), json!("finished")],
+            "{types:?}"
+        );
 
         assert!(
             messages.iter().all(|message| message.event.is_none()),
@@ -6100,10 +6151,11 @@ mod store_refusals {
         }
     }
 
-    /// The journal store panics on `Accepted`, so the run ends before it is
-    /// accepted, without a refusal from the store.
+    /// The journal store panics on `Accepted`. The session's writer takes
+    /// the panic as a refusal no later try can get through, so the start is
+    /// the 500 of a store that failed, with a fixed message.
     #[tokio::test]
-    async fn a_run_that_ends_before_its_accepted_is_500_with_a_fixed_message() {
+    async fn a_store_that_panics_on_the_accepted_is_500_with_a_fixed_message() {
         let state = state_over_runtime_stores(
             vec![config(AGENT)],
             RuntimeStores {
@@ -6122,7 +6174,7 @@ mod store_refusals {
 
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(kind, "internal_error");
-        assert_eq!(message, "The run could not be started");
+        assert_eq!(message, "The session store failed");
     }
 
     /// An attach whose event the store refuses is a 503 without the store's

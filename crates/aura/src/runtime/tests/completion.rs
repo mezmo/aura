@@ -154,9 +154,9 @@ fn ending_with_terminal(run: RunId, terminal: LifecycleEvent) -> EmittedEnding {
 }
 
 /// A run's record refuses a second ending, and keeps the first.
-#[test]
-fn a_run_record_keeps_the_first_ending_it_is_given() {
-    let record = record_on_s1();
+#[tokio::test]
+async fn a_run_record_keeps_the_first_ending_it_is_given() {
+    let record = record_on_s1().await;
     let first = ending_with_terminal(
         record.id,
         LifecycleEvent::Finished {
@@ -589,6 +589,30 @@ async fn a_panic_after_the_session_is_handed_on_keeps_the_handoff() {
 
     // The first run is let go as soon as it is freed, so its ending is read
     // from the run store.
+    assert_eq!(stored(&h, first).await.run().status, RunStatus::Finished);
+    assert_eq!(
+        *h.runtime.shared.next_completion_panic.lock().unwrap(),
+        None,
+        "the completion panicked"
+    );
+    assert_eq!(h.ended(second).await.run().status, RunStatus::Finished);
+    tokio::time::timeout(PATIENCE, h.runtime.idle())
+        .await
+        .expect("the runtime goes idle");
+}
+
+/// A panic in a run's completion while it hands the session to the run
+/// queued behind it keeps the handoff: the queued run gets its task, and
+/// the runtime goes idle.
+#[tokio::test(start_paused = true)]
+async fn a_panic_while_the_session_is_handed_on_keeps_the_queued_run() {
+    let gate = Arc::new(Notify::new());
+    let (h, first, second) = harness_with_a_run_queued_behind_another(&gate).await;
+    *h.runtime.shared.next_completion_panic.lock().unwrap() =
+        Some(super::CompletionPanicPoint::InHandoff);
+
+    gate.notify_one();
+
     assert_eq!(stored(&h, first).await.run().status, RunStatus::Finished);
     assert_eq!(
         *h.runtime.shared.next_completion_panic.lock().unwrap(),

@@ -8,7 +8,7 @@ use aura_events::run::{DetachCause, Observer, ObserverKind};
 use futures::StreamExt;
 
 use super::*;
-use crate::journal::{Cursor, JournalItem};
+use crate::journal::{Cursor, JournalItem, PlaceLabel};
 
 fn session(name: &str) -> SessionId {
     SessionId::new(name).unwrap()
@@ -35,7 +35,7 @@ impl Harness {
     }
 
     /// Waits until the store holds an event of `kind` for `session`.
-    async fn journaled(&self, session: &SessionId, kind: &str) {
+    pub(super) async fn journaled(&self, session: &SessionId, kind: &str) {
         tokio::time::timeout(PATIENCE, async {
             while !kinds(&self.journal(session).await).contains(&kind) {
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -700,7 +700,7 @@ impl JournalStore for GatedJournalStore {
 }
 
 /// The observer an attach or detach event names.
-fn observer_named(event: &SessionEvent) -> &ObserverId {
+pub(super) fn observer_named(event: &SessionEvent) -> &ObserverId {
     match &event.payload {
         SessionEventPayload::Lifecycle(
             LifecycleEvent::ObserverAttached { observer, .. }
@@ -936,7 +936,17 @@ async fn a_claim_dropped_mid_append_does_not_refuse_a_claimed_start_meanwhile() 
     });
     eventually(
         "the claimed start's run and observer are counted behind the dropped attach's detach",
-        || h.session_writes_under_way(&s) == 3,
+        || {
+            matches!(
+                h.places_in_line(&s).as_slice(),
+                [
+                    ..,
+                    PlaceLabel::Departure(_),
+                    PlaceLabel::Accepted,
+                    PlaceLabel::Attach { claiming: true }
+                ]
+            )
+        },
     )
     .await;
 
@@ -1109,7 +1119,7 @@ pub(super) fn harness_gating(
 /// A harness whose runtime writes events through a journal store that holds
 /// the appends the given check picks until the given gate is notified, and
 /// then refuses them.
-fn harness_refusing_at_gate(
+pub(super) fn harness_refusing_at_gate(
     preparer: TestPreparer,
     gate: &Arc<Notify>,
     gates: fn(&SessionEventPayload) -> bool,
@@ -1549,14 +1559,14 @@ async fn losing_the_claim_stops_the_run_before_the_detach_is_written() {
     );
 }
 
-/// The holder's detach, refused by the store for a while, holds up none of
-/// the run's own output: the run's text lands while the detach is tried
-/// again. Once the store takes it, `ObserverDetached` lands and then the
-/// one `ClaimsExhausted`.
+/// The holder's detach, refused by the store for a while, is not overtaken
+/// by the run's own output: the run's text waits behind it, is refused at
+/// the detach's next refused try, and the run stops and ends `Failed`.
+/// Once the store takes them, `ObserverDetached`, the one
+/// `ClaimsExhausted` and then the run's ending land, with no text.
 #[tokio::test]
-async fn a_refused_detach_lets_the_runs_text_land_meanwhile() {
+async fn a_refused_detach_is_not_overtaken_by_the_runs_text() {
     let text_gate = Arc::new(Notify::new());
-    let end_gate = Arc::new(Notify::new());
     let (h, refusing) = harness_refusing(
         TestPreparer::new(
             &["a"],
@@ -1565,7 +1575,7 @@ async fn a_refused_detach_lets_the_runs_text_land_meanwhile() {
                 Step::Emit(Box::new(AgentEventPayload::TextDelta {
                     content: "while the detach is refused".to_owned(),
                 })),
-                Step::Wait(Arc::clone(&end_gate)),
+                Step::Wait(Arc::new(Notify::new())),
             ])],
         ),
         observer_detached,
@@ -1590,6 +1600,7 @@ async fn a_refused_detach_lets_the_runs_text_land_meanwhile() {
         .unwrap();
     let context = h.context(run).await;
     h.journaled(&s, "session_info").await;
+    let record = h.runtime.shared.run(&run).unwrap();
 
     refusing.arm_for_good();
     drop(holder);
@@ -1602,30 +1613,29 @@ async fn a_refused_detach_lets_the_runs_text_land_meanwhile() {
         "the claim ended at the detach's turn"
     );
     text_gate.notify_one();
-    h.journaled(&s, "text_delta").await;
+    eventually("the run's refused text stops it", || !record.stoppable()).await;
     assert!(
-        !kinds(&h.journal(&s).await).contains(&"observer_detached"),
-        "the run's text landed while the detach is refused"
+        !kinds(&h.journal(&s).await).contains(&"text_delta"),
+        "the run's text does not land while the detach is refused"
     );
 
     refusing.arm(0);
-    h.journaled(&s, "claims_exhausted").await;
-    end_gate.notify_one();
-    assert_eq!(h.ended(run).await.run().status, RunStatus::Finished);
+    assert_eq!(h.ended(run).await.run().status, RunStatus::Failed);
     let events = h.journal(&s).await;
     let order: Vec<&str> = kinds(&events)
         .into_iter()
         .filter(|kind| {
             matches!(
                 *kind,
-                "text_delta" | "observer_detached" | "claims_exhausted" | "stop_requested"
+                "text_delta"
+                    | "observer_detached"
+                    | "claims_exhausted"
+                    | "stop_requested"
+                    | "failed"
             )
         })
         .collect();
-    assert_eq!(
-        order,
-        ["text_delta", "observer_detached", "claims_exhausted"]
-    );
+    assert_eq!(order, ["observer_detached", "claims_exhausted", "failed"]);
 }
 
 /// The holder's detach, refused by the store for a while, ends the claim at
@@ -1783,13 +1793,13 @@ async fn a_detach_pending_on_a_fenced_session_writes_nothing() {
     drop(leaving);
 }
 
-/// A claim holder's detach waits for the append lock of its session's
-/// journal, which is fenced (two writers detected). The session is not opened on a
-/// new journal meanwhile: admitting it is refused with the conflict. Once
-/// the detach has the lock, the holder leaves the record's observers and
-/// the claim is gone, with nothing written to the journal.
+/// A claim holder's detach on a session whose journal is fenced (two
+/// writers detected) takes the holder out of the record's observers, and
+/// the claim is gone, with nothing written to the journal. The session is
+/// not opened on a new journal: admitting it is refused with the
+/// conflict.
 #[tokio::test]
-async fn a_detach_waiting_on_a_fenced_journal_takes_its_holder_out_of_the_record() {
+async fn a_detach_on_a_fenced_journal_takes_its_holder_out_of_the_record() {
     let h = harness(TestPreparer::new(&["a"], vec![]));
     let s = session("s1");
     let holder = h
@@ -1825,22 +1835,6 @@ async fn a_detach_waiting_on_a_fenced_journal_takes_its_holder_out_of_the_record
         .get(&s)
         .cloned()
         .expect("the session is held");
-    let fenced_lock = fenced.journal.append_permit().await;
-    let pending = h
-        .runtime
-        .shared
-        .count_detach(&s, holder.observer())
-        .expect("the session is held");
-    let detaching = tokio::spawn({
-        let shared = Arc::clone(&h.runtime.shared);
-        async move { shared.record_detach(pending, DetachCause::Released).await }
-    });
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    assert!(
-        !detaching.is_finished(),
-        "the detach waits for the fenced journal's lock"
-    );
-
     assert!(
         matches!(
             h.runtime.shared.admit(&s).await,
@@ -1849,12 +1843,20 @@ async fn a_detach_waiting_on_a_fenced_journal_takes_its_holder_out_of_the_record
         "the session is not opened on a new journal"
     );
     assert_eq!(h.runtime.claimant(&s).as_ref(), Some(&holder.observer().id));
-    drop(fenced_lock);
 
-    tokio::time::timeout(PATIENCE, detaching)
-        .await
-        .expect("the detach is done")
-        .unwrap();
+    let pending = h
+        .runtime
+        .shared
+        .count_detach(&s, holder.observer())
+        .expect("the session is held");
+    tokio::time::timeout(
+        PATIENCE,
+        h.runtime
+            .shared
+            .record_detach(pending, DetachCause::Released),
+    )
+    .await
+    .expect("the detach is done");
     assert_eq!(fenced.lock().observers.counts().claiming, 0);
     assert_eq!(h.runtime.claimant(&s), None);
     assert_eq!(
@@ -2258,22 +2260,38 @@ async fn claim_events_in_journal(h: &Harness, s: &SessionId, count: usize) {
 /// joiner lands first, and the holder's detach then leaves the claim with
 /// the joiner.
 ///
-/// The one place the two differ is while a detach the store refuses is
-/// tried again: the detach has taken its observer out of the set at its
-/// turn, and its `ObserverDetached` has not landed. Only the live run's own
-/// output can land then, and nothing there reads the claim: every attach,
-/// detach, stop and run's `Accepted` waits its turn behind the detach.
+/// While the store refuses a detach, the session has two views of who is
+/// attached. The observers the runtime keeps are the committed ones, the
+/// fold of the events that have landed, so they hold the leaving observer
+/// until its `ObserverDetached` lands. The live run's attendance is what
+/// its execution acts on, and it loses the leaving observer at the
+/// detach's turn. The last steps check both while the store refuses the
+/// joiner's detach, and the joiner's removal only once the detach lands.
 #[tokio::test]
 async fn the_observers_are_the_fold_of_the_sessions_attach_and_detach_events() {
     let gate = Arc::new(Notify::new());
-    let h = harness_gating(
+    let runs = Arc::new(InMemoryRunStore::new());
+    let journals = Arc::new(InMemoryJournalStore::new());
+    let refusing = Arc::new(RefusingOnceArmed::over(
+        &journals,
+        observer_detached,
+        Refusal::Recoverable,
+    ));
+    let h = harness_with(
         TestPreparer::new(
             &["a"],
             vec![Prepared::Fake(vec![Step::Wait(Arc::new(Notify::new()))])],
         ),
         DEFAULT_RETENTION,
-        &gate,
-        present_claiming_attach_or_claims_exhausted,
+        Arc::clone(&runs) as Arc<dyn RunStore>,
+        runs,
+        Arc::new(GatedJournalStore {
+            inner: Arc::clone(&refusing) as Arc<dyn JournalStore>,
+            gate: Arc::clone(&gate),
+            gates: present_claiming_attach_or_claims_exhausted,
+            refuses: false,
+        }),
+        journals,
     );
     let s = session("s1");
     let token = ClaimToken::mint();
@@ -2292,7 +2310,7 @@ async fn the_observers_are_the_fold_of_the_sessions_attach_and_detach_events() {
                 .get(s)
                 .map(|record| Arc::clone(&record.journal));
             let permit = match &journal {
-                Some(journal) => Some(journal.append_permit().await),
+                Some(journal) => Some(journal.hold_appends().await),
                 None => None,
             };
             events_written.set(events_written.get() + written);
@@ -2406,11 +2424,39 @@ async fn the_observers_are_the_fold_of_the_sessions_attach_and_detach_events() {
 
     collector.detach().await;
     check("the collector left", 1).await.expect("a claim");
+    // The store refuses the joiner's `ObserverDetached` until it is armed
+    // again. The detach has had its turn by then, so the live run's
+    // attendance has lost the claim, while the committed observers still
+    // hold the joiner.
+    let joiner_observer = joiner.observer().clone();
+    refusing.arm_for_good();
+    let detaching = tokio::spawn(joiner.detach());
+    eventually("the store refused the joiner's detach", || {
+        refusing.refusals_made() >= 1
+    })
+    .await;
+    let (_, holders) = check("the joiner's refused detach leaves it committed", 0)
+        .await
+        .expect("a claim");
+    assert_eq!(holders, [joiner_observer]);
+    let live = h
+        .runtime
+        .shared
+        .lock_sessions()
+        .get(&s)
+        .and_then(|record| record.lock().live.clone())
+        .expect("the run is live");
+    let attendance = live
+        .context()
+        .expect("the live run's context is bound")
+        .attendance();
+    assert!(!attendance.claimed, "the live run has lost the claim");
+
     // The run's `ClaimsExhausted` is held in the store, so the joiner's
     // detach and the claims going are compared one at a time. While it is
     // held, its append holds the journal's lock, so the first comparison
     // reads without the lock; nothing else is written meanwhile.
-    let detaching = tokio::spawn(joiner.detach());
+    refusing.arm(0);
     claim_events_in_journal(&h, &s, events_written.get() + 1).await;
     events_written.set(events_written.get() + 1);
     assert_eq!(

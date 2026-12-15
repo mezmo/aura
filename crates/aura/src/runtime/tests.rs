@@ -826,16 +826,34 @@ impl Harness {
         record.facts()
     }
 
-    /// How many attaches, detaches and stops are counted on the given
-    /// session and not yet finished, or 0 for a session the runtime does not
-    /// hold. An attach is counted from its registration, before its event
-    /// lands and its observer joins the session.
+    /// How many runs' `Accepted` events, attaches, detaches and stops hold a
+    /// place in the given session's order of writes and are not yet written
+    /// or let go, or 0 for a session the runtime does not hold. An attach
+    /// holds its place from its registration, before its event lands and
+    /// its observer joins the session.
     fn session_writes_under_way(&self, session: &SessionId) -> usize {
         self.runtime
             .shared
             .lock_sessions()
             .get(session)
-            .map_or(0, |record| record.session_writes().under_way())
+            .map_or(0, |record| {
+                record
+                    .journal
+                    .places_in_line()
+                    .iter()
+                    .filter(|label| **label != crate::journal::PlaceLabel::Unlabelled)
+                    .count()
+            })
+    }
+
+    /// What each place in the line of the session's ordered writer is for,
+    /// oldest first, or none when the runtime does not hold the session.
+    fn places_in_line(&self, session: &SessionId) -> Vec<crate::journal::PlaceLabel> {
+        self.runtime
+            .shared
+            .lock_sessions()
+            .get(session)
+            .map_or_else(Vec::new, |record| record.journal.places_in_line())
     }
 
     /// Everything the store holds for `session`.
@@ -3046,24 +3064,37 @@ async fn a_panicking_run_fails_and_frees_its_session() {
     assert_eq!(h.ended(next).await.run().status, RunStatus::Finished);
 }
 
-/// The record of a new run on the session `s1`, held by no runtime, so
-/// nothing writes its stop.
-fn record_on_s1() -> Arc<RunRecord> {
+/// The record of a new run on the session `s1`, held by no runtime, whose
+/// `Accepted` never lands, so its stop is never written.
+async fn record_on_s1() -> Arc<RunRecord> {
+    struct NoProjection;
+    #[async_trait::async_trait]
+    impl crate::journal::JournalProjection for NoProjection {
+        async fn apply(&self, _event: &SessionEvent) {}
+    }
+    let id = SessionId::new("s1").unwrap();
+    let journal = crate::journal::SessionJournal::open(
+        id.clone(),
+        Arc::new(InMemoryJournalStore::new()),
+        Box::new(NoProjection),
+    )
+    .await
+    .unwrap();
     Arc::new(RunRecord::new(
         RunId::mint(),
-        RunSession::Plain(SessionId::new("s1").unwrap()),
+        RunSession::Plain(id),
         Liveness::default(),
-        Arc::default(),
+        Arc::new(journal),
+        crate::journal::WriteOutcome::default(),
         std::sync::Weak::new(),
-        crate::journal::SessionRefusals::of_no_journal(),
     ))
 }
 
 /// The first stop's cause is the one kept. Once the run's stream has ended,
 /// stops are refused, so the run keeps the ending it reached.
-#[test]
-fn a_stop_after_the_stream_ended_is_refused() {
-    let record = record_on_s1();
+#[tokio::test]
+async fn a_stop_after_the_stream_ended_is_refused() {
+    let record = record_on_s1().await;
     assert!(record.stop(CancelCause::External, Some("first".to_owned())));
     assert!(
         record.stop(CancelCause::Shutdown, None),
@@ -3075,7 +3106,7 @@ fn a_stop_after_the_stream_ended_is_refused() {
     );
     assert!(record.cancel.is_cancelled());
 
-    let record = record_on_s1();
+    let record = record_on_s1().await;
     record.close_to_stops();
     assert!(!record.stop(CancelCause::External, None));
     assert_eq!(record.stopped(), None);
@@ -3707,15 +3738,14 @@ impl CapturedLog {
 
 /// The warning logged at the first refusal of an event written until the
 /// journal store takes it.
-const RETRIED_EVENT_WARNING: &str = "appending it again until the store takes it";
+const RETRIED_EVENT_WARNING: &str = "writing it again until the store takes it";
 
 /// The info line logged when an event lands after a refusal.
 const RECORDED_AFTER_REFUSAL_INFO: &str = "the session journal recorded an event after refusing it";
 
-/// The error logged when an event written until the journal store takes it
-/// meets a refusal no later try can land, as when the journal is fenced
-/// (two writers detected).
-const GIVEN_UP_EVENT_ERROR: &str = "no later try can land it; giving it up";
+/// The warning logged when a session's writer drops the events it owed,
+/// because the journal is fenced (two writers detected).
+const FENCED_OWED_EVENTS_WARNING: &str = "the events it owed stay unwritten";
 
 /// The error logged once a session's journal is fenced (two writers
 /// detected), ending this process's ownership of the session.
@@ -3886,8 +3916,9 @@ async fn a_run_stopped_by_a_refused_event_fails_once_the_store_takes_appends_aga
 }
 
 /// A second writer fences the session's journal while a run's ending is
-/// written. The ending is not tried again: one error says it cannot be
-/// written, another that this process no longer owns the session, and the
+/// written. The ending is not tried again: a warning says the events the
+/// session owed stay unwritten, an error that this process no longer owns
+/// the session, and the
 /// session is freed at once with no state to show. The session is closed
 /// for the rest of the process: the next start is refused with the
 /// conflict, and the session is not opened again.
@@ -3918,12 +3949,9 @@ async fn a_fence_while_the_ending_is_written_frees_the_session_without_trying_ag
         started_at.elapsed()
     );
     assert_eq!(refusing.refusals_made(), 1);
-    let given_up_errors = log.lines_with(GIVEN_UP_EVENT_ERROR);
-    assert_eq!(given_up_errors.len(), 1, "{given_up_errors:?}");
-    assert!(
-        given_up_errors[0].contains(&fenced.to_string()) && given_up_errors[0].contains("ERROR"),
-        "{given_up_errors:?}"
-    );
+    let dropped_warnings = log.lines_with(FENCED_OWED_EVENTS_WARNING);
+    assert_eq!(dropped_warnings.len(), 1, "{dropped_warnings:?}");
+    assert!(dropped_warnings[0].contains("WARN"), "{dropped_warnings:?}");
     assert!(log.lines_with(RETRIED_EVENT_WARNING).is_empty());
     let ownership_lost = log.lines_with(OWNERSHIP_LOST_ERROR);
     assert_eq!(ownership_lost.len(), 1, "{ownership_lost:?}");

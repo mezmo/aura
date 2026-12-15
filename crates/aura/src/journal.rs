@@ -27,7 +27,6 @@ use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use aura_events::agent::AgentEvent;
@@ -35,10 +34,10 @@ use aura_events::run::{LifecycleEvent, SessionEvent, SessionEventPayload};
 use aura_events::{RunId, SequenceNumber, SessionEventId, SessionId, Timestamp};
 use bytes::Bytes;
 use futures::{FutureExt, Stream, StreamExt};
-use tokio::sync::{Mutex, OwnedMutexGuard, broadcast, mpsc};
-use tokio::task::JoinHandle;
+#[cfg(test)]
+use tokio::sync::OwnedMutexGuard;
+use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
-use tracing::Instrument;
 
 use crate::session_store::{JournalEntry, JournalStore, SessionStoreError};
 
@@ -51,7 +50,12 @@ use crate::session_store::{JournalEntry, JournalStore, SessionStoreError};
 )]
 pub(crate) mod writes;
 
-use writes::{OrderedWriter, ReservedPlace, StalledJournalHook, WriteOutcome};
+use writes::OrderedWriter;
+pub(crate) use writes::{
+    AppendedInTurn, FIRST_STALLED_ATTEMPT, LineEmptiedHook, OneShotRefused, PlaceLabel,
+    ReservedPlace, RunEndingHook, SealedWrites, SessionJournalStalled, StalledJournalHook,
+    WriteOutcome,
+};
 
 /// Live events buffered for a subscriber before it falls back to the store.
 pub const LIVE_CAPACITY: usize = 1024;
@@ -62,12 +66,12 @@ const REFUSALS_CAPACITY: usize = 64;
 /// Entries a replay reads from the store at a time.
 const REPLAY_PAGE: usize = 512;
 
-/// How long [`SessionJournal::append_until_recorded`] waits before its
-/// first retry.
+/// How long a session's ordered writer waits before it tries again an owed
+/// event the store refused in a way that can pass.
 pub(crate) const RETRY_FIRST_WAIT: Duration = Duration::from_millis(50);
 
-/// The longest [`SessionJournal::append_until_recorded`] waits between two
-/// tries.
+/// The longest a session's ordered writer waits between two tries of an
+/// owed event the store refused in a way that can pass.
 pub(crate) const RETRY_LONGEST_WAIT: Duration = Duration::from_secs(5);
 
 /// Where in a session's stream a subscriber starts reading.
@@ -177,9 +181,10 @@ pub(crate) enum JournalEventKind {
 }
 
 impl JournalEventKind {
-    /// Whether an event of this kind is written until the journal store
-    /// takes it, so that a refused write of it holds up the session's writes
-    /// that wait in line behind it. An event of any other kind is tried once.
+    /// Whether an event of this kind is owed: written until the journal
+    /// store takes it, so that a refused write of it holds up every write
+    /// behind it in the session's order. An event of any other kind is tried
+    /// once.
     pub(crate) fn is_written_until_recorded(self) -> bool {
         match self {
             Self::ClosingReading
@@ -188,27 +193,6 @@ impl JournalEventKind {
             | Self::ObserverDetached
             | Self::ClaimsExhausted => true,
             Self::Accepted
-            | Self::Queued
-            | Self::Started
-            | Self::AgentOutput
-            | Self::ObserverAttached
-            | Self::ObserversReset
-            | Self::LivenessDecided
-            | Self::UnlistedLifecycleEvent => false,
-        }
-    }
-
-    /// Whether an event of this kind waits its turn in the session's line of
-    /// writes and is then written until the journal store takes it, so that
-    /// a refused write of it holds up the writes in line behind it. A run's
-    /// closing readings and ending are written until the store takes them
-    /// too, but nothing waits in line behind them.
-    pub(crate) fn waits_in_session_line(self) -> bool {
-        match self {
-            Self::StopRequested | Self::ObserverDetached | Self::ClaimsExhausted => true,
-            Self::ClosingReading
-            | Self::Ending
-            | Self::Accepted
             | Self::Queued
             | Self::Started
             | Self::AgentOutput
@@ -247,7 +231,7 @@ impl JournalEventKind {
 }
 
 /// An event of a session that its journal minted and has not written yet.
-#[must_use = "an emitted event is recorded only by append_until_recorded"]
+#[must_use = "an emitted event is recorded only once a place in the session's order holds it"]
 #[derive(Debug)]
 pub(crate) struct EmittedWrite {
     event: Arc<EmittedEvent>,
@@ -296,19 +280,6 @@ impl SessionRefusals {
         }
     }
 
-    /// Waits for the next refused write that holds up the writes waiting in
-    /// the session's line behind it (see
-    /// [`JournalEventKind::waits_in_session_line`]). Returns `None` once the
-    /// journal is gone.
-    pub(crate) async fn next_holding_up_the_line(&mut self) -> Option<RefusedWrite> {
-        loop {
-            let refused = self.next().await?;
-            if refused.kind.waits_in_session_line() {
-                return Some(refused);
-            }
-        }
-    }
-
     /// The oldest refused try already sent and not yet taken, without
     /// waiting. Returns `None` when there is none, or once the journal is
     /// gone. A follower that fell behind skips to the oldest refused try
@@ -336,13 +307,6 @@ impl SessionRefusals {
     pub(crate) fn follower_from_now(&self) -> Self {
         Self(self.0.resubscribe())
     }
-
-    /// The refusals of a journal that is gone: the follower ends at once.
-    #[cfg(test)]
-    pub(crate) fn of_no_journal() -> Self {
-        let (_, refusals) = broadcast::channel(1);
-        Self(refusals)
-    }
 }
 
 /// One event for a session's journal to write: what the store keeps of it,
@@ -366,11 +330,6 @@ pub trait JournalProjection: Send + Sync {
     /// that cannot apply the event has to report that itself.
     async fn apply(&self, event: &SessionEvent);
 
-    /// Hears of an event that has happened and that the journal gave up
-    /// writing with the given refusal, which no later try can get past. The
-    /// session's stream will never hold the event.
-    fn given_up(&self, _event: &EmittedEvent, _refusal: &SessionStoreError) {}
-
     /// Hears that the journal of the given session is fenced (two writers
     /// detected) by the given conflict: another writer appended to the
     /// session, and the journal appends nothing more.
@@ -392,14 +351,6 @@ pub struct SessionJournal {
     /// The writer of the events the session owes its journal, in the order
     /// they happened.
     ordered_writer: Arc<OrderedWriter>,
-}
-
-/// The lock of a session's journal, held for one append.
-#[must_use = "dropping the permit unused appends nothing"]
-pub struct AppendPermit {
-    lock_guard: OwnedMutexGuard<()>,
-    writer: Arc<JournalWriter>,
-    broadcasts: WeakBroadcasts,
 }
 
 /// The part of a session's journal that appends to its store.
@@ -502,18 +453,17 @@ impl SessionJournal {
         }
     }
 
-    /// Appends the given event once, for something that has not happened
-    /// yet or for a run's agent output. The journal mints the event's id,
-    /// and the store gives it the session's next number. `run_id` is the run
-    /// the event belongs to, or `None` for an event of the session itself.
-    /// It is [`append_permit`](Self::append_permit), then
-    /// [`AppendPermit::append`]. A refusal is returned to the caller, and
-    /// signalled to the followers of the session's refusals.
+    /// Appends the given event once, in its turn among the session's writes,
+    /// for something that has not happened yet or for a run's agent output.
+    /// The journal mints the event's id, and the store gives it the session's
+    /// next number. `run_id` is the run the event belongs to, or `None` for an
+    /// event of the session itself. A refusal is returned to the caller, and
+    /// signalled to the followers of the session's refusals (see
+    /// [`append_in_order`](Self::append_in_order)).
     ///
-    /// The journal's lock is held across the store's append, so a second
-    /// appender waits rather than interleaving and events reach subscribers
-    /// in the order their numbers were given. Every event is stored, none
-    /// elided or coalesced.
+    /// The session's ordered writer writes one event at a time, under the
+    /// journal's lock, so events reach subscribers in the order their numbers
+    /// were given. Every event is stored, none elided or coalesced.
     ///
     /// Once the store has the event and the journal's newest number has
     /// moved to it, the event goes to the journal's projection, still under
@@ -536,29 +486,64 @@ impl SessionJournal {
         run_id: Option<RunId>,
         payload: SessionEventPayload,
     ) -> Result<Arc<SessionEvent>, SessionStoreError> {
-        self.append_permit().await.append(run_id, payload).await
+        self.append_in_order(run_id, payload)
+            .await
+            .map_err(|refused| refused.error)
     }
 
-    /// Appends the given event once, as [`append`](Self::append) does, and
-    /// returns a refusal as the refused try, which holds the newest number
-    /// the journal had given at the refusal.
-    pub(crate) async fn append_returning_refused_write(
+    /// Appends the given event once, as [`append`](Self::append) does, at a
+    /// place reserved now in the session's order of writes, and returns a
+    /// refusal as the refused try. A write that was not tried, because the
+    /// store refused an owed event ahead of it, answers with that refused
+    /// try.
+    pub(crate) async fn append_in_order(
         &self,
         run_id: Option<RunId>,
         payload: SessionEventPayload,
     ) -> Result<Arc<SessionEvent>, RefusedWrite> {
-        self.append_permit()
-            .await
-            .append_returning_refused_write(run_id, payload)
-            .await
+        let kind = JournalEventKind::of(&payload, JournalEventKind::AgentOutput);
+        let answer = self
+            .reserve_place_for(PlaceLabel::Unlabelled, true)
+            .fill_once(run_id, payload)
+            .await;
+        answer.map_err(|refusal| self.refused_write_of(refusal, run_id, kind))
+    }
+
+    /// The refused try that answers a write of the given kind, for the given
+    /// run, that the session's ordered writer refused.
+    pub(crate) fn refused_write_of(
+        &self,
+        refusal: OneShotRefused,
+        run_id: Option<RunId>,
+        kind: JournalEventKind,
+    ) -> RefusedWrite {
+        let not_tried = |reason: &str| RefusedWrite {
+            run_id,
+            kind,
+            error: SessionStoreError::Request {
+                reason: reason.to_owned(),
+            },
+            newest_recorded_number: self.latest(),
+        };
+        match refusal {
+            OneShotRefused::Refused(refused) | OneShotRefused::BehindRefusedWrite(refused) => {
+                refused
+            }
+            OneShotRefused::EarlierWriteDidNotLand => {
+                not_tried("the write it depended on did not land")
+            }
+            OneShotRefused::ShuttingDown => {
+                not_tried("the session journal's writer is shutting down")
+            }
+        }
     }
 
     /// Mints the given event of something that has happened and cannot be
     /// taken back: a run's closing readings and its ending, a
     /// `StopRequested`, an observer's detach, a `ClaimsExhausted`. The event
-    /// gets its id and its time now, and the returned write records it with
-    /// [`append_until_recorded`](Self::append_until_recorded), where it keeps
-    /// both and the store gives it its sequence number.
+    /// gets its id and its time now, and keeps both when the session's
+    /// ordered writer writes it, where the store gives it its sequence
+    /// number.
     pub(crate) fn emit(&self, run_id: Option<RunId>, payload: SessionEventPayload) -> EmittedWrite {
         let event = Arc::new(EmittedEvent {
             session_id: self.writer.session_id.clone(),
@@ -570,49 +555,31 @@ impl SessionJournal {
         EmittedWrite::from(event)
     }
 
-    /// Appends the given emitted event, and appends it again after each
-    /// refusal until the store takes it, with the id and time it was emitted
-    /// with. The first wait is [`RETRY_FIRST_WAIT`], and each later one
-    /// doubles, up to [`RETRY_LONGEST_WAIT`]. Each refused try is signalled
-    /// to the followers of the session's refusals, as every refusal is. A
-    /// warning is logged at the first refusal and an info line once the
-    /// event lands after one, so a long outage logs two lines for the event
-    /// rather than one per try.
-    ///
-    /// A refusal no later try can get past (see
-    /// [`SessionStoreError::can_land_later`]) gives the event up: it is
-    /// logged at `error!`, since the event is lost, handed to the journal's
-    /// projection ([`JournalProjection::given_up`]), and returned, and not
-    /// tried again. Every event written until the store takes it is given up
-    /// here and nowhere else.
-    ///
-    /// The waits are timers inside the caller's future, so aborting or
-    /// dropping it stops the tries.
-    pub(crate) async fn append_until_recorded(
-        &self,
-        write: EmittedWrite,
-    ) -> Result<Arc<SessionEvent>, SessionStoreError> {
-        self.append_permit().await.write_until_recorded(write).await
+    /// Holds the journal's lock until the returned guard is dropped, so no
+    /// write reaches the store meanwhile.
+    #[cfg(test)]
+    pub(crate) async fn hold_appends(&self) -> OwnedMutexGuard<()> {
+        Arc::clone(&self.writer.append_lock).lock_owned().await
     }
 
-    /// Waits for the journal's lock and returns the permit that holds it for
-    /// one append. A caller dropped while it waits, or a permit dropped
-    /// unused, appends nothing.
-    pub async fn append_permit(&self) -> AppendPermit {
-        AppendPermit::waiting_for_lock(
-            Arc::clone(&self.writer),
-            WeakBroadcasts {
-                live: self.live.downgrade(),
-                refusals: self.refusals.downgrade(),
-            },
-        )
-        .await
-    }
-
-    /// Waits until every append that held or was waiting for the journal's
-    /// lock at the time of this call has finished.
-    pub async fn wait_for_earlier_appends(&self) {
-        drop(self.writer.append_lock.lock().await);
+    /// Waits until every place reserved in the session's order of writes
+    /// before this call is settled, written or let go. A refused owed event
+    /// ahead ends the wait with that refused try, and so does a writer that
+    /// stopped.
+    pub(crate) async fn wait_for_earlier_places(&self) -> Result<(), RefusedWrite> {
+        let turn = self
+            .reserve_place_for(PlaceLabel::Unlabelled, true)
+            .fill_in_turn()
+            .await;
+        match turn {
+            Ok(turn) => {
+                drop(turn);
+                Ok(())
+            }
+            Err(refusal) => {
+                Err(self.refused_write_of(refusal, None, JournalEventKind::UnlistedLifecycleEvent))
+            }
+        }
     }
 
     /// The tries of writes the store refuses from now on.
@@ -767,334 +734,87 @@ impl SessionJournal {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "no producer writes through the ordered writer yet"
-    )
-)]
 impl SessionJournal {
     /// Reserves the next place in the session's order of writes, for an
     /// event that has happened now. Nothing reserved after it is written
     /// before it is filled and written, or let go.
+    #[cfg(test)]
     pub(crate) fn reserve_place(&self) -> ReservedPlace {
-        self.ordered_writer.reserve(None)
+        self.reserve_place_for(PlaceLabel::Unlabelled, false)
+    }
+
+    /// Reserves the next place in the session's order of writes, for the
+    /// write the given label names. A one-shot place is refused unwritten
+    /// when the store refuses an owed event ahead of it.
+    pub(crate) fn reserve_place_for(&self, label: PlaceLabel, one_shot: bool) -> ReservedPlace {
+        self.ordered_writer.reserve(None, label, one_shot)
     }
 
     /// Reserves the next place in the session's order of writes, as
     /// [`reserve_place`](Self::reserve_place) does, to be written only if
     /// the given earlier write of this session lands. Otherwise the place
     /// is let go at its turn, filled or not.
+    #[cfg(test)]
     pub(crate) fn reserve_place_if_landed(&self, earlier: &WriteOutcome) -> ReservedPlace {
-        self.ordered_writer.reserve(Some(earlier.clone()))
+        self.reserve_place_if_landed_for(earlier, PlaceLabel::Unlabelled, false)
+    }
+
+    /// Reserves the next place in the session's order of writes, for the
+    /// write the given label names, written only if the given earlier write
+    /// of this session lands.
+    pub(crate) fn reserve_place_if_landed_for(
+        &self,
+        earlier: &WriteOutcome,
+        label: PlaceLabel,
+        one_shot: bool,
+    ) -> ReservedPlace {
+        self.ordered_writer
+            .reserve(Some(earlier.clone()), label, one_shot)
+    }
+
+    /// Whether the session's ordered writer has places in its line, or a
+    /// write under way.
+    pub(crate) fn owes_writes(&self) -> bool {
+        self.ordered_writer.owes_writes()
+    }
+
+    /// What each place in the session's order of writes is for, oldest
+    /// first.
+    #[cfg(test)]
+    pub(crate) fn places_in_line(&self) -> Vec<PlaceLabel> {
+        self.ordered_writer.places()
+    }
+
+    /// Sets what the session's ordered writer calls once its line is empty
+    /// (see `OrderedWriter::set_line_emptied_hook`).
+    pub(crate) fn set_line_emptied_hook(&self, hook: LineEmptiedHook) {
+        self.ordered_writer.set_line_emptied_hook(hook);
+    }
+
+    /// Has the session's ordered writer call its line emptied hook the next
+    /// time its line empties (see `OrderedWriter::arm_line_emptied_hook`).
+    pub(crate) fn arm_line_emptied_hook(&self) {
+        self.ordered_writer.arm_line_emptied_hook();
+    }
+
+    /// Waits until the session's ordered writer has written or let go of
+    /// every place in its line, or has stopped.
+    pub(crate) async fn writes_emptied(&self) {
+        self.ordered_writer.emptied().await;
     }
 
     /// Seals the session's ordered writer for shutdown, and returns the owed
     /// events it did not write, in order (see `OrderedWriter::seal`).
+    #[cfg(test)]
     pub(crate) async fn seal_writes(&self) -> Vec<Arc<EmittedEvent>> {
-        self.ordered_writer.seal().await
-    }
-}
-
-impl AppendPermit {
-    /// Waits for the given writer's lock and returns the permit that holds
-    /// it.
-    async fn waiting_for_lock(writer: Arc<JournalWriter>, broadcasts: WeakBroadcasts) -> Self {
-        Self {
-            lock_guard: Arc::clone(&writer.append_lock).lock_owned().await,
-            writer,
-            broadcasts,
-        }
+        self.ordered_writer.seal(Duration::MAX).await.all()
     }
 
-    /// Appends the given event once under the permit's lock (see
-    /// [`SessionJournal::append`]), with an id the journal mints now and the
-    /// time now. Returns a [`PendingAppend`] that resolves to the event as
-    /// stored, or to the store's refusal.
-    ///
-    /// The append starts at once, on a task of its own that keeps the lock
-    /// until the store write, the projection and the live send are done. So
-    /// it finishes even if the [`PendingAppend`] is dropped or its caller is
-    /// aborted, and no event is stored without reaching the projection. The
-    /// [`PendingAppend`] can be handed to whatever code acts on the store's
-    /// answer. If the store panics, the panic is raised again in the task
-    /// that awaits the [`PendingAppend`], as if the append had run there.
-    ///
-    /// The append's task does not keep the journal open. Once the journal is
-    /// dropped, its subscriptions and its refusals' followers end, and an
-    /// append still under way skips the send to either.
-    pub fn append(self, run_id: Option<RunId>, payload: SessionEventPayload) -> PendingAppend {
-        PendingAppend(self.append_returning_refused_write(run_id, payload))
-    }
-
-    /// Appends the given event once under the permit's lock, as
-    /// [`append`](Self::append) does. The returned [`PendingWrite`]
-    /// resolves to a refusal as the refused try.
-    pub(crate) fn append_returning_refused_write(
-        self,
-        run_id: Option<RunId>,
-        payload: SessionEventPayload,
-    ) -> PendingWrite {
-        let kind = JournalEventKind::of(&payload, JournalEventKind::AgentOutput);
-        self.write(EventToWrite {
-            id: SessionEventId::mint(),
-            at: Timestamp::now(),
-            run_id,
-            payload,
-            kind,
-        })
-    }
-
-    /// Appends the given events of the given run once each, in order,
-    /// under the permit's one hold of the lock, each as
-    /// [`append`](Self::append) appends one. No other append lands between
-    /// them. The first refusal stops the appends, and is returned as the
-    /// refused try, so the events after it are not appended. Returns the
-    /// events as stored.
-    pub(crate) async fn append_all_returning_refused_write(
-        self,
-        run_id: Option<RunId>,
-        payloads: Vec<SessionEventPayload>,
-    ) -> Result<Vec<Arc<SessionEvent>>, RefusedWrite> {
-        let Self {
-            lock_guard,
-            writer,
-            broadcasts,
-        } = self;
-        let newest_recorded_number = writer.latest();
-        let kind = payloads
-            .first()
-            .map_or(JournalEventKind::AgentOutput, |payload| {
-                JournalEventKind::of(payload, JournalEventKind::AgentOutput)
-            });
-        let task = tokio::spawn(
-            async move {
-                let mut stored = Vec::with_capacity(payloads.len());
-                for payload in payloads {
-                    let kind = JournalEventKind::of(&payload, JournalEventKind::AgentOutput);
-                    let event_to_write = EventToWrite {
-                        id: SessionEventId::mint(),
-                        at: Timestamp::now(),
-                        run_id,
-                        payload,
-                        kind,
-                    };
-                    stored.push(
-                        writer
-                            .append_under_lock(event_to_write, &broadcasts)
-                            .await?,
-                    );
-                }
-                drop(lock_guard);
-                Ok(stored)
-            }
-            .in_current_span(),
-        );
-        match task.await {
-            Ok(written) => written,
-            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-            Err(_) => Err(RefusedWrite {
-                run_id,
-                kind,
-                error: SessionStoreError::Request {
-                    reason: "the append's task was cancelled; the async runtime is shutting down"
-                        .to_owned(),
-                },
-                newest_recorded_number,
-            }),
-        }
-    }
-
-    /// Writes the given event under the permit's lock, as
-    /// [`append`](Self::append) describes. The journal's newest number is
-    /// read here, while the permit holds the lock, for a task cancelled
-    /// before it answers.
-    fn write(self, event_to_write: EventToWrite) -> PendingWrite {
-        let Self {
-            lock_guard,
-            writer,
-            broadcasts,
-        } = self;
-        let run_id = event_to_write.run_id;
-        let kind = event_to_write.kind;
-        let newest_recorded_number = writer.latest();
-        PendingWrite {
-            task: tokio::spawn(
-                async move {
-                    let written = writer.append_under_lock(event_to_write, &broadcasts).await;
-                    drop(lock_guard);
-                    written
-                }
-                .in_current_span(),
-            ),
-            run_id,
-            kind,
-            newest_recorded_number,
-        }
-    }
-}
-
-impl AppendPermit {
-    /// Records the given emitted event as
-    /// [`SessionJournal::append_until_recorded`] describes, making the first
-    /// try under this permit's lock. Each try lets the lock go once its
-    /// store write, projection and live send are done, and each later try
-    /// waits for the lock again. So the caller's first try comes before any
-    /// append that waits for the lock behind it, and other appends land
-    /// between tries while the store refuses this one.
-    pub(crate) async fn write_until_recorded(
-        self,
-        write: EmittedWrite,
-    ) -> Result<Arc<SessionEvent>, SessionStoreError> {
-        let EmittedWrite { event, kind } = write;
-        let EmittedEvent {
-            run_id,
-            id,
-            at,
-            ref payload,
-            ..
-        } = *event;
-        let session_id = self.writer.session_id.clone();
-        let writer = Arc::clone(&self.writer);
-        let broadcasts = self.broadcasts.clone();
-        let mut permit = self;
-        let mut attempts: u32 = 1;
-        let mut wait = RETRY_FIRST_WAIT;
-        loop {
-            let written = permit
-                .write(EventToWrite {
-                    id,
-                    at,
-                    run_id,
-                    payload: payload.clone(),
-                    kind,
-                })
-                .await;
-            match EmittedTry::judge(&session_id, run_id, kind, attempts, written) {
-                EmittedTry::Recorded(event) => return Ok(event),
-                EmittedTry::GivenUp(error) => {
-                    writer.projection.given_up(&event, &error);
-                    return Err(error);
-                }
-                EmittedTry::Refused => {
-                    attempts = attempts.saturating_add(1);
-                    tokio::time::sleep(wait).await;
-                    wait = wait.saturating_mul(2).min(RETRY_LONGEST_WAIT);
-                    permit =
-                        AppendPermit::waiting_for_lock(Arc::clone(&writer), broadcasts.clone())
-                            .await;
-                }
-            }
-        }
-    }
-}
-
-/// What one try of an emitted event's write came to.
-enum EmittedTry {
-    Recorded(Arc<SessionEvent>),
-    /// Refused in a way no later try can get past.
-    GivenUp(SessionStoreError),
-    /// Refused in a way a later try may get past.
-    Refused,
-}
-
-impl EmittedTry {
-    /// Judges the given try of an emitted event's write, the given count
-    /// of tries so far, and logs it: an info line when the event lands
-    /// after a refusal, a warning at the first refusal a later try may get
-    /// past, and an error when the event is given up.
-    fn judge(
-        session_id: &SessionId,
-        run_id: Option<RunId>,
-        kind: JournalEventKind,
-        attempts: u32,
-        written: Result<Arc<SessionEvent>, RefusedWrite>,
-    ) -> Self {
-        match written.map_err(|refused| refused.error) {
-            Ok(event) => {
-                if attempts > 1 {
-                    tracing::info!(%session_id, ?run_id, ?kind, attempts, "the session journal recorded an event after refusing it");
-                }
-                Self::Recorded(event)
-            }
-            Err(error) if !error.can_land_later() => {
-                tracing::error!(%session_id, ?run_id, ?kind, %error, "the session journal refused an event that has happened, and no later try can land it; giving it up");
-                Self::GivenUp(error)
-            }
-            Err(error) => {
-                if attempts == 1 {
-                    tracing::warn!(%session_id, ?run_id, ?kind, %error, "the session journal refused an event that has happened; appending it again until the store takes it");
-                }
-                Self::Refused
-            }
-        }
-    }
-}
-
-/// An append to a session's journal that is under way.
-pub struct PendingAppend(PendingWrite);
-
-impl Future for PendingAppend {
-    type Output = Result<Arc<SessionEvent>, SessionStoreError>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.0)
-            .poll(cx)
-            .map(|written| written.map_err(|refused| refused.error))
-    }
-}
-
-impl std::fmt::Debug for PendingAppend {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PendingAppend")
-            .field("finished", &self.0.task.is_finished())
-            .finish()
-    }
-}
-
-/// An append to a session's journal that is under way, whose refusal is the
-/// refused try.
-pub(crate) struct PendingWrite {
-    task: JoinHandle<Result<Arc<SessionEvent>, RefusedWrite>>,
-    /// The run the event belongs to.
-    run_id: Option<RunId>,
-    /// What the event is.
-    kind: JournalEventKind,
-    /// The newest number the session's journal had given when the write
-    /// took the journal's lock.
-    newest_recorded_number: Option<SequenceNumber>,
-}
-
-impl Future for PendingWrite {
-    type Output = Result<Arc<SessionEvent>, RefusedWrite>;
-
-    /// The write's answer. A store that panicked panics here again. A task
-    /// cancelled because the async runtime is shutting down answers as a
-    /// refused try with the journal's newest number read when the write
-    /// took the lock.
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Poll::Ready(match std::task::ready!(Pin::new(&mut self.task).poll(cx)) {
-            Ok(written) => written,
-            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-            Err(_) => Err(RefusedWrite {
-                run_id: self.run_id,
-                kind: self.kind,
-                error: SessionStoreError::Request {
-                    reason: "the append's task was cancelled; the async runtime is shutting down"
-                        .to_owned(),
-                },
-                newest_recorded_number: self.newest_recorded_number,
-            }),
-        })
-    }
-}
-
-impl std::fmt::Debug for AppendPermit {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AppendPermit")
-            .field("session_id", &self.writer.session_id)
-            .finish_non_exhaustive()
+    /// Seals the session's ordered writer for shutdown, waiting at most the
+    /// given time for a try under way, and returns what it did not write
+    /// (see `OrderedWriter::seal`).
+    pub(crate) async fn seal_writes_within(&self, wait: Duration) -> SealedWrites {
+        self.ordered_writer.seal(wait).await
     }
 }
 
@@ -1846,6 +1566,23 @@ mod tests {
             .flatten()
     }
 
+    /// Owes the given emitted event to the journal's ordered writer, and
+    /// waits until it lands. Fails when the writer drops it unwritten.
+    async fn write_owed(
+        journal: &SessionJournal,
+        write: EmittedWrite,
+    ) -> Result<Arc<SessionEvent>, tokio::sync::oneshot::error::RecvError> {
+        let (landed, stored) = tokio::sync::oneshot::channel();
+        journal.reserve_place().fill_ending(
+            Vec::new(),
+            write,
+            Box::new(move |event| {
+                let _ = landed.send(Arc::clone(event));
+            }),
+        );
+        stored.await
+    }
+
     /// An event written until the store takes it is tried again after each
     /// refusal, with the id and time it was minted with, until a try lands.
     /// Each refused try is signalled to a follower of the session's
@@ -1863,7 +1600,7 @@ mod tests {
         let (id, at) = (emitted.event().id, emitted.event().at);
         let writing = tokio::spawn({
             let journal = Arc::clone(&journal);
-            async move { journal.append_until_recorded(emitted).await }
+            async move { write_owed(&journal, emitted).await }
         });
 
         for _ in 0..3 {
@@ -1897,7 +1634,7 @@ mod tests {
         let writing = tokio::spawn({
             let journal = Arc::clone(&journal);
             let emitted = journal.emit(Some(run), finished());
-            async move { journal.append_until_recorded(emitted).await }
+            async move { write_owed(&journal, emitted).await }
         });
         assert_eq!(take(&mut live, 2).await, events(1..=2));
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1930,7 +1667,7 @@ mod tests {
         let writing = tokio::spawn({
             let journal = Arc::clone(&journal);
             let emitted = journal.emit(Some(RunId::mint()), finished());
-            async move { journal.append_until_recorded(emitted).await }
+            async move { write_owed(&journal, emitted).await }
         });
         tokio::time::sleep(Duration::from_secs(1)).await;
         FaultyStore::set(&store.fail_appends, false);
@@ -1981,7 +1718,7 @@ mod tests {
 
         FaultyStore::set(&store.fail_appends, true);
         let refused = journal
-            .append_returning_refused_write(Some(run), said("refused"))
+            .append_in_order(Some(run), said("refused"))
             .await
             .unwrap_err();
         FaultyStore::set(&store.fail_appends, false);
@@ -1992,55 +1729,6 @@ mod tests {
         assert_eq!(signalled.newest_recorded_number, Some(seq(2)));
         assert!(refusals.take_sent().is_none());
         assert_eq!(journal.latest(), Some(seq(3)));
-    }
-
-    /// Only a refused write that waits in the session's line holds up the
-    /// writes behind it. A refused ending of a run is skipped by a waiter in
-    /// that line, which hears of a refused `ClaimsExhausted` after it.
-    #[tokio::test(start_paused = true)]
-    async fn a_refused_ending_does_not_hold_up_the_session_line() {
-        let store = Arc::new(FaultyStore::default());
-        let journal = open("sess_1", store.clone()).await;
-        let mut refusals = journal.refusals();
-        let run = RunId::mint();
-        FaultyStore::set(&store.fail_appends, true);
-
-        journal.append(Some(run), finished()).await.unwrap_err();
-        journal
-            .append(
-                Some(run),
-                SessionEventPayload::Lifecycle(LifecycleEvent::ClaimsExhausted),
-            )
-            .await
-            .unwrap_err();
-
-        let holding_up =
-            tokio::time::timeout(Duration::from_secs(1), refusals.next_holding_up_the_line())
-                .await
-                .expect("a refusal in the line arrives")
-                .expect("the journal is open");
-        assert_eq!(holding_up.kind, JournalEventKind::ClaimsExhausted);
-    }
-
-    /// The kinds that wait in the session's line are the line's own writes,
-    /// not a run's closing readings or ending.
-    #[test]
-    fn only_the_lines_own_writes_wait_in_the_session_line() {
-        for kind in [
-            JournalEventKind::StopRequested,
-            JournalEventKind::ObserverDetached,
-            JournalEventKind::ClaimsExhausted,
-        ] {
-            assert!(kind.waits_in_session_line(), "{kind:?}");
-        }
-        for kind in [
-            JournalEventKind::Ending,
-            JournalEventKind::ClosingReading,
-            JournalEventKind::ObserverAttached,
-            JournalEventKind::Started,
-        ] {
-            assert!(!kind.waits_in_session_line(), "{kind:?}");
-        }
     }
 
     /// An event appended once that the store refuses is signalled once to a
@@ -2075,34 +1763,29 @@ mod tests {
         );
     }
 
-    /// An event written until the store takes it is given up at once on a
-    /// journal fenced (two writers detected): its one refused try is
-    /// signalled as a refusal no later try can land, no second try follows,
-    /// and nothing goes on the stream.
+    /// An owed event is dropped unwritten at once on a journal fenced (two
+    /// writers detected): its one refused try is signalled, no second try
+    /// follows, and nothing goes on the stream.
     #[tokio::test(start_paused = true)]
-    async fn an_event_written_until_recorded_is_given_up_at_once_on_a_fenced_journal() {
+    async fn an_owed_event_is_dropped_at_once_on_a_fenced_journal() {
         let store: Arc<dyn JournalStore> = Arc::new(InMemoryJournalStore::new());
         let first = open("sess_1", store.clone()).await;
         let second = open("sess_1", store.clone()).await;
         let run = RunId::mint();
         first.append(Some(run), said("one")).await.unwrap();
-        second.append(Some(run), said("two")).await.unwrap_err();
+        let conflict = second.append(Some(run), said("two")).await.unwrap_err();
         let mut live = second.subscribe(Cursor::Live);
         let mut refusals = second.refusals();
 
         let started_at = tokio::time::Instant::now();
-        let given_up = second
-            .append_until_recorded(second.emit(Some(run), finished()))
-            .await
-            .unwrap_err();
+        let dropped = write_owed(&second, second.emit(Some(run), finished())).await;
 
-        assert!(!given_up.can_land_later(), "{given_up}");
+        assert!(dropped.is_err(), "the owed event did not land");
         assert_eq!(started_at.elapsed(), Duration::ZERO, "no retry waited");
-        let refused = next_refusal(&mut refusals)
-            .await
-            .expect("the refused try is signalled");
-        assert_eq!(refused.error, given_up);
-        assert!(next_refusal(&mut refusals).await.is_none());
+        assert!(
+            next_refusal(&mut refusals).await.is_none(),
+            "the writer stopped at the conflict, so the event is not tried: {conflict}"
+        );
         assert!(quiet(&mut live).await);
     }
 

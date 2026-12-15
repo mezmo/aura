@@ -315,14 +315,17 @@ async fn an_attach_behind_a_refused_detach_is_refused_at_once() {
 }
 
 /// A `StopRequested` refused with a refusal no later try can get through
-/// is given up after its one try, and the stop answers that it is given up.
+/// stays owed: the stop answers with the store's error, the session's
+/// writer tries the event every 5s, and it lands once the store takes it,
+/// before the run's ending.
 #[tokio::test(start_paused = true)]
-async fn a_stop_requested_refused_for_good_is_given_up_and_the_stop_says_so() {
+async fn a_stop_requested_refused_for_good_answers_the_stores_error_and_lands_after() {
     let (h, refusing) = harness_refusing(
         TestPreparer::new(&["a"], vec![Prepared::Fake(vec![Step::Stall])]),
         stop_requested,
         Refusal::FailedRequest,
     );
+    let s = session("s1");
     let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
     eventually("the run is running", || {
         h.runtime
@@ -332,28 +335,33 @@ async fn a_stop_requested_refused_for_good_is_given_up_and_the_stop_says_so() {
     .await;
     refusing.arm_for_good();
 
-    let outcome = h
-        .runtime
-        .stop(&run, CancelCause::External, None)
-        .await
-        .unwrap();
-
-    match outcome {
-        StopOutcome::StopGivenUp {
-            refusal: Some(refusal),
-        } => assert!(!refusal.can_land_later(), "{refusal}"),
-        other => panic!("not StopGivenUp: {other:?}"),
+    match h.runtime.stop(&run, CancelCause::External, None).await {
+        Err(SessionStoreError::Request { .. }) => {}
+        other => panic!("not the store's error: {other:?}"),
     }
+    for tries in 2..=3 {
+        eventually("the store refused the stop again", || {
+            refusing.refusals_made() >= tries
+        })
+        .await;
+    }
+    assert!(!kinds(&h.journal(&s).await).contains(&"stop_requested"));
+
     refusing.arm(0);
     assert_eq!(h.ended(run).await.run().status, RunStatus::Cancelled);
-    assert_eq!(refusing.refusals_made(), 1, "the stop was not tried again");
+    let kinds = kinds(&h.journal(&s).await);
+    assert!(
+        place_of(&kinds, "stop_requested") < place_of(&kinds, "cancelled"),
+        "{kinds:?}"
+    );
 }
 
-/// A run's ending refused with a refusal no later try can get through is
-/// given up after its one try: the run settles without an ending in its
-/// facts, and a stop then answers that the ending is given up.
+/// A run's ending refused with a refusal no later try can get through
+/// stays owed: the run holds its session and does not settle, a stop
+/// answers with the store's error, and the ending lands once the store
+/// takes it.
 #[tokio::test(start_paused = true)]
-async fn an_ending_refused_for_good_is_given_up_and_the_stop_says_so() {
+async fn an_ending_refused_for_good_answers_the_stores_error_and_lands_after() {
     let (h, refusing) = harness_refusing(
         TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]),
         run_ending,
@@ -361,28 +369,29 @@ async fn an_ending_refused_for_good_is_given_up_and_the_stop_says_so() {
     );
     refusing.arm_for_good();
     let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    eventually("the store refused the run's ending", || {
+        refusing.refusals_made() >= 1
+    })
+    .await;
 
-    let facts = h.ended(run).await;
-    assert!(
-        !facts.run().status.is_terminal(),
-        "{:?}",
-        facts.run().status
-    );
-    assert_eq!(
-        refusing.refusals_made(),
-        1,
-        "the ending was not tried again"
-    );
-
-    match h
-        .runtime
-        .stop(&run, CancelCause::External, None)
-        .await
-        .unwrap()
-    {
-        StopOutcome::EndingGivenUp { .. } => {}
-        other => panic!("not EndingGivenUp: {other:?}"),
+    match h.runtime.stop(&run, CancelCause::External, None).await {
+        Err(SessionStoreError::Request { .. }) => {}
+        other => panic!("not the store's error: {other:?}"),
     }
+    eventually("the store refused the run's ending again", || {
+        refusing.refusals_made() >= 2
+    })
+    .await;
+    let record = h.runtime.shared.run(&run).expect("the run is held");
+    assert!(!record.is_settled(), "the run waits for its ending");
+    assert!(
+        !h.runtime
+            .facts(&run)
+            .is_some_and(|facts| facts.run().status.is_terminal())
+    );
+
+    refusing.arm(0);
+    assert_eq!(h.ended(run).await.run().status, RunStatus::Finished);
 }
 
 /// Whether the given payload is a run's closing `Usage` reading, for a
@@ -397,33 +406,38 @@ pub(super) fn usage_reading(payload: &SessionEventPayload) -> bool {
     )
 }
 
-/// A closing reading given up for a refusal that is not a fence (two
-/// writers detected) leaves the terminal event to write: the run still ends
-/// with its ending on the record.
+/// A closing reading refused with a refusal no later try can get through
+/// is tried again until the store takes it, and the run's terminal event
+/// waits behind it, so the reading lands before the run's ending.
 #[tokio::test(start_paused = true)]
-async fn a_closing_reading_given_up_still_lets_the_ending_land() {
+async fn a_closing_reading_refused_for_good_lands_before_the_runs_ending() {
     let (h, refusing) = harness_refusing(
         TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]),
         usage_reading,
         Refusal::FailedRequest,
     );
-    refusing.arm(1);
+    let s = session("s1");
+    refusing.arm(2);
     let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    eventually("the store refused the closing reading", || {
+        refusing.refusals_made() >= 1
+    })
+    .await;
+    assert!(!kinds(&h.journal(&s).await).contains(&"finished"));
 
     let facts = h.ended(run).await;
 
     assert_eq!(facts.run().status, RunStatus::Finished);
-    assert_eq!(refusing.refusals_made(), 1);
-    let kinds = kinds(&h.journal(&session("s1")).await);
-    assert!(!kinds.contains(&"usage"), "{kinds:?}");
-    assert_eq!(kinds.last(), Some(&"finished"), "{kinds:?}");
+    assert_eq!(refusing.refusals_made(), 2);
+    let kinds = kinds(&h.journal(&s).await);
+    assert_eq!(kinds[kinds.len() - 2..], ["usage", "finished"], "{kinds:?}");
 }
 
 /// An attach to a session whose live run's ending the store keeps
-/// refusing is not refused: the ending does not wait in the session's line,
-/// so it holds up no attach.
+/// refusing waits in the session's line behind the ending, so it is
+/// refused at the ending's next refused try rather than passing it.
 #[tokio::test(start_paused = true)]
-async fn an_attach_while_a_live_runs_ending_is_refused_is_not_refused() {
+async fn an_attach_behind_a_live_runs_refused_ending_is_refused() {
     let (h, refusing) = harness_refusing(
         TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]),
         run_ending,
@@ -436,9 +450,12 @@ async fn an_attach_while_a_live_runs_ending_is_refused_is_not_refused() {
     })
     .await;
 
-    let attached = h.runtime.attach(&session("s1"), Attach::collecting()).await;
-
-    assert!(attached.is_ok(), "{:?}", attached.err());
+    match h.runtime.attach(&session("s1"), Attach::collecting()).await {
+        Err(AttachError::BehindRefusedWrite { refusal }) => {
+            assert!(refusal.can_land_later(), "{refusal}");
+        }
+        other => panic!("not refused behind the ending: {:?}", other.err()),
+    }
     refusing.arm(0);
     assert_eq!(h.ended(run).await.run().status, RunStatus::Finished);
 }
@@ -529,79 +546,105 @@ fn item_kinds(items: &[JournalItem]) -> Vec<&'static str> {
         .collect()
 }
 
-/// Checks that the given session takes no attach of either kind and no
-/// start, each refused with a store request failure.
-async fn assert_closed(h: &Harness, s: &SessionId) {
-    for how in [Attach::claiming(ClaimToken::mint()), Attach::collecting()] {
-        match h.runtime.attach(s, how).await {
-            Err(AttachError::Store(SessionStoreError::Request { .. })) => {}
-            other => panic!("the attach was not refused by the store: {:?}", other.err()),
+/// Reads the given subscription until an event of the given kind, and
+/// returns the kind of each item read.
+async fn read_through(subscription: &mut Subscription, kind_to_read: &str) -> Vec<&'static str> {
+    tokio::time::timeout(PATIENCE, async {
+        let mut read = Vec::new();
+        while let Some(item) = subscription.next().await {
+            let item_kind = item_kinds(std::slice::from_ref(&item))[0];
+            read.push(item_kind);
+            if item_kind == kind_to_read {
+                return read;
+            }
         }
-    }
-    match h.runtime.start(on_session(s.as_ref(), "q")).await {
-        Err(StartError::Store(SessionStoreError::Request { .. })) => {}
-        other => panic!("the start was not refused by the store: {other:?}"),
-    }
+        panic!("the subscription ended before `{kind_to_read}`: {read:?}")
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out reading through `{kind_to_read}`"))
 }
 
-/// A claim holder's detach is given up, so the session's stream will never
-/// hold it. The session is closed for the rest of the process: a later
-/// attach, claiming or not, and a start are refused with the store's
-/// refusal, and an open subscription ends with word that the store cannot
-/// be read, after the events recorded before the close.
+/// A claim holder's detach refused with a refusal no later try can get
+/// through is tried again until the store takes it. The session stays
+/// open: an open subscription reads the detach and goes on, and a later
+/// attach and start go ahead.
 #[tokio::test(start_paused = true)]
-async fn a_given_up_detach_closes_the_session() {
+async fn a_detach_refused_for_good_lands_and_the_session_stays_open() {
     let (h, refusing) = harness_refusing(
         TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]),
         observer_detached,
         Refusal::FailedRequest,
     );
     let s = session("s1");
-    let watching = h.runtime.attach(&s, Attach::collecting()).await.unwrap();
+    let mut watching = h.runtime.attach(&s, Attach::collecting()).await.unwrap();
     let holder = h
         .runtime
         .attach(&s, Attach::claiming(ClaimToken::mint()))
         .await
         .unwrap();
-    refusing.arm(1);
+    refusing.arm(2);
 
     holder.detach().await;
 
-    assert_eq!(refusing.refusals_made(), 1);
+    assert_eq!(refusing.refusals_made(), 2);
     assert_eq!(
-        item_kinds(&read_until_the_end(watching).await),
-        ["observer_attached", "observer_attached", "store_unreadable"]
+        read_through(&mut watching, "observer_detached").await,
+        [
+            "observer_attached",
+            "observer_attached",
+            "observer_detached"
+        ]
     );
-    assert_closed(&h, &s).await;
-    assert_eq!(
-        kinds(&h.journal(&s).await),
-        ["observer_attached", "observer_attached"],
-        "nothing is written after the close"
-    );
+    let claimant = h
+        .runtime
+        .attach(&s, Attach::claiming(ClaimToken::mint()))
+        .await
+        .expect("the session is open");
+    claimant.detach().await;
+    let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    assert_eq!(h.ended(run).await.run().status, RunStatus::Finished);
+    read_through(&mut watching, "finished").await;
 }
 
-/// A run's ending is given up, so the session is closed as for a given-up
-/// detach. An open subscription ends once the run settles, after the run's
-/// recorded events.
+/// A run's ending refused with a refusal no later try can get through
+/// holds its session meanwhile: a start on the session is refused, and the
+/// session is not closed. Once the store takes the ending, an open
+/// subscription reads it and goes on, and a start tried again goes ahead.
 #[tokio::test(start_paused = true)]
-async fn a_given_up_run_ending_closes_the_session() {
+async fn a_start_tried_again_after_a_refused_ending_lands_goes_ahead() {
     let (h, refusing) = harness_refusing(
-        TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]),
+        TestPreparer::new(
+            &["a"],
+            vec![Prepared::Fake(Vec::new()), Prepared::Fake(Vec::new())],
+        ),
         run_ending,
         Refusal::FailedRequest,
     );
     let s = session("s1");
-    let watching = h.runtime.attach(&s, Attach::collecting()).await.unwrap();
-    refusing.arm(1);
+    let mut watching = h.runtime.attach(&s, Attach::collecting()).await.unwrap();
+    refusing.arm_for_good();
     let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
-    h.settled(run).await;
+    eventually("the store refused the run's ending", || {
+        refusing.refusals_made() >= 1
+    })
+    .await;
+    let refused = h.runtime.start(on_session("s1", "q")).await;
+    assert!(
+        matches!(refused, Err(StartError::RunInProgress(id)) if id == run),
+        "{refused:?}"
+    );
 
-    let read = item_kinds(&read_until_the_end(watching).await);
-    assert_eq!(read.first(), Some(&"observer_attached"), "{read:?}");
-    assert_eq!(read.last(), Some(&"store_unreadable"), "{read:?}");
-    assert!(read.contains(&"started"), "{read:?}");
-    assert!(!read.contains(&"finished"), "{read:?}");
-    assert_closed(&h, &s).await;
+    refusing.arm(0);
+    assert_eq!(h.ended(run).await.run().status, RunStatus::Finished);
+    read_through(&mut watching, "finished").await;
+    let next = h
+        .runtime
+        .start(on_session("s1", "q"))
+        .await
+        .expect("the session still takes starts");
+    assert_eq!(h.ended(next).await.run().status, RunStatus::Finished);
+    let read = read_through(&mut watching, "finished").await;
+    assert!(!read.contains(&"store_unreadable"), "{read:?}");
 }
 
 /// An attach the store refuses is tried once and has not happened, so
@@ -669,4 +712,622 @@ async fn a_fenced_session_with_a_given_up_detach_refuses_a_later_start() {
     );
     let read = item_kinds(&read_until_the_end(watching).await);
     assert_eq!(read.last(), Some(&"store_unreadable"), "{read:?}");
+}
+
+/// A claim holder's detach refused with a refusal no later try can get
+/// through keeps its `ClaimsExhausted`: once the store takes the detach,
+/// `ObserverDetached` and then `ClaimsExhausted` land, in that order.
+#[tokio::test(start_paused = true)]
+async fn a_detach_refused_for_good_keeps_its_claims_exhausted() {
+    let (h, refusing) = harness_refusing(
+        TestPreparer::new(&["a"], vec![Prepared::Fake(vec![Step::Stall])]),
+        observer_detached,
+        Refusal::FailedRequest,
+    );
+    let s = session("s1");
+    let claimant = h
+        .runtime
+        .attach(&s, Attach::claiming(ClaimToken::mint()))
+        .await
+        .unwrap();
+    let run = h
+        .runtime
+        .start(StartRun {
+            liveness: Liveness {
+                policy: LivenessPolicy::Continue,
+                grace: Duration::ZERO,
+            },
+            ..on_session("s1", "q")
+        })
+        .await
+        .unwrap();
+    eventually("the run is running", || {
+        h.runtime
+            .facts(&run)
+            .is_some_and(|facts| facts.run().status == RunStatus::Running)
+    })
+    .await;
+
+    refusing.arm_for_good();
+    drop(claimant);
+    eventually("the store refused the detach twice", || {
+        refusing.refusals_made() >= 2
+    })
+    .await;
+    let while_refused = kinds(&h.journal(&s).await);
+    assert!(
+        !while_refused.contains(&"observer_detached")
+            && !while_refused.contains(&"claims_exhausted"),
+        "{while_refused:?}"
+    );
+
+    refusing.arm(0);
+    h.journaled(&s, "claims_exhausted").await;
+    let kinds = kinds(&h.journal(&s).await);
+    assert_eq!(
+        place_of(&kinds, "observer_detached") + 1,
+        place_of(&kinds, "claims_exhausted"),
+        "{kinds:?}"
+    );
+    h.runtime.cancel(&run, CancelCause::External, None);
+    assert_eq!(h.ended(run).await.run().status, RunStatus::Cancelled);
+}
+
+/// Two observers that leave a session while the store refuses detaches
+/// owe their detaches in the order they left. Once the store takes them,
+/// both land, in that order.
+#[tokio::test(start_paused = true)]
+async fn two_detaches_refused_by_the_store_land_in_order_once_it_recovers() {
+    let (h, refusing) = harness_refusing(
+        TestPreparer::new(&["a"], vec![]),
+        observer_detached,
+        Refusal::Recoverable,
+    );
+    let s = session("s1");
+    let watching = h.runtime.attach(&s, Attach::collecting()).await.unwrap();
+    let first = h.runtime.attach(&s, Attach::collecting()).await.unwrap();
+    let second = h.runtime.attach(&s, Attach::collecting()).await.unwrap();
+    let first_id = first.observer().id.clone();
+    let second_id = second.observer().id.clone();
+    refusing.arm_for_good();
+    drop(first);
+    eventually("the store refused the first detach", || {
+        refusing.refusals_made() >= 1
+    })
+    .await;
+    drop(second);
+    eventually("the store refused the first detach again", || {
+        refusing.refusals_made() >= 3
+    })
+    .await;
+    assert!(!kinds(&h.journal(&s).await).contains(&"observer_detached"));
+
+    refusing.arm(0);
+    eventually("both detaches land", || h.places_in_line(&s).is_empty()).await;
+    let events = h.journal(&s).await;
+    let detached: Vec<&ObserverId> = events
+        .iter()
+        .filter(|event| kind(event) == "observer_detached")
+        .map(|event| super::observe::observer_named(event))
+        .collect();
+    assert_eq!(detached, [&first_id, &second_id]);
+    drop(watching);
+}
+
+/// A harness over a store that refuses the appends `refuses` picks, once
+/// armed, whose runtime lets an ended run go with no retention window.
+fn harness_refusing_with_no_retention(
+    preparer: TestPreparer,
+    refuses: fn(&SessionEventPayload) -> bool,
+    refusal: Refusal,
+) -> (Harness, Arc<RefusingOnceArmed>) {
+    let runs = Arc::new(InMemoryRunStore::new());
+    let journals = Arc::new(InMemoryJournalStore::new());
+    let refusing = Arc::new(RefusingOnceArmed::over(&journals, refuses, refusal));
+    let h = harness_with(
+        preparer,
+        Duration::ZERO,
+        Arc::clone(&runs) as Arc<dyn RunStore>,
+        runs,
+        Arc::clone(&refusing) as Arc<dyn JournalStore>,
+        journals,
+    );
+    (h, refusing)
+}
+
+/// Whether the runtime holds the given session.
+fn holds_session(h: &Harness, s: &SessionId) -> bool {
+    h.runtime.shared.lock_sessions().contains_key(s)
+}
+
+/// With no retention window, a session whose run has ended and whose
+/// writer owes nothing is let go as soon as the run settles.
+#[tokio::test(start_paused = true)]
+async fn with_no_retention_a_session_that_owes_nothing_is_let_go_at_once() {
+    let (h, _refusing) = harness_refusing_with_no_retention(
+        TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]),
+        observer_detached,
+        Refusal::FailedRequest,
+    );
+    let s = session("s1");
+    let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    let record = h.runtime.shared.run(&run).expect("the run is held");
+    tokio::time::timeout(PATIENCE, record.settled())
+        .await
+        .expect("the run settles");
+    let settled_at = tokio::time::Instant::now();
+
+    eventually("the session is let go", || !holds_session(&h, &s)).await;
+    assert!(
+        settled_at.elapsed() < Duration::from_millis(50),
+        "{:?}",
+        settled_at.elapsed()
+    );
+}
+
+/// With no retention window, a session whose writer owes a detach the
+/// store refuses is held, however long that lasts, and let go once the
+/// detach lands.
+#[tokio::test(start_paused = true)]
+async fn with_no_retention_a_session_that_owes_a_detach_is_held_until_it_lands() {
+    let (h, refusing) = harness_refusing_with_no_retention(
+        TestPreparer::new(&["a"], vec![]),
+        observer_detached,
+        Refusal::FailedRequest,
+    );
+    let s = session("s1");
+    let leaving = h.runtime.attach(&s, Attach::collecting()).await.unwrap();
+    refusing.arm_for_good();
+    drop(leaving);
+    for tries in 1..=3 {
+        eventually("the store refused the detach again", || {
+            refusing.refusals_made() >= tries
+        })
+        .await;
+    }
+    assert!(holds_session(&h, &s), "the session owes its detach");
+
+    refusing.arm(0);
+    eventually("the session is let go", || !holds_session(&h, &s)).await;
+    assert!(kinds(&h.journal(&s).await).contains(&"observer_detached"));
+}
+
+/// A run queued behind a cancelled run whose ending the store refuses does
+/// not start while the ending is owed. Once the store takes the ending, the
+/// queued run starts, after it.
+#[tokio::test(start_paused = true)]
+async fn a_queued_run_starts_only_once_the_cancelled_runs_ending_lands() {
+    let (h, refusing) = harness_refusing(
+        TestPreparer::new(
+            &["a"],
+            vec![
+                Prepared::Fake(vec![Step::Stall]),
+                Prepared::Fake(Vec::new()),
+            ],
+        ),
+        run_ending,
+        Refusal::FailedRequest,
+    );
+    let s = session("s1");
+    let first = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    eventually("the first run is running", || {
+        h.runtime
+            .facts(&first)
+            .is_some_and(|facts| facts.run().status == RunStatus::Running)
+    })
+    .await;
+    let second = h
+        .runtime
+        .start(StartRun {
+            when_busy: WhenBusy::Queue,
+            ..on_session("s1", "again")
+        })
+        .await
+        .unwrap();
+    eventually("the second run is queued", || {
+        h.runtime
+            .facts(&second)
+            .is_some_and(|facts| facts.run().status == RunStatus::Queued)
+    })
+    .await;
+
+    refusing.arm_for_good();
+    assert!(h.runtime.cancel(&first, CancelCause::External, None));
+    for tries in 1..=3 {
+        eventually("the store refused the first run's ending again", || {
+            refusing.refusals_made() >= tries
+        })
+        .await;
+    }
+    let while_refused = h.journal(&s).await;
+    assert!(
+        !while_refused
+            .iter()
+            .any(|event| event.run_id == Some(second) && kind(event) == "started"),
+        "{:?}",
+        kinds(&while_refused)
+    );
+    assert_eq!(
+        h.runtime.facts(&second).map(|facts| facts.run().status),
+        Some(RunStatus::Queued)
+    );
+
+    refusing.arm(0);
+    assert_eq!(h.ended(first).await.run().status, RunStatus::Cancelled);
+    assert_eq!(h.ended(second).await.run().status, RunStatus::Finished);
+    let events = h.journal(&s).await;
+    let place = |run: RunId, wanted: &str| {
+        events
+            .iter()
+            .position(|event| event.run_id == Some(run) && kind(event) == wanted)
+            .unwrap_or_else(|| panic!("no `{wanted}` of {run}"))
+    };
+    assert!(place(first, "cancelled") < place(second, "started"));
+}
+
+/// A drain waits for the writer of a session with no run that owes a
+/// detach the store refuses for now, so the detach lands once the store
+/// takes it within the drain's grace.
+#[tokio::test(start_paused = true)]
+async fn a_drain_waits_for_a_detach_owed_by_a_session_with_no_run() {
+    let (h, refusing) = harness_refusing(
+        TestPreparer::new(&["a"], vec![]),
+        observer_detached,
+        Refusal::Recoverable,
+    );
+    let s = session("s1");
+    let watching = h.runtime.attach(&s, Attach::collecting()).await.unwrap();
+    let leaving = h.runtime.attach(&s, Attach::collecting()).await.unwrap();
+    refusing.arm_for_good();
+    drop(leaving);
+    eventually("the store refused the detach", || {
+        refusing.refusals_made() >= 1
+    })
+    .await;
+
+    let drain = tokio::spawn({
+        let runtime = Arc::clone(&h.runtime);
+        async move { runtime.drain(Duration::from_secs(60)).await }
+    });
+    eventually("the store refused the detach again", || {
+        refusing.refusals_made() >= 3
+    })
+    .await;
+    assert!(!drain.is_finished(), "the drain waits for the detach");
+
+    refusing.arm(0);
+    tokio::time::timeout(PATIENCE, drain)
+        .await
+        .expect("the drain ends once the detach lands")
+        .unwrap();
+    assert!(kinds(&h.journal(&s).await).contains(&"observer_detached"));
+    drop(watching);
+}
+
+/// A drain whose grace runs out while a session with no run owes a detach
+/// the store refuses seals the session's writer, and logs the detach it
+/// hands back as refused, by its id. The detach is never written.
+#[tokio::test(start_paused = true)]
+async fn a_drain_seals_the_writer_of_a_session_with_no_run_and_logs_its_detach() {
+    let log = CapturedLog::start();
+    let (h, refusing) = harness_refusing(
+        TestPreparer::new(&["a"], vec![]),
+        observer_detached,
+        Refusal::FailedRequest,
+    );
+    let s = session("s1");
+    let watching = h.runtime.attach(&s, Attach::collecting()).await.unwrap();
+    let leaving = h.runtime.attach(&s, Attach::collecting()).await.unwrap();
+    refusing.arm_for_good();
+    drop(leaving);
+    eventually("the store refused the detach", || {
+        refusing.refusals_made() >= 1
+    })
+    .await;
+
+    tokio::time::timeout(PATIENCE, h.runtime.drain(Duration::from_secs(1)))
+        .await
+        .expect("the drain ends once its grace runs out");
+
+    let sealed = log.lines_with("still owed events when shutdown sealed its writer");
+    assert_eq!(sealed.len(), 1, "{sealed:?}");
+    assert!(sealed[0].contains(&s.to_string()), "{sealed:?}");
+    assert!(sealed[0].contains("refused=[\""), "{sealed:?}");
+    assert!(sealed[0].contains("not_tried=[]"), "{sealed:?}");
+    refusing.arm(0);
+    assert!(!kinds(&h.journal(&s).await).contains(&"observer_detached"));
+    drop(watching);
+}
+
+/// A detach refused with a refusal no later try can get through is tried
+/// every 5s, many times, never given up, and lands once the store takes
+/// it.
+#[tokio::test(start_paused = true)]
+async fn a_lasting_refusal_is_tried_every_5s_until_the_event_lands() {
+    let (h, refusing) = harness_refusing(
+        TestPreparer::new(&["a"], vec![]),
+        observer_detached,
+        Refusal::FailedRequest,
+    );
+    let s = session("s1");
+    let watching = h.runtime.attach(&s, Attach::collecting()).await.unwrap();
+    let leaving = h.runtime.attach(&s, Attach::collecting()).await.unwrap();
+    refusing.arm_for_good();
+    drop(leaving);
+
+    let mut refused_at = Vec::new();
+    for tries in 1..=12 {
+        eventually("the store refused the detach again", || {
+            refusing.refusals_made() >= tries
+        })
+        .await;
+        refused_at.push(tokio::time::Instant::now());
+    }
+    for pair in refused_at.windows(2) {
+        let between = pair[1] - pair[0];
+        assert!(
+            between >= Duration::from_secs(5) && between < Duration::from_millis(5100),
+            "{between:?}"
+        );
+    }
+    assert!(!kinds(&h.journal(&s).await).contains(&"observer_detached"));
+
+    refusing.arm(0);
+    h.journaled(&s, "observer_detached").await;
+    assert_eq!(refusing.refusals_made(), 12);
+    drop(watching);
+}
+
+/// With no retention window, a session whose writer owes an event the
+/// store refuses, and that holds nothing else, is held until the event
+/// lands. The leaving observer's detach lands first, so only the owed
+/// event keeps the session.
+#[tokio::test(start_paused = true)]
+async fn with_no_retention_a_session_held_only_by_an_owed_event_is_let_go_once_it_lands() {
+    let (h, refusing) = harness_refusing_with_no_retention(
+        TestPreparer::new(&["a"], vec![]),
+        claims_exhausted,
+        Refusal::FailedRequest,
+    );
+    let s = session("s1");
+    let leaving = h.runtime.attach(&s, Attach::collecting()).await.unwrap();
+    let record = h
+        .runtime
+        .shared
+        .lock_sessions()
+        .get(&s)
+        .cloned()
+        .expect("the runtime holds the session");
+    refusing.arm_for_good();
+    // The detach takes its place in the session's order as the observer
+    // goes, so the owed event below is behind it.
+    drop(leaving);
+    record
+        .journal
+        .reserve_place()
+        .fill_owed(vec![record.journal.emit(
+            None,
+            SessionEventPayload::Lifecycle(LifecycleEvent::ClaimsExhausted),
+        )]);
+    h.journaled(&s, "observer_detached").await;
+    for tries in 1..=3 {
+        eventually("the store refused the owed event again", || {
+            refusing.refusals_made() >= tries
+        })
+        .await;
+    }
+    assert!(
+        record.holds_nothing_but_owed_writes(),
+        "only the owed event keeps the session"
+    );
+    assert!(holds_session(&h, &s), "the session owes an event");
+
+    refusing.arm(0);
+    eventually("the session is let go", || !holds_session(&h, &s)).await;
+    assert!(kinds(&h.journal(&s).await).contains(&"claims_exhausted"));
+}
+
+/// A detach whose own append meets a second writer, which fences the
+/// journal (two writers detected), ends this process's ownership of the
+/// session: the leaving claimant is taken out of the session's observers,
+/// and the session, which then holds nothing, is let go.
+#[tokio::test(start_paused = true)]
+async fn a_detach_fenced_at_its_own_append_lets_the_claimant_and_the_session_go() {
+    let (h, refusing) = harness_refusing(
+        TestPreparer::new(&["a"], vec![]),
+        observer_detached,
+        Refusal::Conflict,
+    );
+    let s = session("s1");
+    let claimant = h
+        .runtime
+        .attach(&s, Attach::claiming(ClaimToken::mint()))
+        .await
+        .unwrap();
+    let record = h
+        .runtime
+        .shared
+        .lock_sessions()
+        .get(&s)
+        .cloned()
+        .expect("the runtime holds the session");
+    refusing.arm(1);
+
+    claimant.detach().await;
+
+    assert_eq!(refusing.refusals_made(), 1);
+    assert!(record.journal.is_fenced());
+    assert!(
+        record.lock().observers.is_empty(),
+        "the claimant is taken out of the session's observers"
+    );
+    eventually("the session is let go", || !holds_session(&h, &s)).await;
+}
+
+/// An approval store that notes the request id of every request whose
+/// approvals are cancelled.
+#[derive(Default)]
+struct NotingCancelledRequests {
+    inner: crate::session_store::InMemoryApprovalStore,
+    cancelled: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl crate::session_store::ApprovalStore for NotingCancelledRequests {
+    async fn register(&self, parked: crate::hitl::ParkedApproval) -> Result<(), SessionStoreError> {
+        self.inner.register(parked).await
+    }
+
+    async fn get(
+        &self,
+        id: &DecisionId,
+    ) -> Result<Option<crate::hitl::ParkedApproval>, SessionStoreError> {
+        self.inner.get(id).await
+    }
+
+    async fn resolve(
+        &self,
+        id: &DecisionId,
+        decision: crate::hitl::ApprovalDecision,
+    ) -> Result<(), crate::hitl::ResolveError> {
+        self.inner.resolve(id, decision).await
+    }
+
+    async fn decision(
+        &self,
+        id: &DecisionId,
+    ) -> Result<Option<crate::hitl::ApprovalDecision>, SessionStoreError> {
+        self.inner.decision(id).await
+    }
+
+    async fn remove(&self, id: &DecisionId) -> Result<(), SessionStoreError> {
+        self.inner.remove(id).await
+    }
+
+    async fn cancel_request(
+        &self,
+        request_id: &str,
+    ) -> Result<Vec<crate::hitl::ParkedApproval>, SessionStoreError> {
+        self.cancelled.lock().unwrap().push(request_id.to_owned());
+        self.inner.cancel_request(request_id).await
+    }
+}
+
+/// A run whose ending the store refuses lets go of what its execution
+/// holds without waiting for the ending to land: its context is unbound,
+/// its approvals are cancelled and its agent is dropped while the ending is
+/// still owed and the run has not settled. The run settles once the ending
+/// lands.
+#[tokio::test(start_paused = true)]
+async fn a_run_whose_ending_is_refused_cleans_up_its_execution_before_the_ending_lands() {
+    let runs = Arc::new(InMemoryRunStore::new());
+    let journals = Arc::new(InMemoryJournalStore::new());
+    let refusing = Arc::new(RefusingOnceArmed::over(
+        &journals,
+        run_ending,
+        Refusal::FailedRequest,
+    ));
+    let approvals = Arc::new(NotingCancelledRequests::default());
+    let h = harness_with_approvals(
+        TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]),
+        DEFAULT_RETENTION,
+        Arc::clone(&runs) as Arc<dyn RunStore>,
+        runs,
+        Arc::clone(&refusing) as Arc<dyn JournalStore>,
+        journals,
+        PendingApprovals::with_backend(
+            Arc::clone(&approvals) as Arc<dyn crate::session_store::ApprovalStore>,
+            Arc::new(InMemoryEventBus::new()),
+        ),
+    );
+    refusing.arm_for_good();
+    let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    let record = h
+        .runtime
+        .shared
+        .run(&run)
+        .expect("the runtime holds the run");
+    for tries in 1..=2 {
+        eventually("the store refused the run's ending again", || {
+            refusing.refusals_made() >= tries
+        })
+        .await;
+    }
+
+    assert!(!record.is_settled(), "the run's ending is still owed");
+    assert!(record.context().is_none(), "the run's context is unbound");
+    assert_eq!(
+        *approvals.cancelled.lock().unwrap(),
+        [run.to_string()],
+        "the run's approvals are cancelled"
+    );
+    assert_eq!(
+        Arc::strong_count(&h.preparer.closed),
+        1,
+        "the run's agent is dropped"
+    );
+
+    refusing.arm(0);
+    assert_eq!(h.ended(run).await.run().status, RunStatus::Finished);
+}
+
+/// A run whose ending panics after the run has left its session still lets
+/// go of what its execution holds: its context is unbound and its approvals
+/// are cancelled. Its ending landed already, so nothing is written again.
+#[tokio::test(start_paused = true)]
+async fn a_released_run_whose_ending_panicked_lets_go_of_its_execution() {
+    let runs = Arc::new(InMemoryRunStore::new());
+    let journals = Arc::new(InMemoryJournalStore::new());
+    let approvals = Arc::new(NotingCancelledRequests::default());
+    let h = harness_with_approvals(
+        TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]),
+        Duration::from_secs(3600),
+        Arc::clone(&runs) as Arc<dyn RunStore>,
+        runs,
+        Arc::clone(&journals) as Arc<dyn JournalStore>,
+        journals,
+        PendingApprovals::with_backend(
+            Arc::clone(&approvals) as Arc<dyn crate::session_store::ApprovalStore>,
+            Arc::new(InMemoryEventBus::new()),
+        ),
+    );
+    let s = session("s1");
+    let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    h.ended(run).await;
+    let record = h
+        .runtime
+        .shared
+        .run(&run)
+        .expect("the runtime holds the run for its retention window");
+    let session_record = h
+        .runtime
+        .shared
+        .lock_sessions()
+        .get(&s)
+        .cloned()
+        .expect("the runtime holds the session of the retained run");
+    assert!(record.is_released(), "the run has left its session");
+    let events_before = h.journal(&s).await.len();
+    approvals.cancelled.lock().unwrap().clear();
+    record.bind_context(RunContext::detached(run), Attendance::default());
+
+    super::task::fail_after_ending_panicked(
+        &h.runtime.shared,
+        &session_record,
+        &record,
+        "the agent's drop panicked".to_owned(),
+    )
+    .await;
+
+    assert!(record.context().is_none(), "the run's context is unbound");
+    assert_eq!(
+        *approvals.cancelled.lock().unwrap(),
+        [run.to_string()],
+        "the run's approvals are cancelled"
+    );
+    assert_eq!(
+        h.journal(&s).await.len(),
+        events_before,
+        "no ending is written again"
+    );
 }

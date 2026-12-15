@@ -78,11 +78,12 @@ impl Harness {
             .unwrap_or_default()
     }
 
-    /// Waits until every append begun on the session's journal is done.
+    /// Waits until every place reserved in the session's order of writes
+    /// is written or let go.
     async fn journal_settled(&self, session: &SessionId) {
         let record = self.runtime.shared.lock_sessions().get(session).cloned();
         if let Some(record) = record {
-            record.journal.wait_for_earlier_appends().await;
+            let _ = record.journal.wait_for_earlier_places().await;
         }
     }
 }
@@ -723,4 +724,37 @@ async fn the_run_queue_folds_from_the_journal_alone() {
     h.ended(third).await;
     let folded = same_line(&h, &s, "the third run's ending").await;
     assert_eq!(line(&folded), (None, vec![]));
+}
+
+/// A queued run whose `Accepted` lands and whose `Queued` the store then
+/// refuses was accepted. A stop made while the `Queued` is at the store is
+/// owed after the `Accepted`, so it lands before the run's `Failed` ending.
+#[tokio::test]
+async fn a_stop_made_while_a_refused_queued_is_at_the_store_lands_after_the_accepted() {
+    let first_gate = Arc::new(Notify::new());
+    let queued_gate = Arc::new(Notify::new());
+    let h = super::observe::harness_refusing_at_gate(
+        TestPreparer::new(&["a"], vec![answering_after("one", &first_gate)]),
+        &queued_gate,
+        run_queued,
+    );
+    let s = session("s1");
+    let first = h.runtime.start(on_session("s1", "q1")).await.unwrap();
+    h.run_reads(first, RunStatus::Running).await;
+
+    let second = h.runtime.start(queued_on("s1", "q2")).await.unwrap();
+    eventually("the second run's Accepted has landed", || {
+        h.runtime.facts(&second).is_some()
+    })
+    .await;
+    assert!(h.runtime.cancel(&second, CancelCause::External, None));
+    queued_gate.notify_one();
+
+    assert_eq!(h.ended(second).await.run().status, RunStatus::Failed);
+    assert_eq!(
+        h.kinds_of_run(&s, second).await,
+        ["accepted", "stop_requested", "failed"]
+    );
+    first_gate.notify_one();
+    h.ended(first).await;
 }

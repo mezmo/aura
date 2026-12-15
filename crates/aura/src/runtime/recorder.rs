@@ -5,10 +5,7 @@
 //! - a session to let go, by a dropped attach whose event was never appended
 //! - the append of an attach event to settle, by a dropped attach whose
 //!   event was being appended
-//! - a run's `StopRequested` to write, by the run's first stop
 //! - a queued run with no task to end, by the run's first stop
-//! - a closed session's subscriptions to end once a run settles, by the
-//!   give-up of part of that run's ending (see `Shared::close_session`)
 //!
 //! Each chore runs on a task of its own, so a write that stalls on one
 //! session holds up no other.
@@ -22,7 +19,7 @@ use tokio::task::{AbortHandle, JoinSet};
 
 use super::Shared;
 use super::observe::{DroppedAttach, PendingDetach};
-use super::record::{RunRecord, StopRequestedWrite};
+use super::record::RunRecord;
 
 /// Work handed to the recorder.
 pub(super) enum Chore {
@@ -36,13 +33,8 @@ pub(super) enum Chore {
     /// An attach whose caller went while its event was being appended, to
     /// settle (see `Shared::settle_dropped_attach`).
     DroppedAttach(DroppedAttach),
-    /// A run's first stop, to write to its session's stream.
-    StopRequested(StopRequestedWrite),
     /// A stopped run, to end if it is queued with no task.
     EndQueuedRun(Arc<RunRecord>),
-    /// A run whose session is closed, whose session's subscriptions end once
-    /// it settles.
-    CloseSubscriptionsOnceSettled(Arc<RunRecord>),
 }
 
 impl Chore {
@@ -54,12 +46,7 @@ impl Chore {
             }
             Self::LetGo(id) => shared.let_go_if_idle(&id),
             Self::DroppedAttach(dropped) => shared.settle_dropped_attach(dropped).await,
-            Self::StopRequested(stop) => stop.journal(&shared).await,
             Self::EndQueuedRun(record) => shared.end_queued_run(&record),
-            Self::CloseSubscriptionsOnceSettled(record) => {
-                record.settled().await;
-                shared.close_subscriptions(&record.session().id());
-            }
         }
     }
 }

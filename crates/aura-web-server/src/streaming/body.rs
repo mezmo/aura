@@ -1492,7 +1492,7 @@ mod tests {
 
     /// Chat bodies while the session store refuses writes.
     mod store_refusals {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         use aura::session_store::{
             InMemoryJournalStore, InMemoryRunStore, InMemorySkillInvocationStore, JournalEntry,
@@ -1515,6 +1515,8 @@ mod tests {
             refuses: fn(&SessionEventPayload) -> bool,
             refusal: SessionStoreError,
             armed: AtomicBool,
+            /// How many appends it has refused.
+            refusals_made: AtomicUsize,
         }
 
         #[async_trait]
@@ -1529,6 +1531,7 @@ mod tests {
                 payload: SessionEventPayload,
             ) -> Result<Arc<SessionEvent>, SessionStoreError> {
                 if self.armed.load(Ordering::SeqCst) && (self.refuses)(&payload) {
+                    self.refusals_made.fetch_add(1, Ordering::SeqCst);
                     return Err(self.refusal.clone());
                 }
                 self.inner
@@ -1583,6 +1586,7 @@ mod tests {
                 refuses,
                 refusal,
                 armed: AtomicBool::new(false),
+                refusals_made: AtomicUsize::new(0),
             });
             let runtime = runtime_over(
                 steps,
@@ -1736,10 +1740,10 @@ mod tests {
         }
 
         /// A body that starts reading a run only after the store refused its
-        /// ending for good, when the session is closed, still answers: with
-        /// the ending unavailable, and the refusal, when it collects, and
-        /// with the store message when it streams. Its reader attached
-        /// before the run, since a closed session takes no attach.
+        /// ending for good still answers: with the ending unavailable, and
+        /// the refusal, when it collects, and with the store message when it
+        /// streams. Its reader attached before the run, since an attach
+        /// waits in the session's line behind the owed ending.
         #[tokio::test(start_paused = true)]
         async fn a_body_that_comes_after_an_ending_refused_for_good_answers_that_it_is_unavailable()
         {
@@ -1755,7 +1759,9 @@ mod tests {
                     .expect("the late reader attaches");
                 store.armed.store(true, Ordering::SeqCst);
                 let running = start(&runtime, Attach::collecting(), None).await;
-                runtime.idle().await;
+                while store.refusals_made.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
                 let late = runtime.follow_run(&running.run, late);
 
                 if streaming {
@@ -1902,10 +1908,12 @@ mod tests {
         }
 
         /// Another client's detach that the store refuses, while the run is
-        /// still streaming, does not end the run's response: the response
-        /// carries the run's whole answer and ends normally.
+        /// still streaming, is not overtaken by the run's output: the run's
+        /// next text waits behind it and is refused, the run stops, and the
+        /// response ends with the store message after the text recorded
+        /// before the detach.
         #[tokio::test(start_paused = true)]
-        async fn another_clients_refused_detach_does_not_end_a_healthy_response() {
+        async fn another_clients_refused_detach_ends_the_response_with_the_store_message() {
             let (runtime, store) = refusing_runtime(
                 vec![text("Hel"), wait(5), text("lo"), wait(5)],
                 observer_detached,
@@ -1938,9 +1946,12 @@ mod tests {
                 text.push_str(&chunk);
             }
 
-            assert_eq!(content(&text), "Hello");
+            let content = content(&text);
+            assert!(content.starts_with("Hel"), "{text}");
+            assert!(!content.starts_with("Hello"), "{text}");
+            assert!(content.contains(STORE_MESSAGE), "{text}");
+            assert!(!text.contains("disk on fire"), "{text}");
             assert_closed(&text);
-            assert!(!text.contains(STORE_MESSAGE), "{text}");
         }
     }
 }

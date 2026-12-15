@@ -848,11 +848,11 @@ async fn a_drain_while_the_accepted_is_held_back_ends_the_wait_as_shutting_down(
     );
 }
 
-/// If the run ends before its `Accepted` without the store refusing it
-/// (here the store panics on the append), the start fails with the run's
-/// id.
+/// A store that panics on the run's `Accepted` is answered as a refusal by
+/// the session's writer, so the start fails with the store's error, and
+/// the run is held until it is let go.
 #[tokio::test]
-async fn start_accepted_answers_a_run_that_ended_before_its_accepted() {
+async fn start_accepted_answers_a_store_panic_on_the_accepted_as_a_refusal() {
     let runs = Arc::new(InMemoryRunStore::new());
     let journals = Arc::new(InMemoryJournalStore::new());
     let h = harness_with(
@@ -881,7 +881,10 @@ async fn start_accepted_answers_a_run_that_ended_before_its_accepted() {
         .copied()
         .collect();
     assert!(
-        matches!(&refused, Err(StartError::RunEndedBeforeAccepted { run }) if held == [*run]),
+        matches!(
+            &refused,
+            Err(StartError::Store(SessionStoreError::Request { .. })) if held.len() == 1
+        ),
         "{refused:?}, held runs {held:?}"
     );
 }
@@ -1119,6 +1122,44 @@ async fn a_start_behind_a_write_the_store_refuses_is_refused_with_no_accepted() 
     h.runtime.drain(Duration::ZERO).await;
 }
 
+/// A start behind a detach the store goes on refusing is answered as being
+/// behind a refused write, however the threads woken by the refusal are
+/// scheduled: the answer comes with the refusal, so it never reads a run
+/// that has not heard of the refusal yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_behind_a_refused_write_is_answered_so_on_every_schedule() {
+    for attempt in 0..50 {
+        let (h, refusing) = harness_refusing(
+            TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]),
+            observe::observer_detached,
+            Refusal::Recoverable,
+        );
+        let s = session("s1");
+        let holder = h
+            .runtime
+            .attach(&s, Attach::claiming(ClaimToken::mint()))
+            .await
+            .unwrap();
+        refusing.arm_for_good();
+        drop(holder);
+        eventually("the store has refused the detach", || {
+            refusing.refusals_made() >= 1
+        })
+        .await;
+        let started =
+            tokio::time::timeout(PATIENCE, h.runtime.start_accepted(on_session("s1", "q")))
+                .await
+                .expect("the start is answered");
+        match started {
+            Err(StartError::BehindRefusedWrite {
+                refusal: SessionStoreError::Recoverable(_),
+            }) => {}
+            other => panic!("attempt {attempt}: expected BehindRefusedWrite, got {other:?}"),
+        }
+        h.runtime.drain(Duration::ZERO).await;
+    }
+}
+
 /// The oldest holder of a session's claim drops, and a start without the
 /// claim's token is admitted while the holder's detach is held in the
 /// store. The start's `Accepted` waits its turn behind the detach, and its
@@ -1241,12 +1282,12 @@ async fn next_chore(chores: &mut tokio::sync::mpsc::UnboundedReceiver<Chore>) ->
         .expect("the recorder's queue is open")
 }
 
-/// A run the claim refuses is stopped while it waits for its `Accepted`,
-/// and the stop's chore is the last of the session's writes to finish.
-/// Once it does, no write is counted under way, and with no observer left
-/// the session is let go.
+/// A run the claim refuses is stopped while it waits for its `Accepted`.
+/// The stop's place is written only if the `Accepted` lands, so it is let
+/// go with it: once the last detach is written, no place is left in the
+/// session's line, and with no observer left the session is let go.
 #[tokio::test]
-async fn a_stop_of_a_run_the_claim_refused_finishing_last_lets_the_session_go() {
+async fn a_stop_of_a_run_the_claim_refused_is_let_go_with_its_accepted() {
     let h = harness(TestPreparer::new(&["a"], Vec::new()));
     let mut chores = h.runtime.shared.hold_chores();
     let s = session("s1");
@@ -1285,8 +1326,8 @@ async fn a_stop_of_a_run_the_claim_refused_finishing_last_lets_the_session_go() 
     let claimant_detach = next_chore(&mut chores).await;
     assert!(matches!(claimant_detach, Chore::Detach { .. }));
     assert!(h.runtime.cancel(&run, CancelCause::External, None));
-    let stop = next_chore(&mut chores).await;
-    assert!(matches!(stop, Chore::StopRequested(_)));
+    let end_queued_run = next_chore(&mut chores).await;
+    assert!(matches!(end_queued_run, Chore::EndQueuedRun(_)));
 
     let shared = Arc::clone(&h.runtime.shared);
     collector_detach.run(Arc::clone(&shared)).await;
@@ -1300,19 +1341,8 @@ async fn a_stop_of_a_run_the_claim_refused_finishing_last_lets_the_session_go() 
     }
     assert_eq!(held_run_count(&h), 0);
     claimant_detach.run(Arc::clone(&shared)).await;
-    assert_eq!(
-        session_record.session_writes().under_way(),
-        1,
-        "the stop is still counted"
-    );
-    assert!(
-        h.runtime.observer_counts(&s).is_some(),
-        "the session is held"
-    );
 
-    stop.run(shared).await;
-
-    assert_eq!(session_record.session_writes().under_way(), 0);
+    assert!(session_record.journal.places_in_line().is_empty());
     assert!(
         h.runtime.observer_counts(&s).is_none(),
         "the session is let go"

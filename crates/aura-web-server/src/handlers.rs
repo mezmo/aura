@@ -5192,23 +5192,22 @@ url = "{uri}/mcp"
             }
         }
 
-        /// A start that reads its run only after the store refused the run's
-        /// ending for good, before `Started`, when the session is closed, is
-        /// answered with its ending unavailable, with that refusal. Its
-        /// reader attached before the run, since a closed session takes no
-        /// attach.
+        /// A start that reads its run while the store refuses the run's
+        /// ending for good, before `Started`, with its reader attached
+        /// before the run, is answered with its ending unavailable, with
+        /// that refusal, though the ending stays owed.
         #[tokio::test]
-        async fn a_start_that_comes_after_an_ending_refused_for_good_answers_its_ending_unavailable()
+        async fn a_start_reading_a_run_whose_ending_is_refused_for_good_answers_its_ending_unavailable()
          {
             let state = state_refusing_with_agents(run_failed, request_failed(), |_, run| {
                 failing_to_prepare(run)
             });
             let s1 = SessionId::new("s1").unwrap();
-            let late = state
+            let reader = state
                 .runtime
                 .attach(&s1, Attach::collecting())
                 .await
-                .expect("the late reader attaches");
+                .expect("the reader attaches");
             let run = state
                 .runtime
                 .start(StartRun {
@@ -5217,8 +5216,7 @@ url = "{uri}/mcp"
                 })
                 .await
                 .expect("the run starts");
-            state.runtime.idle().await;
-            let mut followed_run = state.runtime.follow_run(&run, late);
+            let mut followed_run = state.runtime.follow_run(&run, reader);
 
             let answer = tokio::time::timeout(
                 Duration::from_secs(10),

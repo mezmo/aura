@@ -490,25 +490,37 @@ async fn a_live_run_read_that_loses_the_run_s_ending_in_a_gap_ends_after_the_gap
 }
 
 /// An observer that attaches after a run's stream has ended, while the
-/// journal refuses the run's ending and it is tried again, writes its
-/// attach with no run id, among the run's events. A read of the run's
-/// events leaves it out.
+/// run's closing reading is being written, writes its attach with no run
+/// id, among the run's events: the attach lands after the reading and
+/// before the terminal event. A read of the run's events leaves it out.
 #[tokio::test(start_paused = true)]
 async fn a_read_of_a_run_s_events_leaves_out_events_with_no_run_id() {
-    let (h, refusing) = harness_refusing(
+    let gate = Arc::new(Notify::new());
+    let (h, _refusing) = super::follow::harness_holding_and_refusing(
         TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]),
-        run_ending,
+        super::refusals::usage_reading,
+        &gate,
+        super::refusals::usage_reading,
         Refusal::Recoverable,
     );
     let s1 = session("s1");
-    refusing.arm_for_good();
     let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
-    eventually("the journal has refused the run's ending", || {
-        refusing.refusals_made() >= 1
+    let record = super::follow::record_of(&h, run);
+    eventually("the run decided its ending", || {
+        record.emitted_ending().is_some()
     })
     .await;
-    let _late_observer = h.runtime.attach(&s1, Attach::collecting()).await.unwrap();
-    refusing.arm(0);
+    let late_attach = tokio::spawn({
+        let runtime = Arc::clone(&h.runtime);
+        let s1 = s1.clone();
+        async move { runtime.attach(&s1, Attach::collecting()).await }
+    });
+    eventually("the late attach holds its place", || {
+        h.session_writes_under_way(&s1) == 1
+    })
+    .await;
+    gate.notify_one();
+    let _late_observer = late_attach.await.unwrap().unwrap();
     let facts = h.ended(run).await;
 
     let journal = h.journal(&s1).await;
@@ -536,83 +548,6 @@ async fn a_read_of_a_run_s_events_leaves_out_events_with_no_run_id() {
     assert_eq!(
         read_event_numbers(h.runtime.run_events(&snapshot, range)).await,
         expected
-    );
-}
-
-/// A read of a live run's events ends once the run settles with its ending
-/// given up and the reader has been given the run's events, even while
-/// another run's events keep coming: one is recorded before each read of
-/// the reader, so its next item is always ready when it looks.
-#[tokio::test(start_paused = true)]
-async fn a_live_run_read_ends_at_an_ending_given_up_while_other_events_keep_coming() {
-    let go = Arc::new(Notify::new());
-    let (h, refusing) = harness_refusing(
-        TestPreparer::new(
-            &["a"],
-            vec![Prepared::Fake(vec![Step::Wait(Arc::clone(&go))])],
-        ),
-        run_ending,
-        Refusal::FailedRequest,
-    );
-    let s1 = session("s1");
-    let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
-    until_running(&h, run).await;
-    let snapshot = h
-        .runtime
-        .run(&run)
-        .await
-        .unwrap()
-        .expect("the runtime holds the run");
-    let range = snapshot
-        .events_after(None)
-        .expect("the run has events to read");
-    assert_eq!(range.to, None, "the run has not ended");
-    let mut read = h.runtime.run_events(&snapshot, range);
-    let journal = Arc::clone(
-        &h.runtime
-            .shared
-            .lock_sessions()
-            .get(&s1)
-            .expect("the runtime holds the session")
-            .journal,
-    );
-
-    refusing.arm(1);
-    go.notify_one();
-    let facts = h
-        .settled(run)
-        .await
-        .expect("the run was accepted, so it has facts");
-    assert!(
-        !facts.run().status.is_terminal(),
-        "the run's ending was given up"
-    );
-
-    let next_run = RunId::mint();
-    let mut ended = false;
-    for n in 0..40 {
-        journal
-            .append(
-                Some(next_run),
-                SessionEventPayload::Agent(AgentEvent::single_agent(
-                    AgentEventPayload::TextDelta {
-                        content: format!("next run {n}"),
-                    },
-                )),
-            )
-            .await
-            .expect("the store takes the next run's event");
-        let item = tokio::time::timeout(PATIENCE, read.next())
-            .await
-            .expect("the read gives an item in time");
-        if item.is_none() {
-            ended = true;
-            break;
-        }
-    }
-    assert!(
-        ended,
-        "the read ends while the next run's events keep coming"
     );
 }
 

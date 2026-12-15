@@ -81,7 +81,7 @@ fn refused_text_or_ending(payload: &SessionEventPayload) -> bool {
 /// A harness whose journal store holds the appends `held` picks until the
 /// given gate opens, and, once armed, refuses the appends `refused` picks
 /// with the given refusal.
-fn harness_holding_and_refusing(
+pub(super) fn harness_holding_and_refusing(
     preparer: TestPreparer,
     held: fn(&SessionEventPayload) -> bool,
     gate: &Arc<Notify>,
@@ -153,7 +153,7 @@ impl JournalStore for ReadsGatedJournalStore {
 }
 
 /// The given run's record, as the runtime holds it.
-fn record_of(h: &Harness, run: RunId) -> Arc<RunRecord> {
+pub(super) fn record_of(h: &Harness, run: RunId) -> Arc<RunRecord> {
     h.runtime
         .shared
         .run(&run)
@@ -312,7 +312,14 @@ async fn an_ending_refused_for_now_is_given_as_emitted_after_the_recorded_events
     );
     refusing.arm(0);
     assert_eq!(h.ended(run).await.run().status, RunStatus::Finished);
-    let recorded = h.journal(&s).await;
+    // The watcher's detach, reserved while the closing reading was refused,
+    // lands between the reading and the terminal event.
+    let recorded: Vec<_> = h
+        .journal(&s)
+        .await
+        .into_iter()
+        .filter(|event| event.run_id == Some(run))
+        .collect();
     let recorded_ending: Vec<_> = recorded[recorded.len() - 2..]
         .iter()
         .map(|event| event.id)
@@ -956,9 +963,16 @@ async fn a_recorded_ending_ready_with_its_refusal_does_not_end_the_follower_norm
             .is_err()
     );
 
+    // The refused reading's next try, after the wait for a refusal not
+    // known to pass, waits at the gate as well.
+    gate.notify_one();
+    let record = record_of(&h, run);
+    eventually("the refusal holds up the run's ending", || {
+        record.refusal_of_ending().is_some()
+    })
+    .await;
     gate.notify_one();
     h.ended(run).await;
-    assert!(record_of(&h, run).refusal_of_ending().is_some());
     assert_eq!(
         kind(h.journal(&session("s1")).await.last().unwrap()),
         "finished"
@@ -1355,14 +1369,12 @@ async fn a_refusal_met_after_the_stream_opens_stops_the_followed_run() {
     assert!(!kinds.contains(&"started"), "{kinds:?}");
 }
 
-/// The number kept with the refusal that stopped a run is the journal's
-/// newest at that refusal. A run meets a refused detach while it waits to
-/// start, held at its stream's opening. The detach's next try lands before
-/// the run reads the refusal. The run keeps the number from before the
-/// detach, and a follower gives the refusal that stopped the run without
-/// giving the detach, which landed after it.
+/// A refused detach that lands while a run opens its stream does not stop
+/// the run: the run's `Started` takes its place in the session's order
+/// after the stream is open, behind the detach, and is written once the
+/// detach lands.
 #[tokio::test(start_paused = true)]
-async fn an_event_landing_after_the_refusal_that_stopped_the_run_is_not_followed() {
+async fn a_refused_detach_that_lands_while_the_run_opens_its_stream_does_not_stop_it() {
     let opening = Arc::new(Notify::new());
     let (h, refusing) = harness_refusing(
         TestPreparer::new(&["a"], vec![Prepared::Fake(vec![Step::Stall])])
@@ -1372,14 +1384,11 @@ async fn an_event_landing_after_the_refusal_that_stopped_the_run_is_not_followed
     );
     let s = session("s1");
     let leaving = h.runtime.attach(&s, Attach::collecting()).await.unwrap();
-    let watching = h.runtime.attach(&s, Attach::collecting()).await.unwrap();
     let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
-    let followed = h.runtime.follow_run(&run, watching);
     eventually("the run's stream is opening, past its first wait", || {
         !h.preparer.attended.lock().unwrap().is_empty()
     })
     .await;
-    let number_before_detach = h.journal(&s).await.last().map(|event| event.seq);
 
     refusing.arm(1);
     drop(leaving);
@@ -1387,93 +1396,22 @@ async fn an_event_landing_after_the_refusal_that_stopped_the_run_is_not_followed
         refusing.refusals_made() == 1
     })
     .await;
+    opening.notify_one();
     tokio::time::timeout(PATIENCE, async {
-        while !kinds(&h.journal(&s).await).contains(&"observer_detached") {
+        while !kinds(&h.journal(&s).await).contains(&"started") {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
     .await
-    .expect("the detach's next try lands");
-    opening.notify_one();
-    let record = record_of(&h, run);
-    eventually("a refusal stopped the run", || {
-        record.refusal_that_stopped_run().is_some()
-    })
-    .await;
+    .expect("the run starts");
 
-    let items = read_to_end(followed).await;
-
-    assert_eq!(
-        shape(&items),
-        ["observer_attached", "accepted", "stopped by refusal"]
-    );
-    assert_eq!(
-        record
-            .refusal_that_stopped_run()
-            .expect("the refusal is on the run's record")
-            .newest_recorded_number,
-        number_before_detach
-    );
-    assert_eq!(h.ended(run).await.run().status, RunStatus::Failed);
-}
-
-/// The fallback to the emitted ending is armed while the follower's
-/// subscription always has an item ready. The store refuses the run's
-/// ending for now, and another event of the session is recorded before
-/// each read of the follower, so its next item is always ready when it
-/// looks. The follower still gives the emitted ending.
-#[tokio::test(start_paused = true)]
-async fn the_fallback_is_armed_while_session_events_keep_coming() {
-    let (h, refusing) = harness_refusing(
-        TestPreparer::new(&["a"], vec![Prepared::Fake(vec![says("hello")])]),
-        usage_reading_or_ending,
-        Refusal::Recoverable,
-    );
-    let s = session("s1");
-    let watching = h.runtime.attach(&s, Attach::collecting()).await.unwrap();
-    let journal = Arc::clone(
-        &h.runtime
-            .shared
-            .lock_sessions()
-            .get(&s)
-            .expect("the runtime holds the session")
-            .journal,
-    );
-    refusing.arm_for_good();
-    let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
-    let mut followed = h.runtime.follow_run(&run, watching);
-
-    let mut items = Vec::new();
-    for n in 0..40 {
-        journal
-            .append(
-                None,
-                SessionEventPayload::Agent(AgentEvent::single_agent(
-                    AgentEventPayload::TextDelta {
-                        content: format!("session event {n}"),
-                    },
-                )),
-            )
-            .await
-            .expect("the store takes a session event");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let item = tokio::time::timeout(PATIENCE, followed.next())
-            .await
-            .expect("the follower gives an item in time");
-        match item {
-            Some(item) => items.push(item),
-            None => break,
-        }
-    }
-
-    let shape = shape(&items);
-    assert_eq!(
-        shape.last().map(String::as_str),
-        Some("emitted finished"),
-        "{shape:?}"
-    );
-    refusing.arm(0);
-    h.ended(run).await;
+    let journal = kinds(&h.journal(&s).await);
+    let detached = journal.iter().position(|kind| *kind == "observer_detached");
+    let started = journal.iter().position(|kind| *kind == "started");
+    assert!(detached < started, "{journal:?}");
+    assert!(record_of(&h, run).refusal_that_stopped_run().is_none());
+    assert!(h.runtime.cancel(&run, CancelCause::External, None));
+    assert_eq!(h.ended(run).await.run().status, RunStatus::Cancelled);
 }
 
 // ---------------------------------------------------------------------------

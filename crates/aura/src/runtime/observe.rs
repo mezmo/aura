@@ -27,16 +27,18 @@ use aura_events::run::{
     SessionEvent, SessionEventPayload,
 };
 use aura_events::{RunId, SequenceNumber, SessionId};
-use futures::{FutureExt, Stream};
+use futures::Stream;
 use serde::Serialize;
 use tokio::sync::oneshot;
 
-use crate::journal::{Cursor, JournalItem, JournalSubscription, PendingAppend};
+use crate::journal::{
+    Cursor, JournalItem, JournalSubscription, PlaceLabel, ReservedPlace, WriteOutcome,
+};
 use crate::run_context::Attendance;
 use crate::session_store::SessionStoreError;
 
 use super::claim_key::ClaimKey;
-use super::record::{Acceptance, RunRecord, SessionRecord, SessionState, SessionWrite};
+use super::record::{RunRecord, SessionRecord, SessionState};
 use super::recorder::Chore;
 use super::{Shared, new_observer_id};
 
@@ -180,14 +182,15 @@ impl AttachingObserver {
 }
 
 /// The observers attached to one session: the fold of its landed attach
-/// events, less the observers that have detached.
-#[derive(Default)]
+/// and detach events.
+#[derive(Default, Clone)]
 pub(super) struct ObserverSet {
     collecting: HashMap<ObserverId, Observer>,
     claim: Option<Claim>,
 }
 
 /// A session's claim.
+#[derive(Clone)]
 pub(super) struct Claim {
     /// The hash of the token the claim is held with.
     pub(super) token_hash: ClaimTokenHash,
@@ -449,37 +452,40 @@ impl Attachment {
 /// An attach whose caller went while its attach event was still being
 /// appended.
 pub(super) struct DroppedAttach {
-    /// The append of the observer's attach event.
-    attach: PendingAppend,
+    /// Whether the observer's attach event lands, once that is known.
+    attach: WriteOutcome,
     /// The observer's detach, written if the attach lands.
     detach: PendingDetach,
 }
 
-/// An observer's detach, counted among its session's writes and not yet
-/// written.
+/// An observer's detach, with its place reserved in its session's order of
+/// writes and not yet written.
 pub(super) struct PendingDetach {
     session: SessionId,
     observer: Observer,
-    write: SessionWrite,
+    place: ReservedPlace,
     /// The run that was live when the detach was counted.
     live: Option<Arc<RunRecord>>,
 }
 
 impl PendingDetach {
-    /// Counts the given observer's detach among the given session's writes,
-    /// with the given state of the session, which the caller holds locked.
+    /// Reserves the given observer's detach a place in the given session's
+    /// order of writes, with the given state of the session, which the
+    /// caller holds locked.
     fn count(session: &SessionRecord, state: &SessionState, observer: Observer) -> Self {
-        // Counted before the run is checked. The run's ending reads the count
-        // without the session lock, so either it sees this write and waits
-        // for it, or the run is past stopping below and is not named.
-        let write = session.begin_session_write();
+        // Reserved before the run is checked. A run's ending reserves its
+        // place after its stream has ended, so either the ending is behind
+        // this detach, or the run is past stopping below and is not named.
+        let place = session
+            .journal
+            .reserve_place_for(PlaceLabel::Departure(observer.id.clone()), false);
         // A run whose stream has ended already has its ending decided, so
         // the detach does not name it and losing the claim does not reach it.
         let live = state.live.clone().filter(|live| live.stoppable());
         Self {
             session: session.id.clone(),
             observer,
-            write,
+            place,
             live,
         }
     }
@@ -519,13 +525,15 @@ impl ObserverProjection {
     /// Adds the observer of an `ObserverAttached` to its session's set, and
     /// writes the set's attendance onto the session's live run. It runs
     /// inside the journal's serialization of appends, so the attach that
-    /// checked the claim under the journal's lock (see `write_attach`) is in
-    /// the set before any other attach checks it. An `ObserversReset` empties
-    /// the set, and writes the empty set's attendance onto the live run. Any
-    /// other event changes nothing here: a detach takes its observer off the
-    /// set under the same lock, just before its event is written (see
-    /// `Shared::record_detach`). A claiming attach with no hash, or one the
-    /// set refuses, is logged and left out.
+    /// checked the claim in its turn (see `write_attach`) is in the set
+    /// before any other attach checks it. An `ObserversReset` empties the
+    /// set, and writes the empty set's attendance onto the live run. An
+    /// `ObserverDetached` takes its observer off the set, if it is still
+    /// there: a detach takes its observer off at its turn, when it decides
+    /// what it did to the claim (see `Shared::record_detach`), so the set
+    /// leaves out the departures already handed to the session's writer.
+    /// Any other event changes nothing here. A claiming attach with no hash,
+    /// or one the set refuses, is logged and left out.
     pub(super) fn apply(&self, event: &SessionEvent) {
         let (observer, claim_token_hash) = match &event.payload {
             SessionEventPayload::Lifecycle(LifecycleEvent::ObserverAttached {
@@ -534,6 +542,12 @@ impl ObserverProjection {
             }) => (observer, claim_token_hash),
             SessionEventPayload::Lifecycle(LifecycleEvent::ObserversReset) => {
                 self.reset_observers(&event.session_id);
+                return;
+            }
+            SessionEventPayload::Lifecycle(LifecycleEvent::ObserverDetached {
+                observer, ..
+            }) => {
+                self.take_off_departed(&event.session_id, &observer.id);
                 return;
             }
             _ => return,
@@ -564,6 +578,18 @@ impl ObserverProjection {
         }
     }
 
+    /// Takes the given observer off the set of the given session, when this
+    /// process holds it and the observer is still there.
+    fn take_off_departed(&self, session: &SessionId, observer: &ObserverId) {
+        let Some(shared) = self.shared.upgrade() else {
+            return;
+        };
+        let record = shared.lock_sessions().get(session).cloned();
+        if let Some(record) = record {
+            let _ = detach_from_record(&record, observer);
+        }
+    }
+
     /// Empties the observer set of the given session, when this process
     /// holds it, and writes the empty set's attendance onto its live run.
     fn reset_observers(&self, session: &SessionId) {
@@ -586,12 +612,11 @@ impl ObserverProjection {
 }
 
 impl Shared {
-    /// Counts the given observer's detach among the given session's writes
-    /// at once, which fixes its place in the session's line, and hands it to
-    /// the recorder to write as `Released` (see `record_detach`). The
-    /// returned receiver resolves once the detach is written, or once the
-    /// recorder drops it. Returns `None` if this process does not hold the
-    /// session.
+    /// Reserves the given observer's detach its place in the given session's
+    /// order of writes at once, and hands it to the recorder to write as
+    /// `Released` (see `record_detach`). The returned receiver resolves once
+    /// the detach is written, or once the recorder drops it. Returns `None`
+    /// if this process does not hold the session.
     ///
     /// The observer stays in the session's set until the detach's turn, so
     /// an attach counted before it is in the set when the detach decides
@@ -607,10 +632,10 @@ impl Shared {
         Some(written)
     }
 
-    /// Counts the given observer's detach among the session's writes, and
-    /// notes the run that is live now. `None` if this process does not hold
-    /// the session. The returned detach holds its place among the session's
-    /// writes until it is written or dropped.
+    /// Reserves the given observer's detach its place in the session's order
+    /// of writes, and notes the run that is live now. `None` if this process
+    /// does not hold the session. The returned detach holds its place until
+    /// it is written or dropped.
     pub(super) fn count_detach(
         &self,
         session: &SessionId,
@@ -621,18 +646,18 @@ impl Shared {
         Some(PendingDetach::count(&record, &state, observer.clone()))
     }
 
-    /// Hands the recorder an attach whose caller has gone away while the
-    /// given append is still appending its event. The observer's detach is
-    /// counted now among the session's writes, after the attach's own, and
-    /// keeps the session held until the recorder settles it (see
+    /// Hands the recorder an attach whose caller has gone away once its
+    /// place was filled, with whether its event lands. The observer's detach
+    /// is reserved its place now, behind the attach's own, and keeps the
+    /// session held until the recorder settles it (see
     /// `settle_dropped_attach`). The detach names the run that is live now,
-    /// since that run's ending waits for it. Nothing goes to the recorder
+    /// since that run's ending is behind it. Nothing goes to the recorder
     /// when this process does not hold the session.
     pub(super) fn hand_off_dropped_attach(
         &self,
         session: &SessionId,
         observer: &Observer,
-        attach: PendingAppend,
+        attach: WriteOutcome,
     ) {
         if let Some(detach) = self.count_detach(session, observer) {
             self.hand_off(Chore::DroppedAttach(DroppedAttach { attach, detach }));
@@ -642,17 +667,13 @@ impl Shared {
     /// Waits for the store's answer to a dropped attach's event, then acts
     /// on it. If the store took the attach event, the observer joined the
     /// session's set when it landed, and it is now detached like a released
-    /// one (see `record_detach`). If the store refused the attach event, or
-    /// its append panicked, the observer never joined the set. Then nothing
-    /// is written, no claim or run is touched, the detach's turn is given
-    /// up, and the session is let go if it then holds nothing.
+    /// one (see `record_detach`). If the attach event did not land, the
+    /// observer never joined the set. Then nothing is written, no claim or
+    /// run is touched, the detach's place is let go, and the session is let
+    /// go if it then holds nothing.
     pub(super) async fn settle_dropped_attach(&self, dropped: DroppedAttach) {
         let DroppedAttach { attach, detach } = dropped;
-        let landed = matches!(
-            std::panic::AssertUnwindSafe(attach).catch_unwind().await,
-            Ok(Ok(_))
-        );
-        if landed {
+        if attach.settled().await {
             self.record_detach(detach, DetachCause::Released).await;
         } else {
             let session = detach.session.clone();
@@ -669,52 +690,45 @@ impl Shared {
     /// until that run is accepted or never will be, and for a run never
     /// accepted it has no run id.
     ///
-    /// When the detach's turn comes, it takes the append lock of the
-    /// session's journal and, with the lock held, once:
+    /// When the detach's turn comes, it holds the session's order of writes
+    /// and, once:
     ///
-    /// 1. takes the observer out of the session's set;
-    /// 2. decides what that did to the claim, against the set as the landed
-    ///    events have made it;
-    /// 3. writes the set's attendance onto the live run;
-    /// 4. under `cancel`, stops the run as `Unclaimed` when the claim ended,
+    /// 1. decides what taking the observer out of the session's set does to
+    ///    the claim, against the set as the landed events have made it: an
+    ///    earlier detach's events are owed ahead of this turn, so they have
+    ///    landed by then;
+    /// 2. writes the attendance of the set without the observer onto the
+    ///    live run, while the set keeps the observer until its
+    ///    `ObserverDetached` lands (see `ObserverProjection::apply`);
+    /// 3. under `cancel`, stops the run as `Unclaimed` when the claim ended,
     ///    and so the run holding the session and each run queued behind it,
     ///    as the session's line reads at this turn;
-    /// 5. makes the first try of `ObserverDetached`.
+    /// 4. owes the session's writer `ObserverDetached`, then
+    ///    `ClaimsExhausted` when the claim ended on an accepted run, at the
+    ///    detach's place.
     ///
     /// A detach records something that has happened, so nothing refuses it:
-    /// a refused `ObserverDetached` is tried again until the store takes it,
-    /// or given up when no later try can land it, and each later try takes
-    /// the lock again. Once it lands, `ClaimsExhausted` follows the same way
-    /// when the claim ended on an accepted run. The decision is never made
-    /// again on a later try.
-    ///
-    /// The lock is held only for a try, so the run's own output goes on
-    /// landing while the store refuses the detach. Nothing that changes the
-    /// claim can land between the decision and the events that record it:
-    /// the detach's write stays counted until its events are written, and
-    /// every later attach, detach, stop or run's `Accepted` waits its turn
-    /// behind it (an attach or a start behind a refused write fails with
-    /// `BehindRefusedWrite`). A drain aborts the recorder, which ends the
-    /// tries.
+    /// the writer tries its events until the store takes them, and nothing
+    /// behind them is written first. The decision is never made again on a
+    /// later try. This returns once they land, or once the writer stops.
     ///
     /// An observer that is not in the set, because this process lost track
     /// of it, is not detached again, and nothing is written. On a journal
-    /// fenced (two writers detected), the observer leaves the set and
-    /// nothing is written or stopped: this process no longer owns the
-    /// session, and has stopped its runs already (see
-    /// `Shared::end_ownership`).
+    /// fenced (two writers detected), or a writer sealed for shutdown, the
+    /// observer leaves the set and nothing is written or stopped: this
+    /// process no longer owns the session, and has stopped its runs already
+    /// (see `Shared::end_ownership`). The same holds when the writer stops
+    /// at the detach's own events: the observer leaves the set once the
+    /// detach's place settles without landing.
     pub(super) async fn record_detach(&self, pending: PendingDetach, because: DetachCause) {
         let PendingDetach {
             session,
             observer,
-            write,
+            place,
             live,
         } = pending;
         let live = match live {
-            Some(live) => match live.wait_for_acceptance().await {
-                Acceptance::Accepted => Some(live),
-                Acceptance::Never => None,
-            },
+            Some(live) => live.is_accepted().await.then_some(live),
             None => None,
         };
         let Some(record) = self.lock_sessions().get(&session).cloned() else {
@@ -727,18 +741,22 @@ impl Shared {
                 because,
             }),
         );
-        write.turn().await;
-
-        let permit = record.journal.append_permit().await;
-        let claim = detach_from_record(&record, &observer.id);
-        let Some(claim) = claim.filter(|_| !record.journal.is_fenced()) else {
-            drop(permit);
-            drop(write);
+        let written = place.outcome();
+        let turn = match place.fill_in_turn().await {
+            Ok(turn) if !record.journal.is_fenced() => turn,
+            _ => {
+                let _ = detach_from_record(&record, &observer.id);
+                self.let_go_if_idle(&session);
+                return;
+            }
+        };
+        let Some(claim) = decide_departure(&record, &observer.id) else {
+            drop(turn);
             self.let_go_if_idle(&session);
             return;
         };
         stop_if_unclaimed(live.as_ref(), claim);
-        // The session's line is read under the journal's lock, so the run
+        // The session's line is read in the detach's turn, so the run
         // holding the session and the runs queued behind it are the ones the
         // landed events give at the detach's turn, a run that took the
         // session while the detach waited included.
@@ -764,16 +782,29 @@ impl Shared {
                     SessionEventPayload::Lifecycle(LifecycleEvent::ClaimsExhausted),
                 )
             });
-        // A write given up is logged by the journal.
-        let detached = permit.write_until_recorded(detach).await;
-        if detached.is_ok()
-            && let Some(claims_exhausted) = claims_exhausted
-        {
-            drop(record.journal.append_until_recorded(claims_exhausted).await);
+        turn.owe([detach].into_iter().chain(claims_exhausted).collect());
+        if !written.settled().await {
+            // The writer stopped before the detach's events all landed, so
+            // the `ObserverDetached` may never be applied. A fence ends this
+            // process's ownership, so the observer leaves the set here.
+            let _ = detach_from_record(&record, &observer.id);
         }
-        drop(write);
         self.let_go_if_idle(&session);
     }
+}
+
+/// Decides what taking the given observer out of the set of the given
+/// session does to the claim, and writes the attendance of the set without
+/// the observer onto the session's live run. The set keeps the observer.
+/// Returns `None` when the observer is not in the set.
+fn decide_departure(record: &SessionRecord, observer: &ObserverId) -> Option<ClaimAfterDetach> {
+    let state = record.lock();
+    let mut without_observer = state.observers.clone();
+    let (_, claim) = without_observer.detach(observer)?;
+    if let Some(live) = state.live.as_ref().filter(|live| live.stoppable()) {
+        live.mirror(without_observer.attendance());
+    }
+    Some(claim)
 }
 
 /// Takes the given observer out of the set of the given session, and
