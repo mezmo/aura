@@ -83,7 +83,13 @@ impl JournalProjection for RunProjection {
             {
                 match RunFacts::from_accepted_event(event) {
                     Ok(facts) => facts,
-                    Err(_refusal) => return,
+                    // The store took the `Accepted` all the same.
+                    Err(_refusal) => {
+                        if let Some(record) = &record {
+                            record.note_accepted_recorded();
+                        }
+                        return;
+                    }
                 }
             }
             None => return,

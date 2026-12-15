@@ -27,6 +27,9 @@ pub enum FollowedRunItem {
     StoppedByRefusal(SessionStoreError),
     /// Word that the run's ending was given up.
     EndingGivenUp,
+    /// The journal store's refusal, which no later try can pass, of an
+    /// event of the run's ending.
+    EndingUnavailable(SessionStoreError),
 }
 
 /// A run followed on a subscription to its session.
@@ -93,16 +96,17 @@ enum FollowerWake {
 /// Gives the subscription's items, in order, and ends after the given run's
 /// recorded terminal event, or when the subscription ends. What the run
 /// emitted comes from its record, and a refused try only arms the fallback
-/// to the emitted ending. Once a refusal has stopped the run, no entry
-/// numbered after that refusal's number is given.
+/// to the emitted ending. Once a refusal has stopped the run, or the
+/// journal has given up an event of the run's ending, no entry numbered
+/// after the number that refusal holds is given.
 ///
 /// Each time it is about to wait, after every item, and before an item that
 /// says the store cannot be read, it reads the run's record for the other
 /// ways it ends (see [`final_items`]). Each of those
 /// waits until the subscription has passed the numbers the record holds for
 /// it, so no recorded event up to them is left out. It waits on the
-/// subscription's next item, a change to the refusal that stopped the run,
-/// the run settling, a change to the emitted ending until it has seen one,
+/// subscription's next item, a change to the refusal that stopped the run
+/// or to the refusal of its ending, the run settling, a change to the emitted ending until it has seen one,
 /// and the next refused try while it listens for one.
 ///
 /// It listens for refused tries only from when it first sees the run's
@@ -126,6 +130,7 @@ fn follow_run_record(
     async_stream::stream! {
         let mut refusals = Some(refusals);
         let mut refusal_changes = record.watch_refusal_that_stopped_run();
+        let mut ending_refusal_changes = record.watch_refusal_of_ending();
         let mut ending_changes = record.watch_emitted_ending();
         let mut fallback = EmittedEndingFallback::EndingNotSeen;
         let mut watching_settling = true;
@@ -161,6 +166,7 @@ fn follow_run_record(
                 biased;
                 item = subscription.next() => FollowerWake::Item(item),
                 _ = refusal_changes.changed() => FollowerWake::RecordChanged,
+                _ = ending_refusal_changes.changed() => FollowerWake::RecordChanged,
                 _ = ending_changes.changed(),
                     if fallback == EmittedEndingFallback::EndingNotSeen =>
                 {
@@ -197,6 +203,8 @@ fn follow_run_record(
                     // wake came first.
                     if record.refusal_that_stopped_run().is_some_and(|refusal_that_stopped_run| {
                         is_entry_past_number(&item, refusal_that_stopped_run.newest_recorded_number)
+                    }) || record.refusal_of_ending().is_some_and(|refusal_of_ending| {
+                        is_entry_past_number(&item, refusal_of_ending.newest_recorded_number)
                     }) {
                         continue;
                     }
@@ -234,7 +242,12 @@ fn follow_run_record(
 /// 1. A refusal stopped the run: `StoppedByRefusal` once the subscription
 ///    has passed the refusal's number, and `None` until then, whatever the
 ///    rest of the record says.
-/// 2. The run settled with no ending in its facts: `EndingGivenUp` once the
+/// 2. The journal store refused an event of the run's ending in a way no
+///    later try can pass, and the journal is not fenced (two writers
+///    detected): `EndingUnavailable` once the subscription has passed the
+///    newest number the journal had given at that refusal, and `None` until
+///    then. The run need not have settled.
+/// 3. The run settled with no ending in its facts: `EndingGivenUp` once the
 ///    subscription has passed both the emitted ending's number and the run's
 ///    newest recorded event in its facts, and `None` until then. Nothing more
 ///    is written for a settled run, so that event is the last of the run the
@@ -243,7 +256,7 @@ fn follow_run_record(
 ///    emitted ending, or no facts, has no number of that kind to pass. A run
 ///    that settled with its ending in its facts goes on, since the ending
 ///    comes on the subscription.
-/// 3. The fallback is armed and the subscription has passed the emitted
+/// 4. The fallback is armed and the subscription has passed the emitted
 ///    ending's number: as `Emitted`, each event of the emitted ending that
 ///    is not among the given events already given as recorded.
 fn final_items(
@@ -258,6 +271,15 @@ fn final_items(
             .then(|| {
                 vec![FollowedRunItem::StoppedByRefusal(
                     refusal_that_stopped_run.refusal.clone(),
+                )]
+            });
+    }
+    if let Some(refusal_of_ending) = record.refusal_of_ending() {
+        return subscription
+            .has_passed(refusal_of_ending.newest_recorded_number)
+            .then(|| {
+                vec![FollowedRunItem::EndingUnavailable(
+                    refusal_of_ending.refusal.clone(),
                 )]
             });
     }

@@ -21,6 +21,7 @@
 mod broadcasts;
 mod claim_key;
 mod follow;
+mod given_up;
 mod history;
 mod idempotency;
 mod lanes;
@@ -59,8 +60,8 @@ use tokio_util::sync::CancellationToken;
 use crate::conversation::Conversation;
 use crate::hitl::PendingApprovals;
 use crate::journal::{
-    self, Cursor, EmittedEvent, JournalEventKind, JournalItem, JournalSubscription, PendingAppend,
-    RefusedWrite, SessionRefusals,
+    self, Cursor, JournalEventKind, JournalItem, JournalSubscription, PendingAppend, RefusedWrite,
+    SessionRefusals,
 };
 use crate::session_store::{
     InMemoryJournalStore, InMemoryRunStore, InMemorySkillInvocationStore, JournalEntry,
@@ -130,13 +131,31 @@ enum ClosedSessionCause {
     /// conflict: another writer appended to it, and this process no longer owns the
     /// session.
     OwnershipLost(SessionStoreError),
+    /// Applying an event the session's journal recorded to this process's
+    /// view of the session panicked: its line of runs, its runs' facts and
+    /// the broadcasts may not hold that event, so this process no longer
+    /// owns the session.
+    ProjectionPanicked,
 }
 
 impl ClosedSessionCause {
-    /// The refusal that closed the session.
-    fn refusal(&self) -> &SessionStoreError {
+    /// The refusal that closed the session, as a start or attach on it is
+    /// refused.
+    fn refusal(&self) -> SessionStoreError {
         match self {
-            Self::EventGivenUp(refusal) | Self::OwnershipLost(refusal) => refusal,
+            Self::EventGivenUp(refusal) | Self::OwnershipLost(refusal) => refusal.clone(),
+            Self::ProjectionPanicked => SessionStoreError::Request {
+                reason: "this process's view of the session failed to apply one of its events"
+                    .to_owned(),
+            },
+        }
+    }
+
+    /// Whether this process no longer owns the session.
+    fn ends_ownership(&self) -> bool {
+        match self {
+            Self::EventGivenUp(_) => false,
+            Self::OwnershipLost(_) | Self::ProjectionPanicked => true,
         }
     }
 }
@@ -174,6 +193,26 @@ struct Shared {
     /// The sessions whose journal is being opened, each with the signal that
     /// its opening is over.
     sessions_being_opened: Mutex<HashMap<SessionId, CancellationToken>>,
+    /// Where the next run completed panics while it is completed.
+    #[cfg(test)]
+    next_completion_panic: Mutex<Option<CompletionPanicPoint>>,
+    /// The events that applying to their session's line of runs panics on.
+    #[cfg(test)]
+    run_queue_panics_on: Mutex<Option<EventCheck>>,
+}
+
+/// A test's check of an event.
+#[cfg(test)]
+type EventCheck = fn(&SessionEvent) -> bool;
+
+/// Where a test asks a run's completion to panic.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompletionPanicPoint {
+    /// Before the run's session is freed.
+    BeforeFree,
+    /// Once the run's session is freed and handed on.
+    AfterFree,
 }
 
 impl AgentRuntime {
@@ -221,6 +260,10 @@ impl AgentRuntime {
                 idempotency_keys: IdempotencyKeyReservations::default(),
                 sessions_this_process_opened: Mutex::new(HashSet::new()),
                 sessions_being_opened: Mutex::new(HashMap::new()),
+                #[cfg(test)]
+                next_completion_panic: Mutex::new(None),
+                #[cfg(test)]
+                run_queue_panics_on: Mutex::new(None),
             }),
         }
     }
@@ -788,7 +831,7 @@ impl AgentRuntime {
     /// after its ending. That waits until the journal has taken the ending,
     /// or until the journal is fenced (two writers detected), which stops
     /// every run of the session (see `Shared::end_ownership`). See
-    /// `task::finish_run`.
+    /// `task::complete_recorded_run`.
     pub async fn idle(&self) {
         let mut live = self.shared.live_runs.subscribe();
         tokio::select! {
@@ -1570,20 +1613,72 @@ impl Shared {
         }
     }
 
-    /// Waits out the retention window, then lets the ended run go, and the
+    /// Lets the ended run go once the retention window is over, on a task
+    /// of its own, and the session too if it is then idle. The run was
+    /// counted among the session's retained runs when its session was
+    /// freed. A runtime that shuts down first has let every run go already,
+    /// and the task ends with nothing done.
+    fn retire_after_retention(self: &Arc<Self>, session: &Arc<SessionRecord>, record: &RunRecord) {
+        let shared = Arc::clone(self);
+        let session = Arc::clone(session);
+        let run = record.id;
+        tokio::spawn(async move {
+            tokio::select! {
+                () = tokio::time::sleep(shared.retention) => {}
+                () = shared.shut_down.cancelled() => return,
+            }
+            let _admitted = shared.lock_admission();
+            shared
+                .runs
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&run);
+            {
+                let mut state = session.lock();
+                state.retained = state.retained.saturating_sub(1);
+            }
+            shared.let_go_if_idle_admitted(&session);
+        });
+    }
+
+    /// Lets the ended run go at once, with no retention window, and the
     /// session too if it is then idle.
-    async fn retire(&self, session: &Arc<SessionRecord>, record: &RunRecord) {
-        tokio::time::sleep(self.retention).await;
+    fn let_go_of_ended_run(&self, session: &Arc<SessionRecord>, record: &RunRecord) {
         let _admitted = self.lock_admission();
         self.runs
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&record.id);
-        {
-            let mut state = session.lock();
-            state.retained = state.retained.saturating_sub(1);
-        }
         self.let_go_if_idle_admitted(session);
+    }
+
+    /// Panics when a test asked the next run completed to panic at the
+    /// given point.
+    #[cfg(test)]
+    fn panic_if_asked_in_completion(&self, point: CompletionPanicPoint) {
+        let mut asked = self
+            .next_completion_panic
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *asked == Some(point) {
+            *asked = None;
+            drop(asked);
+            panic!("completing the run panicked, as the test asked");
+        }
+    }
+
+    /// Panics when a test asked applying the given event to its session's
+    /// line of runs to panic.
+    #[cfg(test)]
+    fn panic_if_asked_folding(&self, event: &SessionEvent) {
+        let panics_on = *self
+            .run_queue_panics_on
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            !panics_on.is_some_and(|panics_on| panics_on(event)),
+            "applying the event to its session's line of runs panicked, as the test asked"
+        );
     }
 
     /// Takes `admission`, then lets the session `id` go if the record this
@@ -1689,105 +1784,82 @@ impl Shared {
     fn refusal_of_closed_session(&self, id: &SessionId) -> Option<SessionStoreError> {
         self.lock_closed_sessions()
             .get(id)
-            .map(|cause| cause.refusal().clone())
+            .map(ClosedSessionCause::refusal)
     }
 
-    /// Whether this process owns the session `id`: `false` once a conflict
-    /// has ended its ownership (see `end_ownership`), and `true` otherwise,
+    /// Whether this process owns the session `id`: `false` once its
+    /// ownership has ended (see `end_ownership`), and `true` otherwise,
     /// whether or not this process holds the session.
     fn owns_session(&self, id: &SessionId) -> bool {
-        !matches!(
-            self.lock_closed_sessions().get(id),
-            Some(ClosedSessionCause::OwnershipLost(_))
-        )
+        !self
+            .lock_closed_sessions()
+            .get(id)
+            .is_some_and(ClosedSessionCause::ends_ownership)
     }
 
-    /// Closes the session of the given event for the rest of the process.
-    /// The event has happened, and the session's journal gave it up with the
-    /// given refusal, so the session's stream will never hold it. The claim
-    /// and the runs the stream folds to are then known to be incomplete, and
-    /// nothing more is decided from them:
+    /// Ends this process's ownership of the session `id` for the given
+    /// cause, which ends it (see `ClosedSessionCause::ends_ownership`):
     ///
-    /// - The session is kept among the closed sessions, apart from its
-    ///   record, so letting the session go does not open it again. Every
-    ///   later start and attach on it is refused with the refusal: at
-    ///   admission (`admit`), and at its write's turn
-    ///   (`Registered::write_attach`, `task::accept`) for one already
-    ///   waiting in the session's line. A session already closed keeps the
-    ///   cause it was closed with.
-    /// - Its subscriptions end with a `JournalItem::StoreUnreadable` once
-    ///   they have given the events recorded before the close (see
-    ///   `SessionJournal::close`). When the event given up is part of a
-    ///   run's ending, they end once that run settles, so a reader following
-    ///   the run hears how its ending went from the run's record first (see
-    ///   `follow::final_items`).
+    /// - A conflict fenced (two writers detected) the session's journal.
+    ///   Another writer has appended to the session, and a newer number on
+    ///   its journal would not show that this process owns it again: the
+    ///   other writer may still be writing, or this process's own append
+    ///   may have landed with its answer lost.
+    /// - Applying an event the journal recorded to this process's view of
+    ///   the session panicked. Its line of runs, its runs' facts and the
+    ///   broadcasts may not hold the event, so nothing this process does
+    ///   next on the session can be decided from them.
     ///
-    /// The runs already going on the session go on. A restart opens the
-    /// session again.
-    fn close_session(&self, event: &EmittedEvent, refusal: &SessionStoreError) {
-        let id = &event.session_id;
-        let newly_closed = match self.lock_closed_sessions().entry(id.clone()) {
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(ClosedSessionCause::EventGivenUp(refusal.clone()));
-                true
-            }
-            std::collections::hash_map::Entry::Occupied(_) => false,
-        };
-        if newly_closed {
-            tracing::error!(session_id = %id, %refusal, "the session journal gave up an event that has happened; the session takes no more starts or attaches in this process");
-        }
-        let ending_run = event
-            .run_id
-            .filter(|_| is_part_of_a_runs_ending(&event.payload))
-            .and_then(|run| self.run(&run))
-            .filter(|record| !record.is_settled());
-        match ending_run {
-            Some(record) => self.hand_off(recorder::Chore::CloseSubscriptionsOnceSettled(record)),
-            None => self.close_subscriptions(id),
-        }
-    }
-
-    /// Ends this process's ownership of the session `id`, whose journal the
-    /// given conflict fenced (two writers detected). Another writer has
-    /// appended to the session, and a newer number on its journal would not
-    /// show that this process owns it again: the other writer may still be
-    /// writing, or this process's own append may have landed with its answer
-    /// lost. So the session stays closed for the rest of the process, and a
+    /// So the session stays closed for the rest of the process, and a
     /// restart opens it again:
     ///
-    /// - The session is kept among the closed sessions with the conflict,
-    ///   which a cause it was closed with before gives way to. Every later
-    ///   start and attach on it is refused with the conflict, as on a session
-    ///   closed by `close_session`, whether or not this process still holds
-    ///   its record.
+    /// - The session is kept among the closed sessions with the cause,
+    ///   which a cause it was closed with before gives way to unless that
+    ///   one ended ownership too. Every later start and attach on it is
+    ///   refused with the cause's refusal, as on a session closed by
+    ///   `close_session`, whether or not this process still holds its
+    ///   record.
     /// - Every run the session holds is stopped with no `StopRequested`
     ///   (see `RunRecord::stop_unjournaled`): the live run, the runs admitted
     ///   to queue and the queued runs with no task. Each ends on its own task
-    ///   and is let go with nothing written for it, and without handing the
-    ///   session to the next run in its journaled line (see `task::free`).
-    ///   The line is left as the journal holds it.
+    ///   and is let go without handing the session to the next run in its
+    ///   journaled line (see `task::free`), with its ending written while
+    ///   the journal takes appends, and nothing written once it is fenced
+    ///   (two writers detected). The line is left as the journal holds it.
     /// - Its subscriptions end with a `JournalItem::StoreUnreadable` once
-    ///   they have given the events recorded before the conflict (see
+    ///   they have given the events recorded before the cause (see
     ///   `SessionJournal::close`): once the live run settles when there is
     ///   one, so a reader following it hears how it ended from its record
     ///   first (see `follow::final_items`), and at once otherwise.
     ///
-    /// The session's journal calls this once, at the conflict, under its
-    /// append lock. It takes `admission`, so a start admitted on the session
-    /// is either among the runs stopped here or refused at admission.
-    fn end_ownership(&self, id: &SessionId, conflict: &SessionStoreError) {
+    /// The session's journal calls this at the conflict, or at each panic,
+    /// under its append lock, and only the first call does anything. It
+    /// takes `admission`, so a start admitted on the session is either
+    /// among the runs stopped here or refused at admission.
+    fn end_ownership(&self, id: &SessionId, cause: ClosedSessionCause) {
+        debug_assert!(cause.ends_ownership(), "the cause ends ownership");
         let _admitted = self.lock_admission();
         {
             let mut closed = self.lock_closed_sessions();
-            if matches!(closed.get(id), Some(ClosedSessionCause::OwnershipLost(_))) {
+            if closed
+                .get(id)
+                .is_some_and(ClosedSessionCause::ends_ownership)
+            {
                 return;
             }
-            closed.insert(
-                id.clone(),
-                ClosedSessionCause::OwnershipLost(conflict.clone()),
-            );
+            match &cause {
+                ClosedSessionCause::ProjectionPanicked => {
+                    tracing::error!(session_id = %id, "applying a recorded event to this process's view of the session panicked; this process no longer owns the session, stops its runs and takes no more starts or attaches on it");
+                }
+                ClosedSessionCause::OwnershipLost(conflict) => {
+                    tracing::error!(session_id = %id, %conflict, "another writer appended to the session's journal; this process no longer owns the session, stops its runs and takes no more starts or attaches on it");
+                }
+                ClosedSessionCause::EventGivenUp(refusal) => {
+                    tracing::error!(session_id = %id, %refusal, "this process no longer owns the session, stops its runs and takes no more starts or attaches on it");
+                }
+            }
+            closed.insert(id.clone(), cause);
         }
-        tracing::error!(session_id = %id, %conflict, "another writer appended to the session's journal; this process no longer owns the session, stops its runs and takes no more starts or attaches on it");
         let Some(session) = self.lock_sessions().get(id).cloned() else {
             return;
         };
@@ -1826,17 +1898,6 @@ impl Shared {
         if let Some(session) = session {
             session.journal.close();
         }
-    }
-}
-
-/// Whether the given payload, of an event the journal emitted for a run, is
-/// part of the run's ending: one of its closing readings, the only agent
-/// events emitted, or its terminal event.
-fn is_part_of_a_runs_ending(payload: &SessionEventPayload) -> bool {
-    match payload {
-        SessionEventPayload::Agent(_) => true,
-        SessionEventPayload::Lifecycle(lifecycle) => lifecycle.ends_run(),
-        _ => false,
     }
 }
 
@@ -2038,7 +2099,7 @@ impl Registered {
         };
         let Some(written) = written else {
             return Err(match &self.run {
-                Some(AttachedRun::StartedWith(run)) if run.facts().is_none() => {
+                Some(AttachedRun::StartedWith(run)) if !run.is_accepted_recorded() => {
                     self.shared.refusal_for_run_never_accepted(run)
                 }
                 Some(AttachedRun::StartedWith(_) | AttachedRun::Live(_)) | None => {

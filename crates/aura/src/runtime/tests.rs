@@ -44,6 +44,7 @@ use crate::streaming::{AgentRun, RunOptions, StreamingAgent};
 use crate::streaming_request_hook::UsageState;
 use aura_events::McpServerStatus;
 
+mod completion;
 mod events_of_every_run;
 mod follow;
 mod idempotency;
@@ -102,6 +103,11 @@ struct FakeAgent {
     skills: Vec<SkillConfig>,
     servers: Vec<McpServerStatus>,
     context_window: Option<u64>,
+    /// Whether reading the context window panics after its first read, the
+    /// one the run's opening `SessionInfo` makes.
+    context_window_panics_at_close: bool,
+    /// How many times the context window was read.
+    context_window_reads: std::sync::atomic::AtomicUsize,
     /// Every `cancel_and_close_mcp` call: the request id and the reason.
     closed: Arc<Mutex<Vec<(String, String)>>>,
     /// Woken by `cancel_and_close_mcp`.
@@ -227,6 +233,11 @@ impl StreamingAgent for FakeAgent {
     }
 
     fn context_window(&self) -> Option<u64> {
+        let earlier_reads = self.context_window_reads.fetch_add(1, Ordering::SeqCst);
+        assert!(
+            !(self.context_window_panics_at_close && earlier_reads > 0),
+            "reading the fake agent's context window panicked"
+        );
         self.context_window
     }
 
@@ -275,6 +286,9 @@ struct Fake {
     skills: Vec<SkillConfig>,
     servers: Vec<McpServerStatus>,
     context_window: Option<u64>,
+    /// Whether reading the agent's context window panics after the first
+    /// read.
+    context_window_panics_at_close: bool,
 }
 
 impl Fake {
@@ -286,6 +300,7 @@ impl Fake {
             skills: Vec::new(),
             servers: Vec::new(),
             context_window: None,
+            context_window_panics_at_close: false,
         }
     }
 
@@ -352,6 +367,7 @@ impl TestPreparer {
             skills,
             servers,
             context_window,
+            context_window_panics_at_close,
         } = fake;
         PreparedForRun::Built {
             agent: Arc::new(FakeAgent {
@@ -360,6 +376,8 @@ impl TestPreparer {
                 skills,
                 servers,
                 context_window,
+                context_window_panics_at_close,
+                context_window_reads: std::sync::atomic::AtomicUsize::new(0),
                 closed: Arc::clone(&self.closed),
                 mcp_cancelled: Arc::default(),
                 attended: Arc::clone(&self.attended),
@@ -3307,12 +3325,12 @@ async fn a_run_whose_final_store_write_panics_keeps_its_ending() {
     );
 }
 
-/// When a run's ending panics before its session is freed, the run gets a
-/// `Failed` ending in its journal, and its facts and its row both show it.
-/// The run is retired like any ended run, so its session does not stay
-/// held.
+/// When a run's ending panics while it is written, the ending the run
+/// decided is written again, with the same id, and its facts and its row
+/// both show it. The run is retired like any ended run, so its session does
+/// not stay held.
 #[tokio::test(start_paused = true)]
-async fn a_run_whose_ending_panics_before_its_session_is_freed_fails() {
+async fn a_run_whose_ending_panics_while_written_keeps_the_ending_it_decided() {
     let retention = Duration::from_secs(60);
     let runs = Arc::new(InMemoryRunStore::new());
     let journals = Arc::new(InMemoryJournalStore::new());
@@ -3329,22 +3347,36 @@ async fn a_run_whose_ending_panics_before_its_session_is_freed_fails() {
     let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
     let facts = h.ended(run).await;
 
-    assert_eq!(facts.run().status, RunStatus::Failed);
+    assert_eq!(facts.run().status, RunStatus::Finished);
     assert!(facts.run().ended_at.is_some());
     assert_eq!(stored(&h, run).await, facts);
     let events = h.journal(&session).await;
+    assert_eq!(
+        kinds(&events)
+            .iter()
+            .filter(|kind| **kind == "usage")
+            .count(),
+        1,
+        "the closing reading that landed is not written again: {:?}",
+        kinds(&events)
+    );
     assert_eq!(
         events.iter().filter(|event| event.ends_run()).count(),
         1,
         "the panicked ending never reached the journal: {:?}",
         kinds(&events)
     );
-    match last_lifecycle(&events) {
-        LifecycleEvent::Failed { error, .. } => {
-            assert!(error.contains("ending the run panicked"), "{error}");
-        }
-        other => panic!("not Failed: {other:?}"),
-    }
+    let decided = h
+        .runtime
+        .shared
+        .run(&run)
+        .and_then(|record| record.emitted_ending())
+        .expect("the run's decided ending is on its record");
+    assert_eq!(
+        decided.events.last().map(|event| event.id),
+        events.last().map(|event| event.id),
+        "the ending written is the one the run decided"
+    );
     assert_eq!(h.runtime.session_state(&session), Some(AgentState::Done));
 
     tokio::time::sleep(retention + Duration::from_secs(1)).await;
@@ -3356,9 +3388,9 @@ async fn a_run_whose_ending_panics_before_its_session_is_freed_fails() {
     );
 }
 
-/// A run whose ending panics before its session is freed is retired like
-/// any ended run, even when the run store also panics on the run's failed
-/// facts. Its session does not stay held.
+/// A run whose ending panics while it is written is retired like any ended
+/// run, even when the run store also panics on the run's ending. Its
+/// session does not stay held.
 #[tokio::test(start_paused = true)]
 async fn a_run_whose_ending_panics_is_retired_when_the_run_store_panics_too() {
     let retention = Duration::from_secs(60);
@@ -3381,14 +3413,14 @@ async fn a_run_whose_ending_panics_is_retired_when_the_run_store_panics_too() {
     let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
     let facts = h.ended(run).await;
 
-    assert_eq!(facts.run().status, RunStatus::Failed);
+    assert_eq!(facts.run().status, RunStatus::Finished);
 
     tokio::time::sleep(retention + Duration::from_secs(1)).await;
     eventually("the run is let go", || h.runtime.facts(&run).is_none()).await;
     assert_eq!(
         run_store.ending_writes.load(Ordering::SeqCst),
         1,
-        "the run's failed facts were written once, and the store panicked"
+        "the run's ending was written once, and the store panicked"
     );
     assert_eq!(
         h.runtime.session_state(&session),
@@ -4538,10 +4570,11 @@ async fn an_abandoned_single_agent_run_ends_with_its_tool_turns_usage() {
     assert_eq!(stored(&h, run).await.run().usage, both_turns);
 }
 
-/// A single agent's run whose ending panics gets a `Failed` ending that
-/// carries its usage so far, which counts the turn that only called tools.
+/// A single agent's run whose ending panics while it is written keeps the
+/// ending it decided, with what it billed, which counts the turn that only
+/// called tools.
 #[tokio::test]
-async fn a_single_agent_run_whose_ending_panics_fails_with_its_tool_turns_usage() {
+async fn a_single_agent_run_whose_ending_panics_keeps_its_tool_turns_usage() {
     let runs = Arc::new(InMemoryRunStore::new());
     let journals = Arc::new(InMemoryJournalStore::new());
     let h = harness_with(
@@ -4564,11 +4597,8 @@ async fn a_single_agent_run_whose_ending_panics_fails_with_its_tool_turns_usage(
     let events = h.journal(&SessionId::new("s1").unwrap()).await;
 
     match last_lifecycle(&events) {
-        LifecycleEvent::Failed { error, usage } => {
-            assert!(error.contains("ending the run panicked"), "{error}");
-            assert_eq!(*usage, both_turns);
-        }
-        other => panic!("not Failed: {other:?}"),
+        LifecycleEvent::Finished { usage } => assert_eq!(*usage, both_turns),
+        other => panic!("not Finished: {other:?}"),
     }
     assert_eq!(facts.run().usage, both_turns);
     assert_eq!(stored(&h, run).await.run().usage, both_turns);

@@ -261,6 +261,16 @@ impl EmittedWrite {
     }
 }
 
+impl From<Arc<EmittedEvent>> for EmittedWrite {
+    /// The write of an event the journal emitted earlier, with the id and
+    /// time it was emitted with, so writing it again records the same
+    /// event.
+    fn from(event: Arc<EmittedEvent>) -> Self {
+        let kind = JournalEventKind::of(&event.payload, JournalEventKind::ClosingReading);
+        Self { event, kind }
+    }
+}
+
 /// Weak handles on a session journal's broadcast of recorded events and its
 /// broadcast of refused tries.
 #[derive(Clone)]
@@ -365,6 +375,10 @@ pub trait JournalProjection: Send + Sync {
     /// detected) by the given conflict: another writer appended to the
     /// session, and the journal appends nothing more.
     fn fenced(&self, _session: &SessionId, _conflict: &SessionStoreError) {}
+
+    /// Hears that applying the given event, which the journal store took,
+    /// to the view panicked, so the view may not hold it.
+    fn panicked(&self, _event: &SessionEvent) {}
 }
 
 /// One session's journal: the sequencer and fan-out in front of its
@@ -506,8 +520,9 @@ impl SessionJournal {
     /// the lock. So the projection sees the session's events one at a time
     /// and in order, and a live follower that reads the event finds the
     /// projection already up to date with it. If the projection panics, the
-    /// panic is logged and the append still succeeds, since the store has
-    /// the event.
+    /// panic is logged, the projection hears of it (see
+    /// [`JournalProjection::panicked`]), and the append still succeeds,
+    /// since the store has the event.
     ///
     /// Each append tells the store the newest number this journal has seen,
     /// so a store that holds another refuses it: some other writer appended
@@ -552,8 +567,7 @@ impl SessionJournal {
             at: Timestamp::now(),
             payload,
         });
-        let kind = JournalEventKind::of(&event.payload, JournalEventKind::ClosingReading);
-        EmittedWrite { event, kind }
+        EmittedWrite::from(event)
     }
 
     /// Appends the given emitted event, and appends it again after each
@@ -1169,24 +1183,34 @@ impl JournalWriter {
         self.latest.store(event.seq.get(), Ordering::Release);
         // The call goes inside the caught future too, so a projection that
         // panics while building its future is caught as well.
-        if let Err(panic) = AssertUnwindSafe(async { self.projection.apply(&event).await })
-            .catch_unwind()
-            .await
-        {
-            let message = panic
-                .downcast_ref::<&str>()
-                .copied()
-                .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-                .unwrap_or("no message");
-            tracing::error!(
-                session_id = %self.session_id, seq = %event.seq,
-                "applying a journaled event to the journal's projection panicked: {message}"
-            );
-        }
+        let projection_panicked =
+            match AssertUnwindSafe(async { self.projection.apply(&event).await })
+                .catch_unwind()
+                .await
+            {
+                Ok(()) => false,
+                Err(panic) => {
+                    let message = panic
+                        .downcast_ref::<&str>()
+                        .copied()
+                        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                        .unwrap_or("no message");
+                    tracing::error!(
+                        session_id = %self.session_id, seq = %event.seq,
+                        "applying a journaled event to the journal's projection panicked: {message}"
+                    );
+                    true
+                }
+            };
         // Nobody subscribed is not an error, and neither is a journal that
         // is gone; the store has the event.
         if let Some(live) = broadcasts.live.upgrade() {
             let _ = live.send(Arc::clone(&event));
+        }
+        // After the live send, so a follower gets the event before the
+        // projection acts on the panic.
+        if projection_panicked {
+            self.projection.panicked(&event);
         }
         Ok(event)
     }
@@ -1380,12 +1404,20 @@ mod tests {
         }
     }
 
-    struct PanickingProjection;
+    #[derive(Default)]
+    struct PanickingProjection {
+        /// The numbers of the events it heard it panicked on, in order.
+        panicked_on: Arc<std::sync::Mutex<Vec<SequenceNumber>>>,
+    }
 
     #[async_trait::async_trait]
     impl JournalProjection for PanickingProjection {
         async fn apply(&self, _: &SessionEvent) {
             panic!("the projection panicked");
+        }
+
+        fn panicked(&self, event: &SessionEvent) {
+            self.panicked_on.lock().unwrap().push(event.seq);
         }
     }
 
@@ -1656,11 +1688,14 @@ mod tests {
     }
 
     /// A projection that panics does not fail the append: the event is
-    /// stored, live followers get it, and the next append goes on.
+    /// stored, live followers get it, the projection hears of each panic,
+    /// and the next append goes on.
     #[tokio::test]
     async fn a_panicking_projection_leaves_the_append_stored() {
         let store = Arc::new(InMemoryJournalStore::new());
-        let journal = open_with("sess_1", store.clone(), Box::new(PanickingProjection)).await;
+        let projection = PanickingProjection::default();
+        let panicked_on = Arc::clone(&projection.panicked_on);
+        let journal = open_with("sess_1", store.clone(), Box::new(projection)).await;
         let mut follower = journal.subscribe(Cursor::Live);
         let run = RunId::mint();
 
@@ -1673,6 +1708,7 @@ mod tests {
             store.latest(journal.session_id()).await.unwrap(),
             Some(seq(2))
         );
+        assert_eq!(*panicked_on.lock().unwrap(), vec![seq(1), seq(2)]);
     }
 
     /// A projection that panics before it returns its future does not fail

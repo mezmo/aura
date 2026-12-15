@@ -184,11 +184,12 @@ pub fn sse_body(
 /// - An item of the session's stream as [`SseProjector::project`] does.
 /// - An event of the run's emitted ending as a recorded one would be, and
 ///   when it ends the run, a warning that the response ends from it.
-/// - A refusal that stopped the run, or an ending the store gave up, is
-///   logged (see [`StoreRefusedRun::log`]) and ends the response with a
-///   chunk that names the store in place of the rest of the answer. The
-///   followed run is read from past the run's `Started`, so such a refusal
-///   stopped the run after it started.
+/// - A refusal that stopped the run, an ending the store gave up, or an
+///   ending the store refused in a way no later try can pass, is logged
+///   (see [`StoreRefusedRun::log`]) and ends the response with a chunk that
+///   names the store in place of the rest of the answer. The followed run
+///   is read from past the run's `Started`, so such a refusal came after
+///   the run started.
 fn project_followed(projector: &mut SseProjector, item: FollowedRunItem) -> Projected {
     let run = projector.run();
     match item {
@@ -212,6 +213,10 @@ fn project_followed(projector: &mut SseProjector, item: FollowedRunItem) -> Proj
             StoreRefusedRun::EndingGivenUp.log(run);
             projector.end_for_store_refusal()
         }
+        FollowedRunItem::EndingUnavailable(refusal) => {
+            StoreRefusedRun::EndingUnavailable(refusal).log(run);
+            projector.end_for_store_refusal()
+        }
     }
 }
 
@@ -232,10 +237,10 @@ pub struct CollectedRun {
 ///
 /// The run's ending is read whether the store recorded it or the followed
 /// run gives it as emitted, and the usage it carries is what the run billed
-/// either way. A refusal by the store that stopped the run, or an ending
-/// the store gave up, is returned as the error. The followed run is read
-/// from past the run's `Started`, so such a refusal stopped the run after
-/// it started.
+/// either way. A refusal by the store that stopped the run, an ending the
+/// store gave up, or an ending the store refused in a way no later try can
+/// pass, is returned as the error. The followed run is read from past the
+/// run's `Started`, so such a refusal came after the run started.
 pub async fn collect_body(
     mut followed_run: FollowedRun,
     mut projector: SseProjector,
@@ -272,6 +277,9 @@ pub async fn collect_body(
                 return Err(StoreRefusedRun::StoppedByRefusal(refusal));
             }
             FollowedRunItem::EndingGivenUp => return Err(StoreRefusedRun::EndingGivenUp),
+            FollowedRunItem::EndingUnavailable(refusal) => {
+                return Err(StoreRefusedRun::EndingUnavailable(refusal));
+            }
         }
     };
     drop(followed_run);
@@ -308,12 +316,15 @@ pub enum StoreRefusedRun {
     StoppedByRefusal(SessionStoreError),
     /// Word that the run's ending was given up.
     EndingGivenUp,
+    /// The store's refusal, which no later try can pass, of an event of the
+    /// run's ending.
+    EndingUnavailable(SessionStoreError),
 }
 
 impl StoreRefusedRun {
     /// Logs the store's refusal in full for the given run: at `warn!` for a
-    /// refusal a later try can land, and at `error!` for one none can and
-    /// for an ending given up.
+    /// refusal a later try can land, and at `error!` for one none can, for
+    /// an ending given up, and for an ending the store will not take.
     pub(crate) fn log(&self, run: RunId) {
         match self {
             Self::StoppedByRefusal(refusal) if refusal.can_land_later() => {
@@ -324,6 +335,9 @@ impl StoreRefusedRun {
             }
             Self::EndingGivenUp => {
                 tracing::error!(run_id = %run, "the session store will not record the run's ending");
+            }
+            Self::EndingUnavailable(refusal) => {
+                tracing::error!(run_id = %run, %refusal, "the session store refused an event of the run's ending in a way no later try can pass; the response ends without the run's ending");
             }
         }
     }
@@ -1672,13 +1686,14 @@ mod tests {
             );
         }
 
-        /// When the store gives up the run's ending, for a refusal no later
-        /// try can get through or because the journal is fenced (two
-        /// writers detected), the non-streaming body answers that the ending
-        /// is given up rather than from the emitted ending, and the
-        /// streaming body ends with the store message.
+        /// When the store refuses the run's ending in a way no later try can
+        /// get through, the non-streaming body answers that the ending is
+        /// unavailable, with the refusal, and when the journal is fenced
+        /// (two writers detected) it answers that the ending is given up.
+        /// Neither answers from the emitted ending, and the streaming body
+        /// ends with the store message either way.
         #[tokio::test(start_paused = true)]
-        async fn a_run_whose_ending_is_given_up_is_not_answered_from_the_emitted_ending() {
+        async fn a_run_whose_ending_cannot_land_is_not_answered_from_the_emitted_ending() {
             let refusals = [
                 SessionStoreError::Request {
                     reason: "disk on fire".to_owned(),
@@ -1694,8 +1709,14 @@ mod tests {
                 store.armed.store(true, Ordering::SeqCst);
                 let running = start(&runtime, Attach::claiming(ClaimToken::mint()), None).await;
                 match collect_body(running.followed_run, projector(running.run, false)).await {
-                    Err(StoreRefusedRun::EndingGivenUp) => {}
-                    Err(other) => panic!("{refusal}: not the ending given up: {other:?}"),
+                    Err(StoreRefusedRun::EndingUnavailable(refused))
+                        if matches!(refusal, SessionStoreError::Request { .. }) =>
+                    {
+                        assert_eq!(refused, refusal);
+                    }
+                    Err(StoreRefusedRun::EndingGivenUp)
+                        if matches!(refusal, SessionStoreError::Conflict { .. }) => {}
+                    Err(other) => panic!("{refusal}: not the expected answer: {other:?}"),
                     Ok(_) => panic!("{refusal}: the body answered from the emitted ending"),
                 }
 
@@ -1714,13 +1735,14 @@ mod tests {
             }
         }
 
-        /// A body that starts reading a run only after its ending was given
-        /// up, when the session is closed, still answers: with the given-up
-        /// ending when it collects, and with the store message when it
-        /// streams. Its reader attached before the run, since a closed
-        /// session takes no attach.
+        /// A body that starts reading a run only after the store refused its
+        /// ending for good, when the session is closed, still answers: with
+        /// the ending unavailable, and the refusal, when it collects, and
+        /// with the store message when it streams. Its reader attached
+        /// before the run, since a closed session takes no attach.
         #[tokio::test(start_paused = true)]
-        async fn a_body_that_comes_after_a_given_up_ending_answers_that_it_is_given_up() {
+        async fn a_body_that_comes_after_an_ending_refused_for_good_answers_that_it_is_unavailable()
+        {
             let request_failed = || SessionStoreError::Request {
                 reason: "disk on fire".to_owned(),
             };
@@ -1747,8 +1769,10 @@ mod tests {
                     assert_closed(&body);
                 } else {
                     match collect_body(late, projector(running.run, false)).await {
-                        Err(StoreRefusedRun::EndingGivenUp) => {}
-                        Err(other) => panic!("not a given-up ending: {other:?}"),
+                        Err(StoreRefusedRun::EndingUnavailable(refused)) => {
+                            assert_eq!(refused, request_failed());
+                        }
+                        Err(other) => panic!("not the ending unavailable: {other:?}"),
                         Ok(_) => panic!("the body answered from the run"),
                     }
                 }
@@ -1784,11 +1808,12 @@ mod tests {
             }
         }
 
-        /// A closing reading the store refuses for good is given up, and the
-        /// run's terminal event is still recorded: both bodies end as they
-        /// would with nothing refused.
+        /// A closing reading the store refuses for good leaves the run's
+        /// ending unavailable: the non-streaming body answers with the
+        /// refusal, and the streaming body ends with the store message
+        /// after the answer.
         #[tokio::test(start_paused = true)]
-        async fn a_closing_reading_given_up_still_ends_the_body_normally() {
+        async fn a_closing_reading_refused_for_good_leaves_the_ending_unavailable() {
             let request_failed = || SessionStoreError::Request {
                 reason: "disk on fire".to_owned(),
             };
@@ -1796,14 +1821,13 @@ mod tests {
                 refusing_runtime_with(answered(), usage_reading, request_failed());
             store.armed.store(true, Ordering::SeqCst);
             let running = start(&runtime, Attach::claiming(ClaimToken::mint()), None).await;
-            let collected = collect_body(running.followed_run, projector(running.run, false))
-                .await
-                .expect("the body answers from the run");
-            assert_eq!(collected.outcome.content, "Hello");
-            assert!(
-                collected.billed_usage.is_some(),
-                "the recorded ending's usage"
-            );
+            match collect_body(running.followed_run, projector(running.run, false)).await {
+                Err(StoreRefusedRun::EndingUnavailable(refused)) => {
+                    assert_eq!(refused, request_failed());
+                }
+                Err(other) => panic!("not the ending unavailable: {other:?}"),
+                Ok(_) => panic!("the body answered from the run"),
+            }
 
             let (runtime, store) =
                 refusing_runtime_with(answered(), usage_reading, request_failed());
@@ -1815,8 +1839,9 @@ mod tests {
             )
             .await;
             let body = streamed(&runtime, running).await;
-            assert_eq!(content(&body), "Hello");
-            assert!(!body.contains(STORE_MESSAGE), "{body}");
+            assert!(content(&body).starts_with("Hello"), "{body}");
+            assert!(content(&body).contains(STORE_MESSAGE), "{body}");
+            assert!(!body.contains("disk on fire"), "{body}");
             assert_closed(&body);
         }
 

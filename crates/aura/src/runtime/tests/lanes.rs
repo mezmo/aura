@@ -1127,6 +1127,10 @@ async fn a_claimed_start_whose_attach_is_refused_stops_its_run() {
         let facts = stored(&h, run).await;
         assert_eq!(facts.run().status, RunStatus::Cancelled, "{policy:?}");
         assert_stopped_by_a_failed_start(&h.journal(&facts.session_id()).await);
+        assert!(
+            h.preparer.streamed.lock().unwrap().is_empty(),
+            "{policy:?}: the run's agent stream was never opened"
+        );
         assert_eq!(
             h.runtime
                 .observer_counts(&facts.session_id())
@@ -1191,6 +1195,11 @@ async fn a_claimed_start_dropped_while_attaching_stops_its_run() {
         ),
         other => panic!("not cancelled by the failed start: {other:?}"),
     }
+    assert!(!kinds(&events).contains(&"started"), "{:?}", kinds(&events));
+    assert!(
+        h.preparer.streamed.lock().unwrap().is_empty(),
+        "the run's agent stream was never opened"
+    );
     assert_eq!(
         h.runtime
             .observer_counts(&facts.session_id())

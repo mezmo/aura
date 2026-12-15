@@ -133,6 +133,12 @@ pub enum StartChatError {
         /// The store's refusal that stopped the run.
         refusal: Option<SessionStoreError>,
     },
+    /// The session store's refusal, before the run's `Started`, of an
+    /// event of the run's ending, which no later try can pass.
+    #[error(
+        "the session store refused an event of the run's ending before the run started, in a way no later try can pass: {refusal}"
+    )]
+    EndingUnavailable { refusal: SessionStoreError },
 }
 
 impl StartChatError {
@@ -149,6 +155,10 @@ impl StartChatError {
     ///   `Started` waited on, and a later try can land; 500 `internal_error`
     ///   when none can. Neither message names the store's error (see
     ///   [`store_refused_write_response`]).
+    /// - 503 `service_unavailable` when the session store refused an event
+    ///   of the run's ending before `Started`, with the message a request
+    ///   gets for that refusal after `Started` (see
+    ///   [`ChatError::into_http_response`]). The refusal is logged here.
     /// - 500 `internal_error` with a message that names no cause for a run
     ///   that ended before its `Accepted` with no refusal from the store.
     /// - 500 `internal_error` for everything else, with the refusal in the
@@ -187,6 +197,10 @@ impl StartChatError {
             | Self::StoreRefusedStart {
                 refusal: Some(refusal),
             } => store_refused_write_response(refusal),
+            Self::EndingUnavailable { refusal } => {
+                tracing::warn!(%refusal, "the session store refused the run's ending before the run started; answering 503");
+                ending_unavailable_response()
+            }
             Self::StoreRefusedStart { refusal: None } => {
                 error!(
                     "the run settled before it started, and the session store did not record its ending"
@@ -246,6 +260,8 @@ impl ChatError {
     ///   events, which stopped the run, and a later try can land.
     /// - 500 `internal_error` when it cannot, and when the store will not
     ///   record the run's ending.
+    /// - 503 `service_unavailable` when the store refused an event of the
+    ///   run's ending in a way no later try can pass.
     pub fn into_http_response(self) -> Response {
         match self {
             Self::Prepare(error) => error.into_http_response(),
@@ -269,6 +285,9 @@ impl ChatError {
                 "The session store could not record the run's ending",
                 "internal_error",
             ),
+            Self::StoreRefused(StoreRefusedRun::EndingUnavailable(_)) => {
+                ending_unavailable_response()
+            }
         }
     }
 }
@@ -285,6 +304,10 @@ impl std::fmt::Display for ChatError {
             Self::StoreRefused(StoreRefusedRun::EndingGivenUp) => {
                 f.write_str("the session store will not record the run's ending")
             }
+            Self::StoreRefused(StoreRefusedRun::EndingUnavailable(refusal)) => write!(
+                f,
+                "the session store refused an event of the run's ending in a way no later try can pass: {refusal}"
+            ),
         }
     }
 }
@@ -472,7 +495,8 @@ fn record_refusal(span: &tracing::Span, refused: &StartChatError) {
         }
         StartChatError::FailedBeforeStart { .. }
         | StartChatError::EndedBeforeStart
-        | StartChatError::StoreRefusedStart { .. } => {
+        | StartChatError::StoreRefusedStart { .. }
+        | StartChatError::EndingUnavailable { .. } => {
             aura::logging::set_span_error(span, refused.to_string());
         }
     }
@@ -505,6 +529,8 @@ pub(crate) fn record_refused_start(span: &tracing::Span, refused: &StartError) {
 ///   refusal.
 /// - An ending the store gave up answers as a refusal by the store, with
 ///   no refusal to name.
+/// - An ending the store refused in a way no later try can pass answers
+///   with that refusal.
 /// - A gap, a store that could not be read, or the end of the stream
 ///   answers that the stream ended before the run started.
 async fn read_to_started(
@@ -524,6 +550,11 @@ async fn read_to_started(
             }
             FollowedRunItem::EndingGivenUp => {
                 return Err(StartChatError::StoreRefusedStart { refusal: None });
+            }
+            FollowedRunItem::EndingUnavailable(refusal) => {
+                return Err(StartChatError::EndingUnavailable {
+                    refusal: refusal.clone(),
+                });
             }
             FollowedRunItem::Journal(JournalItem::Gap { resumed_at }) => {
                 tracing::warn!(run_id = %run, %resumed_at, "the session's stream skipped events before the run started");
@@ -574,6 +605,20 @@ const STORE_NOT_TAKING_WRITES_MESSAGE: &str =
 /// The message of a 500 for a write the session store refused that no later
 /// try can land.
 const STORE_FAILED_MESSAGE: &str = "The session store failed";
+
+/// The message of a 503 for a run whose ending the session store refused.
+const ENDING_UNAVAILABLE_MESSAGE: &str =
+    "The session store is not taking writes, so this run's ending is not recorded";
+
+/// The response to a run whose ending the session store refused, before
+/// its `Started` or after.
+fn ending_unavailable_response() -> Response {
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        ENDING_UNAVAILABLE_MESSAGE,
+        "service_unavailable",
+    )
+}
 
 /// The response to a write the session store refused, with a message that
 /// names no store error: a 503 when a later try can land, and a 500 when
@@ -5124,11 +5169,11 @@ url = "{uri}/mcp"
         }
 
         /// A run whose preparation fails, and whose `Failed` ending the store
-        /// gives up, settles before `Started` with no ending on the record.
-        /// The request gets a 500 with the store's generic message, streaming
-        /// or not.
+        /// refuses for good, ends before `Started` with its ending
+        /// unavailable. The request gets the 503 a request whose run's
+        /// ending is unavailable after `Started` gets, streaming or not.
         #[tokio::test]
-        async fn an_ending_given_up_before_the_start_is_500_with_the_store_message() {
+        async fn an_ending_refused_for_good_before_the_start_is_503() {
             for stream in [true, false] {
                 let state = state_refusing_with_agents(run_failed, request_failed(), |_, run| {
                     failing_to_prepare(run)
@@ -5136,19 +5181,25 @@ url = "{uri}/mcp"
 
                 let (status, message, kind) =
                     refusal(in_time(send(&state, chat(None, stream))).await).await;
-                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "stream={stream}");
-                assert_eq!(kind, "internal_error", "stream={stream}");
-                assert_eq!(message, "The session store failed", "stream={stream}");
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "stream={stream}");
+                assert_eq!(kind, "service_unavailable", "stream={stream}");
+                assert_eq!(
+                    message,
+                    super::super::ENDING_UNAVAILABLE_MESSAGE,
+                    "stream={stream}"
+                );
                 state.runtime.drain(Duration::ZERO).await;
             }
         }
 
-        /// A start that reads its run only after the run's ending was given
-        /// up, before `Started`, when the session is closed, is refused by
-        /// the store, with no refusal to name. Its reader attached before
-        /// the run, since a closed session takes no attach.
+        /// A start that reads its run only after the store refused the run's
+        /// ending for good, before `Started`, when the session is closed, is
+        /// answered with its ending unavailable, with that refusal. Its
+        /// reader attached before the run, since a closed session takes no
+        /// attach.
         #[tokio::test]
-        async fn a_start_that_comes_after_a_given_up_ending_is_refused_by_the_store() {
+        async fn a_start_that_comes_after_an_ending_refused_for_good_answers_its_ending_unavailable()
+         {
             let state = state_refusing_with_agents(run_failed, request_failed(), |_, run| {
                 failing_to_prepare(run)
             });
@@ -5177,8 +5228,10 @@ url = "{uri}/mcp"
             .expect("the start is answered");
 
             match answer {
-                Err(super::super::StartChatError::StoreRefusedStart { refusal: None }) => {}
-                other => panic!("not refused by the store: {other:?}"),
+                Err(super::super::StartChatError::EndingUnavailable { refusal }) => {
+                    assert_eq!(refusal, request_failed());
+                }
+                other => panic!("not answered as an ending the store refused: {other:?}"),
             }
         }
 
@@ -5400,29 +5453,33 @@ url = "{uri}/mcp"
             }
         }
 
-        /// A closing reading the store refuses for good is given up, and the
-        /// run's terminal event is still recorded, so both bodies end as
-        /// they would with nothing refused.
+        /// A run's closing reading or terminal event that the store refuses
+        /// for good leaves the run's ending unavailable: a streaming body
+        /// ends with the chunk that names the store after the answer, and a
+        /// non-streaming request gets a 503.
         #[tokio::test]
-        async fn a_closing_reading_given_up_still_answers_normally() {
-            for stream in [true, false] {
-                let state =
-                    state_refusing_with_agents(usage_reading, request_failed(), |_, run| {
+        async fn an_ending_refused_for_good_after_the_start_is_the_store_chunk_or_503() {
+            let refused_writes: [fn(&SessionEventPayload) -> bool; 2] = [usage_reading, run_ending];
+            for refused in refused_writes {
+                for stream in [true, false] {
+                    let state = state_refusing_with_agents(refused, request_failed(), |_, run| {
                         saying_hello(run)
                     });
 
-                let response = in_time(send(&state, chat(None, stream))).await;
-                assert_eq!(response.status(), StatusCode::OK, "stream={stream}");
-                let body = in_time(body_text(response)).await;
-                if stream {
-                    assert_eq!(streamed_content(&body), "Hello", "{body}");
-                    assert!(body.contains("\"finish_reason\":\"stop\""), "{body}");
-                    assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
-                } else {
-                    let body: Value = serde_json::from_str(&body).expect("JSON");
-                    assert_eq!(body["choices"][0]["message"]["content"], "Hello");
+                    let response = in_time(send(&state, chat(None, stream))).await;
+                    if stream {
+                        assert_eq!(response.status(), StatusCode::OK);
+                        let body = in_time(body_text(response)).await;
+                        assert_eq!(streamed_content(&body), format!("Hello{STORE_CHUNK}"));
+                        assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+                    } else {
+                        let (status, message, kind) = refusal(response).await;
+                        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+                        assert_eq!(kind, "service_unavailable");
+                        assert_eq!(message, super::super::ENDING_UNAVAILABLE_MESSAGE);
+                    }
+                    state.runtime.drain(Duration::ZERO).await;
                 }
-                state.runtime.drain(Duration::ZERO).await;
             }
         }
 

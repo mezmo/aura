@@ -5,7 +5,7 @@
 //! else writes them.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use aura_events::run::{CancelCause, LifecycleEvent, Liveness, ObserverId, SessionEventPayload};
@@ -251,12 +251,20 @@ pub(crate) struct RunRecord {
     /// The run's usage so far, summed over every model turn.
     usage_so_far: OnceLock<UsageState>,
     facts: watch::Sender<Option<RunFacts>>,
+    /// Whether the journal store took the run's `Accepted`.
+    accepted_recorded: watch::Sender<bool>,
     task: Mutex<Option<JoinHandle<()>>>,
     ending: watch::Sender<Ending>,
     /// The run's ending as the run decided it.
-    emitted_ending: watch::Sender<Option<Arc<EmittedEnding>>>,
+    emitted_ending: SingleAssignment<EmittedEnding>,
+    /// How many events of the run's emitted ending the journal has taken or
+    /// given up, from the first.
+    ending_events_written: AtomicUsize,
     /// The journal store's refusal that stopped the run.
-    refusal_that_stopped_run: watch::Sender<Option<Arc<RefusalThatStoppedRun>>>,
+    refusal_that_stopped_run: SingleAssignment<RefusalThatStoppedRun>,
+    /// The journal store's refusal, which no later try can pass, of an event
+    /// of the run's ending.
+    refusal_of_ending: SingleAssignment<RefusalOfEnding>,
     /// The oldest holder of the session's claim that refused the run's
     /// `Accepted`.
     claimant_that_refused_run: OnceLock<ObserverId>,
@@ -268,6 +276,44 @@ pub(crate) struct RunRecord {
     activity: watch::Sender<u64>,
     /// Whether the run has left its session's runs.
     released: AtomicBool,
+    /// Whether the run's completion has begun.
+    completed: AtomicBool,
+}
+
+/// A value assigned at most once, which watchers see once it is.
+pub(crate) struct SingleAssignment<T>(watch::Sender<Option<Arc<T>>>);
+
+impl<T> SingleAssignment<T> {
+    fn new() -> Self {
+        Self(watch::Sender::new(None))
+    }
+
+    /// Assigns the given value and wakes whoever watches, unless a value
+    /// was assigned before. The first value stands, and a later one is
+    /// handed back refused.
+    pub(crate) fn assign(&self, value: T) -> Result<(), T> {
+        let mut refused = None;
+        let mut value = Some(value);
+        self.0.send_if_modified(|assigned| {
+            if assigned.is_some() {
+                refused = value.take();
+                return false;
+            }
+            *assigned = value.take().map(Arc::new);
+            true
+        });
+        refused.map_or(Ok(()), Err)
+    }
+
+    /// The assigned value, or `None` before one is.
+    pub(crate) fn get(&self) -> Option<Arc<T>> {
+        self.0.borrow().as_ref().map(Arc::clone)
+    }
+
+    /// A receiver that sees the assignment.
+    pub(crate) fn watch(&self) -> watch::Receiver<Option<Arc<T>>> {
+        self.0.subscribe()
+    }
 }
 
 /// A run's ending as the run decided it.
@@ -285,6 +331,14 @@ pub(crate) struct RefusalThatStoppedRun {
     pub(crate) newest_recorded_number: Option<SequenceNumber>,
     /// What the refused write was.
     pub(crate) kind: JournalEventKind,
+}
+
+/// The journal store's refusal, which no later try can pass, of an event of
+/// a run's ending.
+pub(crate) struct RefusalOfEnding {
+    pub(crate) refusal: SessionStoreError,
+    /// The newest number the session's journal had given.
+    pub(crate) newest_recorded_number: Option<SequenceNumber>,
 }
 
 /// Follows one run's activity.
@@ -422,16 +476,26 @@ impl RunRecord {
             counters: OnceLock::new(),
             usage_so_far: OnceLock::new(),
             facts: watch::Sender::new(None),
+            accepted_recorded: watch::Sender::new(false),
             task: Mutex::new(None),
             ending: watch::Sender::new(Ending::Unclaimed),
-            emitted_ending: watch::Sender::new(None),
-            refusal_that_stopped_run: watch::Sender::new(None),
+            emitted_ending: SingleAssignment::new(),
+            ending_events_written: AtomicUsize::new(0),
+            refusal_that_stopped_run: SingleAssignment::new(),
+            refusal_of_ending: SingleAssignment::new(),
             claimant_that_refused_run: OnceLock::new(),
             journal_refusals,
             context: Mutex::new(None),
             activity: watch::Sender::new(0),
             released: AtomicBool::new(false),
+            completed: AtomicBool::new(false),
         }
+    }
+
+    /// Marks the run's completion as begun, and returns whether this call
+    /// did. Only the first call does.
+    pub(super) fn mark_completed(&self) -> bool {
+        !self.completed.swap(true, Ordering::AcqRel)
     }
 
     /// Marks the run as having left its session's runs, and returns whether
@@ -508,9 +572,32 @@ impl RunRecord {
 
     /// Sets the run's facts to the given ones and wakes whoever watches
     /// them. Only the journal's projection calls this, with the fold of the
-    /// run's events.
+    /// run's events. Facts come only from a journaled `Accepted`, so the
+    /// run's `Accepted` is noted as recorded too (see
+    /// [`note_accepted_recorded`](Self::note_accepted_recorded)).
     pub(super) fn publish_facts(&self, facts: RunFacts) {
         self.facts.send_replace(Some(facts));
+        self.note_accepted_recorded();
+    }
+
+    /// Notes that the journal store took the run's `Accepted`, and wakes
+    /// whoever waits for the run's acceptance. The journal's own path calls
+    /// it, inside the `Accepted`'s append and under the journal's lock, so
+    /// no run task is needed: [`publish_facts`](Self::publish_facts) when
+    /// the projection gives the run facts, `RunProjection` when it cannot
+    /// build facts from the event, and `RuntimeProjection::panicked` when
+    /// the projection panicked.
+    pub(super) fn note_accepted_recorded(&self) {
+        self.accepted_recorded.send_if_modified(|recorded| {
+            let newly = !*recorded;
+            *recorded = true;
+            newly
+        });
+    }
+
+    /// Whether the journal store took the run's `Accepted`.
+    pub(super) fn is_accepted_recorded(&self) -> bool {
+        *self.accepted_recorded.borrow()
     }
 
     /// Waits until the run has facts that pass the given test, or the run
@@ -533,16 +620,24 @@ impl RunRecord {
 
     /// Waits until the run is accepted or never will be, and returns which.
     ///
-    /// A run is accepted once it has facts. Only the journal's projection
-    /// gives a run facts, from its journaled `Accepted`. A run that settles
-    /// without facts was never accepted, and a run that has facts by the
-    /// time it settles counts as accepted.
+    /// A run is accepted once the journal store has taken its `Accepted`
+    /// (see [`note_accepted_recorded`](Self::note_accepted_recorded)),
+    /// whether or not the journal's projection then gave it facts. A run
+    /// that settles without that was never accepted, and a run accepted by
+    /// the time it settles counts as accepted.
     pub(super) async fn wait_for_acceptance(&self) -> Acceptance {
-        self.wait_for_facts_or_settling(|_| true).await;
-        if self.facts.borrow().is_some() {
-            return Acceptance::Accepted;
+        let mut accepted_recorded = self.accepted_recorded.subscribe();
+        tokio::select! {
+            // The record owns the sender, so the wait cannot fail while it
+            // runs.
+            _ = accepted_recorded.wait_for(|recorded| *recorded) => {}
+            () = self.settled() => {}
         }
-        Acceptance::Never
+        if self.is_accepted_recorded() {
+            Acceptance::Accepted
+        } else {
+            Acceptance::Never
+        }
     }
 
     /// Keeps the run's two sets of usage counters: the ones its agent writes
@@ -724,35 +819,70 @@ impl RunRecord {
     }
 
     /// Sets the run's emitted ending to the given one and wakes whoever
-    /// watches it.
-    pub(super) fn set_emitted_ending(&self, ending: EmittedEnding) {
-        self.emitted_ending.send_replace(Some(Arc::new(ending)));
+    /// watches it. A run decides its ending once: a second ending is handed
+    /// back refused, and the first stands.
+    pub(super) fn set_emitted_ending(&self, ending: EmittedEnding) -> Result<(), EmittedEnding> {
+        self.emitted_ending.assign(ending)
     }
 
     /// The run's ending as the run decided it, or `None` before it decides.
     pub(super) fn emitted_ending(&self) -> Option<Arc<EmittedEnding>> {
-        self.emitted_ending.borrow().as_ref().map(Arc::clone)
+        self.emitted_ending.get()
     }
 
-    /// A receiver that sees every change to the run's emitted ending.
+    /// A receiver that sees the run's emitted ending once it is decided.
     pub(super) fn watch_emitted_ending(&self) -> watch::Receiver<Option<Arc<EmittedEnding>>> {
-        self.emitted_ending.subscribe()
+        self.emitted_ending.watch()
+    }
+
+    /// How many events of the run's emitted ending the journal has taken or
+    /// given up, from the first.
+    pub(super) fn ending_events_written(&self) -> usize {
+        self.ending_events_written.load(Ordering::Acquire)
+    }
+
+    /// Counts one more event of the run's emitted ending as taken or given
+    /// up by the journal.
+    pub(super) fn note_ending_event_written(&self) {
+        self.ending_events_written.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Sets the refusal that stopped the run to the given one and wakes
-    /// whoever watches it.
-    pub(super) fn set_refusal_that_stopped_run(&self, refusal: RefusalThatStoppedRun) {
-        self.refusal_that_stopped_run
-            .send_replace(Some(Arc::new(refusal)));
+    /// whoever watches it. A run is stopped by one refusal: a later one is
+    /// handed back refused, and the first stands.
+    pub(super) fn set_refusal_that_stopped_run(
+        &self,
+        refusal: RefusalThatStoppedRun,
+    ) -> Result<(), RefusalThatStoppedRun> {
+        self.refusal_that_stopped_run.assign(refusal)
     }
 
     /// The journal store's refusal that stopped the run, or `None` while
     /// none has.
     pub(super) fn refusal_that_stopped_run(&self) -> Option<Arc<RefusalThatStoppedRun>> {
-        self.refusal_that_stopped_run
-            .borrow()
-            .as_ref()
-            .map(Arc::clone)
+        self.refusal_that_stopped_run.get()
+    }
+
+    /// Sets the refusal of an event of the run's ending to the given one and
+    /// wakes whoever watches it. The first such refusal is the one kept, and
+    /// a later one is handed back refused.
+    pub(super) fn set_refusal_of_ending(
+        &self,
+        refusal: RefusalOfEnding,
+    ) -> Result<(), RefusalOfEnding> {
+        self.refusal_of_ending.assign(refusal)
+    }
+
+    /// The journal store's refusal, which no later try can pass, of an
+    /// event of the run's ending, or `None` while there is none.
+    pub(super) fn refusal_of_ending(&self) -> Option<Arc<RefusalOfEnding>> {
+        self.refusal_of_ending.get()
+    }
+
+    /// A receiver that sees the refusal of an event of the run's ending once
+    /// there is one.
+    pub(super) fn watch_refusal_of_ending(&self) -> watch::Receiver<Option<Arc<RefusalOfEnding>>> {
+        self.refusal_of_ending.watch()
     }
 
     /// Keeps the given observer as the oldest holder of the session's claim
@@ -767,12 +897,12 @@ impl RunRecord {
         self.claimant_that_refused_run.get()
     }
 
-    /// A receiver that sees every change to the refusal that stopped the
-    /// run.
+    /// A receiver that sees the refusal that stopped the run once there is
+    /// one.
     pub(super) fn watch_refusal_that_stopped_run(
         &self,
     ) -> watch::Receiver<Option<Arc<RefusalThatStoppedRun>>> {
-        self.refusal_that_stopped_run.subscribe()
+        self.refusal_that_stopped_run.watch()
     }
 
     /// Aborts the run's task, whatever it is doing.

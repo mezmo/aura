@@ -13,14 +13,14 @@ use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 
 use aura_events::SessionId;
-use aura_events::run::{SessionEvent, SessionEventPayload};
+use aura_events::run::{LifecycleEvent, SessionEvent, SessionEventPayload};
 use futures::Stream;
 use tokio::sync::broadcast;
 
 use crate::journal::{EmittedEvent, JournalProjection};
 use crate::session_store::SessionStoreError;
 
-use super::Shared;
+use super::{ClosedSessionCause, Shared};
 
 use super::observe::ObserverProjection;
 use super::projection::RunProjection;
@@ -51,12 +51,12 @@ impl BroadcastEvents {
     /// Reads the given receiver until its broadcast closes. A reader that
     /// falls behind is told how many events it missed, and goes on from the
     /// oldest event the broadcast still has.
-    fn new(receiver: broadcast::Receiver<Arc<SessionEvent>>) -> Self {
+    fn new(receiver: broadcast::Receiver<BroadcastItem>) -> Self {
         Self(Box::pin(futures::stream::unfold(
             receiver,
             |mut receiver| async move {
                 let item = match receiver.recv().await {
-                    Ok(event) => BroadcastItem::Event(event),
+                    Ok(item) => item,
                     Err(broadcast::error::RecvError::Lagged(missed_events)) => {
                         BroadcastItem::ReaderFellBehind { missed_events }
                     }
@@ -80,9 +80,9 @@ impl Stream for BroadcastEvents {
 #[derive(Clone)]
 pub(super) struct Broadcasts {
     /// Every lifecycle event, with or without a run id.
-    lifecycle: broadcast::Sender<Arc<SessionEvent>>,
+    lifecycle: broadcast::Sender<BroadcastItem>,
     /// Every event that has a run id.
-    run_events: broadcast::Sender<Arc<SessionEvent>>,
+    run_events: broadcast::Sender<BroadcastItem>,
     /// How many agent events have been copied to be sent.
     #[cfg(test)]
     pub(super) agent_events_copied: Arc<std::sync::atomic::AtomicUsize>,
@@ -127,11 +127,23 @@ impl Broadcasts {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         if to_run_readers {
-            let _ = self.run_events.send(Arc::clone(&event));
+            let _ = self
+                .run_events
+                .send(BroadcastItem::Event(Arc::clone(&event)));
         }
         if is_lifecycle {
-            let _ = self.lifecycle.send(event);
+            let _ = self.lifecycle.send(BroadcastItem::Event(event));
         }
+    }
+
+    /// Tells every reader of both broadcasts that it missed one event: one
+    /// a session's journal recorded, and whose projection panicked before
+    /// the event was sent. The reader then lists again. Having no reader is
+    /// not an error.
+    fn send_missed_event(&self) {
+        let missed = BroadcastItem::ReaderFellBehind { missed_events: 1 };
+        let _ = self.run_events.send(missed.clone());
+        let _ = self.lifecycle.send(missed);
     }
 }
 
@@ -193,8 +205,34 @@ impl JournalProjection for RuntimeProjection {
     /// `Shared::end_ownership`).
     fn fenced(&self, session: &SessionId, conflict: &SessionStoreError) {
         if let Some(shared) = self.shared.upgrade() {
-            shared.end_ownership(session, conflict);
+            shared.end_ownership(session, ClosedSessionCause::OwnershipLost(conflict.clone()));
         }
+    }
+
+    /// Ends this process's ownership of the event's session (see
+    /// `Shared::end_ownership`), since its line of runs, its runs' facts
+    /// and the broadcasts may not hold the event, and then tells every
+    /// reader of the broadcasts that it missed an event, so it lists again.
+    ///
+    /// A run's `Accepted` is first noted on the run's record as recorded
+    /// (see `RunRecord::note_accepted_recorded`), since the run may then
+    /// have no facts to show it. This runs inside the append, under the
+    /// journal's lock, so whoever waits for the earlier appends, as a
+    /// drain's ending of an aborted run does, finds it noted.
+    fn panicked(&self, event: &SessionEvent) {
+        if let Some(shared) = self.shared.upgrade() {
+            if let Some(run_id) = event.run_id
+                && matches!(
+                    event.payload,
+                    SessionEventPayload::Lifecycle(LifecycleEvent::Accepted { .. })
+                )
+                && let Some(record) = shared.run(&run_id)
+            {
+                record.note_accepted_recorded();
+            }
+            shared.end_ownership(&event.session_id, ClosedSessionCause::ProjectionPanicked);
+        }
+        self.broadcasts.send_missed_event();
     }
 }
 
@@ -224,7 +262,7 @@ mod tests {
         let sender = broadcast::Sender::new(2);
         let mut events = BroadcastEvents::new(sender.subscribe());
         for number in 1..=5 {
-            sender.send(event(number)).unwrap();
+            sender.send(BroadcastItem::Event(event(number))).unwrap();
         }
 
         match events.next().await {
@@ -244,7 +282,7 @@ mod tests {
     /// The stream ends once every sender is gone.
     #[tokio::test]
     async fn the_stream_ends_when_the_broadcast_closes() {
-        let sender = broadcast::Sender::<Arc<SessionEvent>>::new(2);
+        let sender = broadcast::Sender::<BroadcastItem>::new(2);
         let mut events = BroadcastEvents::new(sender.subscribe());
         drop(sender);
         assert!(events.next().await.is_none());

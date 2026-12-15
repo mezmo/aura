@@ -157,6 +157,8 @@ impl super::Shared {
         };
         let mut state = session.lock();
         drop(sessions);
+        #[cfg(test)]
+        self.panic_if_asked_folding(event);
         state.queue.apply(event);
     }
 }

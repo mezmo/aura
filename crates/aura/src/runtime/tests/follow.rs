@@ -186,6 +186,7 @@ fn shape(items: &[FollowedRunItem]) -> Vec<String> {
             }
             FollowedRunItem::StoppedByRefusal(_) => "stopped by refusal".to_owned(),
             FollowedRunItem::EndingGivenUp => "ending given up".to_owned(),
+            FollowedRunItem::EndingUnavailable(_) => "ending unavailable".to_owned(),
         })
         .collect()
 }
@@ -825,13 +826,12 @@ async fn a_follower_far_behind_gives_every_recorded_event_before_the_ending_give
     );
 }
 
-/// A closing reading the store refuses for good is given up, and the
-/// terminal event is still written. A follower that hears the refusal
-/// neither falls back to the emitted ending nor ends as given up: it waits
-/// for the terminal event, held at a gate, and ends at it once it is
-/// recorded.
+/// A closing reading the store refuses for good leaves the run's ending
+/// unavailable: the follower ends with word of it after the recorded events
+/// before the refusal, without waiting for the terminal event, held at a
+/// gate.
 #[tokio::test(start_paused = true)]
-async fn a_closing_reading_given_up_still_ends_the_followed_run_at_its_recorded_ending() {
+async fn a_closing_reading_refused_for_good_ends_the_follower_as_unavailable() {
     let gate = Arc::new(Notify::new());
     let (h, refusing) = harness_holding_and_refusing(
         TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]),
@@ -854,22 +854,13 @@ async fn a_closing_reading_given_up_still_ends_the_followed_run_at_its_recorded_
     })
     .await;
     // Lets the run's task reach its closing reading's append, held at the
-    // gate, and the follower start to listen for refused tries.
+    // gate.
     tokio::time::sleep(Duration::from_millis(1)).await;
 
     gate.notify_one();
-    eventually("the store refused the closing reading", || {
-        refusing.refusals_made() == 1
-    })
-    .await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert!(
-        !followed.is_finished(),
-        "the follower waits for the terminal event"
-    );
-    gate.notify_one();
-
     let items = followed.await.unwrap();
+
+    assert_eq!(refusing.refusals_made(), 1);
     assert_eq!(
         shape(&items),
         [
@@ -877,7 +868,111 @@ async fn a_closing_reading_given_up_still_ends_the_followed_run_at_its_recorded_
             "accepted",
             "started",
             "session_info",
-            "finished"
+            "ending unavailable"
+        ]
+    );
+    match items.last() {
+        Some(FollowedRunItem::EndingUnavailable(refusal)) => {
+            assert!(!refusal.can_land_later(), "{refusal}");
+        }
+        other => panic!("not the ending unavailable: {other:?}"),
+    }
+    gate.notify_one();
+}
+
+/// A terminal event the store refuses for good, when the journal is not
+/// fenced (two writers detected), leaves the run's ending unavailable: the
+/// follower ends with word of it after the closing reading recorded before
+/// it.
+#[tokio::test(start_paused = true)]
+async fn a_terminal_event_refused_for_good_ends_the_follower_as_unavailable() {
+    let (h, refusing) = harness_refusing(
+        TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]),
+        run_ending,
+        Refusal::FailedRequest,
+    );
+    let watching = h
+        .runtime
+        .attach(&session("s1"), Attach::collecting())
+        .await
+        .unwrap();
+    refusing.arm(1);
+    let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
+
+    let items = read_to_end(h.runtime.follow_run(&run, watching)).await;
+
+    assert_eq!(
+        shape(&items),
+        [
+            "observer_attached",
+            "accepted",
+            "started",
+            "session_info",
+            "usage",
+            "ending unavailable"
+        ]
+    );
+}
+
+/// A follower that wakes to the refusal of its run's ending and to the
+/// run's recorded terminal event at once does not give the terminal event:
+/// an entry past the refusal's number is held back, as for a refusal that
+/// stopped the run, and the follower ends with the ending unavailable.
+#[tokio::test(start_paused = true)]
+async fn a_recorded_ending_ready_with_its_refusal_does_not_end_the_follower_normally() {
+    let gate = Arc::new(Notify::new());
+    let (h, refusing) = harness_holding_and_refusing(
+        TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]),
+        usage_reading,
+        &gate,
+        usage_reading,
+        Refusal::FailedRequest,
+    );
+    let watching = h
+        .runtime
+        .attach(&session("s1"), Attach::collecting())
+        .await
+        .unwrap();
+    refusing.arm(1);
+    let run = h.runtime.start(on_session("s1", "q")).await.unwrap();
+    let mut followed = h.runtime.follow_run(&run, watching);
+    let mut read = Vec::new();
+    loop {
+        let item = tokio::time::timeout(PATIENCE, followed.next())
+            .await
+            .expect("an item arrives in time")
+            .expect("the follower goes on");
+        let opened = shape(std::slice::from_ref(&item)) == ["session_info"];
+        read.push(item);
+        if opened {
+            break;
+        }
+    }
+    // The follower waits, with nothing ready, while the closing reading is
+    // held at the gate.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1), followed.next())
+            .await
+            .is_err()
+    );
+
+    gate.notify_one();
+    h.ended(run).await;
+    assert!(record_of(&h, run).refusal_of_ending().is_some());
+    assert_eq!(
+        kind(h.journal(&session("s1")).await.last().unwrap()),
+        "finished"
+    );
+    read.extend(read_to_end(followed).await);
+
+    assert_eq!(
+        shape(&read),
+        [
+            "observer_attached",
+            "accepted",
+            "started",
+            "session_info",
+            "ending unavailable"
         ]
     );
 }
@@ -1527,14 +1622,22 @@ async fn an_abandoned_runs_emitted_ending_is_kept_on_its_record() {
     assert_eq!(emitted, [terminal.id]);
 }
 
-/// A run whose ending panics keeps the `Failed` ending written for it on
-/// its record, in place of the ending it had decided.
+/// A run whose ending panics while it is written keeps the ending it
+/// decided on its record, and that ending is the one written: each event
+/// once, in order, with the id, time and payload the run decided it with,
+/// what it billed included.
 #[tokio::test(start_paused = true)]
-async fn a_failed_ending_after_a_panic_replaces_the_emitted_ending_on_the_record() {
+async fn a_panic_while_the_ending_is_written_keeps_the_emitted_ending_on_the_record() {
     let runs = Arc::new(InMemoryRunStore::new());
     let journals = Arc::new(InMemoryJournalStore::new());
     let h = harness_with(
-        TestPreparer::new(&["a"], vec![Prepared::Fake(Vec::new())]),
+        TestPreparer::new(
+            &["a"],
+            vec![Prepared::Described(Fake::single(vec![Step::Bill {
+                prompt: 100,
+                completion: 10,
+            }]))],
+        ),
         DEFAULT_RETENTION,
         Arc::clone(&runs) as Arc<dyn RunStore>,
         runs,
@@ -1548,13 +1651,48 @@ async fn a_failed_ending_after_a_panic_replaces_the_emitted_ending_on_the_record
         .emitted_ending()
         .expect("the run's ending is on its record");
     let recorded = h.journal(&session("s1")).await;
-    let terminal = recorded.last().expect("the failed ending was written");
-    match &terminal.payload {
-        SessionEventPayload::Lifecycle(LifecycleEvent::Failed { error, .. }) => {
-            assert!(error.contains("ending the run panicked"), "{error}");
-        }
-        other => panic!("not Failed: {other:?}"),
+    let decided: Vec<_> = ending
+        .events
+        .iter()
+        .map(|event| {
+            (
+                event.id,
+                event.at,
+                serde_json::to_value(&event.payload).unwrap(),
+            )
+        })
+        .collect();
+    let written: Vec<_> = recorded[recorded.len() - decided.len()..]
+        .iter()
+        .map(|event| {
+            (
+                event.id,
+                event.at,
+                serde_json::to_value(&event.payload).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(written, decided);
+    let mut ids: Vec<_> = recorded.iter().map(|event| event.id).collect();
+    ids.sort_unstable_by_key(ToString::to_string);
+    ids.dedup();
+    assert_eq!(ids.len(), recorded.len(), "no event is recorded twice");
+    assert_eq!(
+        kinds(&recorded[recorded.len() - decided.len()..]),
+        ["usage", "context_usage", "finished"]
+    );
+    let billed = tokens(100, 10);
+    match &recorded[recorded.len() - decided.len()].payload {
+        SessionEventPayload::Agent(AgentEvent {
+            payload: AgentEventPayload::Usage { usage, .. },
+            ..
+        }) => assert_eq!(*usage, billed),
+        other => panic!("not the closing Usage reading: {other:?}"),
     }
-    let emitted: Vec<_> = ending.events.iter().map(|event| event.id).collect();
-    assert_eq!(emitted, [terminal.id]);
+    match &recorded.last().unwrap().payload {
+        SessionEventPayload::Lifecycle(LifecycleEvent::Finished { usage }) => {
+            assert_eq!(*usage, billed);
+        }
+        other => panic!("not Finished: {other:?}"),
+    }
 }
