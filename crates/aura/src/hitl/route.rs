@@ -692,7 +692,7 @@ impl WebhookClient {
 }
 
 impl WebhookClient {
-    /// GET the webhook URL with `decision_id` as its only query, once a second,
+    /// GET the webhook URL with `decision_id` added to its query, once a second,
     /// until it answers other than 207 or `deadline` passes.
     ///
     /// Compatibility holdover, not the design: Aura does not truly park a run
@@ -707,8 +707,16 @@ impl WebhookClient {
     ) -> Result<WebhookReply, ApprovalError> {
         let mut url = reqwest::Url::parse(self.url.as_str())
             .map_err(|e| ApprovalError::Transport(e.to_string()))?;
+        // The receiver may route or authorize by the configured query, so keep
+        // it. `response_type` is for the POST alone.
+        let configured_query: Vec<(String, String)> = url
+            .query_pairs()
+            .filter(|(name, _)| name != "response_type" && name != "decision_id")
+            .map(|(name, value)| (name.into_owned(), value.into_owned()))
+            .collect();
         url.query_pairs_mut()
             .clear()
+            .extend_pairs(configured_query)
             .append_pair("decision_id", decision_id);
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -2896,6 +2904,17 @@ mod tests {
     /// as pending; the status lookup then has the decision.
     #[tokio::test]
     async fn webhook_pending_answer_is_rechecked_by_decision_id() {
+        let (lookup, decision_id) = captured_pending_lookup("/authorize?response_type=sync").await;
+        assert!(
+            lookup.starts_with(&format!("GET /authorize?decision_id={decision_id} ")),
+            "status lookup by decision id, got: {lookup}"
+        );
+    }
+
+    /// Send one unsigned approval to a receiver at `path` that answers the POST
+    /// with 207 and approves on the status lookup. Returns the captured lookup
+    /// and the request's decision id.
+    async fn captured_pending_lookup(path: &str) -> (String, String) {
         use tokio::io::AsyncWriteExt;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2922,10 +2941,7 @@ mod tests {
 
         let client = super::WebhookClient::new(
             super::build_webhook_client(),
-            aura_config::WebhookUrl::new(format!(
-                "http://127.0.0.1:{port}/authorize?response_type=sync"
-            ))
-            .unwrap(),
+            aura_config::WebhookUrl::new(format!("http://127.0.0.1:{port}{path}")).unwrap(),
         );
         let route = super::DecisionRoute::Webhook {
             client,
@@ -2942,9 +2958,23 @@ mod tests {
         );
         let _post = rx.recv().await.unwrap();
         let lookup = rx.recv().await.unwrap();
+        (lookup, decision_id)
+    }
+
+    /// The lookup needs the query the receiver routes or authorizes by.
+    /// `response_type` is for the POST alone, and a configured `decision_id`
+    /// would name another request.
+    #[tokio::test]
+    async fn webhook_pending_lookup_keeps_the_configured_query() {
+        let (lookup, decision_id) = captured_pending_lookup(
+            "/authorize?tenant=a&response_type=sync&decision_id=other&token=b%26c",
+        )
+        .await;
         assert!(
-            lookup.starts_with(&format!("GET /authorize?decision_id={decision_id} ")),
-            "status lookup by decision id, got: {lookup}"
+            lookup.starts_with(&format!(
+                "GET /authorize?tenant=a&token=b%26c&decision_id={decision_id} "
+            )),
+            "got: {lookup}"
         );
     }
 
