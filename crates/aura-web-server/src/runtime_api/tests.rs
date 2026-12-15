@@ -901,6 +901,20 @@ async fn post_start(state: &Arc<AppState>, body: &Value) -> Response {
     post_start_with(state, Some("application/json"), &body.to_string()).await
 }
 
+/// `POST /aura/runs` with the given body, sent as JSON through every layer
+/// the server puts in front of its routes.
+async fn post_start_through_the_server(state: &Arc<AppState>, body: &Value) -> Response {
+    crate::server::api_router(state, true)
+        .oneshot(
+            Request::post("/aura/runs")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("a request"),
+        )
+        .await
+        .expect("the server answers")
+}
+
 /// `POST /aura/runs` with the given text as the body and the given
 /// content type (`None` sends no content type).
 async fn post_start_with(
@@ -8621,5 +8635,687 @@ mod event_type_filters {
         // for one before checking that none was written.
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(newest().await, before, "nothing was written to the session");
+    }
+}
+
+/// `GET /aura/runtime`: what the runtime tells an operator.
+mod runtime_stream {
+    use aura_events::run::SessionEvent;
+
+    use super::lifecycle_stream::get_stream;
+    use super::*;
+
+    /// The store's own words, which no message may carry.
+    const STORE_TEXT: &str = "disk on fire";
+    /// A prompt sent in a bad body, which no message may carry.
+    const SECRET_PROMPT: &str = "the launch codes are 0000";
+
+    /// A journal store that refuses every append, with a lasting refusal in
+    /// the store's own words, while it is set to refuse.
+    struct RefusingWhenSet {
+        inner: InMemoryJournalStore,
+        refusing: std::sync::atomic::AtomicBool,
+    }
+
+    impl RefusingWhenSet {
+        fn refuse_from_now(&self) {
+            self.refusing.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl JournalStore for RefusingWhenSet {
+        async fn append(
+            &self,
+            session: &SessionId,
+            expected: Option<SequenceNumber>,
+            id: SessionEventId,
+            run_id: Option<RunId>,
+            at: Timestamp,
+            payload: SessionEventPayload,
+        ) -> Result<Arc<SessionEvent>, SessionStoreError> {
+            if self.refusing.load(Ordering::SeqCst) {
+                return Err(SessionStoreError::Request {
+                    reason: STORE_TEXT.to_owned(),
+                });
+            }
+            self.inner
+                .append(session, expected, id, run_id, at, payload)
+                .await
+        }
+
+        async fn read(
+            &self,
+            session: &SessionId,
+            from: SequenceNumber,
+            to: SequenceNumber,
+            limit: usize,
+        ) -> Result<Vec<JournalEntry>, SessionStoreError> {
+            self.inner.read(session, from, to, limit).await
+        }
+
+        async fn latest(
+            &self,
+            session: &SessionId,
+        ) -> Result<Option<SequenceNumber>, SessionStoreError> {
+            self.inner.latest(session).await
+        }
+    }
+
+    /// A state over the one agent `AGENT`, each of whose runs waits for a
+    /// permit from the given gate, over a journal store that refuses every
+    /// append once it is set to.
+    fn state_refusing_when_set(gate: &Arc<Semaphore>) -> (Arc<AppState>, Arc<RefusingWhenSet>) {
+        let store = Arc::new(RefusingWhenSet {
+            inner: InMemoryJournalStore::new(),
+            refusing: std::sync::atomic::AtomicBool::new(false),
+        });
+        let gate = Arc::clone(gate);
+        let state = state_over_runtime_stores(
+            vec![config(AGENT)],
+            RuntimeStores {
+                runs: Arc::new(InMemoryRunStore::new()),
+                journals: Arc::clone(&store) as Arc<dyn JournalStore>,
+                skills: Arc::new(InMemorySkillInvocationStore::new()),
+            },
+            move |_, run| gated(&gate, run, "an answer"),
+        );
+        (state, store)
+    }
+
+    /// How long, on the paused clock, a test waits for a journal that
+    /// retries a lasting refusal every 5s to send its fifth try.
+    const RETRY_PATIENCE: Duration = Duration::from_secs(120);
+
+    /// The next message, waiting up to `RETRY_PATIENCE`.
+    async fn next_retried(reader: &mut SseReader) -> SseMessage {
+        tokio::time::timeout(RETRY_PATIENCE, reader.next_unbounded())
+            .await
+            .expect("a message comes in time")
+            .expect("the stream is still open")
+    }
+
+    /// The runtime session `POST /aura/runs` runs on for the given name.
+    fn runtime_session(name: &str) -> Value {
+        json!(SessionId::from_name(session_id(name)).to_string())
+    }
+
+    /// A `start_refused` message with the given fields.
+    fn start_refused(session_id: Value, agent: Value, reason: &str, status: u16) -> SseMessage {
+        SseMessage {
+            event: Some("start_refused".to_owned()),
+            data: json!({
+                "ingress": "runs_api",
+                "session_id": session_id,
+                "agent": agent,
+                "reason": reason,
+                "status": status,
+            }),
+        }
+    }
+
+    /// The route is a stream only: a request that does not ask for one is
+    /// a 406.
+    #[tokio::test]
+    async fn without_the_accept_header_the_route_is_a_406() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        for accept in [
+            None,
+            Some("application/json"),
+            Some("text/event-stream;q=0"),
+        ] {
+            let mut request = Request::get("/aura/runtime");
+            if let Some(accept) = accept {
+                request = request.header("accept", accept);
+            }
+            let response = send(&state, request.body(Body::empty()).expect("a request")).await;
+            let (status, _, kind) = refusal(response).await;
+            assert_eq!(status, StatusCode::NOT_ACCEPTABLE, "{accept:?}");
+            assert_eq!(kind, "invalid_request_error", "{accept:?}");
+        }
+    }
+
+    /// Both filters at once, an empty list, a type the route does not send
+    /// and any other parameter are a 400 that opens nothing.
+    #[tokio::test]
+    async fn a_query_that_does_not_parse_is_a_400() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        for uri in [
+            "/aura/runtime?types=start_refused&skip_types=session_journal_stalled",
+            "/aura/runtime?types=",
+            "/aura/runtime?skip_types=",
+            "/aura/runtime?types=lifecycle",
+            "/aura/runtime?types=start_refused,accepted",
+            "/aura/runtime?agent=solo",
+        ] {
+            let (status, _, kind) = refusal(get_stream(&state, uri).await).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+            assert_eq!(kind, "invalid_request_error", "{uri}");
+        }
+    }
+
+    /// A start `POST /aura/runs` refuses comes on the stream as
+    /// `start_refused` with the status it was answered with: a busy
+    /// session's 409, a bad body's 400 and an unknown agent's 400.
+    #[tokio::test]
+    async fn a_start_post_aura_runs_refuses_comes_as_start_refused() {
+        let stores = Stores::new();
+        let gate = Arc::new(Semaphore::new(0));
+        let state = gated_state(&stores, &gate);
+        let mut reader = SseReader::new(get_stream(&state, "/aura/runtime").await);
+        accepted_summary(
+            post_start_through_the_server(
+                &state,
+                &json!({ "messages": prompt(), "session_id": "s1" }),
+            )
+            .await,
+        )
+        .await;
+
+        let busy = post_start_through_the_server(
+            &state,
+            &json!({ "messages": prompt(), "session_id": "s1" }),
+        )
+        .await;
+        assert_eq!(busy.status(), StatusCode::CONFLICT);
+        let bad_body = post_start_through_the_server(
+            &state,
+            &json!({ "messages": prompt(), "colour": "blue" }),
+        )
+        .await;
+        assert_eq!(bad_body.status(), StatusCode::BAD_REQUEST);
+        let unknown_agent = post_start_through_the_server(
+            &state,
+            &json!({ "messages": prompt(), "agent": "nobody", "session_id": "s2" }),
+        )
+        .await;
+        assert_eq!(unknown_agent.status(), StatusCode::BAD_REQUEST);
+
+        assert_eq!(
+            reader.take(3).await,
+            [
+                start_refused(runtime_session("s1"), json!(AGENT), "session_busy", 409),
+                start_refused(Value::Null, Value::Null, "invalid_request", 400),
+                start_refused(
+                    runtime_session("s2"),
+                    json!("nobody"),
+                    "agent_not_found",
+                    400
+                ),
+            ]
+        );
+        gate.add_permits(1);
+    }
+
+    /// The stream keeps going while the journal store refuses every write:
+    /// a start the store refuses comes as `start_refused`, an event a
+    /// session owes comes as `session_journal_stalled` from its fifth try,
+    /// and heartbeats go on. With `types=start_refused` the stalled journals
+    /// are left out, and the heartbeats are not.
+    #[tokio::test(start_paused = true)]
+    async fn the_stream_keeps_sending_while_the_journal_store_refuses_every_write() {
+        let gate = Arc::new(Semaphore::new(0));
+        let (state, store) = state_refusing_when_set(&gate);
+        let mut every = SseReader::new(get_stream(&state, "/aura/runtime").await);
+        let mut starts_only =
+            SseReader::new(get_stream(&state, "/aura/runtime?types=start_refused").await);
+        let run = run_in(
+            &accepted_summary(
+                post_start_through_the_server(
+                    &state,
+                    &json!({ "messages": prompt(), "session_id": "s1" }),
+                )
+                .await,
+            )
+            .await,
+        );
+        running(&state, run).await;
+
+        store.refuse_from_now();
+        assert!(state.runtime.cancel(&run, CancelCause::External, None));
+        let stalled = next_retried(&mut every).await;
+        assert_eq!(
+            stalled.event.as_deref(),
+            Some("session_journal_stalled"),
+            "{stalled:?}"
+        );
+        assert_eq!(stalled.data["session_id"], runtime_session("s1"));
+        assert_eq!(stalled.data["run_id"], json!(run.to_string()));
+        assert_eq!(stalled.data["event_type"], "stop_requested");
+        assert_eq!(stalled.data["attempt"], 5);
+        assert_eq!(stalled.data["refusal_class"], "request");
+        assert!(stalled.data["event_id"].is_string(), "{stalled:?}");
+
+        let refused = post_start_through_the_server(
+            &state,
+            &json!({ "messages": prompt(), "session_id": "s2" }),
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            starts_only.next().await.expect("the stream is still open"),
+            start_refused(
+                runtime_session("s2"),
+                json!(AGENT),
+                "store_unavailable",
+                500
+            )
+        );
+        starts_only.next_heartbeat().await;
+        loop {
+            let message = next_retried(&mut every).await;
+            if message.event.as_deref() == Some("start_refused") {
+                break;
+            }
+            assert_eq!(
+                message.event.as_deref(),
+                Some("session_journal_stalled"),
+                "{message:?}"
+            );
+        }
+        every.next_heartbeat().await;
+        starts_only.is_quiet_for(Duration::from_secs(60)).await;
+    }
+
+    /// No message carries the store's words or anything a refused body
+    /// held.
+    #[tokio::test(start_paused = true)]
+    async fn no_message_holds_error_text_or_the_request_body() {
+        let gate = Arc::new(Semaphore::new(0));
+        let (state, store) = state_refusing_when_set(&gate);
+        let mut reader = SseReader::new(get_stream(&state, "/aura/runtime").await);
+        let run = run_in(
+            &accepted_summary(
+                post_start_through_the_server(
+                    &state,
+                    &json!({ "messages": prompt(), "session_id": "s1" }),
+                )
+                .await,
+            )
+            .await,
+        );
+        running(&state, run).await;
+        store.refuse_from_now();
+        assert!(state.runtime.cancel(&run, CancelCause::External, None));
+
+        let bad_body = post_start_through_the_server(
+            &state,
+            &json!({
+                "messages": [{ "role": "user", "content": SECRET_PROMPT }],
+                "session_id": SECRET_PROMPT,
+                "agent": 7,
+            }),
+        )
+        .await;
+        assert_eq!(bad_body.status(), StatusCode::BAD_REQUEST);
+        let refused_by_the_store = post_start_through_the_server(
+            &state,
+            &json!({ "messages": [{ "role": "user", "content": SECRET_PROMPT }] }),
+        )
+        .await;
+        assert_eq!(
+            refused_by_the_store.status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let mut messages = reader.take(2).await;
+        messages.push(next_retried(&mut reader).await);
+
+        let kinds: Vec<_> = messages
+            .iter()
+            .map(|message| message.event.clone())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                Some("start_refused".to_owned()),
+                Some("start_refused".to_owned()),
+                Some("session_journal_stalled".to_owned()),
+            ]
+        );
+        for message in &messages {
+            let data = message.data.to_string();
+            assert!(!data.contains(STORE_TEXT), "{data}");
+            assert!(!data.contains("launch codes"), "{data}");
+        }
+    }
+
+    /// With no run going, the stream ends once the server is shutting down,
+    /// with one `stream_closing` message.
+    #[tokio::test]
+    async fn shutdown_ends_the_stream_once_the_runtime_is_idle() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let response = get_stream(&state, "/aura/runtime").await;
+        assert_event_stream(&response);
+        let mut reader = SseReader::new(response);
+        reader.is_quiet_for(Duration::from_millis(100)).await;
+
+        state.shutdown_token.cancel();
+        assert_eq!(
+            reader.rest().await,
+            [stream_closing("server_shutting_down", None)]
+        );
+    }
+}
+
+/// `start_refused` as the server sends it: once for each start endpoint's
+/// answer that refuses a start before its run is admitted, with that
+/// answer's status, through every layer the server puts in front of the
+/// routes.
+mod refused_starts_at_the_server {
+    use aura::runtime::{OperatorEvent, OperatorEvents, OperatorItem, StartRefused};
+    use futures_util::{FutureExt, StreamExt};
+
+    use super::*;
+
+    /// A request to the given state's server, through every layer the
+    /// server puts in front of its routes, with the runtime API on.
+    async fn send_to_server(state: &Arc<AppState>, request: Request<Body>) -> Response {
+        crate::server::api_router(state, true)
+            .oneshot(request)
+            .await
+            .expect("the server answers")
+    }
+
+    /// A `POST` of the given text, as JSON, to the given path of the given
+    /// state's server, with the given headers.
+    async fn post_json(
+        state: &Arc<AppState>,
+        path: &str,
+        body: &str,
+        headers: &[(&str, &str)],
+    ) -> Response {
+        let mut request = Request::post(path).header("content-type", "application/json");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        send_to_server(
+            state,
+            request
+                .body(Body::from(body.to_owned()))
+                .expect("a request"),
+        )
+        .await
+    }
+
+    /// Every refused start the given stream holds now, without waiting.
+    fn refused_starts_sent(events: &mut OperatorEvents) -> Vec<StartRefused> {
+        let mut sent = Vec::new();
+        while let Some(Some(item)) = events.next().now_or_never() {
+            if let OperatorItem::Event(OperatorEvent::StartRefused(refused)) = item {
+                sent.push(refused);
+            }
+        }
+        sent
+    }
+
+    /// Checks that the given answer sent exactly one `start_refused`, from
+    /// the given ingress, with the given reason and the answer's status.
+    fn assert_sent_once(
+        events: &mut OperatorEvents,
+        response: &Response,
+        ingress: &str,
+        reason: &str,
+    ) {
+        let sent = refused_starts_sent(events);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let refused = &sent[0];
+        assert_eq!(refused.ingress.as_str(), ingress, "{refused:?}");
+        assert_eq!(refused.reason.as_str(), reason, "{refused:?}");
+        assert_eq!(refused.status, response.status().as_u16(), "{refused:?}");
+    }
+
+    /// A state with the agents `AGENT` and `other`, each of whose runs
+    /// waits on the given gate, that serves chat completions from the
+    /// runtime.
+    fn chat_state(stores: &Stores, gate: &Arc<Semaphore>) -> Arc<AppState> {
+        let gate = Arc::clone(gate);
+        let mut state = AppState::for_tests(vec![config(AGENT), config("other")]);
+        state.runtime = Arc::new(AgentRuntime::over_agents(
+            Arc::clone(&state.configs),
+            None,
+            stores.for_runtime(),
+            move |_, run| gated(&gate, run, "an answer"),
+        ));
+        state.runtime_chat_completions = true;
+        Arc::new(state)
+    }
+
+    /// `POST /aura/runs`: a body that is not JSON, an unknown agent and a
+    /// busy session each send one `start_refused` with the answer's
+    /// status.
+    #[tokio::test]
+    async fn each_refusal_of_post_aura_runs_is_sent_once_with_its_status() {
+        let stores = Stores::new();
+        let gate = Arc::new(Semaphore::new(0));
+        let state = gated_state(&stores, &gate);
+        let mut events = state.runtime.operator_events();
+        let body = json!({ "messages": prompt(), "session_id": "s1" }).to_string();
+        let first = post_json(&state, "/aura/runs", &body, &[]).await;
+        assert_eq!(first.status(), StatusCode::ACCEPTED);
+        assert_eq!(refused_starts_sent(&mut events), []);
+
+        let not_json = post_json(&state, "/aura/runs", "{not json", &[]).await;
+        assert_sent_once(&mut events, &not_json, "runs_api", "invalid_request");
+
+        let unknown_agent = post_json(
+            &state,
+            "/aura/runs",
+            &json!({ "messages": prompt(), "agent": "nobody" }).to_string(),
+            &[],
+        )
+        .await;
+        assert_sent_once(&mut events, &unknown_agent, "runs_api", "agent_not_found");
+
+        let busy = post_json(&state, "/aura/runs", &body, &[]).await;
+        assert_eq!(busy.status(), StatusCode::CONFLICT);
+        assert_sent_once(&mut events, &busy, "runs_api", "session_busy");
+        gate.add_permits(1);
+    }
+
+    /// During shutdown the server's guard answers a start with a 503 before
+    /// any route reads it, and that is sent as `shutting_down`.
+    #[tokio::test]
+    async fn a_start_the_shutdown_guard_refuses_is_sent_as_shutting_down() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let mut events = state.runtime.operator_events();
+        state.shutdown_token.cancel();
+
+        let refused = post_json(
+            &state,
+            "/aura/runs",
+            &json!({ "messages": prompt() }).to_string(),
+            &[],
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_sent_once(&mut events, &refused, "runs_api", "shutting_down");
+    }
+
+    /// A chat completion on the runtime path that is refused before it
+    /// reaches the runtime is sent with the answer's status: a body that
+    /// is not JSON, no messages, a chat id the runtime cannot hold and a
+    /// model no agent is.
+    #[tokio::test]
+    async fn each_early_refusal_of_a_runtime_chat_completion_is_sent_once_with_its_status() {
+        let stores = Stores::new();
+        let gate = Arc::new(Semaphore::new(0));
+        let state = chat_state(&stores, &gate);
+        let mut events = state.runtime.operator_events();
+        let path = "/v1/chat/completions";
+
+        let not_json = post_json(&state, path, "{not json", &[]).await;
+        assert_eq!(not_json.status(), StatusCode::BAD_REQUEST);
+        assert_sent_once(
+            &mut events,
+            &not_json,
+            "chat_completions",
+            "invalid_request",
+        );
+
+        let no_messages = post_json(
+            &state,
+            path,
+            &json!({ "model": AGENT, "messages": [] }).to_string(),
+            &[],
+        )
+        .await;
+        assert_eq!(no_messages.status(), StatusCode::BAD_REQUEST);
+        assert_sent_once(
+            &mut events,
+            &no_messages,
+            "chat_completions",
+            "invalid_request",
+        );
+
+        let long_chat_id = "c".repeat(SessionId::MAX_CHARS + 1);
+        let bad_chat_id = post_json(
+            &state,
+            path,
+            &json!({ "model": AGENT, "messages": prompt() }).to_string(),
+            &[("x-chat-session-id", &long_chat_id)],
+        )
+        .await;
+        assert_eq!(bad_chat_id.status(), StatusCode::BAD_REQUEST);
+        assert_sent_once(
+            &mut events,
+            &bad_chat_id,
+            "chat_completions",
+            "invalid_request",
+        );
+
+        let unknown_model = post_json(
+            &state,
+            path,
+            &json!({ "model": "nobody", "messages": prompt() }).to_string(),
+            &[],
+        )
+        .await;
+        assert_eq!(unknown_model.status(), StatusCode::NOT_FOUND);
+        assert_sent_once(
+            &mut events,
+            &unknown_model,
+            "chat_completions",
+            "agent_not_found",
+        );
+    }
+
+    /// A start answered with the run an earlier start with its idempotency
+    /// key started is a 200, and sends nothing.
+    #[tokio::test]
+    async fn a_start_answered_with_the_run_its_key_started_sends_nothing() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let mut events = state.runtime.operator_events();
+        let body = json!({ "messages": prompt() }).to_string();
+        let key = [("idempotency-key", "key-1")];
+
+        let first = post_json(&state, "/aura/runs", &body, &key).await;
+        assert_eq!(first.status(), StatusCode::ACCEPTED);
+        let again = post_json(&state, "/aura/runs", &body, &key).await;
+        assert_eq!(again.status(), StatusCode::OK);
+
+        assert_eq!(refused_starts_sent(&mut events), []);
+    }
+}
+
+/// The body of `GET /aura/runtime` while operator events keep coming.
+mod runtime_body_under_a_steady_flow {
+    use aura::runtime::{StartIngress, StartRefusalReason, StartRefused};
+    use bytes::Bytes;
+    use futures_util::StreamExt;
+    use futures_util::stream::BoxStream;
+
+    use super::super::runtime_stream::runtime_body;
+    use super::super::wire::OperatorEventTypeFilter;
+    use super::*;
+
+    const PERIOD: Duration = Duration::from_secs(15);
+    /// More events than the body sends in the frames a test reads.
+    const BURST: usize = 1000;
+
+    fn report_refused_starts(state: &AppState, count: usize) {
+        for _ in 0..count {
+            state.runtime.report_start_refused(StartRefused {
+                ingress: StartIngress::RunsApi,
+                session_id: None,
+                agent: None,
+                reason: StartRefusalReason::InvalidRequest,
+                status: 400,
+            });
+        }
+    }
+
+    async fn next_frame(body: &mut BoxStream<'static, Result<Bytes, std::io::Error>>) -> String {
+        let frame = body
+            .next()
+            .await
+            .expect("the body is still open")
+            .expect("a frame");
+        String::from_utf8(frame.to_vec()).expect("a frame is text")
+    }
+
+    /// How many of the next given number of frames are heartbeats.
+    async fn heartbeats_among_next(
+        body: &mut BoxStream<'static, Result<Bytes, std::io::Error>>,
+        frames: usize,
+    ) -> usize {
+        let mut heartbeats = 0;
+        for _ in 0..frames {
+            if next_frame(body).await == HEARTBEAT {
+                heartbeats += 1;
+            }
+        }
+        heartbeats
+    }
+
+    /// A heartbeat whose period has passed is sent while events are still
+    /// waiting, and a shutdown ends the body at once, ahead of them.
+    #[tokio::test(start_paused = true)]
+    async fn a_heartbeat_and_the_closing_come_while_events_are_waiting() {
+        let state = answering_state(&Stores::new());
+        let (shut_down, shutdown) = tokio::sync::oneshot::channel::<()>();
+        let mut body = runtime_body(
+            state.runtime.operator_events(),
+            OperatorEventTypeFilter::Every,
+            async move {
+                let _ = shutdown.await;
+            },
+            Some(PERIOD),
+        );
+        report_refused_starts(&state, BURST);
+
+        assert_eq!(heartbeats_among_next(&mut body, 10).await, 1);
+        tokio::time::advance(PERIOD).await;
+        assert_eq!(heartbeats_among_next(&mut body, 10).await, 1);
+
+        shut_down.send(()).expect("the body waits for shutdown");
+        let closing = next_frame(&mut body).await;
+        assert!(
+            closing.starts_with("event: stream_closing\n"),
+            "{closing:?}"
+        );
+        assert!(body.next().await.is_none());
+    }
+
+    /// Events the filter holds back do not hold back the heartbeat.
+    #[tokio::test(start_paused = true)]
+    async fn events_the_filter_holds_back_do_not_hold_back_the_heartbeat() {
+        let state = answering_state(&Stores::new());
+        let mut body = runtime_body(
+            state.runtime.operator_events(),
+            OperatorEventTypeFilter::from_types_pair(Some("session_journal_stalled"), None)
+                .expect("a filter"),
+            std::future::pending(),
+            Some(PERIOD),
+        );
+        report_refused_starts(&state, BURST);
+
+        assert_eq!(next_frame(&mut body).await, HEARTBEAT);
+        tokio::time::advance(PERIOD).await;
+        assert_eq!(next_frame(&mut body).await, HEARTBEAT);
     }
 }

@@ -1,6 +1,6 @@
 //! The runtime's own HTTP routes: list and read sessions and runs, read a
-//! session's or a run's events, start a run with no client attached, and
-//! cancel a run.
+//! session's or a run's events, start a run with no client attached, cancel
+//! a run, and follow what the runtime tells an operator.
 //!
 //! Each handler parses its request, calls the [`AgentRuntime`], and maps the
 //! answer to a status and a body. What needs deciding is decided in the
@@ -14,6 +14,7 @@
 
 mod events;
 mod listing_streams;
+mod runtime_stream;
 mod wire;
 
 #[cfg(test)]
@@ -28,7 +29,7 @@ use aura::claim_token_from_headers;
 use aura::journal::{Cursor, JournalItem, JournalSubscription};
 use aura::runtime::{
     AcceptedStart, AttachError, Caller, RunQuery, RunSnapshot, RunTarget, SessionQuery, StartError,
-    StartRun, StopOutcome, WhenBusy,
+    StartRefusalReason, StartRun, StopOutcome, WhenBusy,
 };
 use aura::session_store::SessionStoreError;
 use aura_events::claim::{ClaimToken, MalformedClaimToken};
@@ -52,15 +53,16 @@ use crate::handlers::{
     PrepareError, agent_stream_span, convert_chat_messages, error_response, optional_secs,
     record_refused_start, shutting_down_response, store_refused_write_response,
 };
+use crate::refused_starts::{RefusedStart, StartAdmission};
 use crate::streaming::HEARTBEAT_INTERVAL;
 use crate::types::AppState;
 use events::EventsRoute;
 
 pub use wire::{
     CancelRunRequest, EveryRunEventsQuery, ListRunsQuery, ListRunsResponse, ListSessionsQuery,
-    ListSessionsResponse, MetadataInput, RunEventsQuery, RunMetadataError, RunSummary, RunTimeout,
-    SessionEventsQuery, SessionSummary, StartRunRequest, idempotency_key_from_headers,
-    metadata_from_headers,
+    ListSessionsResponse, MetadataInput, OperatorEventTypeFilter, RunEventsQuery, RunMetadataError,
+    RunSummary, RunTimeout, RuntimeEventsQuery, SessionEventsQuery, SessionSummary,
+    StartRunRequest, idempotency_key_from_headers, metadata_from_headers,
 };
 
 /// The last event a reader saw on a session's stream, and whether the
@@ -109,6 +111,42 @@ pub fn routes() -> Router<Arc<AppState>> {
             get(run_events).head(head_run_events),
         )
         .route("/aura/runs/{id}/cancel", post(cancel_run))
+        .route("/aura/runtime", get(runtime_events))
+}
+
+/// `GET /aura/runtime`: an SSE stream, from the moment it opens, of what
+/// the runtime tells an operator (see
+/// [`AgentRuntime::operator_events`](aura::runtime::AgentRuntime::operator_events)),
+/// under the query's type filter (see [`runtime_stream::runtime_body`]).
+/// It has no cursor and replays nothing. Reading it attaches no observer,
+/// writes nothing to any session's journal and reads no store.
+///
+/// The route is a stream only, so a request whose `Accept` header does not
+/// list `text/event-stream` is a 406. A query that does not parse is a 400
+/// that opens nothing.
+async fn runtime_events(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    query: Result<Query<RuntimeEventsQuery>, QueryRejection>,
+) -> Response {
+    if !listing_streams::accepts_event_stream(&headers) {
+        return error_response(
+            StatusCode::NOT_ACCEPTABLE,
+            "`GET /aura/runtime` is a stream only; send `Accept: text/event-stream`".to_owned(),
+            "invalid_request_error",
+        );
+    }
+    let Query(query) = match query {
+        Ok(query) => query,
+        Err(rejection) => return refused_query(&rejection),
+    };
+    let body = runtime_stream::runtime_body(
+        state.runtime.operator_events(),
+        query.event_types,
+        shutdown_with_no_run_going(&state),
+        Some(HEARTBEAT_INTERVAL),
+    );
+    sse_response(Body::from_stream(body))
 }
 
 /// `GET /aura/sessions`: one page of the sessions the query selects, as a
@@ -404,6 +442,13 @@ fn events_of_every_run(
 /// - If the runtime refuses the start, the refusal is recorded on the run's
 ///   span and the response comes from [`refused_start`].
 ///
+/// Each refusal says on its response what it was ([`StartAdmission`]): its
+/// reason, and the session and agent the start named, once the body is
+/// read. The server reports it from there (see
+/// [`report_refused_starts`](crate::refused_starts::report_refused_starts)).
+/// A start the runtime fails after its run's `Accepted` landed says its run
+/// was admitted, and is reported as no refusal.
+///
 /// The caller doesn't need to stay connected. Nothing watches the run, so
 /// it keeps going after the response is sent.
 #[tracing::instrument(name = "start_run", skip_all, fields(otel.kind = "server"))]
@@ -412,28 +457,55 @@ async fn start_run(
     headers: HeaderMap,
     request: Request,
 ) -> Response {
+    let invalid = || StartAdmission::refused(StartRefusalReason::InvalidRequest);
     let claim_token = match claim_token_from_headers(&headers) {
         Ok(token) => token,
-        Err(malformed) => return refused_claim_token(malformed),
+        Err(malformed) => return invalid().on(refused_claim_token(malformed)),
     };
     let idempotency_key = match idempotency_key_from_headers(&headers) {
         Ok(key) => key,
-        Err(malformed) => return refused_idempotency_key(malformed),
+        Err(malformed) => return invalid().on(refused_idempotency_key(malformed)),
     };
     // The body is read only here, once both headers have been checked.
     let Json(request) = match Json::<StartRunRequest>::from_request(request, &()).await {
         Ok(request) => request,
-        Err(rejection) => return refused_body(&rejection),
+        Err(rejection) => return invalid().on(refused_body(&rejection)),
     };
+    let named_session = request.session_id.clone().map(SessionId::from_name);
+    let named_agent = request.agent.clone();
     let start = match start_for_request(&state, &headers, request) {
         Ok(start) => StartRun {
             claim_token,
             idempotency_key,
             ..start
         },
-        Err(PrepareError::NotFound(name)) => return no_agent(&name),
-        Err(refusal) => return refusal.into_http_response(),
+        Err(refused) => {
+            let (reason, response) = match refused {
+                PrepareError::NotFound(name) => {
+                    (StartRefusalReason::AgentNotFound, no_agent(&name))
+                }
+                refusal @ PrepareError::Internal(_) => (
+                    StartRefusalReason::InternalError,
+                    refusal.into_http_response(),
+                ),
+                refusal => (
+                    StartRefusalReason::InvalidRequest,
+                    refusal.into_http_response(),
+                ),
+            };
+            let refused = RefusedStart {
+                reason,
+                session_id: named_session,
+                agent: named_agent,
+            };
+            return StartAdmission::Refused(refused).on(response);
+        }
     };
+    let named_session = match &start.target {
+        RunTarget::Session(id) => Some(id.clone()),
+        _ => None,
+    };
+    let named_agent = start.agent.clone();
     // The runtime takes ownership of the start and its span, so keep a
     // handle to the span in case we need to record a refusal on it.
     let run_span = start.span.clone();
@@ -457,7 +529,15 @@ async fn start_run(
         }
         Err(refused) => {
             record_refused_start(&run_span, &refused);
-            refused_start(&refused)
+            let admission = match refused.refusal_before_admission() {
+                Some(reason) => StartAdmission::Refused(RefusedStart {
+                    reason,
+                    session_id: named_session,
+                    agent: named_agent,
+                }),
+                None => StartAdmission::Admitted,
+            };
+            admission.on(refused_start(&refused))
         }
     }
 }
@@ -1051,7 +1131,8 @@ fn refused_start(error: &StartError) -> Response {
         | StartError::NoSuchAgent(_)
         | StartError::ConversationBusy { .. }
         | StartError::PolicyUnsupported { .. }
-        | StartError::RunEndedBeforeAccepted { .. } => start_failed_response(error),
+        | StartError::RunEndedBeforeAccepted { .. }
+        | StartError::FailedAfterAccepted { .. } => start_failed_response(error),
         // `StartError` is non-exhaustive, so new variants land here.
         _ => start_failed_response(error),
     }

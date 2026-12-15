@@ -1082,7 +1082,8 @@ async fn a_claimed_start_whose_accepted_is_refused_fails_and_frees_its_lane() {
 }
 
 /// When the journal refuses the attach event, the start fails with the
-/// store's error and the run it started is stopped, under the Continue
+/// store's error, after its run's `Accepted` landed, and the run it started
+/// is stopped, under the Continue
 /// policy as well as Cancel: the caller never got the run's id, so nobody
 /// would read it. The observer is removed.
 #[tokio::test]
@@ -1118,7 +1119,12 @@ async fn a_claimed_start_whose_attach_is_refused_stops_its_run() {
         assert!(
             matches!(
                 refused,
-                Err(StartError::Store(SessionStoreError::Request { .. }))
+                Err(StartError::FailedAfterAccepted {
+                    failure: FailureAfterAccepted::AttachRefused(AttachError::Store(
+                        SessionStoreError::Request { .. }
+                    )),
+                    ..
+                })
             ),
             "{policy:?}: {refused:?}"
         );

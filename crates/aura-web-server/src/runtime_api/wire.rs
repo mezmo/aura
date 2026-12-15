@@ -1,13 +1,15 @@
 //! The queries and bodies of the runtime's routes.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use aura::RunSession;
 use aura::hitl::DecisionId;
 use aura::journal::Cursor;
 use aura::runtime::{
-    AgentState, AgentStateKind, Attach, ObserverCounts, PageLimit, RunPage, RunQuery, RunSnapshot,
-    SessionPage, SessionQuery, SessionSnapshot, WhenBusy,
+    AgentState, AgentStateKind, Attach, ObserverCounts, OperatorEvent, OperatorEventType,
+    PageLimit, RunPage, RunQuery, RunSnapshot, SessionPage, SessionQuery, SessionSnapshot,
+    WhenBusy,
 };
 use aura::session_store::{RunDetails, RunStatus};
 use aura_events::claim::ClaimToken;
@@ -478,6 +480,98 @@ impl TryFrom<EveryRunEventsQueryOnWire> for EveryRunEventsQuery {
             session_id: query.session_id,
         })
     }
+}
+
+/// The query of `GET /aura/runtime`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(try_from = "RuntimeEventsQueryOnWire")]
+pub struct RuntimeEventsQuery {
+    /// The types of operator event the client asks to be sent.
+    pub event_types: OperatorEventTypeFilter,
+}
+
+/// A [`RuntimeEventsQuery`] as the client sends it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuntimeEventsQueryOnWire {
+    types: Option<String>,
+    skip_types: Option<String>,
+}
+
+impl TryFrom<RuntimeEventsQueryOnWire> for RuntimeEventsQuery {
+    type Error = InvalidEventTypes;
+
+    fn try_from(query: RuntimeEventsQueryOnWire) -> Result<Self, InvalidEventTypes> {
+        Ok(Self {
+            event_types: OperatorEventTypeFilter::from_types_pair(
+                query.types.as_deref(),
+                query.skip_types.as_deref(),
+            )?,
+        })
+    }
+}
+
+/// Which operator events a reader of `GET /aura/runtime` is sent, by their
+/// type.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum OperatorEventTypeFilter {
+    /// Every event.
+    #[default]
+    Every,
+    /// Only the events of these types (`types`).
+    Only(BTreeSet<OperatorEventType>),
+    /// Every event but those of these types (`skip_types`).
+    AllBut(BTreeSet<OperatorEventType>),
+}
+
+impl OperatorEventTypeFilter {
+    /// The filter that `types` and `skip_types` give, each a list of
+    /// operator event types separated by commas, read as the events routes
+    /// read theirs (see [`EventTypeFilter::from_types_pair`]): a reader gives
+    /// one or neither, and both at once, an empty list and a name that is
+    /// not an [`OperatorEventType`] are an error.
+    pub fn from_types_pair(
+        types: Option<&str>,
+        skip_types: Option<&str>,
+    ) -> Result<Self, InvalidEventTypes> {
+        match (types, skip_types) {
+            (None, None) => Ok(Self::Every),
+            (Some(list), None) => Ok(Self::Only(operator_event_types_in_list("types", list)?)),
+            (None, Some(list)) => Ok(Self::AllBut(operator_event_types_in_list(
+                "skip_types",
+                list,
+            )?)),
+            (Some(_), Some(_)) => Err(InvalidEventTypes::Both),
+        }
+    }
+
+    /// Whether the filter sends the given event.
+    pub fn sends(&self, event: &OperatorEvent) -> bool {
+        match self {
+            Self::Every => true,
+            Self::Only(types) => types.contains(&event.event_type()),
+            Self::AllBut(types) => !types.contains(&event.event_type()),
+        }
+    }
+}
+
+/// The operator event types in the given list, which the given parameter
+/// sent, separated by commas.
+fn operator_event_types_in_list(
+    parameter: &'static str,
+    list: &str,
+) -> Result<BTreeSet<OperatorEventType>, InvalidEventTypes> {
+    if list.is_empty() {
+        return Err(InvalidEventTypes::Empty { parameter });
+    }
+    list.split(',')
+        .map(|name| {
+            OperatorEventType::from_name(name).ok_or_else(|| InvalidEventTypes::Unknown {
+                parameter,
+                name: name.to_owned(),
+            })
+        })
+        .collect()
 }
 
 /// Why an events query does not parse.

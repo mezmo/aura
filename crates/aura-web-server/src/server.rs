@@ -6,10 +6,12 @@ use crate::a2a::{
 };
 use crate::handlers;
 use crate::metrics;
+use crate::refused_starts::{self, StartAdmission};
 use crate::session_store::{SessionStore, build_session_store};
 use crate::streaming::ToolResultMode;
 use crate::types::{ActiveRequestTracker, AppState};
 use aura::instance_id::instance_id as compute_instance_id;
+use aura::runtime::StartRefusalReason;
 use aura_config::load_config;
 use axum::extract::{Request, State};
 use axum::middleware::Next;
@@ -305,14 +307,45 @@ fn routes(runtime_api: bool) -> Router<Arc<AppState>> {
     }
 }
 
-/// Middleware that rejects new requests with 503 when shutdown_token is cancelled.
+/// The server's own routes over the given state, with the layers every one
+/// of them goes through: the HMAC key approvals are checked with, the
+/// request's trace, the shutdown guard, and, outermost, the report of each
+/// start a start endpoint refuses (see
+/// [`report_refused_starts`](refused_starts::report_refused_starts)), so
+/// the guard's refusals are reported too. The A2A and scrape routes are
+/// merged after, outside these layers.
+pub(crate) fn api_router(state: &Arc<AppState>, runtime_api: bool) -> Router {
+    let start_endpoints = refused_starts::StartEndpoints::new(
+        Arc::clone(&state.runtime),
+        runtime_api,
+        state.runtime_chat_completions,
+    );
+    routes(runtime_api)
+        .layer(axum::extract::Extension(handlers::IngressHmac(
+            state.hitl_webhook_hmac.clone(),
+        )))
+        .layer(TraceLayer::new_for_http())
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(state),
+            shutdown_guard,
+        ))
+        .layer(middleware::from_fn_with_state(
+            start_endpoints,
+            refused_starts::report_refused_starts,
+        ))
+        .with_state(Arc::clone(state))
+}
+
+/// Middleware that rejects new requests with 503 when shutdown_token is
+/// cancelled. A start it refuses is refused as `shutting_down`.
 pub(crate) async fn shutdown_guard(
     State(state): State<Arc<AppState>>,
     request: Request,
     next: Next,
 ) -> Response {
     if state.shutdown_token.is_cancelled() {
-        return handlers::shutting_down_response();
+        return StartAdmission::refused(StartRefusalReason::ShuttingDown)
+            .on(handlers::shutting_down_response());
     }
     next.run(request).await
 }
@@ -654,16 +687,7 @@ async fn run(args: ServerArgs) -> std::io::Result<()> {
         args.host, args.port
     );
 
-    let app = routes(args.runtime_api)
-        .layer(axum::extract::Extension(handlers::IngressHmac(
-            ingress_hmac,
-        )))
-        .layer(TraceLayer::new_for_http())
-        .layer(middleware::from_fn_with_state(
-            app_state.clone(),
-            shutdown_guard,
-        ))
-        .with_state(app_state.clone());
+    let app = api_router(&app_state, args.runtime_api);
 
     // Build the A2A router only when explicitly enabled.
     // A2A server:

@@ -353,7 +353,7 @@ async fn sessions_message(state: &AppState) -> Result<Bytes, SessionStoreError> 
 }
 
 /// A `resync` message saying how many events the reader missed.
-fn resync_message(missed_events: u64) -> Bytes {
+pub(super) fn resync_message(missed_events: u64) -> Bytes {
     let data = serde_json::to_string(&Resync { missed_events }).expect("a count always serializes");
     message(Some(message_names::RESYNC), data.as_bytes())
 }

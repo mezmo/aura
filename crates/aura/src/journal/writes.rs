@@ -90,20 +90,20 @@ impl RunEndingHook for AfterLanding {
 /// A refused try of an owed event that the store has refused at least
 /// [`FIRST_STALLED_ATTEMPT`] times.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SessionJournalStalled {
-    pub(crate) session_id: SessionId,
-    pub(crate) run_id: Option<RunId>,
-    pub(crate) event_id: SessionEventId,
+pub struct SessionJournalStalled {
+    pub session_id: SessionId,
+    pub run_id: Option<RunId>,
+    pub event_id: SessionEventId,
     /// The event's `type` on the wire.
-    pub(crate) event_type: Option<String>,
+    pub event_type: Option<String>,
     /// The try's number among the event's tries, from 1.
-    pub(crate) attempt: u32,
-    pub(crate) refusal_class: RefusalClass,
+    pub attempt: u32,
+    pub refusal_class: RefusalClass,
 }
 
 /// The kind of a journal store's refusal, without its text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RefusalClass {
+pub enum RefusalClass {
     BackendUnavailable,
     InvalidUrl,
     Connect,
@@ -115,6 +115,20 @@ pub(crate) enum RefusalClass {
 }
 
 impl RefusalClass {
+    /// The class's name on the wire and in metric labels.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BackendUnavailable => "backend_unavailable",
+            Self::InvalidUrl => "invalid_url",
+            Self::Connect => "connect",
+            Self::ConnectTimeout => "connect_timeout",
+            Self::Request => "request",
+            Self::Recoverable => "recoverable",
+            Self::Decode => "decode",
+            Self::Conflict => "conflict",
+        }
+    }
+
     /// The class of the given refusal.
     pub(crate) fn of(refusal: &SessionStoreError) -> Self {
         match refusal {

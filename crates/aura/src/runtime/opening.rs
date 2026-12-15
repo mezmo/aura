@@ -10,7 +10,7 @@ use aura_events::run::{LifecycleEvent, SessionEventPayload};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::journal::{FIRST_STALLED_ATTEMPT, SessionJournal, SessionJournalStalled};
+use crate::journal::SessionJournal;
 use crate::session_store::SessionStoreError;
 
 use super::broadcasts::RuntimeProjection;
@@ -138,7 +138,7 @@ impl Shared {
                 RunProjection::new(self),
                 self.broadcasts.clone(),
             )),
-            Arc::new(log_stalled_journal),
+            self.operator_events.stalled_journal_hook(),
         )
         .await?;
         // A session whose writer still owed writes when it was checked is
@@ -196,23 +196,4 @@ impl Shared {
             .insert(id.clone());
         Ok(())
     }
-}
-
-/// Logs a refused try of an owed event that the session's journal store
-/// keeps refusing. The writer logs the first such try itself and reports
-/// each one here, so every tenth after it is logged.
-fn log_stalled_journal(stalled: &SessionJournalStalled) {
-    let tries_since_first_stalled = stalled.attempt.saturating_sub(FIRST_STALLED_ATTEMPT);
-    if tries_since_first_stalled == 0 || !tries_since_first_stalled.is_multiple_of(10) {
-        return;
-    }
-    let SessionJournalStalled {
-        session_id,
-        run_id,
-        event_id,
-        event_type,
-        attempt,
-        refusal_class,
-    } = stalled;
-    tracing::warn!(%session_id, ?run_id, %event_id, ?event_type, attempt, ?refusal_class, "the session journal is still stalled on an event the store keeps refusing");
 }

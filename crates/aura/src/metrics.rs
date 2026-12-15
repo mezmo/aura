@@ -6,8 +6,9 @@
 //! conventions where one exists and sit under `aura.*` otherwise. Every
 //! recording site goes through the functions here so the attribute
 //! vocabulary has one owner. Attribute values are config-bounded (agent,
-//! provider, model, MCP server key, tool name, ingress, outcome); session,
-//! request, run and user identifiers never become attributes.
+//! provider, model, MCP server key, tool name) or from a closed set
+//! (ingress, outcome, refusal class and reason, failure, state); session,
+//! request, run, event and user identifiers never become attributes.
 //!
 //! Without the `otel` feature the functions compile to nothing and
 //! [`render_prometheus`] reports [`MetricsError::Disabled`].
@@ -216,6 +217,10 @@ mod imp {
     const AURA_WORKER: &str = "aura.worker";
     const AURA_DECISION: &str = "aura.decision";
     const AURA_OUTCOME: &str = "aura.outcome";
+    const AURA_REFUSAL_CLASS: &str = "aura.refusal_class";
+    const AURA_FAILURE: &str = "aura.failure";
+    const AURA_STATE: &str = "aura.state";
+    const AURA_REASON: &str = "aura.reason";
 
     /// Buckets the HTTP semconv recommends for `http.server.request.duration`.
     const HTTP_SECONDS: &[f64] = &[
@@ -270,6 +275,12 @@ mod imp {
         task_duration: Histogram<f64>,
         hitl_pending: UpDownCounter<i64>,
         hitl_decision_duration: Histogram<f64>,
+        journal_refused_attempts: Counter<u64>,
+        journal_stalled_signals: Counter<u64>,
+        journal_fences: Counter<u64>,
+        journal_projection_failures: Counter<u64>,
+        journal_events_lost_at_shutdown: Counter<u64>,
+        runtime_refused_starts: Counter<u64>,
     }
 
     impl Instruments {
@@ -410,6 +421,44 @@ mod imp {
                     .with_unit("s")
                     .with_description("Time from approval request to decision")
                     .with_boundaries(APPROVAL_SECONDS.to_vec())
+                    .build(),
+                journal_refused_attempts: meter
+                    .u64_counter("aura.journal.refused_attempts")
+                    .with_unit("{attempt}")
+                    .with_description("Appends a session journal's store refused, by refusal class")
+                    .build(),
+                journal_stalled_signals: meter
+                    .u64_counter("aura.journal.stalled_signals")
+                    .with_unit("{signal}")
+                    .with_description(
+                        "Refused tries of an owed event sent as session_journal_stalled",
+                    )
+                    .build(),
+                journal_fences: meter
+                    .u64_counter("aura.journal.fences")
+                    .with_unit("{fence}")
+                    .with_description(
+                        "Session journals fenced (two writers detected), each ending this process's ownership of its session",
+                    )
+                    .build(),
+                journal_projection_failures: meter
+                    .u64_counter("aura.journal.projection_failures")
+                    .with_unit("{failure}")
+                    .with_description(
+                        "Journaled events this process's view of their session failed to apply",
+                    )
+                    .build(),
+                journal_events_lost_at_shutdown: meter
+                    .u64_counter("aura.journal.events_lost_at_shutdown")
+                    .with_unit("{event}")
+                    .with_description(
+                        "Owed events a drain sealed unwritten, by whether a try of each was still at the store, refused or never made",
+                    )
+                    .build(),
+                runtime_refused_starts: meter
+                    .u64_counter("aura.runtime.refused_starts")
+                    .with_unit("{start}")
+                    .with_description("Starts refused before their run was admitted")
                     .build(),
             }
         }
@@ -850,6 +899,47 @@ mod imp {
         i.hitl_decision_duration
             .record(duration.as_secs_f64(), &attrs);
     }
+
+    /// One append a journal store refused, by the class of its refusal.
+    pub fn record_refused_journal_attempt(refusal_class: &str) {
+        let Some(i) = instruments() else { return };
+        i.journal_refused_attempts
+            .add(1, &[kv(AURA_REFUSAL_CLASS, refusal_class)]);
+    }
+
+    /// One `session_journal_stalled` sent, by the class of its refusal.
+    pub fn record_stalled_journal_signal(refusal_class: &str) {
+        let Some(i) = instruments() else { return };
+        i.journal_stalled_signals
+            .add(1, &[kv(AURA_REFUSAL_CLASS, refusal_class)]);
+    }
+
+    pub fn record_journal_fence() {
+        let Some(i) = instruments() else { return };
+        i.journal_fences.add(1, &[]);
+    }
+
+    /// One journaled event this process's view of its session failed to
+    /// apply, by how it failed.
+    pub fn record_projection_failure(failure: &str) {
+        let Some(i) = instruments() else { return };
+        i.journal_projection_failures
+            .add(1, &[kv(AURA_FAILURE, failure)]);
+    }
+
+    /// The given number of owed events a drain sealed unwritten in the
+    /// given state.
+    pub fn record_events_lost_at_shutdown(state: &str, count: u64) {
+        let Some(i) = instruments() else { return };
+        i.journal_events_lost_at_shutdown
+            .add(count, &[kv(AURA_STATE, state)]);
+    }
+
+    pub fn record_refused_start(ingress: &str, reason: &str) {
+        let Some(i) = instruments() else { return };
+        i.runtime_refused_starts
+            .add(1, &[kv(AURA_INGRESS, ingress), kv(AURA_REASON, reason)]);
+    }
 }
 
 #[cfg(not(feature = "otel"))]
@@ -891,6 +981,12 @@ mod stub {
         HitlPending
     }
     pub fn record_hitl_decision(_: &AgentLabels, _: &str, _: Duration) {}
+    pub fn record_refused_journal_attempt(_: &str) {}
+    pub fn record_stalled_journal_signal(_: &str) {}
+    pub fn record_journal_fence() {}
+    pub fn record_projection_failure(_: &str) {}
+    pub fn record_events_lost_at_shutdown(_: &str, _: u64) {}
+    pub fn record_refused_start(_: &str, _: &str) {}
 }
 
 #[cfg(all(test, feature = "otel"))]

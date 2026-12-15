@@ -49,8 +49,10 @@ impl JournalProjection for RunProjection {
     /// record shows the facts. So whatever a reader sees of a run, through
     /// the record or the store, comes from an event the journal store keeps.
     /// If the run store refuses the facts or panics while writing them, that
-    /// is logged, and the record still gets the facts, since the event they
-    /// come from is kept.
+    /// is logged and counted, and the record still gets the facts, since the
+    /// event they come from is kept. A run store that cannot read the facts
+    /// of a run the runtime has let go, and an `Accepted` no facts are built
+    /// from, are logged and counted too.
     async fn apply(&self, event: &SessionEvent) {
         let Some(run_id) = event.run_id else {
             return;
@@ -64,6 +66,7 @@ impl JournalProjection for RunProjection {
             None => match shared.run_store.get(&run_id).await {
                 Ok(row) => row,
                 Err(error) => {
+                    crate::metrics::record_projection_failure("run_store_read_refused");
                     tracing::warn!(%run_id, %error, "the run store could not read the run's facts to apply its event");
                     return;
                 }
@@ -85,6 +88,7 @@ impl JournalProjection for RunProjection {
                     Ok(facts) => facts,
                     // The store took the `Accepted` all the same.
                     Err(_refusal) => {
+                        crate::metrics::record_projection_failure("facts_not_built");
                         if let Some(record) = &record {
                             record.note_accepted_recorded();
                         }
@@ -100,9 +104,11 @@ impl JournalProjection for RunProjection {
         {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
+                crate::metrics::record_projection_failure("run_store_write_refused");
                 tracing::warn!(%run_id, %error, "the run store refused the run's facts");
             }
             Err(panic) => {
+                crate::metrics::record_projection_failure("run_store_write_panicked");
                 tracing::error!(
                     %run_id,
                     "the run store panicked writing the run's facts: {}",

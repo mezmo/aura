@@ -53,9 +53,9 @@ pub(crate) mod writes;
 use writes::OrderedWriter;
 pub(crate) use writes::{
     AppendedInTurn, FIRST_STALLED_ATTEMPT, LineEmptiedHook, OneShotRefused, PlaceLabel,
-    ReservedPlace, RunEndingHook, SealedWrites, SessionJournalStalled, StalledJournalHook,
-    WriteOutcome,
+    ReservedPlace, RunEndingHook, SealedWrites, StalledJournalHook, WriteOutcome,
 };
+pub use writes::{RefusalClass, SessionJournalStalled};
 
 /// Live events buffered for a subscriber before it falls back to the store.
 pub const LIVE_CAPACITY: usize = 1024;
@@ -853,7 +853,8 @@ impl JournalWriter {
         let stored = match self.fenced.get() {
             Some(conflict) => Err(conflict.clone()),
             None => {
-                self.store
+                let stored = self
+                    .store
                     .append(
                         &self.session_id,
                         newest_recorded_number,
@@ -862,7 +863,13 @@ impl JournalWriter {
                         at,
                         payload,
                     )
-                    .await
+                    .await;
+                if let Err(refusal) = &stored {
+                    crate::metrics::record_refused_journal_attempt(
+                        RefusalClass::of(refusal).as_str(),
+                    );
+                }
+                stored
             }
         };
         let event = match stored {
@@ -871,9 +878,10 @@ impl JournalWriter {
                 let newly_fenced = matches!(error, SessionStoreError::Conflict { .. })
                     && self.fenced.set(error.clone()).is_ok();
                 if newly_fenced {
-                    tracing::warn!(
+                    crate::metrics::record_journal_fence();
+                    tracing::error!(
                         session_id = %self.session_id, conflict = %error,
-                        "another writer appended to this session; the journal stops appending"
+                        "another writer appended to this session; the journal is fenced (two writers detected) and stops appending"
                     );
                 }
                 let refused = RefusedWrite {
@@ -915,6 +923,7 @@ impl JournalWriter {
                         .copied()
                         .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
                         .unwrap_or("no message");
+                    crate::metrics::record_projection_failure("panic");
                     tracing::error!(
                         session_id = %self.session_id, seq = %event.seq,
                         "applying a journaled event to the journal's projection panicked: {message}"

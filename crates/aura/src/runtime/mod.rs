@@ -26,6 +26,7 @@ mod idempotency;
 mod lanes;
 mod observe;
 mod opening;
+mod operator;
 mod otel;
 mod prepare;
 mod projection;
@@ -72,12 +73,17 @@ use broadcasts::Broadcasts;
 use claim_key::ClaimKey;
 use idempotency::{IdempotencyKeyReservation, IdempotencyKeyReservations};
 use opening::SessionOpening;
+use operator::OperatorBroadcast;
 
 pub use crate::conversation::RunSession;
 pub use broadcasts::{BroadcastEvents, BroadcastItem, LIFECYCLE_CAPACITY, RUN_EVENTS_CAPACITY};
 pub use follow::{FollowedRun, FollowedRunItem};
 use observe::AttachingObserver;
 pub use observe::{Attach, AttachError, ObserverCounts, Subscription};
+pub use operator::{
+    OPERATOR_EVENTS_CAPACITY, OperatorEvent, OperatorEventType, OperatorEvents, OperatorItem,
+    StartIngress, StartRefusalReason, StartRefused,
+};
 pub use otel::record_ending;
 #[cfg(feature = "test-support")]
 pub use prepare::AgentForRun;
@@ -88,7 +94,8 @@ pub use snapshot::{
     SessionSnapshot, StopOutcome,
 };
 pub use start::{
-    AcceptedStart, Admitted, BusyLane, Caller, RunTarget, StartError, StartRun, WhenBusy,
+    AcceptedStart, Admitted, BusyLane, Caller, FailureAfterAccepted, RunTarget, StartError,
+    StartRun, WhenBusy,
 };
 pub use state::{AgentState, AgentStateKind, BlockReason};
 use task::{AcceptedClaimCheck, TurnForAccepted};
@@ -171,6 +178,8 @@ struct Shared {
     recorder: OnceLock<recorder::Recorder>,
     /// The broadcasts of the events the runtime's journals record.
     broadcasts: Broadcasts,
+    /// The broadcast of what the runtime tells an operator.
+    operator_events: OperatorBroadcast,
     /// The key claim tokens are hashed under.
     claim_key: ClaimKey,
     /// The sessions closed for the rest of the process, each with why.
@@ -246,6 +255,7 @@ impl AgentRuntime {
                 shut_down: CancellationToken::new(),
                 recorder: OnceLock::new(),
                 broadcasts: Broadcasts::new(),
+                operator_events: OperatorBroadcast::new(),
                 claim_key: ClaimKey::new(),
                 closed_sessions: Mutex::new(HashMap::new()),
                 idempotency_keys: IdempotencyKeyReservations::default(),
@@ -392,10 +402,15 @@ impl AgentRuntime {
             () = self.shared.shut_down.cancelled() => record.accepted_outcome(),
         };
         let refused = match outcome.as_deref() {
-            Some(AcceptedOutcome::Landed) => match self.snapshot_from_record(&record) {
-                Some(snapshot) => return Ok(AcceptedStart::Started(snapshot)),
-                None => Refused::RunEndedBeforeAccepted(record.id),
-            },
+            Some(AcceptedOutcome::Landed) => {
+                return match self.snapshot_from_record(&record) {
+                    Some(snapshot) => Ok(AcceptedStart::Started(snapshot)),
+                    None => Err(StartError::FailedAfterAccepted {
+                        run: record.id,
+                        failure: FailureAfterAccepted::FactsUnread,
+                    }),
+                };
+            }
             Some(outcome) => Refused::of_run_never_accepted(outcome, record.id),
             None => Refused::ShuttingDown,
         };
@@ -461,6 +476,8 @@ impl AgentRuntime {
     /// `Accepted` outcome carries (see `Refused::of_run_never_accepted`).
     /// If the attach event cannot be written, or the caller stops waiting
     /// for it, the start fails too, and `Registered`'s `Drop` stops its run.
+    /// Once the run's `Accepted` has landed, that failure is
+    /// [`StartError::FailedAfterAccepted`], since the run was admitted.
     pub async fn start_attached(
         &self,
         start: StartRun,
@@ -486,6 +503,7 @@ impl AgentRuntime {
             .await?;
         let run = record.id;
         record.set_attach_of_start(place.outcome());
+        let accepted = Arc::clone(&record);
         let registered = Registered {
             shared: Arc::clone(&self.shared),
             record: session,
@@ -494,7 +512,20 @@ impl AgentRuntime {
             run: Some(AttachedRun::StartedWith(record)),
             attach_event: AttachEvent::NotAppended,
         };
-        let subscription = registered.write_attach(observer, how.from).await?;
+        let subscription = match registered.write_attach(observer, how.from).await {
+            Ok(subscription) => subscription,
+            // Once the run's `Accepted` has landed, the run was admitted,
+            // whatever became of the attach after it.
+            Err(refused) => {
+                return Err(match accepted.accepted_outcome().as_deref() {
+                    Some(AcceptedOutcome::Landed) => StartError::FailedAfterAccepted {
+                        run,
+                        failure: FailureAfterAccepted::AttachRefused(refused.into()),
+                    },
+                    _ => refused.into(),
+                });
+            }
+        };
         Ok(Admitted {
             run,
             session: run_session,
@@ -870,6 +901,28 @@ impl AgentRuntime {
     /// missed.
     pub fn events_of_every_run(&self) -> BroadcastEvents {
         self.shared.broadcasts.events_of_every_run()
+    }
+
+    /// What the runtime tells an operator from now on: each refused try of
+    /// an event a session's journal keeps refusing, from the event's fifth
+    /// try on, and each start refused before its run is admitted, as
+    /// [`report_start_refused`](Self::report_start_refused) is told of it.
+    /// None of it is journaled, and nothing is read from a store to send it.
+    ///
+    /// Reading registers no observer and writes nothing to any journal. A
+    /// reader that falls behind by more than [`OPERATOR_EVENTS_CAPACITY`]
+    /// events gets [`OperatorItem::ReaderFellBehind`] in place of the ones
+    /// it missed.
+    pub fn operator_events(&self) -> OperatorEvents {
+        self.shared.operator_events.events()
+    }
+
+    /// Tells the operator events of a start refused before its run was
+    /// admitted, and counts it. The runtime reports none itself: only the
+    /// boundary that answers a start knows how it answered, so each one
+    /// reports its own refusals here.
+    pub fn report_start_refused(&self, refused: StartRefused) {
+        self.shared.report_start_refused(refused);
     }
 
     /// Attaches an observer to `session` and returns its `Subscription`: the
@@ -2275,6 +2328,18 @@ async fn seal_writers(sessions: &[Arc<SessionRecord>], wait: Duration) {
                 })
                 .collect()
         };
+        for (state, count) in [
+            ("uncertain", sealed.uncertain.as_slice().len()),
+            ("refused", sealed.refused.len()),
+            ("not_tried", sealed.not_tried.len()),
+        ] {
+            if count > 0 {
+                crate::metrics::record_events_lost_at_shutdown(
+                    state,
+                    u64::try_from(count).unwrap_or(u64::MAX),
+                );
+            }
+        }
         let uncertain = ids(sealed.uncertain.as_slice());
         let refused = ids(&sealed.refused);
         let not_tried = ids(&sealed.not_tried);

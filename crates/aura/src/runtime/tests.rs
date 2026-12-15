@@ -54,6 +54,7 @@ mod lifecycle;
 mod lost_ownership;
 mod observe;
 mod observers_reset;
+mod operator_events;
 mod queue;
 mod refusals;
 mod starts;

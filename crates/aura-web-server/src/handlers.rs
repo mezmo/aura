@@ -19,8 +19,8 @@ use uuid::Uuid;
 
 use aura::journal::JournalItem;
 use aura::runtime::{
-    Admitted, Attach, Caller, FollowedRun, FollowedRunItem, RunTarget, StartError, StartRun,
-    WhenBusy,
+    Admitted, Attach, AttachError, Caller, FailureAfterAccepted, FollowedRun, FollowedRunItem,
+    RunTarget, StartError, StartRefusalReason, StartRun, WhenBusy,
 };
 use aura::session_store::SessionStoreError;
 use aura_events::run::{
@@ -30,6 +30,7 @@ use aura_events::run::{
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 
+use crate::refused_starts::{RefusedStart, StartAdmission};
 use crate::streaming::{
     CollectedRun, HEARTBEAT_INTERVAL, SseProjector, StoreRefusedRun, StreamConfig,
     StreamOtelContext, StreamOutcome, StreamTermination, StreamingCallbacks, Timeouts, TurnContext,
@@ -179,20 +180,41 @@ impl StartChatError {
                 ),
                 "session_busy",
             ),
-            Self::Start(StartError::AlreadyClaimed { by }) => error_response(
+            Self::Start(
+                StartError::AlreadyClaimed { by }
+                | StartError::FailedAfterAccepted {
+                    failure: FailureAfterAccepted::AttachRefused(AttachError::AlreadyClaimed { by }),
+                    ..
+                },
+            ) => error_response(
                 StatusCode::CONFLICT,
                 format!(
                     "another client holds this session (observer {by}); wait for it or use another chat_session_id"
                 ),
                 "session_busy",
             ),
-            Self::Start(StartError::ShuttingDown)
+            Self::Start(
+                StartError::ShuttingDown
+                | StartError::FailedAfterAccepted {
+                    failure: FailureAfterAccepted::AttachRefused(AttachError::ShuttingDown),
+                    ..
+                },
+            )
             | Self::CancelledBeforeStart {
                 cause: CancelCause::Shutdown,
                 ..
             } => shutting_down_response(),
             Self::Start(
-                StartError::Store(refusal) | StartError::BehindRefusedWrite { refusal },
+                StartError::Store(refusal)
+                | StartError::BehindRefusedWrite { refusal }
+                | StartError::FailedAfterAccepted {
+                    failure:
+                        FailureAfterAccepted::AttachRefused(
+                            AttachError::Store(refusal)
+                            | AttachError::BehindRefusedWrite { refusal },
+                        ),
+                    ..
+                },
             )
             | Self::StoreRefusedStart {
                 refusal: Some(refusal),
@@ -289,6 +311,31 @@ impl ChatError {
                 ending_unavailable_response()
             }
         }
+    }
+}
+
+impl ChatError {
+    /// What the error says of the start of its run: refused before the run
+    /// was admitted, with why and the given agent the request named, or
+    /// admitted, once the run's `Accepted` landed. A chat names no runtime
+    /// session, since the runtime picks its lane.
+    fn start_admission(&self, agent: Option<String>) -> StartAdmission {
+        let reason = match self {
+            Self::Prepare(PrepareError::NotFound(_)) => StartRefusalReason::AgentNotFound,
+            Self::Prepare(PrepareError::BadRequest(_)) => StartRefusalReason::InvalidRequest,
+            Self::Prepare(PrepareError::Internal(_)) => StartRefusalReason::InternalError,
+            Self::Start(StartChatError::Start(refused)) => match refused.refusal_before_admission()
+            {
+                Some(reason) => reason,
+                None => return StartAdmission::Admitted,
+            },
+            Self::Start(_) | Self::StoreRefused(_) => return StartAdmission::Admitted,
+        };
+        StartAdmission::Refused(RefusedStart {
+            reason,
+            session_id: None,
+            agent,
+        })
     }
 }
 
@@ -508,7 +555,11 @@ fn record_refusal(span: &tracing::Span, refused: &StartChatError) {
 /// Any other refusal is recorded as an error with its message.
 pub(crate) fn record_refused_start(span: &tracing::Span, refused: &StartError) {
     match refused {
-        StartError::ShuttingDown => aura::runtime::record_ending(
+        StartError::ShuttingDown
+        | StartError::FailedAfterAccepted {
+            failure: FailureAfterAccepted::AttachRefused(AttachError::ShuttingDown),
+            ..
+        } => aura::runtime::record_ending(
             span,
             &RunEnding::Cancelled {
                 cause: CancelCause::Shutdown,
@@ -818,6 +869,7 @@ async fn serve_from_runtime(
     session: aura::SessionId,
     headers: HashMap<String, String>,
 ) -> Response {
+    let named_agent = req.model.clone();
     if req.stream == Some(true) {
         let request_span = tracing::info_span!("streaming_completion", session.id = %session);
         match stream_chat(state, req, session, headers, agent_stream_span)
@@ -860,7 +912,9 @@ async fn serve_from_runtime(
                 )
                     .into_response()
             }
-            Err(error) => error.into_http_response(),
+            Err(error) => error
+                .start_admission(named_agent)
+                .on(error.into_http_response()),
         }
     } else {
         let request_span = tracing::info_span!("non_streaming_completion", session.id = %session);
@@ -869,7 +923,9 @@ async fn serve_from_runtime(
             .await
         {
             Ok(response) => Json(response).into_response(),
-            Err(error) => error.into_http_response(),
+            Err(error) => error
+                .start_admission(named_agent)
+                .on(error.into_http_response()),
         }
     }
 }
@@ -1292,23 +1348,30 @@ pub async fn chat_completions(
     headers: HeaderMap,
     Json(mut req): Json<ChatCompletionRequest>,
 ) -> Response {
+    let invalid = |req: &ChatCompletionRequest| {
+        StartAdmission::Refused(RefusedStart {
+            reason: StartRefusalReason::InvalidRequest,
+            session_id: None,
+            agent: req.model.clone(),
+        })
+    };
     // Validate we have messages
     if req.messages.is_empty() {
-        return error_response(
+        return invalid(&req).on(error_response(
             StatusCode::BAD_REQUEST,
             "No messages provided",
             "invalid_request_error",
-        );
+        ));
     }
 
     let chat_session_id = match chat_session_id(req.metadata.as_ref(), &headers) {
         Ok(id) => id,
         Err(error) => {
-            return error_response(
+            return invalid(&req).on(error_response(
                 StatusCode::BAD_REQUEST,
                 error.to_string(),
                 "invalid_request_error",
-            );
+            ));
         }
     };
 
@@ -5916,6 +5979,82 @@ url = "{uri}/mcp"
                 "the run had not ended"
             );
             state.runtime.drain(Duration::ZERO).await;
+        }
+    }
+}
+
+/// What a runtime chat completion's error says of the start of its run.
+#[cfg(test)]
+mod start_admission_tests {
+    use super::*;
+
+    fn refusal() -> SessionStoreError {
+        SessionStoreError::Request {
+            reason: "refused".to_owned(),
+        }
+    }
+
+    fn is_admitted(error: &ChatError) -> bool {
+        matches!(error.start_admission(None), StartAdmission::Admitted)
+    }
+
+    fn refused_as(error: &ChatError) -> Option<StartRefusalReason> {
+        match error.start_admission(None) {
+            StartAdmission::Refused(refused) => Some(refused.reason),
+            StartAdmission::Admitted => None,
+        }
+    }
+
+    /// A start that failed once its run's `Accepted` had landed was
+    /// admitted: an attach refused after it, and every way the run can end
+    /// before `Started`.
+    #[test]
+    fn a_start_that_failed_after_its_accepted_landed_was_admitted() {
+        for error in [
+            ChatError::Start(StartChatError::Start(StartError::FailedAfterAccepted {
+                run: aura::RunId::mint(),
+                failure: FailureAfterAccepted::AttachRefused(AttachError::Store(refusal())),
+            })),
+            ChatError::Start(StartChatError::StoreRefusedStart {
+                refusal: Some(refusal()),
+            }),
+            ChatError::Start(StartChatError::EndingUnavailable { refusal: refusal() }),
+            ChatError::Start(StartChatError::CancelledBeforeStart {
+                cause: CancelCause::External,
+                reason: None,
+            }),
+            ChatError::Start(StartChatError::FailedBeforeStart {
+                error: "failed".to_owned(),
+            }),
+            ChatError::Start(StartChatError::EndedBeforeStart),
+            ChatError::StoreRefused(StoreRefusedRun::EndingGivenUp),
+        ] {
+            assert!(is_admitted(&error), "{error}");
+        }
+    }
+
+    /// A start refused before its run was admitted says why.
+    #[test]
+    fn a_start_refused_before_admission_says_why() {
+        for (error, reason) in [
+            (
+                ChatError::Prepare(PrepareError::NotFound("nobody".to_owned())),
+                StartRefusalReason::AgentNotFound,
+            ),
+            (
+                ChatError::Prepare(PrepareError::BadRequest("bad".to_owned())),
+                StartRefusalReason::InvalidRequest,
+            ),
+            (
+                ChatError::Start(StartChatError::Start(StartError::ShuttingDown)),
+                StartRefusalReason::ShuttingDown,
+            ),
+            (
+                ChatError::Start(StartChatError::Start(StartError::Store(refusal()))),
+                StartRefusalReason::StoreUnavailable,
+            ),
+        ] {
+            assert_eq!(refused_as(&error), Some(reason), "{error}");
         }
     }
 }

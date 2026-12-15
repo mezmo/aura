@@ -13,7 +13,7 @@ use crate::builder::{ClientTool, RunToolFactory, no_run_tools};
 use crate::conversation::{Conversation, LANES_PER_CONVERSATION, LaneNumber, RunSession};
 use crate::session_store::SessionStoreError;
 
-use super::observe::Subscription;
+use super::observe::{AttachError, Subscription};
 use super::snapshot::RunSnapshot;
 
 /// A run to start: which agent, where, with what input.
@@ -192,6 +192,25 @@ pub enum StartError {
     /// from the journal store.
     #[error("run `{run}` ended before its `Accepted` was journaled")]
     RunEndedBeforeAccepted { run: RunId },
+    /// The run's `Accepted` was journaled, so the run was admitted, and
+    /// then the start failed.
+    #[error("run `{run}` was accepted, and then the start failed: {failure}")]
+    FailedAfterAccepted {
+        run: RunId,
+        failure: FailureAfterAccepted,
+    },
+}
+
+/// How a start failed after its run's `Accepted` was journaled.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum FailureAfterAccepted {
+    /// The observer the start attaches was refused.
+    #[error("the start's observer was refused: {0}")]
+    AttachRefused(AttachError),
+    /// The run's facts could not be read.
+    #[error("the run's facts could not be read")]
+    FactsUnread,
 }
 
 /// Why a lane could not take a start.
