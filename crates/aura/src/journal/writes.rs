@@ -20,6 +20,13 @@
 //!   terminal event, owed after every write reserved by the time the last
 //!   reading lands.
 //!
+//! An owed event is tried until the store takes it, and nothing behind it
+//! is written first. How long the writer waits between tries, and when a
+//! refused try is reported as a stalled journal, is set out at
+//! `OrderedWriter::drain`. Only a conflict, which fences the journal (two
+//! writers detected), or sealing the writer for shutdown stops the tries.
+//! Sealing hands back the owed events that did not land.
+//!
 //! The owed events live in the writer's memory only. Nothing else keeps
 //! them, so a process that stops loses the ones that have not landed.
 

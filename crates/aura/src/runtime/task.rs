@@ -1,9 +1,15 @@
 //! The task that executes one run. It journals the run's `Accepted`, and
 //! its `Queued` when it waits behind the session's runs, prepares the agent,
 //! streams the run, appends everything the run emits to the session's
-//! journal, and journals how the run ended. The journal's projection builds
-//! the run's facts from those events. A queued run has no task while it
-//! waits; it gets one when its turn comes or it is stopped.
+//! journal, and hands how the run ended to the session's ordered writer,
+//! which owes it to the journal until the store takes it. The journal's
+//! projection builds the run's facts from those events. The run lets go of
+//! its agent, context and approvals once it has handed its ending over. Its
+//! session is freed once the ending lands (see `complete_recorded_run`),
+//! except when the journal is fenced (two writers detected) or a drain
+//! seals the session's writer: then the session is let go without an
+//! ending (see `release_without_recorded_ending`). A queued run has no task
+//! while it waits; it gets one when its turn comes or it is stopped.
 
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Weak};

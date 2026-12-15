@@ -8,13 +8,14 @@
 //! and any number of collecting observers. A claim is held with a token, and
 //! every observer that attached with the claim's token holds it together.
 //!
-//! The set of a session's observers is the fold of its journaled attach
-//! events and of the detaches that have happened: an observer joins it when
-//! its `ObserverAttached` lands (see [`ObserverProjection`]), and leaves it
-//! when its subscription is dropped or detached, before its
-//! `ObserverDetached`, recorded as [`DetachCause::Released`], is written. An
-//! `ObserversReset` empties it, so a reader of the journal folds the
-//! observers from the last one.
+//! The set of a session's observers is the fold of its journaled attach and
+//! detach events: an observer joins it when its `ObserverAttached` lands,
+//! and leaves it when its `ObserverDetached` lands (see
+//! [`ObserverProjection`]). An `ObserversReset` empties it, so a reader of
+//! the journal folds the observers from the last one. A subscription that
+//! is dropped or detached owes the session's writer its `ObserverDetached`,
+//! recorded as [`DetachCause::Released`], and the live run's attendance
+//! leaves the observer out from the detach's turn, before the event lands.
 
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -529,9 +530,9 @@ impl ObserverProjection {
     /// before any other attach checks it. An `ObserversReset` empties the
     /// set, and writes the empty set's attendance onto the live run. An
     /// `ObserverDetached` takes its observer off the set, if it is still
-    /// there: a detach takes its observer off at its turn, when it decides
-    /// what it did to the claim (see `Shared::record_detach`), so the set
-    /// leaves out the departures already handed to the session's writer.
+    /// there: the set keeps a departing observer until its detach lands,
+    /// though the live run's attendance leaves it out from the detach's turn
+    /// (see `Shared::record_detach`).
     /// Any other event changes nothing here. A claiming attach with no hash,
     /// or one the set refuses, is logged and left out.
     pub(super) fn apply(&self, event: &SessionEvent) {

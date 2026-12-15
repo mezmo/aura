@@ -54,6 +54,37 @@ this server never uses.
 - The standalone CLI keeps its in-memory store; `aura-cli` forwards
   the feature to the web-server crate for `aura webserver` only.
 
+## What the runtime's tests show over this adapter
+
+`crates/aura-web-server/tests/journal_obligations_sqlite.rs` runs the
+runtime over this adapter on a temp file. It shows the following, and it
+does not adopt the adapter.
+
+- Faults. A second connection holding the database's write lock makes
+  each write wait out Epoch's 5s lock timeout and be refused as
+  recoverable. The session's ordered writer keeps what the session owes,
+  reports a stalled journal from an event's fifth attempt, and once the
+  lock goes writes the owed events in order, each once. A file made
+  read-only, a directory without write permission, or a file moved after
+  the store opened it refuses nothing, since SQLite writes through the
+  files it holds open, so the tests take a refusal no later try can pass
+  from a wrapper over the store.
+- Committed prefixes. After each event the store commits in those
+  faults, the runtime's run facts, its `run()` reads, run store rows,
+  observers and session agree with a fold of the journal read back from
+  the file. Runs queued behind an owed ending start in the order they
+  were accepted, as their `started` events in the journal show.
+- Restart. A process over the same file, with a new run store, takes a
+  session up with no manual step: it journals one `ObserversReset` at its
+  first opening of the session, none at a later one, and numbers on from
+  the last stored event.
+
+What it does not show: owed events surviving a restart. They live in the
+process's memory only. A run whose ending was owed when its process
+stopped has no ending in the journal. The restarted process has no facts
+for it, and the journal alone still shows it holding its session. A drain
+logs and counts the owed events it hands back.
+
 ## Where the rest is documented
 
 Error mapping and health-probe rationale live at `map_append_error`
