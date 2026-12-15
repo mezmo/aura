@@ -3,6 +3,7 @@
 pub mod a2a;
 pub mod handlers;
 pub mod metrics;
+pub mod runtime_api;
 pub mod server;
 pub mod session_store;
 pub mod slack;

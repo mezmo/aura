@@ -13,13 +13,59 @@ use crate::theme::{AuraStyle, Themed};
 
 use super::animation::render_queued_wave;
 use super::state::{
-    CURSOR_ROW, FORCE_REPAINT, FRAME_LINES, INPUT_LINES, LAST_TERM_WIDTH, PROCESSING, QUEUED_INPUT,
-    QUEUED_WAVE_POS, STATUS_ROWS, lock_term, status_rows, term_size,
+    CURSOR_ROW, FORCE_REPAINT, FRAME_LINES, INPUT_LINES, IS_WATCHING_SESSION, LAST_TERM_WIDTH,
+    PROCESSING, QUEUED_INPUT, QUEUED_WAVE_POS, STATUS_ROWS, lock_term, status_rows, term_size,
 };
 use super::status_bar::{desired_status_rows, get_effective_status, print_status_line};
 use super::stream_panel::{render_stream_panel_in_place, stream_panel_rows};
 
 const PROMPT_COLS: usize = 2; // "❯ " occupies 2 display columns
+
+/// Shown where the input box would be while `/attach` watches a session.
+const WATCH_HINT: &str = "Press [ESC] to detach";
+
+// While `/attach` watches a session there is no input box. Instead, the
+// status rows sit under one border and the hint.
+//
+// The frame keeps its three rows, so every cursor move into it still lands
+// on the right row:
+// - The row above the input is left blank.
+// - The border moves down to the input row.
+// - The hint takes the row below it.
+
+/// The row above the input: its border, or nothing while a session is
+/// watched.
+fn row_above_input(border: &impl std::fmt::Display) -> String {
+    if IS_WATCHING_SESSION.load(Ordering::Relaxed) {
+        String::new()
+    } else {
+        border.to_string()
+    }
+}
+
+/// The row below the input: its border, or the hint while a session is
+/// watched.
+fn row_below_input(border: &impl std::fmt::Display) -> String {
+    if IS_WATCHING_SESSION.load(Ordering::Relaxed) {
+        WATCH_HINT.themed(AuraStyle::Muted).to_string()
+    } else {
+        border.to_string()
+    }
+}
+
+/// The input row while a session is watched: the border.
+pub(crate) fn input_row_while_watching() -> Option<String> {
+    if !IS_WATCHING_SESSION.load(Ordering::Relaxed) {
+        return None;
+    }
+    let (width, _) = term_size();
+    Some(
+        "─"
+            .repeat(width as usize)
+            .themed(AuraStyle::Connector)
+            .to_string(),
+    )
+}
 
 /// Number of visual terminal lines that prompt + text occupies.
 fn visual_line_count(text: &str, term_width: u16) -> u16 {
@@ -91,7 +137,7 @@ fn adjust_frame_for_line_change(old_lines: u16, new_lines: u16, old_cursor_row: 
     // 1. Clear old border + status rows (stream panel is rendered in-place
     //    by the animation thread and is not part of the frame layout).
     let sr = status_rows();
-    let to_old_border = (old_lines as i32) - (old_cursor_row as i32);
+    let to_old_border = i32::from(old_lines) - i32::from(old_cursor_row);
     if to_old_border > 0 {
         let _ = execute!(stdout, cursor::MoveDown(to_old_border as u16));
     } else if to_old_border < 0 {
@@ -106,7 +152,7 @@ fn adjust_frame_for_line_change(old_lines: u16, new_lines: u16, old_cursor_row: 
 
     // 2. Navigate to new border position
     let total_cleared = 1 + sr;
-    let diff = (new_lines as i32) - (old_cursor_row as i32) - (total_cleared as i32);
+    let diff = i32::from(new_lines) - i32::from(old_cursor_row) - i32::from(total_cleared);
     if diff > 0 {
         let _ = execute!(stdout, cursor::MoveDown(diff as u16));
     } else if diff < 0 {
@@ -119,7 +165,7 @@ fn adjust_frame_for_line_change(old_lines: u16, new_lines: u16, old_cursor_row: 
     let show_queued = PROCESSING.load(Ordering::Relaxed) && !queued.is_empty();
 
     let _ = execute!(stdout, terminal::Clear(terminal::ClearType::CurrentLine));
-    print!("{styled_border}");
+    print!("{}", row_below_input(&styled_border));
 
     for i in 0..sr as usize {
         let _ = execute!(stdout, cursor::MoveDown(1), cursor::MoveToColumn(0));
@@ -160,9 +206,14 @@ pub fn cleanup_terminal() {
     let _ = execute!(stdout, cursor::Show);
 }
 
+/// Proof that the input frame was drawn. Only [`redraw_input_frame`] makes
+/// one.
+#[derive(Debug)]
+pub struct InputFrameDrawn(());
+
 /// Draw the input frame inline.
 /// Caller must hold `TERM_WRITE` (via `lock_term()`) when called during streaming.
-pub fn redraw_input_frame() {
+pub fn redraw_input_frame() -> InputFrameDrawn {
     INPUT_LINES.store(1, Ordering::Relaxed);
     FRAME_LINES.store(1, Ordering::Relaxed);
     CURSOR_ROW.store(0, Ordering::Relaxed);
@@ -180,9 +231,9 @@ pub fn redraw_input_frame() {
     let queued = QUEUED_INPUT.lock().map(|g| g.clone()).unwrap_or_default();
     let show_queued = PROCESSING.load(Ordering::Relaxed) && !queued.is_empty();
 
-    println!("{styled_border}");
-    println!();
-    println!("{styled_border}");
+    println!("{}", row_above_input(&styled_border));
+    println!("{}", input_row_while_watching().unwrap_or_default());
+    println!("{}", row_below_input(&styled_border));
     // Print status rows. The last row is reserved for the queued wave and uses
     // print! (no newline) to keep cursor on the same line. All earlier rows use
     // println! which advances the cursor.
@@ -210,6 +261,7 @@ pub fn redraw_input_frame() {
     // Render the stream panel in-place (cursor save/restore) into the
     // space we just allocated above.
     render_stream_panel_in_place();
+    InputFrameDrawn(())
 }
 
 /// Clear the visible terminal, then redraw the input frame at the top.
@@ -286,7 +338,7 @@ pub fn handle_resize_frame(old_width: u16) {
     let r = CURSOR_ROW.load(Ordering::Relaxed);
 
     let extra_per_border = if new_width > 0 && old_width > new_width {
-        (old_width as u32).div_ceil(new_width as u32) as u16 - 1
+        u32::from(old_width).div_ceil(u32::from(new_width)) as u16 - 1
     } else {
         0
     };
@@ -308,10 +360,15 @@ pub fn handle_resize_frame(old_width: u16) {
     let _ = execute!(stdout, cursor::RestorePosition);
 
     let _ = execute!(stdout, cursor::MoveUp(r + 1), cursor::MoveToColumn(0));
-    print!("{styled_border}");
+    print!("{}", row_above_input(&styled_border));
+    if let Some(input_row) = input_row_while_watching() {
+        let _ = execute!(stdout, cursor::MoveDown(1), cursor::MoveToColumn(0));
+        print!("{input_row}");
+        let _ = execute!(stdout, cursor::MoveUp(1));
+    }
 
     let _ = execute!(stdout, cursor::MoveDown(n + 1), cursor::MoveToColumn(0));
-    print!("{styled_border}");
+    print!("{}", row_below_input(&styled_border));
 
     let status_lines = get_effective_status();
     let queued = QUEUED_INPUT.lock().map(|g| g.clone()).unwrap_or_default();
@@ -368,7 +425,7 @@ pub fn resize_status_area(old_sr: u16, new_sr: u16) {
         let _ = execute!(stdout, terminal::Clear(terminal::ClearType::FromCursorDown));
 
         // Redraw border.
-        print!("{styled_border}");
+        print!("{}", row_below_input(&styled_border));
 
         // Draw new status rows. Use println!() to advance rows — unlike
         // MoveDown, println causes the terminal to scroll when at the
@@ -410,7 +467,7 @@ pub fn resize_status_area(old_sr: u16, new_sr: u16) {
     let _ = execute!(stdout, terminal::Clear(terminal::ClearType::FromCursorDown));
 
     // Redraw border + new (smaller) status rows in place.
-    print!("{styled_border}");
+    print!("{}", row_below_input(&styled_border));
     for i in 0..new_sr as usize {
         let _ = execute!(stdout, cursor::MoveDown(1), cursor::MoveToColumn(0));
         if i == (new_sr as usize) - 1 && show_queued {
@@ -476,12 +533,15 @@ pub(crate) fn collapse_two_lines_above_frame() {
     let sr = status_rows();
     let _ = execute!(stdout, cursor::MoveUp(3), cursor::MoveToColumn(0));
     let _ = execute!(stdout, terminal::Clear(terminal::ClearType::CurrentLine));
-    print!("{styled_border}");
+    print!("{}", row_above_input(&styled_border));
     let _ = execute!(stdout, cursor::MoveDown(1), cursor::MoveToColumn(0));
     let _ = execute!(stdout, terminal::Clear(terminal::ClearType::CurrentLine));
+    if let Some(input_row) = input_row_while_watching() {
+        print!("{input_row}");
+    }
     let _ = execute!(stdout, cursor::MoveDown(1), cursor::MoveToColumn(0));
     let _ = execute!(stdout, terminal::Clear(terminal::ClearType::CurrentLine));
-    print!("{styled_border}");
+    print!("{}", row_below_input(&styled_border));
     for i in 0..sr as usize {
         let _ = execute!(stdout, cursor::MoveDown(1), cursor::MoveToColumn(0));
         let _ = execute!(stdout, terminal::Clear(terminal::ClearType::CurrentLine));

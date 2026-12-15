@@ -14,6 +14,7 @@ pub(crate) struct FaultInjectingStore {
     inner: InMemoryApprovalStore,
     fail_register: bool,
     fail_get_once: AtomicBool,
+    stall_cancel_request: bool,
 }
 
 impl FaultInjectingStore {
@@ -27,6 +28,14 @@ impl FaultInjectingStore {
     pub(crate) fn failing_first_get() -> Self {
         Self {
             fail_get_once: AtomicBool::new(true),
+            ..Default::default()
+        }
+    }
+
+    /// A store whose `cancel_request` never returns.
+    pub(crate) fn stalling_cancel_request() -> Self {
+        Self {
+            stall_cancel_request: true,
             ..Default::default()
         }
     }
@@ -75,6 +84,9 @@ impl ApprovalStore for FaultInjectingStore {
         &self,
         request_id: &str,
     ) -> Result<Vec<ParkedApproval>, SessionStoreError> {
+        if self.stall_cancel_request {
+            std::future::pending::<()>().await;
+        }
         self.inner.cancel_request(request_id).await
     }
 }

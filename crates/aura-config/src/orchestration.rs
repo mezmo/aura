@@ -202,10 +202,12 @@ impl RetryConfig {
     pub fn delay_for_retry(&self, retry_num: usize) -> std::time::Duration {
         // Multiplier is 2^(retry_num - 1): retry 1 -> base, each subsequent doubles.
         let exponent = retry_num.saturating_sub(1).min(128);
-        let multiplier = 1u128.checked_shl(exponent as u32).unwrap_or(u128::MAX);
-        let delay_ms = (self.base_delay_ms as u128)
+        let multiplier = 1u128
+            .checked_shl(u32::try_from(exponent).unwrap_or(u32::MAX))
+            .unwrap_or(u128::MAX);
+        let delay_ms = u128::from(self.base_delay_ms)
             .saturating_mul(multiplier)
-            .min(self.max_delay_ms as u128);
+            .min(u128::from(self.max_delay_ms));
         std::time::Duration::from_millis(u64::try_from(delay_ms).expect("capped u128 fits u64"))
     }
 }

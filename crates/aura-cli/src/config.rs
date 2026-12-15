@@ -120,6 +120,8 @@ pub struct AppConfig {
     pub query: Option<String>,
     pub resume: Option<String>,
     pub extra_headers: Vec<(String, String)>,
+    /// The session named by the `x-chat-session-id` header in `extra_headers`.
+    pub session_name_from_headers: Option<aura_events::SessionId>,
     pub force: bool,
     /// Advertise CLI local tools (Shell, Read, Update, ...) to the model and
     /// execute them locally with permission checks. Defaults to `false` —
@@ -212,7 +214,16 @@ impl AppConfig {
                 }
                 Some((key.to_string(), value.to_string()))
             })
-            .collect();
+            .collect::<Vec<_>>();
+        // The server would refuse every prompt sent with a bad session name,
+        // so the CLI refuses to start with one.
+        let session_name_from_headers =
+            crate::api::session::session_name_from_headers(&extra_headers).map_err(|error| {
+                anyhow::anyhow!(
+                    "x-chat-session-id in AURA_EXTRA_HEADERS is not a session name AURA can use: \
+                     {error}"
+                )
+            })?;
 
         // Standard precedence: explicit CLI flag > config file > default
         // (false). `args.enable_client_tools` is `Option<bool>` precisely so
@@ -272,6 +283,7 @@ impl AppConfig {
             query,
             resume,
             extra_headers,
+            session_name_from_headers,
             force: args.force,
             enable_client_tools,
             enable_final_response_summary,
@@ -281,37 +293,6 @@ impl AppConfig {
             telemetry,
             status_line_segments,
         })
-    }
-
-    /// Build the chat completions endpoint URL from the base URL.
-    pub fn chat_completions_url(&self) -> String {
-        format!("{}/v1/chat/completions", self.api_url.trim_end_matches('/'))
-    }
-
-    /// Build the models endpoint URL from the base URL.
-    pub fn models_url(&self) -> String {
-        format!("{}/v1/models", self.api_url.trim_end_matches('/'))
-    }
-
-    /// Build the approval ingress endpoint URL for a specific decision.
-    ///
-    /// `POST /v1/approvals/{decision_id}` — the attended decision return
-    /// path for the conversational HITL route.
-    pub fn approvals_url(&self, decision_id: &str) -> String {
-        format!(
-            "{}/v1/approvals/{decision_id}",
-            self.api_url.trim_end_matches('/')
-        )
-    }
-
-    /// Build the health endpoint URL from the base URL.
-    pub fn health_url(&self) -> String {
-        format!("{}/health", self.api_url.trim_end_matches('/'))
-    }
-
-    /// Build the aura-native info endpoint URL from the base URL.
-    pub fn info_url(&self) -> String {
-        format!("{}/aura/info", self.api_url.trim_end_matches('/'))
     }
 }
 
@@ -998,100 +979,6 @@ segments = []
         args.log_file = Some("   ".to_string());
         let config = AppConfig::load_with_dirs(&args, cwd.path(), Some(&global)).unwrap();
         assert!(config.log_file.is_none());
-    }
-
-    #[test]
-    fn chat_completions_url_no_trailing_slash() {
-        let config = AppConfig {
-            api_url: "http://localhost:8080".to_string(),
-            api_key: None,
-            model: None,
-            system_prompt: None,
-            query: None,
-            resume: None,
-            extra_headers: vec![],
-            force: false,
-            enable_client_tools: true,
-            enable_final_response_summary: false,
-            style: None,
-            pretty: false,
-            log_file: None,
-            telemetry: None,
-            status_line_segments: None,
-        };
-        assert_eq!(
-            config.chat_completions_url(),
-            "http://localhost:8080/v1/chat/completions"
-        );
-    }
-
-    #[test]
-    fn chat_completions_url_with_trailing_slash() {
-        let config = AppConfig {
-            api_url: "http://localhost:8080/".to_string(),
-            api_key: None,
-            model: None,
-            system_prompt: None,
-            query: None,
-            resume: None,
-            extra_headers: vec![],
-            force: false,
-            enable_client_tools: true,
-            enable_final_response_summary: false,
-            style: None,
-            pretty: false,
-            log_file: None,
-            telemetry: None,
-            status_line_segments: None,
-        };
-        assert_eq!(
-            config.chat_completions_url(),
-            "http://localhost:8080/v1/chat/completions"
-        );
-    }
-
-    #[test]
-    fn models_url_no_trailing_slash() {
-        let config = AppConfig {
-            api_url: "https://api.example.com".to_string(),
-            api_key: None,
-            model: None,
-            system_prompt: None,
-            query: None,
-            resume: None,
-            extra_headers: vec![],
-            force: false,
-            enable_client_tools: true,
-            enable_final_response_summary: false,
-            style: None,
-            pretty: false,
-            log_file: None,
-            telemetry: None,
-            status_line_segments: None,
-        };
-        assert_eq!(config.models_url(), "https://api.example.com/v1/models");
-    }
-
-    #[test]
-    fn models_url_with_trailing_slash() {
-        let config = AppConfig {
-            api_url: "https://api.example.com/".to_string(),
-            api_key: None,
-            model: None,
-            system_prompt: None,
-            query: None,
-            resume: None,
-            extra_headers: vec![],
-            force: false,
-            enable_client_tools: true,
-            enable_final_response_summary: false,
-            style: None,
-            pretty: false,
-            log_file: None,
-            telemetry: None,
-            status_line_segments: None,
-        };
-        assert_eq!(config.models_url(), "https://api.example.com/v1/models");
     }
 
     // ---- telemetry [telemetry] block ----

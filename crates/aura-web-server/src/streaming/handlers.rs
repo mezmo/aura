@@ -769,24 +769,30 @@ pub(super) fn handle_stream_error(
     // Capture for OTel span recording
     state.stream_error = Some(error_str.to_owned());
 
-    // Context overflow: provide actionable guidance
     if is_context_overflow_error(error_str) {
         tracing::info!("Context overflow detected");
-        state.accumulated_content.push_str(CONTEXT_OVERFLOW_MESSAGE);
-        let chunk = build_text_chunk(ctx, CONTEXT_OVERFLOW_MESSAGE, state.is_first_chunk);
-        if let Ok(bytes) = format_sse_chunk(&chunk) {
-            return vec![bytes];
-        }
-    } else {
-        let user_message =
-            build_provider_error_message(&ctx.model_str, error_str, config.debug_provider_errors);
-        state.accumulated_content.push_str(&user_message);
-        let chunk = build_text_chunk(ctx, &user_message, state.is_first_chunk);
-        if let Ok(bytes) = format_sse_chunk(&chunk) {
-            return vec![bytes];
-        }
+    }
+    let user_message =
+        client_error_message(&ctx.model_str, error_str, config.debug_provider_errors);
+    state.accumulated_content.push_str(&user_message);
+    let chunk = build_text_chunk(ctx, &user_message, state.is_first_chunk);
+    if let Ok(bytes) = format_sse_chunk(&chunk) {
+        return vec![bytes];
     }
     vec![]
+}
+
+/// The text a client is shown in place of the given error, for a run whose
+/// agent's model is the given one (`"{provider}/{model}"`). A context
+/// overflow gets a message that suggests asking for less. Any other error
+/// gets [`build_provider_error_message`], which includes the provider's own
+/// error text only when the debug flag is on.
+pub(crate) fn client_error_message(model: &str, error: &str, debug: bool) -> String {
+    if is_context_overflow_error(error) {
+        CONTEXT_OVERFLOW_MESSAGE.to_owned()
+    } else {
+        build_provider_error_message(model, error, debug)
+    }
 }
 
 /// Handle a single stream item, returning bytes to send.
@@ -1142,7 +1148,7 @@ pub(super) fn handle_timed_tool_result(
         let since_call = state.tool_start_times.remove(&tool_result.id);
         let duration_ms = match duration {
             ToolDuration::SinceCall => since_call
-                .map(|start| start.elapsed().as_millis() as u64)
+                .map(|start| u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX))
                 .unwrap_or(0),
             ToolDuration::Reported(duration_ms) => duration_ms,
         };
@@ -1665,7 +1671,7 @@ pub(super) fn build_final_chunk(ctx: &TurnContext, state: &TurnState) -> Vec<Byt
         // is logically incomplete: the client owes us a tool result.
         FINISH_REASON_TOOL_CALLS
     } else if let (Some(max), Some(usage)) = (ctx.max_tokens, &state.usage_stats) {
-        if usage.completion_tokens >= max as u64 {
+        if usage.completion_tokens >= u64::from(max) {
             FINISH_REASON_LENGTH
         } else {
             FINISH_REASON_STOP

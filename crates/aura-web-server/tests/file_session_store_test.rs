@@ -659,7 +659,10 @@ async fn skill_store_caps_records_per_log() {
     let log = skill_log("sess-cap");
     for i in 0..(MAX_SKILL_RECORDS_PER_LOG + 5) {
         store
-            .record(&log, skill_record(&format!("s{i}"), i as u32, 0))
+            .record(
+                &log,
+                skill_record(&format!("s{i}"), u32::try_from(i).unwrap(), 0),
+            )
             .await
             .unwrap();
     }

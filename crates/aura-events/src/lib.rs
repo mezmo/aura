@@ -18,7 +18,11 @@
 
 pub mod agent;
 pub mod duration_ms;
+pub mod env_flags;
+pub mod error_response;
 pub mod event_names;
+pub mod events_stream;
+pub mod header_names;
 pub mod orchestration;
 pub mod run;
 
@@ -203,6 +207,91 @@ macro_rules! nonempty_string_newtype {
     };
 }
 
+/// Generates a UUID newtype and its error type: minting, display, conversion
+/// back to a `uuid::Uuid`, and `TryFrom`, `FromStr` and deserialization that
+/// refuse the nil UUID with the message `$nil`.
+macro_rules! uuid_newtype {
+    ($(#[$meta:meta])* $name:ident, $error:ident, $nil:literal) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+        #[serde(try_from = "uuid::Uuid", into = "uuid::Uuid")]
+        pub struct $name(uuid::Uuid);
+
+        impl $name {
+            /// A fresh id. Version 7, so the ids one process mints order by
+            /// when they were minted.
+            pub fn mint() -> Self {
+                Self(uuid::Uuid::now_v7())
+            }
+
+            pub fn as_uuid(&self) -> &uuid::Uuid {
+                &self.0
+            }
+        }
+
+        #[doc = concat!("Why a value is not a [`", stringify!($name), "`].")]
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub enum $error {
+            /// Not a UUID.
+            Malformed(uuid::Error),
+            /// The nil UUID.
+            Nil,
+        }
+
+        impl std::fmt::Display for $error {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                match self {
+                    Self::Malformed(err) => err.fmt(f),
+                    Self::Nil => f.write_str($nil),
+                }
+            }
+        }
+
+        impl std::error::Error for $error {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                match self {
+                    Self::Malformed(err) => Some(err),
+                    Self::Nil => None,
+                }
+            }
+        }
+
+        impl TryFrom<uuid::Uuid> for $name {
+            type Error = $error;
+
+            fn try_from(uuid: uuid::Uuid) -> Result<Self, Self::Error> {
+                if uuid.is_nil() {
+                    Err($error::Nil)
+                } else {
+                    Ok(Self(uuid))
+                }
+            }
+        }
+
+        impl From<$name> for uuid::Uuid {
+            fn from(id: $name) -> Self {
+                id.0
+            }
+        }
+
+        impl std::str::FromStr for $name {
+            type Err = $error;
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                uuid::Uuid::from_str(s)
+                    .map_err($error::Malformed)?
+                    .try_into()
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.fmt(f)
+            }
+        }
+    };
+}
+
 // Path-based so submodules can invoke them regardless of declaration order.
 pub(crate) use {nonempty_string_newtype, string_newtype_surface};
 
@@ -221,89 +310,149 @@ impl std::fmt::Display for EmptyId {
 
 impl std::error::Error for EmptyId {}
 
-nonempty_string_newtype! {
-    /// Identifier for a session: a conversation's identity over time, and the
-    /// key its [`SessionEvent`](run::SessionEvent) stream is ordered under.
-    SessionId
-}
+/// Identifier for a session: a nonblank key of at most 255 characters.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct SessionId(String);
 
-/// Identifier for one run: a unit of work within a session, from a prompt to
-/// a terminal state. It is not [`EmittingAgent::agent_id`], which attributes an
-/// event *within* a run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(try_from = "uuid::Uuid", into = "uuid::Uuid")]
-pub struct RunId(uuid::Uuid);
+impl SessionId {
+    pub const MAX_CHARS: usize = 255;
 
-impl RunId {
-    /// A fresh id. Version 7, so ids order by when they were minted.
-    pub fn mint() -> Self {
-        Self(uuid::Uuid::now_v7())
+    pub fn new(value: impl Into<String>) -> Result<Self, InvalidSessionId> {
+        let value = value.into();
+        if value.trim().is_empty() {
+            return Err(InvalidSessionId::Blank);
+        }
+        if value.chars().count() > Self::MAX_CHARS {
+            return Err(InvalidSessionId::TooLong);
+        }
+        Ok(Self(value))
     }
 
-    pub fn as_uuid(&self) -> &uuid::Uuid {
-        &self.0
+    pub fn non_empty(value: impl Into<String>) -> Option<Self> {
+        Self::new(value).ok()
     }
 }
 
-/// Why a value is not a run id.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum InvalidRunId {
-    /// Not a UUID.
-    Malformed(uuid::Error),
-    /// The nil UUID.
-    Nil,
+/// An invalid session key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvalidSessionId {
+    Blank,
+    TooLong,
 }
 
-impl std::fmt::Display for InvalidRunId {
+impl std::fmt::Display for InvalidSessionId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Malformed(err) => err.fmt(f),
-            Self::Nil => f.write_str("the nil UUID names no run"),
+            Self::Blank => f.write_str("SessionId cannot be blank"),
+            Self::TooLong => write!(f, "SessionId exceeds {} characters", SessionId::MAX_CHARS),
         }
     }
 }
 
-impl std::error::Error for InvalidRunId {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Malformed(err) => Some(err),
-            Self::Nil => None,
-        }
+impl std::error::Error for InvalidSessionId {}
+
+impl TryFrom<String> for SessionId {
+    type Error = InvalidSessionId;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
     }
 }
 
-impl TryFrom<uuid::Uuid> for RunId {
-    type Error = InvalidRunId;
+impl TryFrom<&str> for SessionId {
+    type Error = InvalidSessionId;
 
-    fn try_from(uuid: uuid::Uuid) -> Result<Self, Self::Error> {
-        if uuid.is_nil() {
-            Err(InvalidRunId::Nil)
-        } else {
-            Ok(Self(uuid))
-        }
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::new(value)
     }
 }
 
-impl From<RunId> for uuid::Uuid {
-    fn from(id: RunId) -> Self {
+impl From<SessionId> for String {
+    fn from(id: SessionId) -> Self {
         id.0
     }
 }
 
-impl std::str::FromStr for RunId {
-    type Err = InvalidRunId;
+string_newtype_surface!(SessionId);
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        uuid::Uuid::from_str(s)
-            .map_err(InvalidRunId::Malformed)?
-            .try_into()
+/// The UUID namespace for session ids made from a name.
+const SESSION_NAME_NAMESPACE: uuid::Uuid =
+    uuid::Uuid::from_u128(0x8832_e28e_2d5c_4439_928d_4307_5c0a_00b2);
+
+/// The UUID namespace for the session ids of a conversation's lanes.
+const LANE_NAME_NAMESPACE: uuid::Uuid =
+    uuid::Uuid::from_u128(0x0b7a_e3ce_4278_4739_ba2d_9651_784f_27f3);
+
+impl SessionId {
+    /// A new session's id: `cs_` and the 32 hex digits of a random UUID.
+    pub fn mint() -> Self {
+        Self(format!("cs_{}", uuid::Uuid::new_v4().simple()))
+    }
+
+    /// Turns a session name into a session id of the form `cs_` plus 32
+    /// lowercase hex digits, the same form [`SessionId::mint`] makes.
+    ///
+    /// ASCII letters are lowercased first, so `Nightly` and `nightly` give
+    /// the same id. Other characters are kept as they are. Then:
+    ///
+    /// - `cs_` plus 32 hex digits is already an id, and is kept.
+    /// - 32 hex digits on their own get `cs_` added.
+    /// - A hyphenated UUID drops its hyphens and gets `cs_` added, so it
+    ///   gives the same id as its 32 hex digits.
+    /// - Anything else is hashed into a version 5 UUID under
+    ///   `SESSION_NAME_NAMESPACE`.
+    ///
+    /// The same name always gives the same id, and an id passed back in
+    /// comes out unchanged.
+    pub fn from_name(name: Self) -> Self {
+        let is_32_hex_digits =
+            |text: &str| text.len() == 32 && text.bytes().all(|byte| byte.is_ascii_hexdigit());
+        // 36 characters is the hyphenated form alone: the parser also reads
+        // the braced and `urn:uuid:` forms, which are longer.
+        let hyphenated_uuid = |text: &str| {
+            (text.len() == 36)
+                .then(|| uuid::Uuid::try_parse(text).ok())
+                .flatten()
+        };
+        let mut name = name.0;
+        name.make_ascii_lowercase();
+        match name.strip_prefix("cs_") {
+            Some(digits) if is_32_hex_digits(digits) => Self(name),
+            _ if is_32_hex_digits(&name) => Self(format!("cs_{name}")),
+            _ => {
+                let uuid = hyphenated_uuid(&name).unwrap_or_else(|| {
+                    uuid::Uuid::new_v5(&SESSION_NAME_NAMESPACE, name.as_bytes())
+                });
+                Self(format!("cs_{}", uuid.simple()))
+            }
+        }
+    }
+
+    /// The session id of a conversation's lane: `cl_` and the 32 hex digits
+    /// of a version 5 UUID of the lane's name under `LANE_NAME_NAMESPACE`.
+    ///
+    /// The name is hashed as given, with no letters folded. The `cl_` prefix
+    /// tells a lane from every other session by its id alone, and since
+    /// [`SessionId::from_name`] keeps only a `cs_` id as it is, no session
+    /// name gives a lane's id.
+    pub fn from_lane_name(lane_name: &str) -> Self {
+        let uuid = uuid::Uuid::new_v5(&LANE_NAME_NAMESPACE, lane_name.as_bytes());
+        Self(format!("cl_{}", uuid.simple()))
     }
 }
 
-impl std::fmt::Display for RunId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
+uuid_newtype! {
+    /// Identifier for one run: a unit of work within a session, from a prompt
+    /// to a terminal state. It is not [`EmittingAgent::agent_id`], which
+    /// attributes an event *within* a run.
+    RunId, InvalidRunId, "the nil UUID is not a valid run id"
+}
+
+uuid_newtype! {
+    /// Identifier for one event on a session's stream. The event's position
+    /// in the stream is its [`SequenceNumber`].
+    SessionEventId, InvalidSessionEventId, "the nil UUID is not a valid event id"
 }
 
 string_newtype! {
@@ -388,6 +537,11 @@ impl Progress {
     }
 
     /// A zero total counts as complete.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a float-to-int `as` saturates, and min(100.0) bounds it above"
+    )]
     pub fn percent(&self) -> Option<u8> {
         self.total.map(|total| {
             if total == 0.0 {
@@ -441,14 +595,14 @@ impl std::fmt::Display for Timestamp {
 /// A position in a sequence that starts at 1 and counts every item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "u64", into = "u64")]
-pub struct SequenceNumber(u64);
+pub struct SequenceNumber(std::num::NonZeroU64);
 
 impl SequenceNumber {
     /// The first position.
-    pub const FIRST: Self = Self(1);
+    pub const FIRST: Self = Self(std::num::NonZeroU64::MIN);
 
     pub fn get(self) -> u64 {
-        self.0
+        self.0.get()
     }
 
     /// The position after this one.
@@ -486,17 +640,15 @@ impl TryFrom<u64> for SequenceNumber {
     type Error = ZeroSequenceNumber;
 
     fn try_from(value: u64) -> Result<Self, Self::Error> {
-        if value == 0 {
-            Err(ZeroSequenceNumber)
-        } else {
-            Ok(Self(value))
-        }
+        std::num::NonZeroU64::new(value)
+            .map(Self)
+            .ok_or(ZeroSequenceNumber)
     }
 }
 
 impl From<SequenceNumber> for u64 {
     fn from(seq: SequenceNumber) -> Self {
-        seq.0
+        seq.get()
     }
 }
 
@@ -1760,6 +1912,32 @@ mod tests {
     }
 
     #[test]
+    fn a_decision_without_a_reason_or_items_is_only_its_verdict() {
+        let approved = ApprovalDecisionWire {
+            approved: true,
+            reason: None,
+            decisions: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&approved).unwrap(),
+            r#"{"approved":true}"#
+        );
+        let denied = ApprovalDecisionWire {
+            approved: false,
+            reason: Some("not on prod".into()),
+            decisions: None,
+        };
+        let read: ApprovalDecisionWire =
+            serde_json::from_str(&serde_json::to_string(&denied).unwrap()).unwrap();
+        assert!(!read.approved);
+        assert_eq!(read.reason.as_deref(), Some("not on prod"));
+        assert!(
+            serde_json::from_str::<ApprovalDecisionWire>(r#"{"approved":true,"extra":1}"#).is_err(),
+            "a field the body does not have is refused"
+        );
+    }
+
+    #[test]
     fn approval_completed_error_roundtrip_and_event_name() {
         let event = AuraStreamEvent::ApprovalCompleted(ApprovalCompleted {
             decision_id: "019edead-beef-7000-8000-000000000001".to_string(),
@@ -1825,12 +2003,28 @@ mod tests {
     }
 
     #[test]
+    fn the_maximum_sequence_stays_nonzero_and_preserves_its_wire_format() {
+        let maximum = SequenceNumber::try_from(u64::MAX).unwrap();
+        assert_eq!(maximum.get(), u64::MAX);
+        assert_eq!(maximum.next(), maximum);
+        assert_eq!(u64::from(maximum), u64::MAX);
+        assert_eq!(
+            serde_json::to_value(maximum).unwrap(),
+            serde_json::json!(u64::MAX)
+        );
+        assert_eq!(
+            serde_json::from_value::<SequenceNumber>(serde_json::json!(u64::MAX)).unwrap(),
+            maximum
+        );
+    }
+
+    #[test]
     fn a_sequence_number_serializes_as_a_bare_integer() {
         let json = serde_json::to_value(SequenceNumber::FIRST.next()).unwrap();
         assert_eq!(json, serde_json::json!(2));
         assert_eq!(
             serde_json::from_value::<SequenceNumber>(json).unwrap(),
-            SequenceNumber(2)
+            SequenceNumber::try_from(2).unwrap()
         );
     }
 
@@ -1862,6 +2056,179 @@ mod tests {
         assert_eq!(nonempty, String::from("s"));
         assert_eq!(nonempty.as_str(), plain.as_str());
         assert_eq!(nonempty.to_string(), plain.into_string());
+    }
+
+    fn session_id(id: &str) -> SessionId {
+        SessionId::new(id).expect("a session id")
+    }
+
+    /// The id `SessionId::from_name` gives for the given name.
+    fn id_for(name: &str) -> String {
+        SessionId::from_name(session_id(name)).into()
+    }
+
+    /// Whether the given id is `cs_` and 32 lowercase hex digits.
+    fn is_in_the_minted_form(id: &str) -> bool {
+        id.strip_prefix("cs_").is_some_and(|digits| {
+            digits.len() == 32
+                && digits
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+    }
+
+    #[test]
+    fn a_minted_id_is_cs_and_32_lowercase_hex_digits_and_each_is_new() {
+        let first = SessionId::mint();
+        let second = SessionId::mint();
+        assert_ne!(first, second);
+        for id in [&first, &second] {
+            assert!(is_in_the_minted_form(id.as_str()), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_minted_id_is_itself_as_a_name() {
+        let minted = SessionId::mint();
+        assert_eq!(SessionId::from_name(minted.clone()), minted);
+    }
+
+    /// Each row is a name and the id it turns into.
+    #[test]
+    fn a_name_that_is_an_id_or_its_digits_stands_for_that_id_in_lower_case() {
+        for (name, id) in [
+            (
+                "cs_0123456789abcdef0123456789abcdef",
+                "cs_0123456789abcdef0123456789abcdef",
+            ),
+            (
+                "CS_0123456789ABCDEF0123456789abcdef",
+                "cs_0123456789abcdef0123456789abcdef",
+            ),
+            (
+                "cs_0123456789AbCdEf0123456789aBcDeF",
+                "cs_0123456789abcdef0123456789abcdef",
+            ),
+            (
+                "0123456789ABCDEF0123456789ABCDEF",
+                "cs_0123456789abcdef0123456789abcdef",
+            ),
+            (
+                "0123456789abcdef0123456789abcdef",
+                "cs_0123456789abcdef0123456789abcdef",
+            ),
+            (
+                "01234567-89ab-cdef-0123-456789abcdef",
+                "cs_0123456789abcdef0123456789abcdef",
+            ),
+            (
+                "01234567-89AB-CDEF-0123-456789ABCDEF",
+                "cs_0123456789abcdef0123456789abcdef",
+            ),
+        ] {
+            assert_eq!(id_for(name), id, "{name}");
+        }
+    }
+
+    /// The expected id for `foobar` was worked out by hand, not with this
+    /// code. If the namespace or the hashing changes, every hashed name
+    /// would point at a different session, and this test catches that.
+    #[test]
+    fn other_text_is_hashed_with_its_ascii_letters_in_lower_case() {
+        assert_eq!(id_for("foobar"), "cs_4687a6a039fb57c4bb29818011c25f6c");
+        assert_eq!(id_for("Foobar"), id_for("foobar"));
+        assert_eq!(id_for("FOOBAR"), id_for("foobar"));
+        assert_eq!(id_for("foobar"), id_for("foobar"));
+        assert_ne!(id_for("nightly-report"), id_for("foobar"));
+        assert!(is_in_the_minted_form(&id_for("nightly-report")));
+    }
+
+    #[test]
+    fn only_ascii_letters_are_folded() {
+        assert_ne!(id_for("É"), id_for("é"));
+        assert_ne!(id_for("AΣ"), id_for("aσ"));
+        for name in ["É", "é", "AΣ", "aσ"] {
+            assert_eq!(id_for(name), id_for(name), "{name}");
+            assert!(is_in_the_minted_form(&id_for(name)), "{name}");
+        }
+    }
+
+    /// These are all hashed like plain text, and none is used as an id
+    /// directly:
+    ///
+    /// - `cs_` followed by something other than 32 hex digits.
+    /// - A UUID written any way but hyphenated or as 32 hex digits.
+    /// - A hyphenated UUID with a hyphen out of place or a letter past `f`.
+    /// - Text shaped like a lane's name.
+    #[test]
+    fn a_name_not_in_the_minted_form_is_hashed() {
+        let id_from_the_uuid = "cs_0123456789abcdef0123456789abcdef";
+        for name in [
+            "{01234567-89ab-cdef-0123-456789abcdef}",
+            "urn:uuid:01234567-89ab-cdef-0123-456789abcdef",
+            "cs_01234567-89ab-cdef-0123-456789abcdef",
+            "012345678-9ab-cdef-0123-456789abcdef",
+            "01234567-89ab-cdef-0123-456789abcdeg",
+        ] {
+            assert_ne!(id_for(name), id_from_the_uuid, "{name}");
+            assert!(is_in_the_minted_form(&id_for(name)), "{name}");
+        }
+        for name in [
+            "cs_",
+            "cs_0123456789abcdef0123456789abcde",
+            "cs_0123456789abcdef0123456789abcdef0",
+            "cs_0123456789abcdef0123456789abcdeg",
+            "cs-0123456789abcdef0123456789abcdef",
+            "0123456789abcdef0123456789abcde",
+            "cs_0123456789abcdef0123456789abcdef:solo:0",
+            "chat:solo:0",
+        ] {
+            let id = id_for(name);
+            assert!(is_in_the_minted_form(&id), "{name}: {id}");
+            assert_ne!(id, name.to_ascii_lowercase(), "{name}");
+            assert_ne!(id, format!("cs_{}", name.to_ascii_lowercase()), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_id_a_name_gives_stands_for_itself() {
+        for name in [
+            "foobar",
+            "Foobar",
+            "É",
+            "aσ",
+            "01234567-89ab-cdef-0123-456789abcdef",
+            "0123456789ABCDEF0123456789ABCDEF",
+            "CS_0123456789ABCDEF0123456789ABCDEF",
+            "chat:solo:0",
+        ] {
+            let once = SessionId::from_name(session_id(name));
+            let twice = SessionId::from_name(once.clone());
+            assert_eq!(twice, once, "{name}");
+        }
+    }
+
+    /// The expected id was worked out with Python's `uuid.uuid5`, not with
+    /// this code. If the namespace or the hashing changes, every lane would
+    /// point at a different session, and this test catches that.
+    #[test]
+    fn a_lane_name_is_hashed_as_given_into_the_lane_form() {
+        let id = |name: &str| SessionId::from_lane_name(name).into_string();
+        assert_eq!(id("chat-1:0"), "cl_5242bbcf4cc7518ba598e13acaec6fad");
+        assert_eq!(id("chat-1:0"), id("chat-1:0"));
+        assert_ne!(id("chat-1:1"), id("chat-1:0"));
+        assert_ne!(id("Chat-1:0"), id("chat-1:0"));
+        for name in ["chat-1:0", "Chat-1:0", "é:a%3Ab:3"] {
+            let lane = id(name);
+            let digits = lane.strip_prefix("cl_").expect("a lane id starts with cl_");
+            assert!(is_in_the_minted_form(&format!("cs_{digits}")), "{name}");
+            assert_ne!(lane, id_for(name), "{name}");
+            assert_ne!(
+                id_for(&lane),
+                lane,
+                "a start naming {lane} is not on the lane"
+            );
+        }
     }
 }
 
@@ -1986,4 +2353,28 @@ pub struct ApprovalCompleted {
     pub outcome: ApprovalOutcomeWire,
     pub duration_ms: u64,
     pub scope: AgentScopeWire,
+}
+
+/// Wire form of a single decision: the `{ "approved": bool, "reason": ... }`
+/// body shared by the webhook response (Route A) and the decision ingress
+/// (Route B, `POST /v1/approvals/{decision_id}`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalDecisionWire {
+    pub approved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The receiver's verdict on each item of the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decisions: Option<Vec<ItemDecisionWire>>,
+}
+
+/// Wire form of one item's verdict inside [`ApprovalDecisionWire::decisions`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ItemDecisionWire {
+    /// The item's `id` as it was sent in the request.
+    pub id: u64,
+    pub approved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }

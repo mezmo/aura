@@ -436,8 +436,9 @@ impl TelemetryHandle {
         if let Some(params) = self.inner.sink_params.as_ref() {
             if drain_budget_too_short(budget, params.post_timeout) {
                 tracing::warn!(
-                    budget_ms = budget.as_millis() as u64,
-                    post_timeout_ms = params.post_timeout.as_millis() as u64,
+                    budget_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX),
+                    post_timeout_ms =
+                        u64::try_from(params.post_timeout.as_millis()).unwrap_or(u64::MAX),
                     "telemetry shutdown budget <= per-POST timeout; an \
                      in-flight POST may be cancelled mid-write and its \
                      inspection-log row dropped. Set post_timeout below \

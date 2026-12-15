@@ -76,7 +76,11 @@ impl RunSpan {
         if !tools_json.is_empty() {
             logging::set_llm_tools(span, tools_json);
         }
-        logging::set_span_attribute(span, "message_count", (self.history_len + 1) as i64);
+        logging::set_span_attribute(
+            span,
+            "message_count",
+            i64::try_from(self.history_len.saturating_add(1)).unwrap_or(i64::MAX),
+        );
     }
 
     /// Records the output side on `span`: `content`, the run's answer,

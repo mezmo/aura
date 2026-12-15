@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use reqwest::{Client, RequestBuilder};
 
+use crate::api::api_url::ApiUrl;
 use crate::api::session::CHAT_SESSION_HEADER;
 use crate::api::types::{ChatCompletion, ChatRequest, Message, ModelList, ToolDefinition};
 use crate::config::AppConfig;
@@ -47,8 +48,52 @@ pub(crate) fn apply_common_headers(
     req
 }
 
+/// Whether the error is a start the server refused because a run is going
+/// on the session.
+pub fn is_refused_as_session_busy(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<crate::api::runtime::RuntimeApiError>(),
+            Some(crate::api::runtime::RuntimeApiError::SessionBusy { .. })
+        )
+    })
+}
+
+/// The mismatch, when the error is a start the server refused because the
+/// session's newest run is by another agent.
+pub fn agent_mismatch(err: &anyhow::Error) -> Option<crate::api::runtime::AgentMismatch> {
+    err.chain().find_map(|cause| {
+        match cause.downcast_ref::<crate::api::runtime::RuntimeApiError>() {
+            Some(crate::api::runtime::RuntimeApiError::AgentMismatch { mismatch, .. }) => {
+                Some(mismatch.clone())
+            }
+            _ => None,
+        }
+    })
+}
+
+/// The turn's failure, when the error is a turn that ended without its
+/// run's whole answer.
+pub fn turn_failure(err: &anyhow::Error) -> Option<&crate::api::run_reply::TurnFailure> {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<crate::api::run_reply::TurnFailure>())
+}
+
 /// Check if an error is a model-related error from the API (not found, missing, invalid).
 pub fn is_model_error(err: &anyhow::Error) -> bool {
+    // The server accepted the run's start, so it had an agent to run,
+    // whatever the run's error says.
+    if turn_failure(err).is_some() {
+        return false;
+    }
+    if err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<crate::api::runtime::RuntimeApiError>(),
+            Some(crate::api::runtime::RuntimeApiError::NoAgentToRun { .. })
+        )
+    }) {
+        return true;
+    }
     let msg = format!("{:#}", err);
     msg.contains("model_not_found")
         || (msg.contains("404") && msg.contains("does not exist"))
@@ -60,13 +105,15 @@ pub fn is_model_error(err: &anyhow::Error) -> bool {
 pub struct ChatClient {
     http: Client,
     config: AppConfig,
+    api_url: ApiUrl,
 }
 
 impl ChatClient {
-    pub fn new(config: AppConfig) -> Self {
+    pub fn new(config: AppConfig, api_url: ApiUrl) -> Self {
         Self {
             http: Client::new(),
             config,
+            api_url,
         }
     }
 
@@ -99,7 +146,7 @@ impl ChatClient {
         let response = self
             .build_request(
                 reqwest::Method::POST,
-                &self.config.chat_completions_url(),
+                self.api_url.chat_completions_url().as_str(),
                 Some(session_id),
             )
             .json(&request)
@@ -139,7 +186,7 @@ impl ChatClient {
         let response = self
             .build_request(
                 reqwest::Method::POST,
-                &self.config.chat_completions_url(),
+                self.api_url.chat_completions_url().as_str(),
                 Some(session_id),
             )
             .json(&request)
@@ -180,7 +227,11 @@ impl ChatClient {
     #[allow(dead_code)]
     pub async fn list_models(&self) -> Result<Vec<String>> {
         let response = self
-            .build_request(reqwest::Method::GET, &self.config.models_url(), None)
+            .build_request(
+                reqwest::Method::GET,
+                self.api_url.models_url().as_str(),
+                None,
+            )
             .send()
             .await
             .context("Failed to connect to models endpoint")?;
@@ -218,7 +269,11 @@ impl ChatClient {
     /// server is unreachable or doesn't report one.
     async fn server_version(&self) -> Option<String> {
         let response = self
-            .build_request(reqwest::Method::GET, &self.config.health_url(), None)
+            .build_request(
+                reqwest::Method::GET,
+                self.api_url.health_url().as_str(),
+                None,
+            )
             .timeout(std::time::Duration::from_millis(1500))
             .send()
             .await
@@ -235,7 +290,7 @@ impl ChatClient {
     #[must_use]
     pub async fn server_info(&self) -> Option<aura_events::ServerInfo> {
         let response = self
-            .build_request(reqwest::Method::GET, &self.config.info_url(), None)
+            .build_request(reqwest::Method::GET, self.api_url.info_url().as_str(), None)
             .timeout(std::time::Duration::from_millis(1500))
             .send()
             .await
@@ -273,6 +328,15 @@ mod tests {
     #[test]
     fn model_required() {
         let err = anyhow::anyhow!("model field is required");
+        assert!(is_model_error(&err));
+    }
+
+    #[test]
+    fn a_runtime_start_with_no_agent_to_run_is_a_model_error() {
+        let err = anyhow::Error::new(crate::api::runtime::RuntimeApiError::NoAgentToRun {
+            message: "several agents are loaded and none is the default; name one as `agent`"
+                .to_owned(),
+        });
         assert!(is_model_error(&err));
     }
 
@@ -323,23 +387,28 @@ mod tests {
             }}]}"#,
         )
         .await;
-        let client = ChatClient::new(AppConfig {
-            api_url: format!("http://{addr}"),
-            api_key: None,
-            model: None,
-            system_prompt: None,
-            query: None,
-            resume: None,
-            extra_headers: vec![],
-            force: false,
-            enable_client_tools: true,
-            enable_final_response_summary: false,
-            style: None,
-            pretty: false,
-            log_file: None,
-            telemetry: None,
-            status_line_segments: None,
-        });
+        let api_url = format!("http://{addr}");
+        let client = ChatClient::new(
+            AppConfig {
+                api_url: api_url.clone(),
+                api_key: None,
+                model: None,
+                system_prompt: None,
+                query: None,
+                resume: None,
+                extra_headers: vec![],
+                session_name_from_headers: None,
+                force: false,
+                enable_client_tools: true,
+                enable_final_response_summary: false,
+                style: None,
+                pretty: false,
+                log_file: None,
+                telemetry: None,
+                status_line_segments: None,
+            },
+            ApiUrl::parse(&api_url).expect("an http URL"),
+        );
 
         let info = client
             .server_info()

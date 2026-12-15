@@ -395,18 +395,18 @@ pub(crate) fn requested_arguments(text: String) -> (serde_json::Value, Option<St
     }
 }
 
-/// Works out what a run billed from the two places that report usage.
+/// Works out what a run billed from its final response and the given
+/// counters of its usage so far.
 ///
 /// The final response carries rig's usage summed over every turn, including
-/// turns that only called tools. The hook counts only the turns that
-/// produced text. So when the final response reports any prompt tokens, its
-/// usage and its cache split are used. When there is no final response, or
-/// it reports zero prompt tokens, the hook's running totals and cache split
-/// are used. In both cases the total is the prompt tokens plus the completion
-/// tokens.
+/// turns that only called tools, and the provider's figure is final. So when
+/// the final response reports any prompt tokens, its usage and its cache
+/// split are used. When there is no final response, or it reports zero
+/// prompt tokens, the totals and cache split of the usage so far are used.
+/// In both cases the total is the prompt tokens plus the completion tokens.
 pub fn resolve_billed_usage(
     final_response: Option<&crate::provider_agent::FinalResponseInfo>,
-    usage_state: &UsageState,
+    usage_so_far: &UsageState,
 ) -> BilledUsage {
     use aura_events::TokenCount;
 
@@ -430,10 +430,10 @@ pub fn resolve_billed_usage(
             }),
         },
         _ => {
-            let (prompt, completion, _) = usage_state.get_final_usage();
+            let (prompt, completion, _) = usage_so_far.get_final_usage();
             BilledUsage {
                 usage: usage(prompt, completion),
-                cache: usage_state.get_cache_usage().map(split),
+                cache: usage_so_far.get_cache_usage().map(split),
             }
         }
     }
@@ -1473,48 +1473,47 @@ mod tests {
             }
         }
 
-        /// The hook never sees a tool turn that has no text, so its total is
-        /// too low. The final response's usage counts every turn, so it wins,
-        /// and its cache split is used with it.
+        /// The provider's figure is final, so the final response's usage wins
+        /// over the usage so far, and its cache split is used with it.
         #[test]
-        fn the_final_response_wins_over_the_hooks_under_count() {
-            let usage_state = UsageState::new();
-            usage_state.store_usage(7_000, 200, 7_200, false);
-            usage_state.store_cache_usage(3_000, 500);
+        fn the_final_response_wins_over_the_usage_so_far() {
+            let usage_so_far = UsageState::new();
+            usage_so_far.store_usage(7_000, 200, 7_200, false);
+            usage_so_far.store_cache_usage(3_000, 500);
 
             assert_eq!(
                 resolve_billed_usage(
                     Some(&response(12_000, 250, Some((9_000, 2_000)))),
-                    &usage_state
+                    &usage_so_far
                 ),
                 billed(12_000, 250, Some((9_000, 2_000)))
             );
         }
 
-        /// When the final response reports no prompt tokens, the hook's totals
-        /// and its cache split are used.
+        /// When the final response reports no prompt tokens, the totals and
+        /// cache split of the usage so far are used.
         #[test]
-        fn a_response_reporting_zero_leaves_the_hooks_totals() {
-            let usage_state = UsageState::new();
-            usage_state.accumulate_usage(5_000, 200);
-            usage_state.accumulate_usage(8_000, 400);
-            usage_state.store_cache_usage(4_000, 1_000);
+        fn a_response_reporting_zero_leaves_the_usage_so_far() {
+            let usage_so_far = UsageState::new();
+            usage_so_far.accumulate_usage(5_000, 200);
+            usage_so_far.accumulate_usage(8_000, 400);
+            usage_so_far.store_cache_usage(4_000, 1_000);
 
             assert_eq!(
-                resolve_billed_usage(Some(&response(0, 0, None)), &usage_state),
+                resolve_billed_usage(Some(&response(0, 0, None)), &usage_so_far),
                 billed(13_000, 600, Some((4_000, 1_000)))
             );
         }
 
-        /// A run that ended before its final response has only what the
-        /// hook recorded.
+        /// A run that ended before its final response has only its usage so
+        /// far.
         #[test]
-        fn no_final_response_leaves_the_hooks_totals() {
-            let usage_state = UsageState::new();
-            usage_state.store_usage(1_500, 100, 1_600, false);
+        fn no_final_response_leaves_the_usage_so_far() {
+            let usage_so_far = UsageState::new();
+            usage_so_far.store_usage(1_500, 100, 1_600, false);
 
             assert_eq!(
-                resolve_billed_usage(None, &usage_state),
+                resolve_billed_usage(None, &usage_so_far),
                 billed(1_500, 100, None)
             );
         }
@@ -1522,15 +1521,15 @@ mod tests {
         /// The cache split always comes from the same source as the totals, so
         /// the cached tokens are always part of the prompt tokens reported with
         /// them. Here the final response wins and reports no split, so the
-        /// result has none, even though the hook recorded one.
+        /// result has none, even though the usage so far has one.
         #[test]
         fn the_cache_split_comes_from_the_totals_source() {
-            let usage_state = UsageState::new();
-            usage_state.store_usage(4_000, 150, 4_150, false);
-            usage_state.store_cache_usage(3_000, 500);
+            let usage_so_far = UsageState::new();
+            usage_so_far.store_usage(4_000, 150, 4_150, false);
+            usage_so_far.store_cache_usage(3_000, 500);
 
             assert_eq!(
-                resolve_billed_usage(Some(&response(12_000, 250, None)), &usage_state).cache,
+                resolve_billed_usage(Some(&response(12_000, 250, None)), &usage_so_far).cache,
                 None,
                 "the response's own split, even when it reports none"
             );

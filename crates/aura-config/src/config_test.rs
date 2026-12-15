@@ -997,12 +997,16 @@ model = "llama3.2"
         let before = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_millis() as u64;
+            .as_millis()
+            .try_into()
+            .unwrap();
         let config = load_config_from_str(config_str).expect("Failed to parse config");
         let after = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_millis() as u64;
+            .as_millis()
+            .try_into()
+            .unwrap();
 
         assert!(
             config.agent.created_at >= before && config.agent.created_at <= after,

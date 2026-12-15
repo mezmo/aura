@@ -44,6 +44,13 @@ impl AgentEvent {
     }
 }
 
+/// Marker string returned by passthrough tools.
+///
+/// The streaming layer checks tool results for this value to detect that a
+/// client-side tool was called. Chosen to be unlikely to collide with real
+/// tool output.
+pub const PASSTHROUGH_MARKER: &str = "__AURA_CLIENT_TOOL_PENDING__";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum ToolOutcome {
@@ -172,6 +179,12 @@ pub enum AgentEventPayload {
         cache_read_input_tokens: Option<TokenCount>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cache_creation_input_tokens: Option<TokenCount>,
+    },
+
+    /// Cumulative provider-billed tokens across the run's turns so far.
+    UsageRecorded {
+        #[serde(flatten)]
+        usage: TokenUsage,
     },
 
     /// The run's answer, and what the provider billed for producing it.
@@ -327,6 +340,15 @@ mod tests {
                 ..
             }
         ));
+
+        let so_far = roundtrip(AgentEventPayload::UsageRecorded {
+            usage: TokenUsage {
+                prompt_tokens: TokenCount::new(1),
+                completion_tokens: TokenCount::new(2),
+                total_tokens: TokenCount::new(3),
+            },
+        });
+        assert!(matches!(so_far, AgentEventPayload::UsageRecorded { .. }));
     }
 
     #[test]

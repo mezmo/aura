@@ -163,7 +163,7 @@ impl FilesystemTool {
             ));
         }
 
-        let file_size = metadata.len() as usize;
+        let file_size = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
         let size_limit = max_size.unwrap_or(self.max_file_size);
 
         if file_size > size_limit {

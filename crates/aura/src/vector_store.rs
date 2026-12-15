@@ -379,7 +379,7 @@ impl VectorStoreManager {
                         .into_iter()
                         .map(|(score, id, document)| SearchResult {
                             content: document.to_string(),
-                            score: score as f32,
+                            score: relevance(score),
                             metadata: Some(serde_json::json!({"id": id})),
                         })
                         .collect();
@@ -431,13 +431,13 @@ impl VectorStoreManager {
         let retrieval_config = if self.bedrock_kb_managed {
             retrieval_config_builder.managed_search_configuration(
                 aws_sdk_bedrockagentruntime::types::ManagedSearchConfiguration::builder()
-                    .number_of_results(limit as i32)
+                    .number_of_results(i32::try_from(limit).unwrap_or(i32::MAX))
                     .build(),
             )
         } else {
             retrieval_config_builder.vector_search_configuration(
                 aws_sdk_bedrockagentruntime::types::KnowledgeBaseVectorSearchConfiguration::builder()
-                    .number_of_results(limit as i32)
+                    .number_of_results(i32::try_from(limit).unwrap_or(i32::MAX))
                     .build(),
             )
         }
@@ -464,6 +464,10 @@ impl VectorStoreManager {
             .into_iter()
             .filter_map(|r| {
                 let content = r.content?.text;
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    reason = "a relevance score: f32 holds it to the precision ranking needs"
+                )]
                 let score = r.score.unwrap_or(0.0) as f32;
                 let metadata = r.location.map(|loc| {
                     serde_json::json!({
@@ -545,7 +549,7 @@ impl VectorStoreManager {
                     .into_iter()
                     .map(|(score, id, document)| SearchResult {
                         content: document.to_string(),
-                        score: score as f32,
+                        score: relevance(score),
                         metadata: Some(serde_json::json!({"id": id})),
                     })
                     .collect())
@@ -635,4 +639,13 @@ impl Document {
         self.metadata = Some(metadata);
         self
     }
+}
+
+/// A store's f64 similarity as the f32 a `SearchResult` carries.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "a relevance score: f32 holds it to the precision ranking needs"
+)]
+fn relevance(score: f64) -> f32 {
+    score as f32
 }

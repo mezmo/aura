@@ -1,6 +1,12 @@
+pub mod api_url;
 pub mod approval;
 pub mod client;
 pub mod mcp_status;
+pub mod run_reply;
+pub mod runtime;
 pub mod session;
+pub mod session_events;
+pub mod session_follow;
+pub mod session_history;
 pub mod stream;
 pub mod types;

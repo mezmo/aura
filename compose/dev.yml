@@ -12,12 +12,12 @@
 services:
   mock-mcp:
     ports:
-      - "9998:9998"  # Rust cancellation server
-      - "9999:9999"  # Python FastMCP server
+      - "127.0.0.1:9998:9998"  # Rust cancellation server
+      - "127.0.0.1:9999:9999"  # Python FastMCP server
 
   aura-web-server:
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     volumes:
       # Mount examples for hot-reload during development
       - ../examples:/app/examples:ro

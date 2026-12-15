@@ -124,7 +124,9 @@ impl RedisTaskStore {
         match version {
             -1 => self.resolve_terminal_write(task).await,
             0 => Ok(None),
-            v => Ok(Some(v as u64)),
+            v => u64::try_from(v).map(Some).map_err(|_| {
+                A2AError::internal(format!("session store: task version {v} is negative"))
+            }),
         }
     }
 
@@ -250,8 +252,9 @@ fn shape_list_response(tasks: Vec<Task>, req: &ListTasksRequest) -> ListTasksRes
 
     let page_size = req
         .page_size
+        .and_then(|size| usize::try_from(size).ok())
         .filter(|size| *size > 0)
-        .map_or(50, |size| size as usize);
+        .unwrap_or(50);
     let start = req
         .page_token
         .as_ref()
@@ -266,7 +269,7 @@ fn shape_list_response(tasks: Vec<Task>, req: &ListTasksRequest) -> ListTasksRes
         .take(page_size)
         .map(|mut task| {
             if let Some(hl) = req.history_length {
-                let hl = hl as usize;
+                let hl = usize::try_from(hl).unwrap_or(usize::MAX);
                 if let Some(history) = &mut task.history {
                     if hl == 0 {
                         history.clear();
@@ -286,8 +289,8 @@ fn shape_list_response(tasks: Vec<Task>, req: &ListTasksRequest) -> ListTasksRes
         } else {
             String::new()
         },
-        page_size: page_size as i32,
-        total_size: total_size as i32,
+        page_size: i32::try_from(page_size).unwrap_or(i32::MAX),
+        total_size: i32::try_from(total_size).unwrap_or(i32::MAX),
     }
 }
 

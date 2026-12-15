@@ -2,11 +2,34 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use aura_events::SessionId;
+
 use crate::api::types::{DisplayEvent, Message, ModelEntry};
+use crate::repl::history::ConversationHistory;
+use crate::ui::state::{is_expanded_output, with_event_log};
 
 pub struct ConversationStore {
     pub uuid: String,
-    dir: PathBuf,
+    /// The directory the conversation's files are in.
+    dir: Option<PathBuf>,
+}
+
+/// The short form of a conversation id, shown in lists and hints.
+///
+/// It is the first eight characters of the id. For a server session id it is
+/// `cs_` and the first eight hex digits.
+pub fn short_conversation_id(id: &str) -> &str {
+    let length = if id.starts_with("cs_") { 11 } else { 8 };
+    id.get(..length).unwrap_or(id)
+}
+
+/// Whether the conversation id starts with the given prefix. For a server
+/// session id, the prefix may leave off the `cs_`.
+pub fn conversation_id_starts_with(id: &str, prefix: &str) -> bool {
+    id.starts_with(prefix)
+        || id
+            .strip_prefix("cs_")
+            .is_some_and(|digits| digits.starts_with(prefix))
 }
 
 fn conversations_root() -> PathBuf {
@@ -17,17 +40,52 @@ fn conversations_root() -> PathBuf {
 }
 
 impl ConversationStore {
-    pub fn dir(&self) -> &Path {
-        &self.dir
+    /// The directory the conversation's files are in. A conversation kept
+    /// on the server has none.
+    pub fn dir(&self) -> Option<&Path> {
+        self.dir.as_deref()
     }
 
-    pub fn new() -> std::io::Result<Self> {
+    /// The path of the conversation's file of the given name.
+    ///
+    /// A conversation kept on the server has no files: the events of its
+    /// server session are its record, so nothing of it is saved here and
+    /// nothing is read back from here.
+    fn file(&self, name: &str) -> Option<PathBuf> {
+        Some(self.dir.as_ref()?.join(name))
+    }
+
+    /// A new conversation kept on disk under a random UUID.
+    pub fn new_on_disk() -> std::io::Result<Self> {
         let uuid = uuid::Uuid::new_v4().to_string();
         let dir = conversations_root().join(&uuid);
         fs::create_dir_all(&dir)?;
-        Ok(Self { uuid, dir })
+        Ok(Self {
+            uuid,
+            dir: Some(dir),
+        })
     }
 
+    /// A new conversation kept on the server, on a fresh server session
+    /// (`cs_` and 32 hex digits). The server has no session until a run
+    /// starts on it.
+    pub fn new_on_server() -> Self {
+        Self {
+            uuid: format!("cs_{}", uuid::Uuid::new_v4().simple()),
+            dir: None,
+        }
+    }
+
+    /// The conversation that is the given server session, kept on the
+    /// server.
+    pub fn kept_on_server(session: &SessionId) -> Self {
+        Self {
+            uuid: session.as_str().to_owned(),
+            dir: None,
+        }
+    }
+
+    /// Opens the conversation kept on disk under the given id.
     pub fn open(uuid_str: &str) -> std::io::Result<Self> {
         let dir = conversations_root().join(uuid_str);
         if !dir.is_dir() {
@@ -38,12 +96,14 @@ impl ConversationStore {
         }
         Ok(Self {
             uuid: uuid_str.to_string(),
-            dir,
+            dir: Some(dir),
         })
     }
 
     pub fn set_name_if_empty(&self, name: &str) {
-        let path = self.dir.join("name");
+        let Some(path) = self.file("name") else {
+            return;
+        };
         if path.exists() {
             return;
         }
@@ -52,13 +112,17 @@ impl ConversationStore {
     }
 
     pub fn set_name(&self, name: &str) {
-        let path = self.dir.join("name");
+        let Some(path) = self.file("name") else {
+            return;
+        };
         let truncated: String = name.chars().take(200).collect();
         let _ = fs::write(&path, truncated);
     }
 
     pub fn save_chat_history(&self, messages: &[Message]) {
-        let path = self.dir.join("chat_history");
+        let Some(path) = self.file("chat_history") else {
+            return;
+        };
         let mut buf = String::new();
         for msg in messages {
             if let Ok(line) = serde_json::to_string(msg) {
@@ -70,8 +134,7 @@ impl ConversationStore {
     }
 
     pub fn load_chat_history(&self) -> Option<Vec<Message>> {
-        let path = self.dir.join("chat_history");
-        let data = fs::read_to_string(&path).ok()?;
+        let data = fs::read_to_string(self.file("chat_history")?).ok()?;
         let messages: Vec<Message> = data
             .lines()
             .filter_map(|line| serde_json::from_str(line).ok())
@@ -84,24 +147,26 @@ impl ConversationStore {
     }
 
     pub fn save_view(&self, events: &[DisplayEvent]) {
-        let path = self.dir.join("view");
+        let Some(path) = self.file("view") else {
+            return;
+        };
         if let Ok(json) = serde_json::to_string(events) {
             let _ = fs::write(&path, json);
         }
     }
 
     pub fn load_view(&self) -> Option<Vec<DisplayEvent>> {
-        let path = self.dir.join("view");
-        let data = fs::read_to_string(&path).ok()?;
+        let data = fs::read_to_string(self.file("view")?).ok()?;
         serde_json::from_str(&data).ok()
     }
 
     /// Load per-conversation input history from chat_history (user messages, oldest first).
     pub fn load_input_history(&self) -> Vec<String> {
-        let path = self.dir.join("chat_history");
-        let data = match fs::read_to_string(&path) {
-            Ok(d) => d,
-            Err(_) => return Vec::new(),
+        let Some(data) = self
+            .file("chat_history")
+            .and_then(|path| fs::read_to_string(path).ok())
+        else {
+            return Vec::new();
         };
         let mut entries: Vec<String> = data
             .lines()
@@ -115,19 +180,23 @@ impl ConversationStore {
     }
 
     pub fn save_model(&self, model: &str) {
-        let path = self.dir.join("model");
-        let _ = fs::write(&path, model);
+        if let Some(path) = self.file("model") {
+            let _ = fs::write(path, model);
+        }
     }
 
     pub fn load_model(&self) -> Option<String> {
-        let path = self.dir.join("model");
-        fs::read_to_string(&path).ok().filter(|s| !s.is_empty())
+        fs::read_to_string(self.file("model")?)
+            .ok()
+            .filter(|s| !s.is_empty())
     }
 
     /// Persist the model the latest turn was sent with; `None` for the
     /// server default.
     pub fn save_turn_model(&self, model: Option<&str>) {
-        let path = self.dir.join("turn_model");
+        let Some(path) = self.file("turn_model") else {
+            return;
+        };
         let _ = match model {
             Some(model) => fs::write(&path, model),
             None => fs::remove_file(&path),
@@ -135,8 +204,9 @@ impl ConversationStore {
     }
 
     pub fn load_turn_model(&self) -> Option<String> {
-        let path = self.dir.join("turn_model");
-        fs::read_to_string(&path).ok().filter(|s| !s.is_empty())
+        fs::read_to_string(self.file("turn_model")?)
+            .ok()
+            .filter(|s| !s.is_empty())
     }
 
     /// Whether the selected model is still the one the latest turn was sent
@@ -148,14 +218,16 @@ impl ConversationStore {
     /// Save the resolved system prompt for this conversation.
     /// Stored separately from chat_history to enable comparison on resume.
     pub fn save_system_prompt(&self, prompt: &str) {
-        let path = self.dir.join("system_prompt");
-        let _ = fs::write(&path, prompt);
+        if let Some(path) = self.file("system_prompt") {
+            let _ = fs::write(path, prompt);
+        }
     }
 
     /// Load the saved system prompt for this conversation.
     pub fn load_system_prompt(&self) -> Option<String> {
-        let path = self.dir.join("system_prompt");
-        fs::read_to_string(&path).ok().filter(|s| !s.is_empty())
+        fs::read_to_string(self.file("system_prompt")?)
+            .ok()
+            .filter(|s| !s.is_empty())
     }
 
     pub fn append_usage(
@@ -165,7 +237,9 @@ impl ConversationStore {
         cache_usage: Option<(u64, u64)>,
         model: Option<&str>,
     ) {
-        let path = self.dir.join("usage");
+        let Some(path) = self.file("usage") else {
+            return;
+        };
         if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&path) {
             let mut line =
                 serde_json::json!({ "prompt": prompt_tokens, "completion": completion_tokens });
@@ -184,18 +258,18 @@ impl ConversationStore {
     /// total_cache_read). Entries written before cache tracking count zero
     /// cache-read tokens.
     pub fn load_usage_totals(&self) -> (u64, u64, u64) {
-        usage_totals_at(&self.dir)
+        self.dir.as_deref().map_or((0, 0, 0), usage_totals_at)
     }
 
     pub fn save_view_expanded(&self, expanded: bool) {
-        let path = self.dir.join("view_expanded");
-        let _ = fs::write(&path, if expanded { "1" } else { "0" });
+        if let Some(path) = self.file("view_expanded") {
+            let _ = fs::write(path, if expanded { "1" } else { "0" });
+        }
     }
 
     pub fn load_view_expanded(&self) -> bool {
-        let path = self.dir.join("view_expanded");
-        fs::read_to_string(&path)
-            .ok()
+        self.file("view_expanded")
+            .and_then(|path| fs::read_to_string(path).ok())
             .map(|s| s.trim() == "1")
             .unwrap_or(false)
     }
@@ -208,7 +282,9 @@ impl ConversationStore {
 
     /// Save partially-typed input so it can be restored on resume.
     pub fn save_pending_input(&self, input: &str) {
-        let path = self.dir.join("pending_input");
+        let Some(path) = self.file("pending_input") else {
+            return;
+        };
         if input.is_empty() {
             let _ = fs::remove_file(&path);
         } else {
@@ -218,15 +294,88 @@ impl ConversationStore {
 
     /// Load and consume pending input (removes the file after reading).
     pub fn load_pending_input(&self) -> Option<String> {
-        let path = self.dir.join("pending_input");
+        let path = self.file("pending_input")?;
         let text = fs::read_to_string(&path).ok()?;
         let _ = fs::remove_file(&path);
         if text.is_empty() { None } else { Some(text) }
     }
 
+    /// The conversation's id read as a server session id, or `None` when the
+    /// id is a UUID.
+    ///
+    /// A conversation started in HTTP mode over the runtime API, or taken
+    /// over with `/attach`, is stored under the id of its server session.
+    pub fn id_as_server_session(&self) -> Option<SessionId> {
+        SessionId::new(&self.uuid)
+            .ok()
+            .filter(crate::api::runtime::starts_run_on)
+    }
+
+    /// The server session the conversation's runs go on: the session the
+    /// conversation's id names.
+    pub fn server_session(&self) -> Option<SessionId> {
+        self.id_as_server_session()
+    }
+
+    /// Why the conversation cannot be resumed while `AURA_EXTRA_HEADERS`
+    /// locks the CLI to a session.
+    ///
+    /// Returns a message when the conversation's runs go on a different
+    /// server session from the one the given name locks to. A conversation
+    /// with no server session is local, so it runs on the locked session
+    /// like a new conversation.
+    pub fn conflict_with_session_name_from_headers(&self, name: &SessionId) -> Option<String> {
+        let session = self.server_session()?;
+        let locked_session = SessionId::from_name(name.clone());
+        if session == locked_session {
+            return None;
+        }
+        Some(format!(
+            "Conversation {} runs on server session {session}, but x-chat-session-id: {name} \
+             in AURA_EXTRA_HEADERS locks this CLI to server session {locked_session}. Remove \
+             x-chat-session-id from AURA_EXTRA_HEADERS to resume it.",
+            short_conversation_id(&self.uuid),
+        ))
+    }
+
+    /// Whether a conversation with the given messages and view was started.
+    ///
+    /// A conversation was started when it has a turn, or when it shows a
+    /// prompt sent in it, such as one from a turn cancelled before its
+    /// answer.
+    pub fn is_started(messages: &[Message], view: &[DisplayEvent]) -> bool {
+        messages.iter().any(|message| message.role != "system")
+            || view
+                .iter()
+                .any(|event| matches!(event, DisplayEvent::UserInput(_)))
+    }
+
+    /// Saves the given conversation when it was started
+    /// ([`Self::is_started`]), and deletes it otherwise. Returns whether it
+    /// was kept.
+    pub fn save_or_delete(&self, conversation: &ConversationHistory) -> bool {
+        // The CLI saves the server sessions it read whenever it saves the
+        // conversation: at exit, and when the conversation leaves for
+        // another.
+        crate::api::session_history::save_sessions_read();
+        let is_started = with_event_log(|log| {
+            let is_started = Self::is_started(conversation.messages(), log);
+            if is_started {
+                self.save_all(conversation.messages(), log, is_expanded_output());
+            }
+            is_started
+        });
+        if !is_started {
+            self.delete();
+        }
+        is_started
+    }
+
     /// Remove the conversation directory from disk.
     pub fn delete(&self) {
-        let _ = fs::remove_dir_all(&self.dir);
+        if let Some(dir) = &self.dir {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 
     /// List all conversations, sorted by modification time (newest first).
@@ -272,7 +421,9 @@ impl ConversationStore {
         }
         let lower = filter.to_lowercase();
         all.into_iter()
-            .filter(|(uuid, name)| uuid.starts_with(filter) || name.to_lowercase().contains(&lower))
+            .filter(|(uuid, name)| {
+                conversation_id_starts_with(uuid, filter) || name.to_lowercase().contains(&lower)
+            })
             .collect()
     }
 
@@ -288,8 +439,7 @@ impl ConversationStore {
     /// the JSON array form, and the earlier one-id-per-line form as ids with
     /// no description.
     pub fn load_models_cache(&self) -> Option<Vec<ModelEntry>> {
-        let path = self.dir.join("models_cache");
-        let data = fs::read_to_string(&path).ok()?;
+        let data = fs::read_to_string(self.file("models_cache")?).ok()?;
         let models: Vec<ModelEntry> = serde_json::from_str(&data).unwrap_or_else(|_| {
             data.lines()
                 .filter(|l| !l.is_empty())
@@ -306,13 +456,14 @@ impl ConversationStore {
         }
     }
 
-    /// Find a conversation by UUID prefix. Returns the full UUID on unique match,
-    /// or an error with all matching UUIDs on ambiguous/no match.
+    /// Find a conversation by the start of its id. For a server session id,
+    /// the prefix may leave off the `cs_`. Returns the full id on
+    /// unique match, or an error with all matching ids on ambiguous/no match.
     pub fn find_by_prefix(prefix: &str) -> Result<String, Vec<String>> {
         let all = Self::list_all();
         let matches: Vec<String> = all
             .iter()
-            .filter(|(uuid, _)| uuid.starts_with(prefix))
+            .filter(|(uuid, _)| conversation_id_starts_with(uuid, prefix))
             .map(|(uuid, _)| uuid.clone())
             .collect();
 
@@ -327,7 +478,7 @@ impl ConversationStore {
     pub(crate) fn with_dir(uuid: &str, dir: std::path::PathBuf) -> Self {
         Self {
             uuid: uuid.to_string(),
-            dir,
+            dir: Some(dir),
         }
     }
 }
@@ -367,11 +518,116 @@ mod tests {
     }
 
     #[test]
+    fn a_conversation_kept_on_the_server_saves_nothing() {
+        let session = SessionId::new("cs_0123456789abcdef0123456789abcdef").unwrap();
+        let store = ConversationStore::kept_on_server(&session);
+        let mut conversation = ConversationHistory::new(Some("system"));
+        conversation.add_user("hello");
+        conversation.add_assistant("hi");
+        store.save_chat_history(conversation.messages());
+        store.save_model("solo");
+        assert!(store.dir().is_none());
+        assert!(store.load_chat_history().is_none());
+        assert_eq!(store.load_model(), None);
+        assert!(store.load_input_history().is_empty());
+        assert_eq!(store.server_session(), Some(session));
+        assert!(store.save_or_delete(&conversation), "it was started");
+    }
+
+    #[test]
+    fn a_conversation_named_by_a_server_session_is_shown_by_its_first_hex_digits() {
+        assert_eq!(
+            short_conversation_id("cs_3d464bf0e21c57649a340db36578fa91"),
+            "cs_3d464bf0"
+        );
+        assert_eq!(
+            short_conversation_id("4a090566-8127-4ec7-b967-2836c1202303"),
+            "4a090566"
+        );
+        assert_eq!(short_conversation_id("cs_3d4"), "cs_3d4");
+    }
+
+    #[test]
+    fn a_conversation_named_by_a_server_session_is_found_with_or_without_cs() {
+        let id = "cs_3d464bf0e21c57649a340db36578fa91";
+        assert!(conversation_id_starts_with(id, "cs_3d464"));
+        assert!(conversation_id_starts_with(id, "3d464bf0"));
+        assert!(conversation_id_starts_with(id, id));
+        assert!(!conversation_id_starts_with(id, "d464"));
+        assert!(!conversation_id_starts_with(
+            "4a090566-8127-4ec7-b967-2836c1202303",
+            "cs_4a09"
+        ));
+    }
+
+    #[test]
+    fn a_new_conversation_over_the_runtime_api_is_named_by_a_server_session() {
+        let session = SessionId::new(ConversationStore::new_on_server().uuid).unwrap();
+        assert!(crate::api::runtime::starts_run_on(&session));
+    }
+
+    #[test]
+    fn a_conversation_on_another_server_session_cannot_be_resumed_under_a_locked_session() {
+        let tmp = TempDir::new().unwrap();
+        let session = "cs_0123456789abcdef0123456789abcdef";
+        let on_session = ConversationStore::with_dir(session, tmp.path().to_path_buf());
+        let name = |text: &str| SessionId::new(text).unwrap();
+        let conflict = on_session
+            .conflict_with_session_name_from_headers(&name("team-session"))
+            .expect("another session's name conflicts");
+        assert!(conflict.contains("cs_01234567"), "{conflict}");
+        assert!(conflict.contains("team-session"), "{conflict}");
+        assert_eq!(
+            on_session.conflict_with_session_name_from_headers(&name(session)),
+            None
+        );
+        assert_eq!(
+            on_session.conflict_with_session_name_from_headers(&name(&session[3..])),
+            None
+        );
+
+        let team_session = SessionId::from_name(name("team-session"));
+        let on_team_session =
+            ConversationStore::with_dir(team_session.as_str(), tmp.path().to_path_buf());
+        assert_eq!(
+            on_team_session.conflict_with_session_name_from_headers(&name("Team-Session")),
+            None
+        );
+
+        let local = make_store(&tmp);
+        assert_eq!(
+            local.conflict_with_session_name_from_headers(&name("team-session")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_conversation_whose_only_turn_was_cancelled_is_kept() {
+        let view = [
+            DisplayEvent::UserInput("hello".into()),
+            DisplayEvent::Cancelled,
+        ];
+        assert!(ConversationStore::is_started(
+            &[Message::system("system")],
+            &view
+        ));
+    }
+
+    #[test]
+    fn a_conversation_never_started_is_deleted() {
+        let tmp = TempDir::new().unwrap();
+        let store = make_store(&tmp);
+        let conversation = ConversationHistory::new(Some("system"));
+        assert!(!store.save_or_delete(&conversation));
+        assert!(!store.dir().expect("a directory").exists());
+    }
+
+    #[test]
     fn set_name_if_empty_writes_when_absent() {
         let tmp = TempDir::new().unwrap();
         let store = make_store(&tmp);
         store.set_name_if_empty("first name");
-        let name = fs::read_to_string(store.dir().join("name")).unwrap();
+        let name = fs::read_to_string(store.dir().expect("a directory").join("name")).unwrap();
         assert_eq!(name, "first name");
     }
 
@@ -381,7 +637,7 @@ mod tests {
         let store = make_store(&tmp);
         store.set_name_if_empty("first name");
         store.set_name_if_empty("second name");
-        let name = fs::read_to_string(store.dir().join("name")).unwrap();
+        let name = fs::read_to_string(store.dir().expect("a directory").join("name")).unwrap();
         assert_eq!(name, "first name");
     }
 
@@ -391,7 +647,7 @@ mod tests {
         let store = make_store(&tmp);
         store.set_name("first");
         store.set_name("second");
-        let name = fs::read_to_string(store.dir().join("name")).unwrap();
+        let name = fs::read_to_string(store.dir().expect("a directory").join("name")).unwrap();
         assert_eq!(name, "second");
     }
 
@@ -401,7 +657,7 @@ mod tests {
         let store = make_store(&tmp);
         let long_name: String = "a".repeat(300);
         store.set_name(&long_name);
-        let name = fs::read_to_string(store.dir().join("name")).unwrap();
+        let name = fs::read_to_string(store.dir().expect("a directory").join("name")).unwrap();
         assert_eq!(name.len(), 200);
     }
 
@@ -568,9 +824,9 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let store = make_store(&tmp);
         store.save_model("test");
-        assert!(store.dir().exists());
+        assert!(store.dir().expect("a directory").exists());
         store.delete();
-        assert!(!store.dir().exists());
+        assert!(!store.dir().expect("a directory").exists());
     }
 
     #[test]
@@ -606,7 +862,7 @@ mod tests {
         let store = make_store(&tmp);
         assert!(store.load_models_cache().is_none());
         ConversationStore::write_models_cache(
-            store.dir(),
+            store.dir().expect("a directory"),
             &[
                 model("gpt-4", None),
                 model("sre", Some("Anthropic-backed SRE agent")),
@@ -630,7 +886,7 @@ mod tests {
             model("odd\tid\nwith breaks", Some("Line one\nline\ttwo \x1b[31m")),
             model("next", None),
         ];
-        ConversationStore::write_models_cache(store.dir(), &models);
+        ConversationStore::write_models_cache(store.dir().expect("a directory"), &models);
         assert_eq!(store.load_models_cache().unwrap(), models);
     }
 
@@ -638,7 +894,11 @@ mod tests {
     fn models_cache_reads_id_only_files() {
         let tmp = TempDir::new().unwrap();
         let store = make_store(&tmp);
-        fs::write(store.dir().join("models_cache"), "gpt-4\ngpt-3.5\n").unwrap();
+        fs::write(
+            store.dir().expect("a directory").join("models_cache"),
+            "gpt-4\ngpt-3.5\n",
+        )
+        .unwrap();
         assert_eq!(
             store.load_models_cache().unwrap(),
             vec![model("gpt-4", None), model("gpt-3.5", None)]

@@ -83,7 +83,7 @@ pub enum AuraStyle {
     Connector,     // └─ ├─ │ ⎿ ▸ ▲ ▼ and frame ─ borders
     Heading,       // markdown headers, banner titles, prompt subject
     Selected,      // tab-completion winner, focused stream-panel row
-    Success,       // ✓ approval, "Resumed conversation"
+    Success,       // ✓ approval
     Warning,       // "Warning:", reason hints, "Allow X?" prompt subject
     Error,         // "Error" label, ✗ deny messages
     Emphasis,      // markdown italic

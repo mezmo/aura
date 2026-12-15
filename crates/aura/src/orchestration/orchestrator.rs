@@ -506,7 +506,7 @@ async fn forward_internal_tool_completed(
                 task_id,
                 tool_call_id: result.id.clone().into(),
                 tool_name: start.tool_name.into(),
-                duration_ms: start.at.elapsed().as_millis() as u64,
+                duration_ms: u64::try_from(start.at.elapsed().as_millis()).unwrap_or(u64::MAX),
                 outcome,
             },
         ))
@@ -676,6 +676,14 @@ impl TurnTally {
             output_tokens,
             total_tokens: input_tokens + output_tokens,
         }
+    }
+}
+
+/// Sends the run's usage so far, as the given counters hold it, through the
+/// given emitter, when the call has one.
+async fn send_usage_so_far(emitter: Option<&Emitter>, usage_state: &crate::UsageState) {
+    if let Some(emitter) = emitter {
+        emitter.emit_usage_so_far(usage_state).await;
     }
 }
 
@@ -1136,7 +1144,8 @@ impl Orchestrator {
                             task_id
                         ).into()
                     },
-                )? as usize;
+                )?;
+                let context_window = usize::try_from(context_window).unwrap_or(usize::MAX);
                 let (provider, model) = worker_build_context.llm.model_info();
                 let token_counter = scratchpad::token_counter_for_provider(provider, model);
                 let initial_used = scratchpad::estimate_scratchpad_overhead(&*token_counter, &[])
@@ -1180,7 +1189,7 @@ impl Orchestrator {
             scratchpad_budget = Some(
                 scratchpad::ContextBudget::new(
                     &worker_build_context.agent_labels(),
-                    window as usize,
+                    usize::try_from(window).unwrap_or(usize::MAX),
                     scratchpad::ScratchpadConfig::default().context_safety_margin,
                     initial_used,
                     token_counter,
@@ -1580,7 +1589,9 @@ impl Orchestrator {
     ///
     /// Split from [`Self::stream_and_forward`] so tests can drive the arms with
     /// a scripted stream; every exit path here must record turns through
-    /// [`TurnTally::record`].
+    /// [`TurnTally::record`]. Each time usage is added to the run's counters,
+    /// the run's usage so far is sent through the given emitter as
+    /// `UsageRecorded`.
     ///
     /// The inactivity window and `call_deadline` both cut the loop the same
     /// way: [`ForwardOutcome::TimedOut`] with the text and tool results
@@ -1727,6 +1738,7 @@ impl Orchestrator {
                                 unrecorded.input_tokens,
                                 unrecorded.output_tokens,
                             );
+                            send_usage_so_far(emitter, usage_state).await;
                         }
                         content = info.content;
                         final_total = Some(info.usage);
@@ -1737,6 +1749,7 @@ impl Orchestrator {
                     }
                     Ok(StreamItem::TurnUsage(turn, cache)) => {
                         tally.record(&turn, cache, usage_state);
+                        send_usage_so_far(emitter, usage_state).await;
                         if let Some(budget) = scratchpad_budget {
                             budget.set_estimated_used(turn.input_tokens, turn.output_tokens);
                         }
@@ -1765,6 +1778,7 @@ impl Orchestrator {
                                 stream.next().await
                             {
                                 tally.record(&turn, cache, usage_state);
+                                send_usage_so_far(emitter, usage_state).await;
                             }
                             return Ok(LoopStep::End);
                         }
@@ -1889,7 +1903,9 @@ impl Orchestrator {
     /// - Falls back to normal completion for text-only responses
     ///
     /// Per-turn usage is captured from `TurnUsage` events even when
-    /// short-circuiting before the terminal `Final`.
+    /// short-circuiting before the terminal `Final`. Each time usage is added
+    /// to the run's counters, the run's usage so far is sent through the
+    /// call's emitter as `UsageRecorded`.
     async fn stream_and_collect(
         &self,
         agent: &Agent,
@@ -2023,6 +2039,7 @@ impl Orchestrator {
                                     stream.next().await
                                 {
                                     tally.record(&turn, cache, &self.usage_state);
+                                    send_usage_so_far(emitter, &self.usage_state).await;
                                     if let Some(budget) = &budget {
                                         budget.set_estimated_used(
                                             turn.input_tokens,
@@ -2048,6 +2065,7 @@ impl Orchestrator {
                                     unrecorded.input_tokens,
                                     unrecorded.output_tokens,
                                 );
+                                send_usage_so_far(emitter, &self.usage_state).await;
                             }
                             content = info.content;
                             final_total = Some(info.usage);
@@ -2055,6 +2073,7 @@ impl Orchestrator {
                         }
                         Ok(StreamItem::TurnUsage(turn, cache)) => {
                             tally.record(&turn, cache, &self.usage_state);
+                            send_usage_so_far(emitter, &self.usage_state).await;
                             if let Some(budget) = &budget {
                                 budget.set_estimated_used(turn.input_tokens, turn.output_tokens);
                             }
@@ -3065,7 +3084,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
         let Some(sp_cfg) = sp_cfg else {
             let budget = scratchpad::ContextBudget::new(
                 &self.agent_build_context.agent_labels(),
-                window as usize,
+                usize::try_from(window).unwrap_or(usize::MAX),
                 scratchpad::ScratchpadConfig::default().context_safety_margin,
                 0,
                 token_counter,
@@ -3094,7 +3113,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
             storage_dir: &run_dir,
             read_root: Some(&read_root),
             scratchpad_tool_map: std::collections::HashMap::new(),
-            context_window: window as usize,
+            context_window: usize::try_from(window).unwrap_or(usize::MAX),
             initial_used: 0,
             token_counter,
             run: Arc::clone(run),
@@ -3975,7 +3994,8 @@ Assign tasks to the worker whose tools best match the required operations."#,
                         let result = self
                             .execute_task(task_id, &params, Some(emitter), None, None)
                             .await;
-                        let duration_ms = start_time.elapsed().as_millis() as u64;
+                        let duration_ms =
+                            u64::try_from(start_time.elapsed().as_millis()).unwrap_or(u64::MAX);
                         (task_id, result, duration_ms, worker_name, task_desc)
                     },
                 )
@@ -4580,7 +4600,8 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     reason, partial, ..
                 }) => {
                     let message = timed_out_message(&reason, &partial);
-                    let duration_ms = start_time.elapsed().as_millis() as u64;
+                    let duration_ms =
+                        u64::try_from(start_time.elapsed().as_millis()).unwrap_or(u64::MAX);
                     let error: StreamError = message.clone().into();
                     self.persist_worker_execution(
                         task_id,
@@ -4626,7 +4647,8 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     let structured = submit_result_decision.lock().await.take();
                     match structured {
                         Some(output) => {
-                            let duration_ms = start_time.elapsed().as_millis() as u64;
+                            let duration_ms =
+                                u64::try_from(start_time.elapsed().as_millis()).unwrap_or(u64::MAX);
                             self.persist_worker_execution(
                                 task_id,
                                 task_description,
@@ -4654,7 +4676,8 @@ Assign tasks to the worker whose tools best match the required operations."#,
                                 task_id,
                                 attempt
                             );
-                            let duration_ms = start_time.elapsed().as_millis() as u64;
+                            let duration_ms =
+                                u64::try_from(start_time.elapsed().as_millis()).unwrap_or(u64::MAX);
                             self.persist_worker_execution(
                                 task_id,
                                 task_description,
@@ -4688,7 +4711,8 @@ Assign tasks to the worker whose tools best match the required operations."#,
                             // Record this attempt's output now: if the retry
                             // dies on a hard error, it is what the task keeps,
                             // and the run directory should hold it.
-                            let duration_ms = start_time.elapsed().as_millis() as u64;
+                            let duration_ms =
+                                u64::try_from(start_time.elapsed().as_millis()).unwrap_or(u64::MAX);
                             self.record_worker_execution(
                                 task_id,
                                 task_description,
@@ -4712,7 +4736,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
         }
 
         // All attempts exhausted or hard error occurred
-        let duration_ms = start_time.elapsed().as_millis() as u64;
+        let duration_ms = u64::try_from(start_time.elapsed().as_millis()).unwrap_or(u64::MAX);
         if let Some(ref e) = last_error {
             self.persist_worker_execution(
                 task_id,
@@ -5314,7 +5338,8 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 Some(emitter),
             )
             .await?;
-        let initial_planning_ms = planning_start.elapsed().as_millis() as u64;
+        let initial_planning_ms =
+            u64::try_from(planning_start.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.record_routing_metric(&response);
 
         let result = match response {
@@ -5529,7 +5554,10 @@ Assign tasks to the worker whose tools best match the required operations."#,
         }
 
         // Record task count on the iteration span now that the plan is finalized
-        tracing::Span::current().record("orchestration.task_count", plan.tasks.len() as i64);
+        tracing::Span::current().record(
+            "orchestration.task_count",
+            i64::try_from(plan.tasks.len()).unwrap_or(i64::MAX),
+        );
 
         // ----------------------------------------------------------------
         // EXECUTE: Run workers on tasks (parallel when possible)
@@ -5771,7 +5799,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
         // The continuation decision call doubles as the planning step for the
         // next iteration when it returns a new plan, so carry its latency
         // forward as that iteration's `planning_ms`.
-        let decision_latency_ms = decision_elapsed.as_millis() as u64;
+        let decision_latency_ms = u64::try_from(decision_elapsed.as_millis()).unwrap_or(u64::MAX);
         tracing::Span::current().record("orchestration.decision_latency_seconds", decision_latency);
 
         match routing {
@@ -6127,7 +6155,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
             .sum();
         let timings = IterationTimings {
             planning_ms,
-            execution_ms: execution_start.elapsed().as_millis() as u64,
+            execution_ms: u64::try_from(execution_start.elapsed().as_millis()).unwrap_or(u64::MAX),
             task_compute_ms,
             tool_ms,
         };
@@ -7257,6 +7285,90 @@ mod tests {
         assert_eq!(run.response.usage.input_tokens, 4164);
         assert_eq!(run.response.usage.output_tokens, 239);
         assert_eq!(usage_state.get_final_usage(), (4164, 239, 4403));
+    }
+
+    /// Workers that drive their loops at once, through clones of one
+    /// emitter, send the run's usage so far after every model turn. That
+    /// includes the turn the early exit reads off the stream once a decision
+    /// is ready. The figure they send never goes backwards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_workers_send_the_runs_usage_so_far_after_every_turn_without_going_backwards() {
+        use aura_events::{TokenCount, TokenUsage};
+
+        const WORKERS: u64 = 8;
+        const TURNS: u64 = 40;
+        let (items, mut item_rx) = tokio::sync::mpsc::channel(4096);
+        let (run, mut events) = RunContext::channel(aura_events::RunId::mint());
+        let emitter = Emitter::new(items, run);
+        let usage_state = crate::UsageState::new();
+
+        let workers: Vec<_> = (0..WORKERS)
+            .map(|_| {
+                let emitter = emitter.clone();
+                let usage_state = usage_state.clone();
+                tokio::spawn(async move {
+                    let mut items: Vec<_> = (1..TURNS).map(|_| turn(1, 2)).collect();
+                    items.push(tool_result("submit_result"));
+                    items.push(turn(1, 2));
+                    Orchestrator::drive_forward_loop(
+                        scripted(items),
+                        &usage_state,
+                        0,
+                        None,
+                        2000,
+                        None,
+                        "Worker task",
+                        Some(&emitter),
+                        None,
+                        always_ready(),
+                    )
+                    .await
+                    .expect("scripted stream should drive to completion");
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.await.expect("the worker finishes");
+        }
+        drop(emitter);
+
+        let usage_so_far: Vec<TokenUsage> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event.payload {
+                AgentEventPayload::UsageRecorded { usage } => {
+                    assert_eq!(event.agent, aura_events::EmittingAgent::coordinator());
+                    Some(usage)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(usage_so_far.len() as u64, WORKERS * TURNS);
+        assert!(
+            usage_so_far.windows(2).all(|pair| {
+                pair[0].prompt_tokens <= pair[1].prompt_tokens
+                    && pair[0].completion_tokens <= pair[1].completion_tokens
+                    && pair[0].total_tokens <= pair[1].total_tokens
+            }),
+            "the usage so far went backwards: {usage_so_far:?}"
+        );
+        assert_eq!(
+            usage_so_far.last(),
+            Some(&TokenUsage {
+                prompt_tokens: TokenCount::new(WORKERS * TURNS),
+                completion_tokens: TokenCount::new(2 * WORKERS * TURNS),
+                total_tokens: TokenCount::new(3 * WORKERS * TURNS),
+            })
+        );
+        let usage_on_the_item_stream: Vec<TokenUsage> =
+            std::iter::from_fn(|| item_rx.try_recv().ok())
+                .filter_map(|item| match item {
+                    Ok(StreamItem::AgentEvent(event)) => match event.payload {
+                        AgentEventPayload::UsageRecorded { usage } => Some(usage),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect();
+        assert_eq!(usage_on_the_item_stream, usage_so_far);
     }
 
     #[test]
@@ -10918,7 +11030,7 @@ mod tests {
             .collect();
         sent_kinds.sort();
         received_kinds.sort();
-        let expected: Vec<(String, String)> = [
+        let mut expected: Vec<(String, String)> = [
             "context_usage",
             "task_completed",
             "task_started",
@@ -10928,6 +11040,10 @@ mod tests {
         .into_iter()
         .map(|kind| (kind.to_owned(), "operations".to_owned()))
         .collect();
+        // The run's usage so far, after each of the worker's two turns.
+        for _ in 0..2 {
+            expected.push(("usage_recorded".to_owned(), "coordinator".to_owned()));
+        }
         assert_eq!(sent_kinds, expected, "the item stream: {sent:?}");
         assert_eq!(received_kinds, expected, "the run's channel: {received:?}");
 

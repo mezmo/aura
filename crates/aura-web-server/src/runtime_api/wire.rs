@@ -1,0 +1,909 @@
+//! The queries and bodies of the runtime's routes.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use aura::RunSession;
+use aura::hitl::DecisionId;
+use aura::journal::Cursor;
+use aura::runtime::{
+    AgentState, AgentStateKind, Attach, ObserverCounts, PageLimit, RunPage, RunQuery, RunSnapshot,
+    SessionPage, SessionQuery, SessionSnapshot,
+};
+use aura::session_store::{RunDetails, RunStatus};
+use aura_events::run::{CheckpointRef, Liveness, LivenessPolicy, SessionEventRef};
+use aura_events::{RunId, SequenceNumber, SessionEventId, SessionId, Timestamp, TokenUsage};
+use axum::http::HeaderMap;
+use serde::{Deserialize, Serialize};
+
+use crate::types::ChatMessage;
+
+/// The request header that carries a run's metadata as `key:value` pairs.
+pub const METADATA_HEADER: &str = "x-aura-metadata";
+
+/// The maximum number of metadata pairs on one start. Matches the limit on
+/// OpenAI's `metadata` field.
+pub const MAX_METADATA_PAIRS: usize = 16;
+
+/// The id the client knows a run's session by: the chat id of the
+/// conversation the run is on, or `None` for a run on a session that is not
+/// a conversation's.
+fn client_session_id(session: &RunSession) -> Option<&SessionId> {
+    session.lane().map(|lane| lane.conversation().chat())
+}
+
+/// The query of `GET /aura/sessions`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListSessionsQuery {
+    pub state: Option<AgentStateKind>,
+    /// The agent of the session's newest run, by its `Config::agent_id`.
+    pub agent: Option<String>,
+    /// The id the client knows the session by.
+    pub client_session_id: Option<SessionId>,
+    pub limit: Option<PageLimit>,
+    /// The `next_cursor` of the page before.
+    pub cursor: Option<SessionId>,
+}
+
+impl From<ListSessionsQuery> for SessionQuery {
+    fn from(query: ListSessionsQuery) -> Self {
+        Self {
+            state: query.state,
+            agent: query.agent,
+            chat: query.client_session_id,
+            limit: query.limit.unwrap_or_default(),
+            after: query.cursor,
+        }
+    }
+}
+
+/// The body of `GET /aura/sessions`.
+#[derive(Debug, Serialize)]
+pub struct ListSessionsResponse<'a> {
+    sessions: Vec<SessionSummary<'a>>,
+    next_cursor: Option<&'a SessionId>,
+}
+
+impl<'a> From<&'a SessionPage> for ListSessionsResponse<'a> {
+    fn from(page: &'a SessionPage) -> Self {
+        Self {
+            sessions: page.sessions().iter().map(SessionSummary::from).collect(),
+            next_cursor: page.next(),
+        }
+    }
+}
+
+/// One session, as `GET /aura/sessions` and `GET /aura/sessions/{id}` show it.
+#[derive(Debug, Serialize)]
+pub struct SessionSummary<'a> {
+    /// The runtime's id for the session.
+    session_id: SessionId,
+    /// The id the client knows the session by. For a chat it is the chat
+    /// session id, which the client sent or the server generated for it.
+    client_session_id: Option<&'a SessionId>,
+    /// The agent of the session's newest run, by its `Config::agent_id`.
+    agent: &'a str,
+    #[serde(flatten)]
+    state: &'a AgentState,
+    current_run: Option<RunId>,
+    last_run: Option<RunId>,
+    /// The newest event in the session's stream.
+    latest_event: Option<SessionEventRef>,
+    observers: ObserverCounts,
+}
+
+impl<'a> From<&'a SessionSnapshot> for SessionSummary<'a> {
+    fn from(session: &'a SessionSnapshot) -> Self {
+        Self {
+            session_id: session.id(),
+            client_session_id: client_session_id(session.run_session()),
+            agent: session.agent(),
+            state: session.state(),
+            current_run: session.current_run(),
+            last_run: session.last_ended_run(),
+            latest_event: session.latest_event(),
+            observers: session.observers(),
+        }
+    }
+}
+
+/// The query of `GET /aura/runs`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListRunsQuery {
+    pub session_id: Option<SessionId>,
+    /// The id the client knows the run's session by.
+    pub client_session_id: Option<SessionId>,
+    pub status: Option<RunStatus>,
+    pub pending_approval: Option<bool>,
+    pub limit: Option<PageLimit>,
+    /// The `next_cursor` of the page before.
+    pub cursor: Option<RunId>,
+}
+
+impl From<ListRunsQuery> for RunQuery {
+    fn from(query: ListRunsQuery) -> Self {
+        Self {
+            session: query.session_id,
+            chat: query.client_session_id,
+            status: query.status,
+            pending_approval: query.pending_approval,
+            limit: query.limit.unwrap_or_default(),
+            after: query.cursor,
+        }
+    }
+}
+
+/// The body of `GET /aura/runs`.
+#[derive(Debug, Serialize)]
+pub struct ListRunsResponse<'a> {
+    runs: Vec<RunSummary<'a>>,
+    next_cursor: Option<RunId>,
+}
+
+impl<'a> From<&'a RunPage> for ListRunsResponse<'a> {
+    fn from(page: &'a RunPage) -> Self {
+        Self {
+            runs: page.runs().iter().map(RunSummary::from).collect(),
+            next_cursor: page.next(),
+        }
+    }
+}
+
+/// One run, as `GET /aura/runs`, `GET /aura/runs/{id}` and
+/// `POST /aura/runs/{id}/cancel` show it.
+#[derive(Debug, Serialize)]
+pub struct RunSummary<'a> {
+    run_id: RunId,
+    /// The agent that runs, by its `Config::agent_id`.
+    agent: &'a str,
+    status: RunStatus,
+    liveness: Liveness,
+    started_at: Timestamp,
+    ended_at: Option<Timestamp>,
+    usage: TokenUsage,
+    /// The run's `Accepted` event.
+    first_event: SessionEventRef,
+    /// The run's newest event.
+    latest_event: SessionEventRef,
+    pending_approvals: &'a [DecisionId],
+    checkpoint: Option<&'a CheckpointRef>,
+    /// The runtime's id for the session the run is on.
+    session_id: SessionId,
+    /// The id the client knows the run's session by, as on a
+    /// [`SessionSummary`].
+    client_session_id: Option<&'a SessionId>,
+    /// The observers of the run's session.
+    observers: ObserverCounts,
+}
+
+impl<'a> From<&'a RunSnapshot> for RunSummary<'a> {
+    fn from(run: &'a RunSnapshot) -> Self {
+        // The pattern names every field and has no `..`. A field added to
+        // `RunDetails` then fails the build here until it is added to the
+        // summary or ignored with `_`.
+        let RunDetails {
+            run_id,
+            agent,
+            status,
+            liveness,
+            started_at,
+            ended_at,
+            usage,
+            first_event,
+            latest_event,
+            pending_approvals,
+            checkpoint,
+        } = run.facts().run();
+        let session = run.facts().session();
+        Self {
+            run_id: *run_id,
+            agent,
+            status: *status,
+            liveness: *liveness,
+            started_at: *started_at,
+            ended_at: *ended_at,
+            usage: *usage,
+            first_event: *first_event,
+            latest_event: *latest_event,
+            pending_approvals,
+            checkpoint: checkpoint.as_ref(),
+            session_id: session.id(),
+            client_session_id: client_session_id(session),
+            observers: run.observers(),
+        }
+    }
+}
+
+/// The query of `GET /aura/sessions/{id}/events`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(try_from = "SessionEventsQueryOnWire")]
+pub struct SessionEventsQuery {
+    /// The last event the client saw on the session's stream.
+    pub after: Option<SessionEventRef>,
+    /// Whether the observer claims the session.
+    pub claim: bool,
+    /// Whether the client can answer a prompt.
+    pub presence: bool,
+}
+
+/// A [`SessionEventsQuery`] as the client sends it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionEventsQueryOnWire {
+    after_id: Option<SessionEventId>,
+    after_seq: Option<SequenceNumber>,
+    #[serde(default)]
+    claim: bool,
+    #[serde(default)]
+    presence: bool,
+}
+
+impl TryFrom<SessionEventsQueryOnWire> for SessionEventsQuery {
+    type Error = IncompleteAfter;
+
+    fn try_from(query: SessionEventsQueryOnWire) -> Result<Self, IncompleteAfter> {
+        Ok(Self {
+            after: event_from_after_pair(query.after_id, query.after_seq)?,
+            claim: query.claim,
+            presence: query.presence,
+        })
+    }
+}
+
+/// The query of `GET /aura/runs/{id}/events`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(try_from = "RunEventsQueryOnWire")]
+pub struct RunEventsQuery {
+    /// The last event the client saw on the stream of the run's session.
+    pub after: Option<SessionEventRef>,
+}
+
+/// A [`RunEventsQuery`] as the client sends it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunEventsQueryOnWire {
+    after_id: Option<SessionEventId>,
+    after_seq: Option<SequenceNumber>,
+}
+
+impl TryFrom<RunEventsQueryOnWire> for RunEventsQuery {
+    type Error = IncompleteAfter;
+
+    fn try_from(query: RunEventsQueryOnWire) -> Result<Self, IncompleteAfter> {
+        Ok(Self {
+            after: event_from_after_pair(query.after_id, query.after_seq)?,
+        })
+    }
+}
+
+/// An events query that gives one of `after_id` and `after_seq` without
+/// the other.
+#[derive(Debug, thiserror::Error)]
+#[error("`after_id` and `after_seq` name the last event seen together: give both or neither")]
+struct IncompleteAfter;
+
+/// The last event the client saw, from the query's `after_id` and
+/// `after_seq`. A query gives both or neither. One without the other is an
+/// `IncompleteAfter` error.
+fn event_from_after_pair(
+    id: Option<SessionEventId>,
+    seq: Option<SequenceNumber>,
+) -> Result<Option<SessionEventRef>, IncompleteAfter> {
+    match (id, seq) {
+        (Some(id), Some(seq)) => Ok(Some(SessionEventRef { id, seq })),
+        (None, None) => Ok(None),
+        (Some(_), None) | (None, Some(_)) => Err(IncompleteAfter),
+    }
+}
+
+impl SessionEventsQuery {
+    /// The observer the query asks for, reading from the given cursor. It
+    /// claims the session when `claim=true` and only collects otherwise. It
+    /// has presence when `presence=true`.
+    pub fn attach(&self, from: Cursor) -> Attach {
+        let observer = if self.claim {
+            Attach::claiming()
+        } else {
+            Attach::collecting()
+        };
+        let observer = if self.presence {
+            observer.present()
+        } else {
+            observer
+        };
+        observer.from(from)
+    }
+}
+
+/// The body of `POST /aura/runs/{id}/cancel`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CancelRunRequest {
+    /// Why the caller is cancelling the run, in its own words.
+    pub reason: Option<String>,
+}
+
+/// The body of `POST /aura/runs`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartRunRequest {
+    /// The agent to run, by its `Config::agent_id`.
+    pub agent: Option<String>,
+    /// Whether the start requires the session's current agent.
+    #[serde(default)]
+    pub fail_on_agent_mismatch: bool,
+    /// The run's liveness policy.
+    pub liveness_policy: Option<StartLivenessPolicy>,
+    /// The conversation so far, ending with the prompt.
+    pub messages: Vec<ChatMessage>,
+    /// The session to run on, by id or by any name.
+    pub session_id: Option<SessionId>,
+    /// How long the run may take.
+    pub timeout_secs: Option<RunTimeout>,
+}
+
+/// The liveness policies a start over HTTP can ask for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "serde_json::Value")]
+pub enum StartLivenessPolicy {
+    Cancel,
+    Continue,
+}
+
+/// A `liveness_policy` value that isn't `cancel` or `continue`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("`liveness_policy` takes `cancel` or `continue`")]
+pub struct UnknownLivenessPolicy;
+
+impl TryFrom<serde_json::Value> for StartLivenessPolicy {
+    type Error = UnknownLivenessPolicy;
+
+    /// Accepts `cancel` or `continue` in any case. Anything else, including
+    /// a value that isn't a string, gets the same error listing the two
+    /// valid words.
+    fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
+        let word = value
+            .as_str()
+            .map(str::to_ascii_lowercase)
+            .ok_or(UnknownLivenessPolicy)?;
+        match word.as_str() {
+            "cancel" => Ok(Self::Cancel),
+            "continue" => Ok(Self::Continue),
+            _ => Err(UnknownLivenessPolicy),
+        }
+    }
+}
+
+impl From<StartLivenessPolicy> for LivenessPolicy {
+    fn from(policy: StartLivenessPolicy) -> Self {
+        match policy {
+            StartLivenessPolicy::Cancel => Self::Cancel,
+            StartLivenessPolicy::Continue => Self::Continue,
+        }
+    }
+}
+
+/// How long a run started over HTTP may take, in whole seconds from 1 to
+/// [`RunTimeout::MAX_SECS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "u64")]
+pub struct RunTimeout(Duration);
+
+impl RunTimeout {
+    /// A day.
+    pub const MAX_SECS: u64 = 86_400;
+}
+
+/// A `timeout_secs` value outside the allowed range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "`timeout_secs` takes a whole number of seconds from 1 to {max}, not {0}",
+    max = RunTimeout::MAX_SECS
+)]
+pub struct RunTimeoutOutOfRange(u64);
+
+impl TryFrom<u64> for RunTimeout {
+    type Error = RunTimeoutOutOfRange;
+
+    /// Rejects anything below 1 or above [`RunTimeout::MAX_SECS`]. The upper
+    /// limit keeps the deadline (start time plus timeout) from overflowing.
+    fn try_from(secs: u64) -> Result<Self, Self::Error> {
+        if (1..=Self::MAX_SECS).contains(&secs) {
+            Ok(Self(Duration::from_secs(secs)))
+        } else {
+            Err(RunTimeoutOutOfRange(secs))
+        }
+    }
+}
+
+impl From<RunTimeout> for Duration {
+    fn from(timeout: RunTimeout) -> Self {
+        timeout.0
+    }
+}
+
+/// A run's metadata, as key-value pairs, taken from `x-aura-metadata`
+/// headers.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RunMetadata(HashMap<String, String>);
+
+impl std::fmt::Debug for RunMetadata {
+    /// Prints only the keys. The values come straight from the caller and
+    /// could hold anything, so they stay out of logs.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_set().entries(self.0.keys()).finish()
+    }
+}
+
+/// Why an `x-aura-metadata` header is invalid. Messages may name a key but
+/// never a value.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RunMetadataError {
+    #[error("`{header}` must be visible ASCII text", header = METADATA_HEADER)]
+    NotText,
+    #[error("`{header}` takes `key:value` pairs, and one has no `:`", header = METADATA_HEADER)]
+    PairWithoutColon,
+    #[error("`{header}` has a pair with an empty key", header = METADATA_HEADER)]
+    EmptyKey,
+    #[error("`{header}` gives the key `{0}` more than once", header = METADATA_HEADER)]
+    RepeatedKey(String),
+    #[error(
+        "`{header}` gives more than {max} pairs",
+        header = METADATA_HEADER,
+        max = MAX_METADATA_PAIRS
+    )]
+    TooManyPairs,
+}
+
+impl RunMetadata {
+    /// Reads every `x-aura-metadata` header into one set of pairs. Returns
+    /// `None` if there are no pairs.
+    ///
+    /// Parsing rules:
+    ///
+    /// - Pairs are separated by commas, because a proxy may join repeated
+    ///   headers into one comma-separated line. So a value can't contain a
+    ///   comma.
+    /// - Each pair splits at its first colon, so a value can contain colons.
+    ///   Keys and values are trimmed, and an empty value is allowed.
+    /// - Empty entries (like `a:1,,b:2`) are skipped, per RFC 9110 section
+    ///   5.6.1.
+    ///
+    /// Errors: a header that isn't visible ASCII, a pair with no colon, an
+    /// empty key, the same key twice (across all headers), or more than
+    /// [`MAX_METADATA_PAIRS`] pairs.
+    pub fn from_headers(headers: &HeaderMap) -> Result<Option<Self>, RunMetadataError> {
+        let mut metadata = HashMap::new();
+        for header in headers.get_all(METADATA_HEADER) {
+            let list = header.to_str().map_err(|_| RunMetadataError::NotText)?;
+            for element in list.split(',').map(str::trim) {
+                if element.is_empty() {
+                    continue;
+                }
+                let (key, value) = element
+                    .split_once(':')
+                    .ok_or(RunMetadataError::PairWithoutColon)?;
+                let key = key.trim();
+                if key.is_empty() {
+                    return Err(RunMetadataError::EmptyKey);
+                }
+                if metadata.contains_key(key) {
+                    return Err(RunMetadataError::RepeatedKey(key.to_owned()));
+                }
+                if metadata.len() == MAX_METADATA_PAIRS {
+                    return Err(RunMetadataError::TooManyPairs);
+                }
+                metadata.insert(key.to_owned(), value.trim().to_owned());
+            }
+        }
+        Ok((!metadata.is_empty()).then_some(Self(metadata)))
+    }
+}
+
+impl From<RunMetadata> for HashMap<String, String> {
+    fn from(metadata: RunMetadata) -> Self {
+        metadata.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use aura::journal::Cursor;
+    use aura::runtime::{AgentStateKind, Attach, PageLimit, RunQuery, SessionQuery};
+    use aura::session_store::RunStatus;
+    use aura_events::run::SessionEventRef;
+    use aura_events::{RunId, SequenceNumber, SessionEventId, SessionId};
+    use axum::extract::Query;
+    use axum::extract::rejection::QueryRejection;
+    use axum::http::Uri;
+    use serde::de::DeserializeOwned;
+
+    use std::time::Duration;
+
+    use aura_events::run::LivenessPolicy;
+    use serde_json::json;
+
+    use super::{
+        CancelRunRequest, ListRunsQuery, ListSessionsQuery, RunEventsQuery, RunTimeout,
+        RunTimeoutOutOfRange, SessionEventsQuery, StartLivenessPolicy, StartRunRequest,
+    };
+
+    fn session_id(id: &str) -> SessionId {
+        SessionId::new(id).expect("a session id")
+    }
+
+    fn seq(n: u64) -> SequenceNumber {
+        SequenceNumber::try_from(n).expect("a sequence number")
+    }
+
+    /// Parses the given query string the way a route's `Query` extractor does.
+    fn parsed<T: DeserializeOwned>(query: &str) -> Result<T, QueryRejection> {
+        let uri: Uri = format!("/aura/route?{query}").parse().expect("a URI");
+        Query::<T>::try_from_uri(&uri).map(|Query(parsed)| parsed)
+    }
+
+    fn session_query(query: &str) -> SessionQuery {
+        SessionQuery::from(
+            parsed::<ListSessionsQuery>(query)
+                .unwrap_or_else(|error| panic!("`{query}` parses: {error}")),
+        )
+    }
+
+    fn run_query(query: &str) -> RunQuery {
+        RunQuery::from(
+            parsed::<ListRunsQuery>(query)
+                .unwrap_or_else(|error| panic!("`{query}` parses: {error}")),
+        )
+    }
+
+    fn session_events_query(query: &str) -> SessionEventsQuery {
+        parsed::<SessionEventsQuery>(query)
+            .unwrap_or_else(|error| panic!("`{query}` parses: {error}"))
+    }
+
+    #[test]
+    fn a_session_listing_query_moves_into_the_runtimes_query() {
+        assert_eq!(
+            session_query(
+                "state=blocked&agent=sre&client_session_id=c1&limit=5&cursor=cs_8ddf74a55f0e5b3a9774bbf3fcabbcca"
+            ),
+            SessionQuery {
+                state: Some(AgentStateKind::Blocked),
+                agent: Some("sre".to_owned()),
+                chat: Some(session_id("c1")),
+                limit: PageLimit::from(5),
+                after: Some(session_id("cs_8ddf74a55f0e5b3a9774bbf3fcabbcca")),
+            }
+        );
+    }
+
+    #[test]
+    fn an_empty_session_listing_query_asks_for_the_first_page_of_100() {
+        let query = session_query("");
+        assert_eq!(query, SessionQuery::default());
+        assert_eq!(query.limit.get(), 100);
+    }
+
+    #[test]
+    fn each_state_parses_from_its_name() {
+        for (name, kind) in [
+            ("preparing", AgentStateKind::Preparing),
+            ("running", AgentStateKind::Running),
+            ("blocked", AgentStateKind::Blocked),
+            ("stopping", AgentStateKind::Stopping),
+            ("parked", AgentStateKind::Parked),
+            ("done", AgentStateKind::Done),
+        ] {
+            assert_eq!(session_query(&format!("state={name}")).state, Some(kind));
+        }
+    }
+
+    /// A limit below 1 is raised to 1, and one above 1000 is lowered to
+    /// 1000. A limit that is not a `u32` at all is refused.
+    #[test]
+    fn a_limit_outside_the_bounds_is_held_to_them() {
+        assert_eq!(session_query("limit=5000").limit, PageLimit::MAX);
+        assert_eq!(session_query("limit=0").limit.get(), 1);
+        assert_eq!(run_query("limit=5000").limit, PageLimit::MAX);
+        assert_eq!(run_query("limit=0").limit.get(), 1);
+        assert!(parsed::<ListSessionsQuery>("limit=4294967296").is_err());
+        assert!(parsed::<ListRunsQuery>("limit=4294967296").is_err());
+    }
+
+    /// A cursor is a session id, which may hold `:` or `%` when a client
+    /// sends one the server did not make. In a query each is percent-encoded
+    /// once more, and the query decodes it once.
+    #[test]
+    fn a_cursor_is_decoded_once() {
+        assert_eq!(
+            session_query("cursor=c1%3Amy%253Aagent%3A0").after,
+            Some(session_id("c1:my%3Aagent:0"))
+        );
+    }
+
+    #[test]
+    fn a_session_listing_query_refuses_what_it_cannot_parse() {
+        for query in [
+            "state=runing",
+            "staet=running",
+            "limit=abc",
+            "limit=-1",
+            "cursor=",
+            "client_session_id=",
+        ] {
+            assert!(
+                parsed::<ListSessionsQuery>(query).is_err(),
+                "`{query}` is refused"
+            );
+        }
+    }
+
+    #[test]
+    fn a_run_listing_query_moves_into_the_runtimes_query() {
+        let cursor = RunId::mint();
+        assert_eq!(
+            run_query(&format!(
+                "session_id=s1&client_session_id=c1&status=running&pending_approval=true&limit=7&cursor={cursor}"
+            )),
+            RunQuery {
+                session: Some(session_id("s1")),
+                chat: Some(session_id("c1")),
+                status: Some(RunStatus::Running),
+                pending_approval: Some(true),
+                limit: PageLimit::from(7),
+                after: Some(cursor),
+            }
+        );
+        assert_eq!(run_query(""), RunQuery::default());
+    }
+
+    #[test]
+    fn a_run_listing_query_refuses_what_it_cannot_parse() {
+        for query in [
+            "status=nope",
+            "pending_approval=yes",
+            "cursor=nope",
+            "limit=abc",
+            "session_id=",
+            "sesion_id=s1",
+        ] {
+            assert!(
+                parsed::<ListRunsQuery>(query).is_err(),
+                "`{query}` is refused"
+            );
+        }
+    }
+
+    /// `after_id` and `after_seq` given together are the last event seen. A
+    /// query with neither has no last event.
+    #[test]
+    fn a_session_events_query_reads_after_claim_and_presence() {
+        let read = session_events_query("");
+        assert_eq!(read.after, None);
+        assert!(!read.claim && !read.presence);
+
+        let id = SessionEventId::mint();
+        let read = session_events_query(&format!(
+            "after_id={id}&after_seq=12&claim=true&presence=true"
+        ));
+        assert_eq!(read.after, Some(SessionEventRef { id, seq: seq(12) }));
+        assert!(read.claim && read.presence);
+    }
+
+    /// `after_id` must be an event's id, so a number, the nil UUID and an
+    /// empty value are refused. `after_seq` must be a number from 1. A case
+    /// that sets one of them sets both, so the refusal is for the value and
+    /// not for a missing half. `after` is an unknown field.
+    #[test]
+    fn a_session_events_query_refuses_what_it_cannot_parse() {
+        let id = SessionEventId::mint();
+        for query in [
+            "after_id=x&after_seq=1".to_owned(),
+            "after_id=12&after_seq=1".to_owned(),
+            "after_id=00000000-0000-0000-0000-000000000000&after_seq=1".to_owned(),
+            "after_id=&after_seq=1".to_owned(),
+            format!("after_id={id}&after_seq=0"),
+            format!("after_id={id}&after_seq=-1"),
+            format!("after_id={id}&after_seq=x"),
+            format!("after_id={id}&after_seq="),
+            format!("after={id}"),
+            "claim=yes".to_owned(),
+            "presence=1x".to_owned(),
+            "format=chat".to_owned(),
+        ] {
+            assert!(
+                parsed::<SessionEventsQuery>(&query).is_err(),
+                "`{query}` is refused"
+            );
+        }
+    }
+
+    /// One of `after_id` and `after_seq` without the other is refused on
+    /// either events route, with a message that names both.
+    #[test]
+    fn an_events_query_with_one_half_of_after_is_refused_naming_both() {
+        let id = SessionEventId::mint();
+        for query in [format!("after_id={id}"), "after_seq=3".to_owned()] {
+            for refusal in [
+                parsed::<SessionEventsQuery>(&query).map(drop),
+                parsed::<RunEventsQuery>(&query).map(drop),
+            ] {
+                let message = refusal
+                    .expect_err(&format!("`{query}` is refused"))
+                    .body_text();
+                assert!(
+                    message.contains("`after_id` and `after_seq`"),
+                    "`{query}`: {message}"
+                );
+            }
+        }
+    }
+
+    /// `Attach` has no equality, so the observer each query asks for is
+    /// compared by its debug form, which shows every field.
+    #[test]
+    fn a_session_events_query_asks_for_the_observer_its_claim_and_presence_say() {
+        let from = Cursor::After(seq(3));
+        for (query, expected) in [
+            ("", Attach::collecting().from(from)),
+            ("presence=true", Attach::collecting().present().from(from)),
+            ("claim=true", Attach::claiming().from(from)),
+            (
+                "claim=true&presence=true",
+                Attach::claiming().present().from(from),
+            ),
+        ] {
+            assert_eq!(
+                format!("{:?}", session_events_query(query).attach(from)),
+                format!("{expected:?}"),
+                "`{query}`"
+            );
+        }
+    }
+
+    /// The run events route accepts only `after_id` and `after_seq`. Claim
+    /// and presence belong to attaching to a session, so on this route
+    /// either one is an unknown field, whatever its value.
+    #[test]
+    fn a_run_events_query_takes_after_and_nothing_else() {
+        assert_eq!(
+            parsed::<RunEventsQuery>("")
+                .expect("an empty query parses")
+                .after,
+            None
+        );
+        let id = SessionEventId::mint();
+        assert_eq!(
+            parsed::<RunEventsQuery>(&format!("after_id={id}&after_seq=4"))
+                .expect("`after_id` and `after_seq` parse")
+                .after,
+            Some(SessionEventRef { id, seq: seq(4) })
+        );
+        for query in [
+            "claim=true".to_owned(),
+            "claim=false".to_owned(),
+            "presence=true".to_owned(),
+            "presence=false".to_owned(),
+            "after_id=x&after_seq=1".to_owned(),
+            format!("after={id}"),
+        ] {
+            assert!(
+                parsed::<RunEventsQuery>(&query).is_err(),
+                "`{query}` is refused"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cancel_body_takes_a_reason_and_nothing_else() {
+        let read = |body: &str| serde_json::from_str::<CancelRunRequest>(body);
+        assert_eq!(read("{}").expect("an empty body parses").reason, None);
+        assert_eq!(
+            read(r#"{"reason":"the user asked"}"#)
+                .expect("a reason parses")
+                .reason
+                .as_deref(),
+            Some("the user asked")
+        );
+        assert!(read(r#"{"message":"x"}"#).is_err());
+    }
+
+    #[test]
+    fn a_run_timeout_is_a_whole_number_of_seconds_from_one_to_a_day() {
+        for secs in [1, 5, 900, RunTimeout::MAX_SECS] {
+            assert_eq!(
+                RunTimeout::try_from(secs).map(Duration::from),
+                Ok(Duration::from_secs(secs)),
+                "{secs}"
+            );
+        }
+        for secs in [0, RunTimeout::MAX_SECS + 1, u64::MAX] {
+            assert_eq!(
+                RunTimeout::try_from(secs),
+                Err(RunTimeoutOutOfRange(secs)),
+                "{secs}"
+            );
+        }
+    }
+
+    /// The error for a bad body includes the allowed range.
+    #[test]
+    fn a_start_body_with_a_timeout_out_of_range_is_refused_with_the_bounds() {
+        let read = |timeout: &str| {
+            serde_json::from_str::<StartRunRequest>(&format!(
+                r#"{{"messages":[{{"role":"user","content":"q"}}],"timeout_secs":{timeout}}}"#
+            ))
+        };
+        assert_eq!(
+            read("30").expect("a timeout in range parses").timeout_secs,
+            Some(RunTimeout::try_from(30).expect("30 seconds is a timeout"))
+        );
+        for timeout in ["0", "86401"] {
+            let refusal = read(timeout).expect_err("a timeout out of range is refused");
+            assert!(
+                refusal.to_string().contains(&format!(
+                    "`timeout_secs` takes a whole number of seconds from 1 to 86400, not {timeout}"
+                )),
+                "{timeout}: {refusal}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_liveness_policy_is_cancel_or_continue_in_any_mix_of_case() {
+        for (spelling, policy) in [
+            ("cancel", LivenessPolicy::Cancel),
+            ("CANCEL", LivenessPolicy::Cancel),
+            ("Cancel", LivenessPolicy::Cancel),
+            ("continue", LivenessPolicy::Continue),
+            ("Continue", LivenessPolicy::Continue),
+            ("cOnTiNuE", LivenessPolicy::Continue),
+        ] {
+            assert_eq!(
+                serde_json::from_value::<StartLivenessPolicy>(json!(spelling))
+                    .map(LivenessPolicy::from)
+                    .map_err(|refusal| refusal.to_string()),
+                Ok(policy),
+                "{spelling}"
+            );
+        }
+    }
+
+    /// Whatever the bad value is, the error names the field and its two
+    /// valid values.
+    #[test]
+    fn a_liveness_policy_other_than_cancel_or_continue_is_refused_with_the_words_it_takes() {
+        for value in [
+            json!("park"),
+            json!("kill"),
+            json!(""),
+            json!(" cancel"),
+            json!(1),
+            json!(true),
+        ] {
+            let refusal = serde_json::from_value::<StartLivenessPolicy>(value.clone())
+                .expect_err("the value is refused");
+            assert_eq!(
+                refusal.to_string(),
+                "`liveness_policy` takes `cancel` or `continue`",
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_start_body_without_a_liveness_policy_has_none() {
+        let request = serde_json::from_str::<StartRunRequest>(
+            r#"{"messages":[{"role":"user","content":"q"}]}"#,
+        )
+        .expect("a start body parses");
+        assert_eq!(request.liveness_policy, None);
+        let request = serde_json::from_str::<StartRunRequest>(
+            r#"{"messages":[{"role":"user","content":"q"}],"liveness_policy":"Cancel"}"#,
+        )
+        .expect("a start body with a liveness policy parses");
+        assert_eq!(request.liveness_policy, Some(StartLivenessPolicy::Cancel));
+    }
+}

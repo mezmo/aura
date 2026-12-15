@@ -82,7 +82,11 @@ impl StreamOtelContext {
         if !self.tools_json.is_empty() {
             aura::logging::set_llm_tools(&span, &self.tools_json);
         }
-        aura::logging::set_span_attribute(&span, "message_count", self.message_count as i64);
+        aura::logging::set_span_attribute(
+            &span,
+            "message_count",
+            i64::try_from(self.message_count).unwrap_or(i64::MAX),
+        );
     }
 
     /// Record output-side OTel attributes on the current span after the stream ends.

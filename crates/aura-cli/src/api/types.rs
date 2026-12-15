@@ -326,6 +326,9 @@ pub enum DisplayEvent {
         #[serde(default)]
         fields: BTreeMap<String, serde_json::Value>,
     },
+    /// A note on what happened on a server session, such as an observer
+    /// attaching or a run being cancelled.
+    SessionNote(String),
 }
 
 /// Convert a snake_case string to PascalCase. E.g. `get_me` → `GetMe`.

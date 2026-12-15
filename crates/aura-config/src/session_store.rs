@@ -6,19 +6,21 @@
 //!
 //! See `docs/design/session-storage.md` §8.
 //!
-//! | Env var                                   | Meaning                                             |
-//! | ----------------------------------------- | --------------------------------------------------- |
-//! | `AURA_SESSION_STORE`                      | backend: `memory` (default), `redis`, or `file`     |
-//! | `AURA_SESSION_STORE_URL`                  | `redis://` / `rediss://` (Valkey ok; `redis`)       |
-//! | `AURA_SESSION_STORE_PATH`                 | store root directory (`file`; required)             |
-//! | `AURA_SESSION_STORE_PREFIX`               | key/topic namespace (default `aura`)                |
-//! | `AURA_SESSION_STORE_CONNECT_TIMEOUT_SECS` | connection timeout (default 5)                      |
-//! | `AURA_SESSION_STORE_TASK_TTL_SECS`        | A2A task TTL, 0 = no expiry (default 86400)         |
-//! | `AURA_SESSION_STORE_SKILLS_TTL_SECS`      | skill-invocation TTL, 0 = no expiry (default 86400) |
+//! | Env var                                   | Meaning                                                   |
+//! | ----------------------------------------- | --------------------------------------------------------- |
+//! | `AURA_SESSION_STORE`                       | backend: `memory` (default), `redis`, `file`, or `sqlite` |
+//! | `AURA_SESSION_STORE_URL`                  | `redis://` / `rediss://` (Valkey ok; `redis`)             |
+//! | `AURA_SESSION_STORE_PATH`                 | store root directory (`file`; required)                   |
+//! | `AURA_SESSION_STORE_SQLITE_PATH`          | `sqlite` database file (`sqlite`; required)               |
+//! | `AURA_SESSION_STORE_PREFIX`               | key/topic namespace (default `aura`)                      |
+//! | `AURA_SESSION_STORE_CONNECT_TIMEOUT_SECS` | connection timeout (default 5)                            |
+//! | `AURA_SESSION_STORE_TASK_TTL_SECS`        | A2A task TTL, 0 = no expiry (default 86400)               |
+//! | `AURA_SESSION_STORE_SKILLS_TTL_SECS`      | skill-invocation TTL, 0 = no expiry (default 86400)       |
 
 use crate::error::ConfigError;
 use std::fmt;
 use std::num::NonZeroU64;
+use std::path::PathBuf;
 use std::time::Duration;
 
 /// The session-state backend implementation.
@@ -32,6 +34,8 @@ pub enum SessionStoreBackend {
     Redis,
     /// File-backed approvals under a root directory.
     File,
+    /// SQLite-backed session journals over a database file.
+    Sqlite,
 }
 
 impl fmt::Display for SessionStoreBackend {
@@ -40,6 +44,7 @@ impl fmt::Display for SessionStoreBackend {
             SessionStoreBackend::Memory => "memory",
             SessionStoreBackend::Redis => "redis",
             SessionStoreBackend::File => "file",
+            SessionStoreBackend::Sqlite => "sqlite",
         };
         write!(f, "{s}")
     }
@@ -53,8 +58,9 @@ impl std::str::FromStr for SessionStoreBackend {
             "memory" => Ok(SessionStoreBackend::Memory),
             "redis" | "valkey" => Ok(SessionStoreBackend::Redis),
             "file" => Ok(SessionStoreBackend::File),
+            "sqlite" => Ok(SessionStoreBackend::Sqlite),
             other => Err(ConfigError::Validation(format!(
-                "unknown session store backend '{other}' (expected 'memory', 'redis', or 'file')"
+                "unknown session store backend '{other}' (expected 'memory', 'redis', 'file', or 'sqlite')"
             ))),
         }
     }
@@ -70,6 +76,8 @@ pub enum SessionStoreConfig {
     Redis(RedisSessionStoreConfig),
     /// Restart-durable approvals under a root directory.
     File(FileSessionStoreConfig),
+    /// SQLite-backed session journals.
+    Sqlite(SqliteSessionStoreConfig),
 }
 
 /// Connection settings for the Redis/Valkey backend.
@@ -96,6 +104,13 @@ pub struct FileSessionStoreConfig {
     pub skills_ttl_secs: Option<NonZeroU64>,
 }
 
+/// Settings for the SQLite-backed session store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqliteSessionStoreConfig {
+    /// SQLite database file path.
+    pub path: PathBuf,
+}
+
 const DEFAULT_KEY_PREFIX: &str = "aura";
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_TASK_TTL_SECS: u64 = 86_400;
@@ -106,7 +121,7 @@ impl SessionStoreConfig {
     /// `AURA_SESSION_STORE*` environment variables, defaulting to in-memory
     /// when unset. Backend-specific vars are only read (and only required)
     /// when their backend is selected: the URL for `redis`, the path for
-    /// `file`.
+    /// `file`, and the database path for `sqlite`.
     pub fn from_env() -> Result<Self, ConfigError> {
         let backend = env_var("AURA_SESSION_STORE")
             .map(|raw| raw.parse())
@@ -116,6 +131,7 @@ impl SessionStoreConfig {
             SessionStoreBackend::Memory => Ok(Self::Memory),
             SessionStoreBackend::Redis => Ok(Self::Redis(RedisSessionStoreConfig::from_env()?)),
             SessionStoreBackend::File => Ok(Self::File(FileSessionStoreConfig::from_env()?)),
+            SessionStoreBackend::Sqlite => Ok(Self::Sqlite(SqliteSessionStoreConfig::from_env()?)),
         }
     }
 
@@ -126,6 +142,7 @@ impl SessionStoreConfig {
             Self::Memory => SessionStoreBackend::Memory,
             Self::Redis(_) => SessionStoreBackend::Redis,
             Self::File(_) => SessionStoreBackend::File,
+            Self::Sqlite(_) => SessionStoreBackend::Sqlite,
         }
     }
 }
@@ -176,6 +193,19 @@ impl FileSessionStoreConfig {
     }
 }
 
+impl SqliteSessionStoreConfig {
+    /// Read the SQLite database path from the environment. The path is
+    /// required; `:memory:` selects a volatile database.
+    fn from_env() -> Result<Self, ConfigError> {
+        let path = env_var("AURA_SESSION_STORE_SQLITE_PATH").ok_or_else(|| {
+            ConfigError::Validation(
+                "AURA_SESSION_STORE=sqlite requires AURA_SESSION_STORE_SQLITE_PATH".to_string(),
+            )
+        })?;
+        Ok(Self { path: path.into() })
+    }
+}
+
 /// Read an env var, treating unset and empty as absent.
 fn env_var(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.trim().is_empty())
@@ -201,6 +231,7 @@ mod tests {
             "AURA_SESSION_STORE",
             "AURA_SESSION_STORE_URL",
             "AURA_SESSION_STORE_PATH",
+            "AURA_SESSION_STORE_SQLITE_PATH",
             "AURA_SESSION_STORE_PREFIX",
             "AURA_SESSION_STORE_CONNECT_TIMEOUT_SECS",
             "AURA_SESSION_STORE_TASK_TTL_SECS",
@@ -413,5 +444,57 @@ mod tests {
         let config = SessionStoreConfig::from_env();
         clear_env();
         assert_eq!(config.unwrap(), SessionStoreConfig::Memory);
+    }
+
+    #[test]
+    fn sqlite_backend_parses() {
+        let parsed: SessionStoreBackend = "sqlite".parse().unwrap();
+        assert_eq!(parsed, SessionStoreBackend::Sqlite);
+    }
+
+    #[test]
+    fn sqlite_backend_displays() {
+        assert_eq!(SessionStoreBackend::Sqlite.to_string(), "sqlite");
+    }
+
+    #[test]
+    fn sqlite_backend_reads_path_from_env() {
+        let _guard = test_env_lock::lock();
+        clear_env();
+        unsafe {
+            std::env::set_var("AURA_SESSION_STORE", "sqlite");
+            std::env::set_var("AURA_SESSION_STORE_SQLITE_PATH", "/var/lib/aura/journal.db");
+        }
+        let config = SessionStoreConfig::from_env();
+        clear_env();
+        assert_eq!(
+            config.unwrap(),
+            SessionStoreConfig::Sqlite(SqliteSessionStoreConfig {
+                path: "/var/lib/aura/journal.db".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn sqlite_requires_path() {
+        let _guard = test_env_lock::lock();
+        clear_env();
+        unsafe { std::env::set_var("AURA_SESSION_STORE", "sqlite") };
+        let err = SessionStoreConfig::from_env().unwrap_err();
+        clear_env();
+        assert!(err.to_string().contains("AURA_SESSION_STORE_SQLITE_PATH"));
+    }
+
+    #[test]
+    fn sqlite_empty_path_is_treated_as_missing() {
+        let _guard = test_env_lock::lock();
+        clear_env();
+        unsafe {
+            std::env::set_var("AURA_SESSION_STORE", "sqlite");
+            std::env::set_var("AURA_SESSION_STORE_SQLITE_PATH", "  ");
+        }
+        let err = SessionStoreConfig::from_env().unwrap_err();
+        clear_env();
+        assert!(err.to_string().contains("AURA_SESSION_STORE_SQLITE_PATH"));
     }
 }

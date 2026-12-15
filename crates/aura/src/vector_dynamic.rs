@@ -157,7 +157,7 @@ impl RigTool for DynamicVectorSearchTool {
             .iter()
             .map(|r| crate::logging::RetrievedDocument {
                 content: &r.content,
-                score: r.score as f64,
+                score: f64::from(r.score),
                 metadata: r.metadata.as_ref(),
             })
             .collect();

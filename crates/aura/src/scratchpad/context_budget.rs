@@ -156,6 +156,11 @@ impl Default for ClaudeApproxCounter {
 }
 
 impl TokenCounter for ClaudeApproxCounter {
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a float-to-int `as` saturates, and the value is a non-negative token count"
+    )]
     fn count_tokens(&self, text: &str) -> usize {
         let base = self.bpe.encode_with_special_tokens(text).len();
         ((base as f64) * CLAUDE_CORRECTION_FACTOR).ceil() as usize
@@ -306,8 +311,13 @@ impl ContextBudget {
     }
 
     /// Usable token budget (context window minus safety margin).
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a float-to-int `as` saturates, and the value is a non-negative token count"
+    )]
     pub fn usable_budget(&self) -> usize {
-        ((self.context_window as f64) * (1.0 - self.safety_margin as f64)) as usize
+        ((self.context_window as f64) * (1.0 - f64::from(self.safety_margin))) as usize
     }
 
     /// Remaining estimated tokens available.
@@ -494,7 +504,8 @@ impl ContextBudget {
     /// context pressure without double-counting scratchpad extraction tokens
     /// (which are already included in the LLM's next input_tokens).
     pub fn set_estimated_used(&self, input_tokens: u64, output_tokens: u64) {
-        let llm_total = (input_tokens + output_tokens) as usize;
+        let llm_total =
+            usize::try_from(input_tokens.saturating_add(output_tokens)).unwrap_or(usize::MAX);
         // Atomically update to max(current, llm_total)
         let _ = self
             .estimated_used

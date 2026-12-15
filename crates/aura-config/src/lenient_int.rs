@@ -45,8 +45,19 @@ where
             "expected whole number for {type_name}, got {f}"
         )));
     }
+    let out_of_range = || E::custom(format!("{f} out of range for {type_name}"));
+    // 2^64: the first whole float a u64 cannot hold, where `as` would
+    // saturate to u64::MAX instead of failing.
+    if f >= 18_446_744_073_709_551_616.0 {
+        return Err(out_of_range());
+    }
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "f is whole, non-negative and below 2^64, so the cast is exact"
+    )]
     let n = f as u64;
-    T::try_from(n).map_err(|_| E::custom(format!("{f} out of range for {type_name}")))
+    T::try_from(n).map_err(|_| out_of_range())
 }
 
 #[cfg(test)]
@@ -122,5 +133,20 @@ mod tests {
     fn rejects_negative() {
         let result = from_json::<TestU32>(r#"{"val": -1.0}"#);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn rejects_a_whole_float_beyond_u64() {
+        for json in [r#"{"val": 1e20}"#, r#"{"val": 18446744073709551616.0}"#] {
+            let err = from_json::<TestU64>(json).unwrap_err();
+            assert!(err.to_string().contains("out of range"), "{json}: {err}");
+        }
+    }
+
+    #[test]
+    fn accepts_the_largest_whole_float_below_u64_max() {
+        // 2^64 - 2048 is the largest f64 below 2^64.
+        let t: TestU64 = from_json(r#"{"val": 18446744073709549568.0}"#).unwrap();
+        assert_eq!(t.val, Some(18_446_744_073_709_549_568));
     }
 }

@@ -27,3 +27,6 @@ tempfile = "3.10"
 trybuild = "1.0"
 wiremock = "0.6"
 tokio = { workspace = true, features = ["full", "test-util", "macros"] }
+
+[lints]
+workspace = true

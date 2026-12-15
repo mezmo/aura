@@ -1714,7 +1714,7 @@ impl Tool for ReadTool {
             && let Ok(path) = self.storage.validate_path(&args.file).await
             && let Ok(meta) = tokio::fs::metadata(&path).await
         {
-            let approx_tokens = (meta.len() as usize) / 3;
+            let approx_tokens = usize::try_from(meta.len()).unwrap_or(usize::MAX) / 3;
             if approx_tokens > limit {
                 return Ok(format_budget_error(
                     BudgetCheckError::ExtractionLimit(

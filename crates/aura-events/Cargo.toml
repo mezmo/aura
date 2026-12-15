@@ -21,3 +21,6 @@ rmcp-types = ["dep:rmcp"]
 [dependencies.rmcp]
 workspace = true
 optional = true
+
+[lints]
+workspace = true

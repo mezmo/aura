@@ -278,7 +278,7 @@ pub struct ResumeWarnings {
 /// Returns any warnings to show post-REPL-launch (e.g. model mismatch in standalone).
 pub fn resolve_resume_conflicts(
     config: &mut AppConfig,
-    #[allow(unused_variables)] backend: &mut Backend,
+    backend: &mut Backend,
     is_query: bool,
     #[allow(unused_variables)] is_standalone: bool,
 ) -> anyhow::Result<ResumeWarnings> {
@@ -286,6 +286,14 @@ pub fn resolve_resume_conflicts(
         Some(id) => id.clone(),
         None => return Ok(ResumeWarnings::default()),
     };
+    // A conversation kept on the server has no saved model or system prompt
+    // to compare. The REPL reads it back from its session.
+    if backend
+        .as_http()
+        .is_some_and(|http| http.runtime_client().is_some())
+    {
+        return Ok(ResumeWarnings::default());
+    }
 
     let full_uuid = match ConversationStore::find_by_prefix(&resume_id) {
         Ok(uuid) => uuid,
@@ -298,6 +306,13 @@ pub fn resolve_resume_conflicts(
         Ok(s) => s,
         Err(_) => return Ok(ResumeWarnings::default()),
     };
+
+    if let Some(conflict) = backend
+        .session_name_from_headers()
+        .and_then(|name| store.conflict_with_session_name_from_headers(name))
+    {
+        anyhow::bail!(conflict);
+    }
 
     #[allow(unused_mut)]
     let mut warnings = ResumeWarnings::default();

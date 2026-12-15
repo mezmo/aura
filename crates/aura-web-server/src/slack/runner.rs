@@ -368,11 +368,7 @@ impl SlackIngress {
         let request_id = run_id.to_string();
         let request_id = request_id.as_str();
         let history = thread_history(earlier, &self.identity, &inbound.ts);
-        let session_id = aura::SessionId::new(match inbound.reply_thread() {
-            Some(thread) => format!("slack:{}:{thread}", inbound.channel),
-            None => format!("slack:{}", inbound.channel),
-        })
-        .expect("the id starts with \"slack:\", so it is not blank");
+        let session_id = session_id(inbound)?;
         let (config, tools) = run_setup(&self.config, &self.api, inbound);
         let agent_name = config.agent_id().to_owned();
         let orchestration = config.orchestration_enabled();
@@ -555,6 +551,14 @@ where
             .unwrap_or(Err(RunError::TimedOut)),
         None => work.await,
     }
+}
+
+fn session_id(inbound: &Inbound) -> Result<aura::SessionId, RunError> {
+    aura::SessionId::new(match inbound.reply_thread() {
+        Some(thread) => format!("slack:{}:{thread}", inbound.channel),
+        None => format!("slack:{}", inbound.channel),
+    })
+    .map_err(|error| RunError::Build(error.to_string()))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -911,6 +915,22 @@ mod tests {
             unaddressed_reply: false,
             action_token: action_token.map(|t| super::super::api::ActionToken::new(t.to_owned())),
         }
+    }
+
+    #[test]
+    fn session_keys_preserve_identity_and_report_overflow() {
+        let mut message = inbound(None);
+        message.is_dm = true;
+        assert_eq!(session_id(&message).unwrap().as_str(), "slack:C1");
+        message.thread_ts = Some("0.5".to_owned());
+        assert_eq!(session_id(&message).unwrap().as_str(), "slack:C1:0.5");
+        message.channel = "a".repeat(aura::SessionId::MAX_CHARS);
+        assert!(matches!(session_id(&message), Err(RunError::Build(_))));
+        message.thread_ts = None;
+        assert!(matches!(session_id(&message), Err(RunError::Build(_))));
+        message.channel = "C1".to_owned();
+        message.thread_ts = Some("a".repeat(aura::SessionId::MAX_CHARS));
+        assert!(matches!(session_id(&message), Err(RunError::Build(_))));
     }
 
     fn config() -> aura_config::Config {

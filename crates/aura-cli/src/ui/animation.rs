@@ -36,9 +36,9 @@ pub(crate) fn pulse_color(base: Color, tick: u32) -> Color {
     let brightness = 0.4 + phase * 0.6;
     if let Color::Rgb { r, g, b } = base {
         Color::Rgb {
-            r: (r as f32 * brightness) as u8,
-            g: (g as f32 * brightness) as u8,
-            b: (b as f32 * brightness) as u8,
+            r: (f32::from(r) * brightness) as u8,
+            g: (f32::from(g) * brightness) as u8,
+            b: (f32::from(b) * brightness) as u8,
         }
     } else {
         base
@@ -148,8 +148,8 @@ pub fn tick_queued_wave() {
         drop(dir);
 
         let mut stdout = io::stdout();
-        let n = FRAME_LINES.load(Ordering::Relaxed) as i32;
-        let r = CURSOR_ROW.load(Ordering::Relaxed) as i32;
+        let n = i32::from(FRAME_LINES.load(Ordering::Relaxed));
+        let r = i32::from(CURSOR_ROW.load(Ordering::Relaxed));
         let _ = execute!(stdout, cursor::SavePosition);
         let down3 = n - r + 3;
         if down3 > 0 {
@@ -249,6 +249,10 @@ impl WaveAnimation {
                 }
 
                 if check_resize().is_some() {
+                    // The input line is copied before the terminal is locked:
+                    // a key reader holds the input line while it waits for the
+                    // terminal, so the locks are taken in that order only.
+                    let typed = input_buf.lock().map(|buf| buf.clone()).unwrap_or_default();
                     let _term = lock_term();
                     let mut stdout = io::stdout();
                     let _ = execute!(
@@ -282,9 +286,7 @@ impl WaveAnimation {
                     println!("{bottom}");
                     cache_anim_lines(&top, &bottom);
                     redraw_input_frame();
-                    if let Ok(buf) = input_buf.lock() {
-                        render_input_line(&buf);
-                    }
+                    render_input_line(&typed);
                     continue;
                 }
 
@@ -374,7 +376,7 @@ impl WaveAnimation {
                                     tool.duration_line_num.load(Ordering::Relaxed);
                                 let bullet_up = (total_sb + 3).saturating_sub(tool_bullet_line);
                                 let duration_up = (total_sb + 3).saturating_sub(tool_duration_line);
-                                if bullet_up >= th as u32 || duration_up >= th as u32 {
+                                if bullet_up >= u32::from(th) || duration_up >= u32::from(th) {
                                     continue;
                                 }
                                 let is_last = last_tool_map
@@ -575,6 +577,10 @@ impl ToolStatusAnimation {
                 }
 
                 if check_resize().is_some() {
+                    // The input line is copied before the terminal is locked:
+                    // a key reader holds the input line while it waits for the
+                    // terminal, so the locks are taken in that order only.
+                    let typed = input_buf.lock().map(|buf| buf.clone()).unwrap_or_default();
                     let _term = lock_term();
                     let mut stdout = io::stdout();
                     let _ = execute!(
@@ -595,9 +601,7 @@ impl ToolStatusAnimation {
                     println!("{tl}");
                     cache_anim_lines(&bl, &tl);
                     redraw_input_frame();
-                    if let Ok(buf) = input_buf.lock() {
-                        render_input_line(&buf);
-                    }
+                    render_input_line(&typed);
                     continue;
                 }
 

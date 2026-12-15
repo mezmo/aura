@@ -22,6 +22,11 @@ pub const PREVIEW_BYTES: usize = 8 * 1024;
 
 /// The per-read cap, in tokens, for a run with `context_window` and no
 /// scratchpad.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a float-to-int `as` saturates, and the value is a non-negative token count"
+)]
 pub fn inline_cap_tokens(context_window: u64) -> usize {
     ((context_window as f64) * INLINE_CAP_WINDOW_FRACTION) as usize
 }

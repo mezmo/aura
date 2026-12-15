@@ -19,7 +19,7 @@ pub use super::state::{
     set_startup_status, set_welcome_state, take_queued_input, task_color_for, term_size,
     text_lines, with_event_log, with_event_log_mut,
 };
-pub(crate) use super::state::{lock_term, take_pending_command};
+pub(crate) use super::state::{lock_term, take_pending_commands};
 
 // Re-export from status_bar.rs
 pub(crate) use super::status_bar::update_status_bar_unlocked;
@@ -35,9 +35,9 @@ pub use super::status_bar::{
 
 // Re-export from input_frame.rs
 pub use super::input_frame::{
-    cleanup_terminal, clear_screen_preserve_frame, commit_cursor_row, erase_input_frame,
-    handle_resize_frame, redraw_input_frame, restore_terminal_mode, set_noncanonical_noecho,
-    setup_terminal, update_input_geometry,
+    InputFrameDrawn, cleanup_terminal, clear_screen_preserve_frame, commit_cursor_row,
+    erase_input_frame, handle_resize_frame, redraw_input_frame, restore_terminal_mode,
+    set_noncanonical_noecho, setup_terminal, update_input_geometry,
 };
 
 // Re-export from animation.rs

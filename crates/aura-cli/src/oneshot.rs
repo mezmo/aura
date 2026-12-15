@@ -119,7 +119,7 @@ pub fn run_oneshot(
         &config.extra_headers,
         &session_uuid,
         crate::api::session::SessionKind::Chat,
-    );
+    )?;
 
     // Shared flags: the stream cancel flag is also visible to the handler,
     // so `on_approval_pending` can break the stream loop by setting it.
@@ -140,6 +140,7 @@ pub fn run_oneshot(
                     conversation.messages(),
                     tool_defs_arg,
                     &chat_session_id,
+                    aura_events::run::LivenessPolicy::Cancel,
                     cancel.clone(),
                     &mut OneshotStreamHandler {
                         approval_required: approval_required.clone(),

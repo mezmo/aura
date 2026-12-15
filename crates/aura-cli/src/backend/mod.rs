@@ -46,22 +46,29 @@ impl Backend {
             return Ok(Self::Direct(direct));
         }
 
-        Ok(Self::Http(http::HttpBackend::new(config.clone())))
+        // Parsed here, once HTTP mode is chosen: standalone mode ignores the
+        // server URL, so one that is not a URL must not stop it.
+        let api_url = crate::api::api_url::ApiUrl::parse(&config.api_url)?;
+        Ok(Self::Http(http::HttpBackend::new(config.clone(), api_url)))
     }
 
     /// Send a streaming chat completion and process the response, invoking
     /// `handler`'s methods for each event.
+    ///
+    /// The liveness policy applies only to runs the HTTP backend starts on
+    /// the runtime API. Standalone turns ignore it.
     pub async fn stream_chat(
         &self,
         messages: &[Message],
         tools: Option<&[ToolDefinition]>,
         session_id: &aura_events::SessionId,
+        liveness: aura_events::run::LivenessPolicy,
         cancel: Arc<AtomicBool>,
         handler: &mut impl StreamHandler,
     ) -> Result<StreamResult> {
         match self {
             Self::Http(http) => {
-                http.stream_chat(messages, tools, session_id, cancel, handler)
+                http.stream_chat(messages, tools, session_id, liveness, cancel, handler)
                     .await
             }
             #[cfg(feature = "standalone-cli")]
@@ -120,6 +127,44 @@ impl Backend {
         }
     }
 
+    /// A new conversation.
+    ///
+    /// In HTTP mode over the runtime API the conversation is a server
+    /// session, kept on the server: the session `AURA_EXTRA_HEADERS` locks
+    /// this CLI to, or else a fresh one, so the conversation and its session
+    /// share one id. Otherwise it is kept on disk under a UUID.
+    pub fn new_conversation(
+        &self,
+    ) -> std::io::Result<crate::repl::conversations::ConversationStore> {
+        use crate::repl::conversations::ConversationStore;
+        match self
+            .as_http()
+            .filter(|http| http.runtime_client().is_some())
+        {
+            Some(http) => Ok(match http.session_from_headers() {
+                Some(session) => ConversationStore::kept_on_server(&session),
+                None => ConversationStore::new_on_server(),
+            }),
+            None => ConversationStore::new_on_disk(),
+        }
+    }
+
+    /// The session that `x-chat-session-id` in `AURA_EXTRA_HEADERS` locks
+    /// this CLI to. `None` in standalone mode.
+    pub fn session_name_from_headers(&self) -> Option<&aura_events::SessionId> {
+        self.as_http()?.session_name_from_headers()
+    }
+
+    /// The HTTP backend, which `/sessions` and `/attach` use to read the
+    /// server's runtime. `None` in standalone mode.
+    pub fn as_http(&self) -> Option<&http::HttpBackend> {
+        match self {
+            Self::Http(http) => Some(http),
+            #[cfg(feature = "standalone-cli")]
+            Self::Direct(_) => None,
+        }
+    }
+
     /// Access the direct backend (standalone mode only). Panics if not Direct.
     #[cfg(feature = "standalone-cli")]
     pub fn as_direct(&self) -> &direct::DirectBackend {
@@ -144,12 +189,15 @@ impl Backend {
     /// - DirectBackend: seeds the cache immediately from loaded configs
     pub fn setup_model_cache(&self, config: &AppConfig) {
         match self {
-            Self::Http(_) => {
+            Self::Http(http) => {
                 crate::ui::prompt::set_model_fetch_config(
-                    config.models_url(),
+                    http.api_url().models_url().to_string(),
                     config.api_key.clone(),
                     config.extra_headers.clone(),
                 );
+                if let Some(runtime) = http.runtime_client() {
+                    crate::ui::session_list::set_runtime_client(runtime);
+                }
             }
             #[cfg(feature = "standalone-cli")]
             Self::Direct(direct) => {

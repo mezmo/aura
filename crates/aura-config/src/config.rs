@@ -1021,10 +1021,11 @@ fn default_turn_depth() -> Option<usize> {
 }
 
 fn default_created_at() -> u64 {
-    std::time::SystemTime::now()
+    let millis = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("system clock before UNIX epoch")
-        .as_millis() as u64
+        .as_millis();
+    u64::try_from(millis).unwrap_or(u64::MAX)
 }
 
 impl Default for AgentConfig {
