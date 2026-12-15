@@ -303,6 +303,9 @@ export interface StartRequest {
 }
 
 let requestOfStart: (start: StartRun, tokenTheClientKeeps: ClaimToken | undefined) => StartRequest;
+let copyOfStart: (start: StartRun, conversation: Conversation) => StartRun;
+let keyOfStart: (start: StartRun) => IdempotencyKey | undefined;
+let historyOfStartFromSession: (start: StartRun) => boolean;
 
 /** The prompt a start from the session sends alone, and who wrote it. */
 interface PromptFromSession {
@@ -328,6 +331,9 @@ export class StartRun {
 
   static {
     requestOfStart = (start, tokenTheClientKeeps) => start.#request(tokenTheClientKeeps);
+    copyOfStart = (start, conversation) => start.#copy(conversation);
+    keyOfStart = (start) => start.#idempotencyKey;
+    historyOfStartFromSession = (start) => start.#promptFromSession !== undefined;
   }
 
   constructor(readonly conversation: Conversation) {}
@@ -425,6 +431,30 @@ export class StartRun {
   }
 
   /**
+   * The start with every setting it was given but its idempotency key, on
+   * the given conversation. The copy shares no list the program or the SDK
+   * adds to later.
+   */
+  #copy(conversation: Conversation): StartRun {
+    const copy = new StartRun(conversation);
+    copy.#promptFromSession = this.#promptFromSession;
+    copy.#session = this.#session;
+    copy.#agent = this.#agent;
+    copy.#liveness = this.#liveness;
+    copy.#timeout = this.#timeout;
+    copy.#labels = this.#labels;
+    copy.#instructions = this.#instructions;
+    copy.#webhooks.push(...this.#webhooks);
+    for (const server of this.#mcpServers.values()) {
+      copy.#mcpServers.insert(server);
+    }
+    copy.#clientTools = this.#clientTools;
+    copy.#whenBusy = this.#whenBusy;
+    copy.#claimToken = this.#claimToken;
+    return copy;
+  }
+
+  /**
    * The request and headers a start sends (B7.1 to B7.4): labels and
    * webhooks in headers, everything else in the body, and an idempotency key
    * on every start (B28.1). A start whose history comes from the session
@@ -494,6 +524,24 @@ export class StartRun {
  */
 export function startRequest(start: StartRun, tokenTheClientKeeps: ClaimToken | undefined): StartRequest {
   return requestOfStart(start, tokenTheClientKeeps);
+}
+
+/**
+ * The given start with every setting it was given but its idempotency key,
+ * on the given conversation, for one round of answering it (B38.2).
+ */
+export function startOnConversation(start: StartRun, conversation: Conversation): StartRun {
+  return copyOfStart(start, conversation);
+}
+
+/** The idempotency key the program gave the start, if any. */
+export function idempotencyKeyOf(start: StartRun): IdempotencyKey | undefined {
+  return keyOfStart(start);
+}
+
+/** Whether the start's history comes from its session (B34.1). */
+export function historyComesFromSession(start: StartRun): boolean {
+  return historyOfStartFromSession(start);
 }
 
 /** The messages a start sends for one message of the conversation (B7.1, B30.3, B32.7). */

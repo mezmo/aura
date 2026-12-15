@@ -8,10 +8,36 @@
 export * from "./errors.js";
 export * from "./ids.js";
 export * from "./labels.js";
-export * from "./idempotency.js";
+export { IdempotencyKey, type RetryPolicyTimes, StartRetryPolicy } from "./idempotency.js";
 export { BearerToken, ExtraHeader, RESERVED_HEADERS } from "./headers.js";
 export { McpServer, McpServerName, McpServers, McpServerUrl, McpToolName, SecretHeaders } from "./mcp.js";
 export { ClientTool, ClientToolCall, ClientToolResult, ClientTools } from "./client-tools.js";
+export {
+  NO_RUN_VALUES,
+  Tool,
+  type ToolCall,
+  Toolbox,
+  type ToolContext,
+  ToolFailure,
+  type ToolsOfHost,
+  ToolsVia,
+} from "./tools.js";
+export { AnswerInRounds, type LastReply, type RunOfRound } from "./rounds.js";
+export { ListingRetryPolicy, type NewestRunOfGroup, type NewestRuns, RunGroups } from "./recovery.js";
+export {
+  EVERY_RUNTIME_EVENT,
+  type RefusedStart,
+  type RefusedStartReason,
+  type RuntimeActivity,
+  type RuntimeEvent,
+  type RuntimeEventFilter,
+  type RuntimeEventType,
+  RuntimeEventTypes,
+  RuntimeWatch,
+  type SessionJournalStalled,
+  type StartIngress,
+  type StoreRefusalClass,
+} from "./runtime-watch.js";
 export {
   Conversation,
   History,

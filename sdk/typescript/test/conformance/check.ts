@@ -14,8 +14,20 @@ function isObject(value: Json | undefined): value is JsonObject {
  * `contains` text and no `lacks` text.
  */
 function printedAsExpected(expected: JsonObject, printed: Json[]): boolean {
-  const texts = (key: string): string[] =>
-    Array.isArray(expected[key]) ? (expected[key] as Json[]).filter((text): text is string => typeof text === "string") : [];
+  const unknownFields = Object.keys(expected).filter((field) => field !== "contains" && field !== "lacks");
+  if (unknownFields.length > 0) {
+    throw new Error(`a printed check has fields this runner does not read: ${unknownFields.join(", ")}`);
+  }
+  const texts = (key: string): string[] => {
+    const listed = expected[key];
+    if (listed === undefined) {
+      return [];
+    }
+    if (!Array.isArray(listed) || !listed.every((text) => typeof text === "string")) {
+      throw new Error(`a printed check's \`${key}\` is not a list of texts`);
+    }
+    return listed as string[];
+  };
   const forms = printed.filter((form): form is string => typeof form === "string");
   return (
     forms.length > 0 &&
@@ -102,12 +114,23 @@ export function checkCalls(caseName: string, expected: ExpectedCall[], actual: r
       const sent = headerValues(got, name);
       if (isObject(value) && typeof value["bind"] === "string") {
         const binding = value["bind"];
+        const unknownFields = Object.keys(value).filter((field) => field !== "bind" && field !== "not");
+        if (unknownFields.length > 0) {
+          fail(`header ${name} on call ${number} has fields this runner does not read: ${unknownFields.join(", ")}`);
+        }
+        const unwanted = value["not"] === undefined ? [] : value["not"];
+        if (!Array.isArray(unwanted) || !unwanted.every((text) => typeof text === "string")) {
+          fail(`header ${name} on call ${number} has a \`not\` that is not a list of texts`);
+        }
         const [only, ...more] = sent;
         if (only === undefined || more.length > 0) {
           fail(`header ${name} on call ${number} comes ${sent.length} times, not once`);
         }
         if (!isIdempotencyKey(only as string)) {
           fail(`header ${name} on call ${number} is not a key: ${only}`);
+        }
+        if ((unwanted as string[]).includes(only as string)) {
+          fail(`header ${name} on call ${number} is a value the case rules out: ${only}`);
         }
         const bound = valuesByBinding.get(binding);
         if (bound === undefined) {

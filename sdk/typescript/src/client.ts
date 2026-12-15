@@ -3,7 +3,7 @@
 
 import { Code, ConnectError, createClient, type Interceptor, type Transport } from "@connectrpc/connect";
 import { createConnectTransport, createGrpcWebTransport } from "@connectrpc/connect-web";
-import { RuntimeService } from "./gen/aura/runtime/v1/runtime_pb.js";
+import { RuntimeService, type StartRunResponse } from "./gen/aura/runtime/v1/runtime_pb.js";
 import { CONTRACT_VERSION } from "./gen/contract_version.js";
 import { create } from "@bufbuild/protobuf";
 import { CancelRunRequestSchema, ListRunsRequestSchema } from "./gen/aura/runtime/v1/runtime_pb.js";
@@ -39,7 +39,12 @@ import {
   type StartOutcome,
 } from "./run.js";
 import { FollowSession, type SessionReadContext } from "./session.js";
-import { History, MessageAuthor, Prompt, type StartRun, startRequest } from "./start.js";
+import { History, type KeyOrigin, MessageAuthor, Prompt, type StartRequest, type StartRun, startRequest } from "./start.js";
+import { type IdempotencyKey, StartRetryPolicy, startPolicyTries } from "./idempotency.js";
+import { newestRunOfEachGroup, type NewestRuns, type RunGroups } from "./recovery.js";
+import { AnswerInRounds } from "./rounds.js";
+import { EVERY_RUNTIME_EVENT, type RuntimeEventFilter, RuntimeWatch } from "./runtime-watch.js";
+import type { ToolsVia } from "./tools.js";
 import { SessionWatch, WatchRuns } from "./watch.js";
 import { codeName, neverReachedAura, type Rpc, refusalWord, transportError } from "./transport.js";
 import { type HttpUrl, parseHttpUrl, parsedUrl, redactedUrl } from "./url.js";
@@ -312,11 +317,7 @@ export class Aura {
    * (B28.3).
    */
   async startRun(start: StartRun): Promise<StartOutcome> {
-    const session = start.targetSessionId();
-    const { request, headers, keyOrigin } = startRequest(
-      start,
-      session === undefined ? undefined : this.#sessionReadContext.claimTokens.tokenForSession(session),
-    );
+    const { request, headers, keyOrigin } = this.#startCall(start);
     const waits = [...WAITS_BEFORE_START_RETRIES_MS];
     let response;
     for (;;) {
@@ -332,6 +333,68 @@ export class Aura {
         await this.#settings.clock.sleep(wait);
       }
     }
+    return this.#startOutcome(response, keyOrigin);
+  }
+
+  /**
+   * Starts a run with the given key, trying the start again while AURA's
+   * answer does not come, and answers once AURA has accepted the run or
+   * found the run an earlier start with the key started (B37).
+   *
+   * The key replaces any the start was given, and every try carries it, so a
+   * try sent after one that started the run gets that run back as
+   * `foundByKey`. Each try is one call. A call that failed before AURA
+   * answered, or that AURA has not answered by the policy's deadline, may
+   * have started the run, so it is tried again. AURA's refusal, and an answer
+   * that cannot be read, end the start at once. The waits between tries start
+   * at the policy's first wait and double up to its longest, and no try
+   * begins once the wait before it would end at or past the policy's window,
+   * counted from when the first try began: the start then throws a
+   * `StartError` of the case `Unanswered`, with how many tries it made.
+   */
+  async startRunWithRetries(
+    start: StartRun,
+    key: IdempotencyKey,
+    policy: StartRetryPolicy = StartRetryPolicy.default(),
+  ): Promise<StartOutcome> {
+    const call = this.#startCall(start);
+    const headers: [string, string][] = [
+      ...call.headers.filter(([name]) => name !== "idempotency-key"),
+      ["idempotency-key", key.text],
+    ];
+    const outcome = await startPolicyTries(policy).untilAnswered(this.clock, async (signal) => {
+      try {
+        return { response: await this.rpc.startRun(call.request, { headers, signal }) };
+      } catch (thrown) {
+        const error = ConnectError.from(thrown);
+        // A call that never reached AURA may have started the run.
+        return neverReachedAura(error) ? undefined : { refusal: startRefusal(error) };
+      }
+    });
+    if (outcome.kind === "unanswered") {
+      throw StartError.unanswered(outcome.tries);
+    }
+    if ("refusal" in outcome.answer) {
+      throw outcome.answer.refusal;
+    }
+    return this.#startOutcome(outcome.answer.response, "givenByProgram");
+  }
+
+  /**
+   * The request, headers and key of a start, as every try of it sends them,
+   * with the claim token the client keeps for the session the start names by
+   * its id (B20.6).
+   */
+  #startCall(start: StartRun): StartRequest {
+    const session = start.targetSessionId();
+    return startRequest(
+      start,
+      session === undefined ? undefined : this.#sessionReadContext.claimTokens.tokenForSession(session),
+    );
+  }
+
+  /** AURA's answer to a start, as the run it accepted or the run it found by a key the program gave (B7.5, B28.4). */
+  #startOutcome(response: StartRunResponse, keyOrigin: KeyOrigin): StartOutcome {
     if (response.run === undefined) {
       throw StartError.transport(TransportError.unexpectedResponse("a start's answer holds no run"));
     }
@@ -383,6 +446,30 @@ export class Aura {
   /** The runs the listing selects, oldest first (B26). */
   runs(listing: RunListing): Promise<Run[]> {
     return runs(this.rpc, listing);
+  }
+
+  /**
+   * The newest run of each group the given groups name, with how many runs
+   * each group has, and the runs that are in no group (B39). Groups come in
+   * the order their first runs started.
+   */
+  newestRunOfEachGroup(groups: RunGroups): Promise<NewestRuns> {
+    return newestRunOfEachGroup(this.rpc, this.clock, groups);
+  }
+
+  /**
+   * Answers a conversation in rounds, with the given start as the first
+   * round's, its tools offered as the given `ToolsVia` says on every round's
+   * start with the given run's values, and at most the given number of runs
+   * (B38). Nothing is sent until `reply` is called.
+   */
+  answerInRounds<C>(firstStart: StartRun, tools: ToolsVia<C>, runValues: C, mostRuns: number): AnswerInRounds<C> {
+    return new AnswerInRounds(this, firstStart, tools, runValues, mostRuns);
+  }
+
+  /** What the runtime tells an operator, from the moment the watch opens, of the types the filter takes (B40). */
+  watchRuntime(filter: RuntimeEventFilter = EVERY_RUNTIME_EVENT): RuntimeWatch {
+    return new RuntimeWatch(this, filter);
   }
 
   /** A run's events, from its start. */

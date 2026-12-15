@@ -10,6 +10,12 @@ import {
   type ClientToolResult,
   type ClientTools,
   type History,
+  type LastReply,
+  type NewestRuns,
+  RunId,
+  type RunOfRound,
+  type RuntimeActivity,
+  type RuntimeEvent,
   type Reply,
   type ReplyOutcome,
   type RunActivity,
@@ -201,10 +207,16 @@ function errorBody(thrown: AuraError): JsonObject {
     ["serverName", "name"],
     ["toolName", "name"],
     ["key", "key"],
+    ["tries", "tries"],
+    ["round", "round"],
+    ["run", "run"],
+    ["mostRuns", "most_runs"],
   ] as const) {
     const value = fields[field];
     if (typeof value === "string" || typeof value === "number") {
       body[key] = value;
+    } else if (value instanceof RunId) {
+      body[key] = value.text;
     }
   }
   if (thrown.cause instanceof AuraError && !(thrown.cause instanceof TransportError)) {
@@ -312,4 +324,71 @@ export function history(made: History): Json {
 /** Every way a value prints: as text and as Node's inspect shows it. */
 export function printedForms(value: unknown): Json {
   return { printed: [String(value), inspect(value, { depth: 6 })] };
+}
+
+export function runtimeActivity(item: RuntimeActivity): Json {
+  return item.kind === "event"
+    ? { event: runtimeEvent(item.event) }
+    : { missed: item.missedEvents === undefined ? null : Number(item.missedEvents) };
+}
+
+/** A word the client knows as itself, and a newer one as `{"unknown": word}`. */
+function word(value: string | { readonly unknown: string }): Json {
+  return typeof value === "string" ? value : { unknown: value.unknown };
+}
+
+function runtimeEvent(event: RuntimeEvent): Json {
+  switch (event.kind) {
+    case "sessionJournalStalled": {
+      const stalled = event.stalled;
+      return {
+        session_journal_stalled: {
+          session: stalled.session.text,
+          run: stalled.run?.text ?? null,
+          event: stalled.event.text,
+          event_type: stalled.eventType?.text ?? null,
+          attempt: stalled.attempt,
+          refusal_class: word(stalled.refusalClass),
+        },
+      };
+    }
+    case "startRefused": {
+      const refused = event.refused;
+      return {
+        start_refused: {
+          ingress: word(refused.ingress),
+          session: refused.session?.text ?? null,
+          agent: refused.agent?.text ?? null,
+          reason: word(refused.reason),
+          status: refused.status,
+        },
+      };
+    }
+    case "unknown":
+      return { unknown: { type: event.eventType, json: event.json } };
+  }
+}
+
+export function runOfRound(run: RunOfRound): Json {
+  return { round: run.round, outcome: startOutcome(run.outcome) };
+}
+
+export function newestRuns(newest: NewestRuns): Json {
+  return {
+    groups: newest.groups.map((group) => ({
+      group: labels(group.group),
+      round: group.round,
+      run: summary(group.run.summary),
+    })),
+    runs_without_group: newest.runsWithoutGroup.map((run) => summary(run.summary)),
+  };
+}
+
+export function lastReply(last: LastReply): Json {
+  return {
+    run: last.run.text,
+    reply: reply(last.reply),
+    rounds: last.rounds,
+    client_tool_results: last.clientToolResults.map(clientToolResults),
+  };
 }

@@ -24,6 +24,7 @@ import {
   RuntimeService,
   StartRunResponseSchema,
   WatchRunsResponseSchema,
+  WatchRuntimeResponseSchema,
   WatchSessionsResponseSchema,
 } from "../../src/gen/aura/runtime/v1/runtime_pb.js";
 import type { Clock } from "../../src/index.js";
@@ -96,7 +97,8 @@ function message<Desc extends DescMessage>(schema: Desc, value: Json): MessageSh
 type Unary<M> =
   | { readonly kind: "response"; readonly message: M }
   | { readonly kind: "refusal"; readonly error: ConnectError }
-  | { readonly kind: "dropConnection" };
+  | { readonly kind: "dropConnection" }
+  | { readonly kind: "hold" };
 
 function unary<Desc extends DescMessage>(schema: Desc, answer: JsonObject): Unary<MessageShape<Desc>> {
   if (answer["response"] !== undefined) {
@@ -111,6 +113,9 @@ function unary<Desc extends DescMessage>(schema: Desc, answer: JsonObject): Unar
   }
   if (answer["drop_connection"] === true) {
     return { kind: "dropConnection" };
+  }
+  if (answer["hold"] === true) {
+    return { kind: "hold" };
   }
   throw new Error(`not an answer to a call with one answer: ${JSON.stringify(answer)}`);
 }
@@ -176,6 +181,7 @@ const CALLS = [
   "CancelRun",
   "WatchSessions",
   "WatchRuns",
+  "WatchRuntime",
   "ListRuns",
   "AnswerApproval",
 ] as const;
@@ -248,11 +254,17 @@ export class TestServer {
     const followSession = this.#answers("FollowSession", (a) => streamed(FollowSessionResponseSchema, a));
     const watchSessions = this.#answers("WatchSessions", (a) => streamed(WatchSessionsResponseSchema, a));
     const watchRuns = this.#answers("WatchRuns", (a) => streamed(WatchRunsResponseSchema, a));
+    const watchRuntime = this.#answers("WatchRuntime", (a) => streamed(WatchRuntimeResponseSchema, a));
 
     const notScripted = (call: string) =>
       new ConnectError(`the case scripts no more answers to ${call}`, Code.Internal);
 
-    const answerOnce = <M>(queue: Unary<M>[], call: string, raw: IncomingMessage | undefined): M => {
+    const answerOnce = async <M>(
+      queue: Unary<M>[],
+      call: string,
+      raw: IncomingMessage | undefined,
+      context: HandlerContext,
+    ): Promise<M> => {
       const answer = queue.shift();
       if (answer === undefined) {
         throw notScripted(call);
@@ -265,6 +277,10 @@ export class TestServer {
         case "dropConnection":
           raw?.socket.destroy();
           throw new ConnectError("the case drops this call's connection", Code.Aborted);
+        case "hold":
+          // Recorded and never answered, until the client gives the call up.
+          await never(context.signal);
+          throw new ConnectError("the case never answers this call", Code.Canceled);
       }
     };
 
@@ -313,19 +329,19 @@ export class TestServer {
         router.service(RuntimeService, {
           startRun(request, context) {
             const raw = record("StartRun", context, toJson(schemaOf("StartRun"), request));
-            return answerOnce(startRun, "StartRun", raw);
+            return answerOnce(startRun, "StartRun", raw, context);
           },
           cancelRun(request, context) {
             const raw = record("CancelRun", context, toJson(schemaOf("CancelRun"), request));
-            return answerOnce(cancelRun, "CancelRun", raw);
+            return answerOnce(cancelRun, "CancelRun", raw, context);
           },
           listRuns(request, context) {
             const raw = record("ListRuns", context, toJson(schemaOf("ListRuns"), request));
-            return answerOnce(listRuns, "ListRuns", raw);
+            return answerOnce(listRuns, "ListRuns", raw, context);
           },
           answerApproval(request, context) {
             const raw = record("AnswerApproval", context, toJson(schemaOf("AnswerApproval"), request));
-            return answerOnce(answerApproval, "AnswerApproval", raw);
+            return answerOnce(answerApproval, "AnswerApproval", raw, context);
           },
           followRun(request, context) {
             record("FollowRun", context, toJson(schemaOf("FollowRun"), request));
@@ -342,6 +358,10 @@ export class TestServer {
           watchRuns(request, context) {
             record("WatchRuns", context, toJson(schemaOf("WatchRuns"), request));
             return answerStream(watchRuns, "WatchRuns", context);
+          },
+          watchRuntime(request, context) {
+            record("WatchRuntime", context, toJson(schemaOf("WatchRuntime"), request));
+            return answerStream(watchRuntime, "WatchRuntime", context);
           },
         }),
     });

@@ -7,5 +7,6 @@
     "sourceMap": true,
     "types": []
   },
-  "include": ["src"]
+  "include": ["src"],
+  "exclude": ["src/hosted-tools.ts"]
 }

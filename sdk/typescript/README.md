@@ -4,6 +4,8 @@ The TypeScript port of the AURA SDK. It is the client generated from the contrac
 
 The library uses only `fetch` and other web APIs at runtime, so it runs in Node 24 and in edge runtimes. `npm run build` compiles it without Node's types to keep it that way.
 
+The one part that needs Node is the tool host, which serves a `Toolbox` as an MCP server over streamable HTTP for runs that reach their tools there (B36). It is its own entry point, `@mezmo/aura-sdk/hosted-tools` (`ToolHost`, `HostToken`, `HostedTools`), which the rest of the library never imports. It runs on `node:http` and the official MCP SDK, `@modelcontextprotocol/sdk`, an optional peer dependency that a program serving tools installs. `npm run build` compiles it apart, with Node's types (`tsconfig.hosted-tools.json`), and `test/tools.test.ts` checks that no other file of `src/` imports a `node:` module or the MCP SDK.
+
 ## Layout
 
 - `src/gen/`: generated, never edited. `runtime_pb.ts` holds the messages and the service, and `contract_version.ts` the contract version, read from `crates/aura-runtime-proto/src/lib.rs`.
@@ -15,7 +17,7 @@ The library uses only `fetch` and other web APIs at runtime, so it runs in Node 
 ```bash
 npm install
 npm run generate   # src/gen/ from the proto, with buf and protoc-gen-es from node_modules
-npm run build      # dist/
+npm run build      # dist/, the library then the tool host
 npm run typecheck  # the library, the tests and the example
 npm test           # the conformance cases
 npm run cases      # CASES.md, from a run of the conformance cases

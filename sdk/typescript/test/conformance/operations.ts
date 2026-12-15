@@ -31,6 +31,7 @@ import {
   IdempotencyKey,
   Instructions,
   LabelKey,
+  ListingRetryPolicy,
   Labels,
   LabelValue,
   McpServer,
@@ -44,20 +45,30 @@ import {
   Prompt,
   type Protocol,
   RunEvents,
+  RunGroups,
   RunId,
   RunListing,
+  type RuntimeEventFilter,
+  type RuntimeEventType,
+  RuntimeEventTypes,
   RunTimeout,
   SessionId,
   Sequence,
   SessionName,
   SessionTarget,
+  StartRetryPolicy,
   StartRun,
+  Tool,
+  Toolbox,
   ToolCallId,
+  ToolFailure,
   ToolName,
+  ToolsVia,
   Webhook,
   WebhookUrl,
   webhook,
 } from "../../src/index.js";
+import { HostToken, ToolHost } from "../../src/hosted-tools.js";
 import type { Case, Json, JsonObject } from "./case.js";
 import * as render from "./render.js";
 
@@ -331,6 +342,122 @@ function start(spec: JsonObject): StartRun {
   return made;
 }
 
+/** The runtime watch's filter an operation gives: its `include` types, its `skip` types, or every type when it gives neither. */
+function runtimeEventFilter(op: JsonObject): RuntimeEventFilter {
+  const types = (value: Json | undefined): RuntimeEventTypes => {
+    const [first, ...rest] = texts(value) as RuntimeEventType[];
+    if (first === undefined) {
+      throw new Error("at least one runtime event type");
+    }
+    return new RuntimeEventTypes(first, ...rest);
+  };
+  if (op["include"] !== undefined && op["skip"] !== undefined) {
+    throw new Error(`a runtime watch gives \`include\` or \`skip\`, not both: ${JSON.stringify(op)}`);
+  }
+  if (op["include"] !== undefined) {
+    return { kind: "only", types: types(op["include"]) };
+  }
+  if (op["skip"] !== undefined) {
+    return { kind: "allBut", types: types(op["skip"]) };
+  }
+  return { kind: "every" };
+}
+
+/** The deadline per try, first wait, longest wait and window a retry policy's spec gives, each in milliseconds. */
+function retryPolicyTimes(spec: JsonObject) {
+  const millis = (key: string): number => {
+    const value = spec[key];
+    if (typeof value !== "number") {
+      throw new Error(`a retry policy needs \`${key}\` as a number: ${JSON.stringify(spec)}`);
+    }
+    return value;
+  };
+  return {
+    deadlinePerTryMs: millis("deadline_per_try_ms"),
+    firstWaitMs: millis("first_wait_ms"),
+    longestWaitMs: millis("longest_wait_ms"),
+    windowMs: millis("window_ms"),
+  };
+}
+
+/**
+ * The groups the op names: its labels, its group keys, and when given the
+ * time the groups' first runs started since and the listing's retry policy.
+ * Throws the SDK's refusal of them.
+ */
+function runGroups(op: JsonObject): RunGroups {
+  const groups = RunGroups.of(
+    labels(op["labels"]),
+    texts(op["group_keys"]).map((key) => given(() => LabelKey.parse(key), "group key")),
+  );
+  const since = op["started_since_unix_ms"];
+  if (since !== undefined) {
+    if (typeof since !== "number") {
+      throw new Error(`\`started_since_unix_ms\` is a number: ${JSON.stringify(op)}`);
+    }
+    groups.startedSince(new Date(since));
+  }
+  if (op["policy"] !== undefined) {
+    groups.retryPolicy(ListingRetryPolicy.of(retryPolicyTimes(op["policy"] as JsonObject)));
+  }
+  return groups;
+}
+
+/** A toolbox of the tools the specs give, each answering every call with its `output`, or failing with its `failure` words. */
+function toolbox(specs: Json | undefined): Toolbox<undefined> {
+  const made = new Toolbox<undefined>();
+  for (const spec of specs as JsonObject[]) {
+    const failure = spec["failure"];
+    const output = spec["output"];
+    if (typeof failure !== "string" && output === undefined) {
+      throw new Error(`a tool gives \`output\` or \`failure\`: ${JSON.stringify(spec)}`);
+    }
+    const description = spec["description"];
+    made.insert(
+      new Tool<undefined>(
+        given(() => ToolName.parse(text(spec, "name")), "tool name"),
+        typeof description === "string" ? description : "",
+        (spec["parameters"] as JsonObject | undefined) ?? {},
+        async () => {
+          if (typeof failure === "string") {
+            throw new ToolFailure(failure);
+          }
+          return output as Json;
+        },
+      ),
+    );
+  }
+  return made;
+}
+
+/** The toolbox served on a host, as the spec gives it: the URL AURA would reach the host at, and its token. Nothing in a case calls the host. */
+function toolHost(served: Toolbox<undefined>, spec: JsonObject): Promise<ToolHost<undefined>> {
+  return ToolHost.serve(served, {
+    listen: { host: "127.0.0.1", port: 0 },
+    url: given(() => McpServerUrl.parse(text(spec, "url")), "host URL"),
+    token: given(() => HostToken.parse(text(spec, "token")), "host token"),
+  });
+}
+
+/**
+ * The host's tools offered as the spec gives them, under its `server_name`:
+ * every tool, or only the tools `only` names. Throws the SDK's refusal of
+ * the names.
+ */
+function offerOnHost(host: ToolHost<undefined>, spec: JsonObject): ToolsVia<undefined> {
+  let tools;
+  if (spec["only"] === undefined) {
+    tools = host.everyTool();
+  } else {
+    const [first, ...rest] = texts(spec["only"]).map((name) => given(() => McpToolName.parse(name), "MCP tool name"));
+    if (first === undefined) {
+      throw new Error("`only` names at least one tool");
+    }
+    tools = host.onlyTools(first, ...rest);
+  }
+  return ToolsVia.hostedServer(tools, given(() => McpServerName.parse(text(spec, "server_name")), "server name"));
+}
+
 /** Reads a stream's items until it ends or `take` are read. */
 async function read<T>(stream: AsyncIterator<T>, take: number | undefined, show: (item: T) => Json) {
   const items: Json[] = [];
@@ -524,6 +651,8 @@ function parse(op: JsonObject): Json {
 /** The program a case runs: its client, made at its first call. */
 export class Program {
   #client: { aura: Aura } | { refused: Json } | undefined;
+  /** The tool hosts the case's operations serve, stopped when the case ends. */
+  readonly #toolHosts: ToolHost<undefined>[] = [];
 
   constructor(
     private readonly spec: Case["client"],
@@ -566,6 +695,17 @@ export class Program {
     } catch (thrown) {
       return { refused: render.error(thrown) };
     }
+  }
+
+  /** Stops every tool host the operations served. */
+  async close(): Promise<void> {
+    await Promise.all(this.#toolHosts.map((host) => host.stop()));
+  }
+
+  async #servedHost(spec: JsonObject, served: Toolbox<undefined>): Promise<ToolHost<undefined>> {
+    const host = await toolHost(served, spec);
+    this.#toolHosts.push(host);
+    return host;
   }
 
   async run(op: JsonObject): Promise<Json> {
@@ -624,8 +764,87 @@ export class Program {
     const aura = this.#client.aura;
     const take = typeof op["take"] === "number" ? op["take"] : undefined;
     switch (name) {
-      case "start_run":
-        return resultOf(() => aura.startRun(start(op["start"] as JsonObject)), render.startOutcome);
+      case "start_run": {
+        let made: StartRun;
+        try {
+          made = start(op["start"] as JsonObject);
+          const hosted = op["hosted"] as JsonObject | undefined;
+          if (hosted !== undefined) {
+            const host = await this.#servedHost(hosted, toolbox(hosted["toolbox"]));
+            made = offerOnHost(host, hosted).offerTo(made, undefined);
+          }
+        } catch (thrown) {
+          return render.error(thrown);
+        }
+        return resultOf(() => aura.startRun(made), render.startOutcome);
+      }
+      case "start_run_with_retries": {
+        let made: StartRun;
+        let policy: StartRetryPolicy;
+        try {
+          made = start(op["start"] as JsonObject);
+          const spec = op["policy"] as JsonObject | undefined;
+          policy = spec === undefined ? StartRetryPolicy.default() : StartRetryPolicy.of(retryPolicyTimes(spec));
+        } catch (thrown) {
+          return render.error(thrown);
+        }
+        const key = given(() => IdempotencyKey.parse(text(op, "key")), "idempotency key");
+        return resultOf(() => aura.startRunWithRetries(made, key, policy), render.startOutcome);
+      }
+      case "answer_in_rounds": {
+        let made: StartRun;
+        let tools: ToolsVia<undefined>;
+        try {
+          made = start(op["start"] as JsonObject);
+          const hosted = op["hosted"] as JsonObject | undefined;
+          tools =
+            hosted === undefined
+              ? ToolsVia.clientTools(toolbox(op["toolbox"]))
+              : offerOnHost(await this.#servedHost(hosted, toolbox(op["toolbox"])), hosted);
+        } catch (thrown) {
+          return render.error(thrown);
+        }
+        const mostRuns = op["most_runs"];
+        if (typeof mostRuns !== "number") {
+          throw new Error(`\`most_runs\` is a number above zero: ${JSON.stringify(op)}`);
+        }
+        const rounds = aura.answerInRounds(made, tools, undefined, mostRuns);
+        if (op["policy"] !== undefined) {
+          const spec = op["policy"] as JsonObject;
+          rounds.retryPolicy(given(() => StartRetryPolicy.of(retryPolicyTimes(spec)), "retry policy"));
+        }
+        if (typeof op["first_round"] === "number") {
+          rounds.firstRound(op["first_round"]);
+        }
+        const failingRound = op["program_fails_in_round"];
+        const runs: Json[] = [];
+        const answered = await resultOf(
+          () =>
+            rounds.reply((runOfRound) => {
+              runs.push(render.runOfRound(runOfRound));
+              if (runOfRound.round === failingRound) {
+                throw new Error("the program's own work failed");
+              }
+            }),
+          render.lastReply,
+        );
+        return { ...(answered as JsonObject), runs };
+      }
+      case "newest_run_of_each_group": {
+        let groups: RunGroups;
+        try {
+          groups = runGroups(op);
+        } catch (thrown) {
+          return render.error(thrown);
+        }
+        return resultOf(() => aura.newestRunOfEachGroup(groups), render.newestRuns);
+      }
+      case "watch_runtime": {
+        const watch = aura.watchRuntime(runtimeEventFilter(op));
+        const { items, end } = await read(watch, take, render.runtimeActivity);
+        await watch.return();
+        return { items, end };
+      }
       case "start_and_reply": {
         let made: StartRun;
         try {

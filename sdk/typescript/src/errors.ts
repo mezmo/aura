@@ -3,6 +3,8 @@
 // matches only on what a call can return. Every error has its type's name as
 // `name` and the case it is as `case`.
 
+import type { RunId } from "./ids.js";
+
 /** What every SDK error shares: its type's name and its case. */
 export abstract class AuraError<Case extends string = string> extends Error {
   abstract readonly case: Case;
@@ -519,6 +521,10 @@ export class TransportError extends AuraError<"TransportError"> {
   static unexpectedResponse(diagnostic: string): TransportError {
     return new TransportError(`AURA sent a response this client cannot read: ${diagnostic}`);
   }
+  /** A keyed start no try of which got AURA's answer (B37.4). */
+  static startUnanswered(tries: number): TransportError {
+    return new TransportError(`AURA did not answer the start in ${tries} tries`);
+  }
 }
 
 export type StartErrorCase =
@@ -530,9 +536,10 @@ export type StartErrorCase =
   | "InvalidRequest"
   | "Unavailable"
   | "Internal"
-  | "Transport";
+  | "Transport"
+  | "Unanswered";
 
-const START_ERROR_WORDS: Record<Exclude<StartErrorCase, "Internal" | "Transport">, string> = {
+const START_ERROR_WORDS: Record<Exclude<StartErrorCase, "Internal" | "Transport" | "Unanswered">, string> = {
   SessionBusy: "the session is already running a run",
   SessionClaimed: "another client holds the session's claim",
   AgentMismatch: "the session's newest run used another agent",
@@ -551,13 +558,15 @@ export class StartError extends AuraError<StartErrorCase> {
     /** The name of AURA's code, for `Internal`. */
     readonly code?: string,
     options?: { cause: TransportError },
+    /** How many tries were made, for `Unanswered`. */
+    readonly tries?: number,
   ) {
     super(message, options);
     this.case = which;
     define(this, "StartError");
   }
   static refused(
-    refusal: Exclude<StartErrorCase, "Internal" | "Transport">,
+    refusal: Exclude<StartErrorCase, "Internal" | "Transport" | "Unanswered">,
   ): StartError {
     return new StartError(refusal, START_ERROR_WORDS[refusal]);
   }
@@ -566,6 +575,19 @@ export class StartError extends AuraError<StartErrorCase> {
   }
   static transport(cause: TransportError): StartError {
     return new StartError("Transport", cause.message, undefined, { cause });
+  }
+  /**
+   * No try of a keyed start got AURA's answer, so AURA may or may not hold a
+   * run for its key (B37.4).
+   */
+  static unanswered(tries: number): StartError {
+    return new StartError(
+      "Unanswered",
+      `AURA did not answer the start in ${tries} tries, and may or may not hold its run`,
+      undefined,
+      undefined,
+      tries,
+    );
   }
 }
 
@@ -813,7 +835,7 @@ export class ReadError extends AuraError<
 }
 
 /** Why AURA refused to start a run: a `StartError` that reached AURA (B21.3). */
-export type StartRefusalCase = Exclude<StartErrorCase, "Transport">;
+export type StartRefusalCase = Exclude<StartErrorCase, "Transport" | "Unanswered">;
 
 /** AURA's refusal of a start, as `Aura.startAndReply` gives it (B21.3). */
 export class StartRefusal extends AuraError<StartRefusalCase> {
@@ -833,6 +855,8 @@ export class StartRefusal extends AuraError<StartRefusalCase> {
     switch (error.case) {
       case "Transport":
         return error.cause as TransportError;
+      case "Unanswered":
+        return TransportError.startUnanswered(error.tries as number);
       case "Internal":
         return new StartRefusal("Internal", error.message, error.code);
       default:
@@ -888,5 +912,267 @@ export class RunListingError extends AuraError<"UnknownAgent" | "Refused" | "Tra
   }
   static transport(cause: TransportError): RunListingError {
     return new RunListingError("Transport", cause.message, undefined, { cause });
+  }
+}
+
+/** Why a retry policy cannot be followed (B37.6, B39.10). */
+type RetryPolicyRefusal = "ZeroDeadline" | "ZeroFirstWait" | "LongestWaitShorterThanFirst";
+
+const RETRY_POLICY_WORDS: Record<RetryPolicyRefusal, string> = {
+  ZeroDeadline: "a try's deadline is zero, so no try could be answered",
+  ZeroFirstWait: "the first wait between tries is zero, so every wait would be zero",
+  LongestWaitShorterThanFirst: "the longest wait between tries is shorter than the first",
+};
+
+/** A retry policy for a keyed start that cannot be followed (B37.6). */
+export class StartRetryPolicyError extends AuraError<RetryPolicyRefusal> {
+  readonly case: RetryPolicyRefusal;
+  constructor(which: RetryPolicyRefusal) {
+    super(RETRY_POLICY_WORDS[which]);
+    this.case = which;
+    define(this, "StartRetryPolicyError");
+  }
+}
+
+/** A retry policy for a listing that cannot be followed (B39.10). */
+export class ListingRetryPolicyError extends AuraError<RetryPolicyRefusal> {
+  readonly case: RetryPolicyRefusal;
+  constructor(which: RetryPolicyRefusal) {
+    super(RETRY_POLICY_WORDS[which]);
+    this.case = which;
+    define(this, "ListingRetryPolicyError");
+  }
+}
+
+/** Tools one toolbox cannot hold together (B36.2). */
+export class ToolboxError extends AuraError<"DuplicateName"> {
+  readonly case = "DuplicateName";
+  private constructor(
+    message: string,
+    readonly toolName: string,
+  ) {
+    super(message);
+    define(this, "ToolboxError");
+  }
+  static duplicateName(toolName: string): ToolboxError {
+    return new ToolboxError(`the toolbox holds a tool named \`${toolName}\` already`, toolName);
+  }
+}
+
+/**
+ * A run's values that the headers of a tool call do not carry (B36.6). It
+ * names the header and never repeats its value.
+ */
+export class ToolContextError extends AuraError<"MissingHeader" | "UnreadableHeader"> {
+  readonly case: "MissingHeader" | "UnreadableHeader";
+  private constructor(
+    which: "MissingHeader" | "UnreadableHeader",
+    message: string,
+    readonly headerName: string,
+  ) {
+    super(message);
+    this.case = which;
+    define(this, "ToolContextError");
+  }
+  /** The call carries no header of the given name, in lower case. */
+  static missingHeader(headerName: string): ToolContextError {
+    const name = headerName.toLowerCase();
+    return new ToolContextError("MissingHeader", `the call carries no \`${name}\` header`, name);
+  }
+  /** The call's header of the given name, in lower case, is not a value the tools read. */
+  static unreadableHeader(headerName: string): ToolContextError {
+    const name = headerName.toLowerCase();
+    return new ToolContextError(
+      "UnreadableHeader",
+      `the call's \`${name}\` header is not a value the tools read`,
+      name,
+    );
+  }
+}
+
+/** A secret that cannot be a host's bearer token (B36.8). */
+export class HostTokenError extends AuraError<"Empty" | "NotVisibleAscii"> {
+  readonly case: "Empty" | "NotVisibleAscii";
+  private constructor(which: "Empty" | "NotVisibleAscii", message: string) {
+    super(message);
+    this.case = which;
+    define(this, "HostTokenError");
+  }
+  static empty(): HostTokenError {
+    return new HostTokenError("Empty", "a host token is empty");
+  }
+  static notVisibleAscii(): HostTokenError {
+    return new HostTokenError("NotVisibleAscii", "a host token holds a character that is not visible ASCII");
+  }
+}
+
+/** Names of tools that cannot be offered on a host (B36.15). */
+export class HostedToolsError extends AuraError<"NotServed"> {
+  readonly case = "NotServed";
+  private constructor(
+    message: string,
+    readonly toolName: string,
+  ) {
+    super(message);
+    define(this, "HostedToolsError");
+  }
+  static notServed(toolName: string): HostedToolsError {
+    return new HostedToolsError(`the host serves no tool named \`${toolName}\``, toolName);
+  }
+}
+
+/** A start the toolbox's tools cannot be offered to (B36.10). */
+export class ToolOfferError extends AuraError<"Header" | "McpServers"> {
+  readonly case: "Header" | "McpServers";
+  private constructor(
+    which: "Header" | "McpServers",
+    message: string,
+    options: { cause: HeaderNameError | HeaderValueError | McpServersError },
+  ) {
+    super(message, options);
+    this.case = which;
+    define(this, "ToolOfferError");
+  }
+  static header(cause: HeaderNameError | HeaderValueError): ToolOfferError {
+    return new ToolOfferError("Header", `a header of the run's values is refused: ${cause.message}`, { cause });
+  }
+  static mcpServers(cause: McpServersError): ToolOfferError {
+    return new ToolOfferError("McpServers", cause.message, { cause });
+  }
+}
+
+export type RoundsErrorCase = "FirstRoundPastMostRuns" | "Offer" | "Start" | "Reply" | "Program";
+
+/**
+ * Why answering a conversation in rounds stopped before a run's reply ended
+ * it, with the round it stopped in (B38.9 to B38.12, B38.15).
+ */
+export class RoundsError extends AuraError<RoundsErrorCase> {
+  readonly case: RoundsErrorCase;
+  private constructor(
+    which: RoundsErrorCase,
+    message: string,
+    readonly round: number,
+    /** The round's run, for `Reply` and `Program`. */
+    readonly run?: RunId,
+    /** The most runs, for `FirstRoundPastMostRuns`. */
+    readonly mostRuns?: number,
+    options?: { cause: unknown },
+  ) {
+    super(message, options);
+    this.case = which;
+    define(this, "RoundsError");
+  }
+  static firstRoundPastMostRuns(round: number, mostRuns: number): RoundsError {
+    return new RoundsError(
+      "FirstRoundPastMostRuns",
+      `round ${round}: the first round is past the most runs, ${mostRuns}`,
+      round,
+      undefined,
+      mostRuns,
+    );
+  }
+  static offer(round: number, cause: ToolOfferError): RoundsError {
+    return new RoundsError("Offer", `round ${round}: the tools could not be offered to the start`, round, undefined, undefined, {
+      cause,
+    });
+  }
+  static start(round: number, cause: StartError): RoundsError {
+    return new RoundsError("Start", `round ${round}: the start failed`, round, undefined, undefined, { cause });
+  }
+  static reply(round: number, run: RunId, cause: ReplyError): RoundsError {
+    return new RoundsError(
+      "Reply",
+      `round ${round}: the reply of run ${run.text} could not be read`,
+      round,
+      run,
+      undefined,
+      { cause },
+    );
+  }
+  /** The program's own work on the round's run failed, with the program's error as the cause. */
+  static program(round: number, run: RunId, cause: unknown): RoundsError {
+    return new RoundsError(
+      "Program",
+      `round ${round}: the program's work on run ${run.text} failed`,
+      round,
+      run,
+      undefined,
+      { cause },
+    );
+  }
+}
+
+/** Groups of runs that cannot be listed (B39.1). */
+export class RunGroupsError extends AuraError<"NoLabels" | "NoGroupKeys" | "DuplicateGroupKey"> {
+  readonly case: "NoLabels" | "NoGroupKeys" | "DuplicateGroupKey";
+  private constructor(
+    which: "NoLabels" | "NoGroupKeys" | "DuplicateGroupKey",
+    message: string,
+    readonly key?: string,
+  ) {
+    super(message);
+    this.case = which;
+    define(this, "RunGroupsError");
+  }
+  static noLabels(): RunGroupsError {
+    return new RunGroupsError("NoLabels", "a listing needs at least one label");
+  }
+  static noGroupKeys(): RunGroupsError {
+    return new RunGroupsError("NoGroupKeys", "a group needs at least one label key");
+  }
+  static duplicateGroupKey(key: string): RunGroupsError {
+    return new RunGroupsError("DuplicateGroupKey", `the group key \`${key}\` is given twice`, key);
+  }
+}
+
+/** Why the newest run of each group could not be found (B39.8, B39.11). */
+export class NewestRunsError extends AuraError<"Refused" | "Unanswered" | "Transport"> {
+  readonly case: "Refused" | "Unanswered" | "Transport";
+  private constructor(
+    which: "Refused" | "Unanswered" | "Transport",
+    message: string,
+    /** The name of AURA's code, for `Refused`. */
+    readonly code?: string,
+    /** How many tries were made, for `Unanswered`. */
+    readonly tries?: number,
+    options?: { cause: TransportError },
+  ) {
+    super(message, options);
+    this.case = which;
+    define(this, "NewestRunsError");
+  }
+  static refused(code: string): NewestRunsError {
+    return new NewestRunsError("Refused", `AURA refused to list the runs with the code ${code}`, code);
+  }
+  static unanswered(tries: number): NewestRunsError {
+    return new NewestRunsError("Unanswered", `AURA did not answer the listing in ${tries} tries`, undefined, tries);
+  }
+  static transport(cause: TransportError): NewestRunsError {
+    return new NewestRunsError("Transport", cause.message, undefined, undefined, { cause });
+  }
+}
+
+/** The runtime watch, stopped for good (B40.12). */
+export class RuntimeWatchError extends AuraError<"Refused" | "Internal" | "Transport"> {
+  readonly case: "Refused" | "Internal" | "Transport";
+  private constructor(
+    which: "Refused" | "Internal" | "Transport",
+    message: string,
+    readonly code?: string,
+    options?: { cause: TransportError },
+  ) {
+    super(message, options);
+    this.case = which;
+    define(this, "RuntimeWatchError");
+  }
+  static refused(): RuntimeWatchError {
+    return new RuntimeWatchError("Refused", "AURA refused the watch");
+  }
+  static internal(code: string): RuntimeWatchError {
+    return new RuntimeWatchError("Internal", `AURA failed with the code ${code}`, code);
+  }
+  static transport(cause: TransportError): RuntimeWatchError {
+    return new RuntimeWatchError("Transport", cause.message, undefined, { cause });
   }
 }

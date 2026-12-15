@@ -52,6 +52,17 @@ export interface RunSummary {
   readonly status: RunStatus;
   readonly labels: Labels;
   readonly usage: Usage;
+  /** When the run started. */
+  readonly startedAt: Date;
+}
+
+/** The latest time a `Date` holds, in milliseconds either side of 1970. */
+const LATEST_DATE_MS = 8_640_000_000_000_000;
+
+/** A run's start time from its milliseconds since 1970, or none when a `Date` cannot hold it. */
+function timeFromUnixMillis(millis: bigint): Date | undefined {
+  const asNumber = Number(millis);
+  return Math.abs(asNumber) > LATEST_DATE_MS ? undefined : new Date(asNumber);
 }
 
 function unexpected<T>(read: () => T, diagnostic: string): T {
@@ -78,6 +89,13 @@ export function runSummaryFromProto(run: RunMessage): RunSummary {
     status,
     labels: labelsFromMetadata(run.metadata),
     usage: usageFromProto(run.usage),
+    startedAt: unexpected(() => {
+      const startedAt = timeFromUnixMillis(run.startedAtUnixMs);
+      if (startedAt === undefined) {
+        throw new RangeError("past a Date");
+      }
+      return startedAt;
+    }, "a run summary's start time is not a time"),
   };
 }
 

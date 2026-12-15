@@ -12,6 +12,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./hosted-tools": {
+      "types": "./dist/hosted-tools.d.ts",
+      "import": "./dist/hosted-tools.js"
     }
   },
   "files": [
@@ -19,7 +23,7 @@
   ],
   "scripts": {
     "generate": "node scripts/generate.mjs",
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && tsc -p tsconfig.hosted-tools.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "example": "npm run build && node examples/terminal-chat.ts",
@@ -30,10 +34,19 @@
     "@connectrpc/connect": "^2.4.1",
     "@connectrpc/connect-web": "^2.4.1"
   },
+  "peerDependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2"
+  },
+  "peerDependenciesMeta": {
+    "@modelcontextprotocol/sdk": {
+      "optional": true
+    }
+  },
   "devDependencies": {
     "@bufbuild/buf": "^1.76.0",
     "@bufbuild/protoc-gen-es": "^2.17.0",
     "@connectrpc/connect-node": "^2.4.1",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "@types/node": "^26.6.12",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"

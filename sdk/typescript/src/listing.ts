@@ -26,7 +26,7 @@ export class RunListing {
 }
 
 /** The fields of a `ListRuns` request a listing sets, besides its cursor. */
-interface ListingFilter {
+export interface ListingFilter {
   readonly agent?: string;
   readonly metadata?: string[];
 }
@@ -34,26 +34,28 @@ interface ListingFilter {
 /**
  * Every page of a listing, one `ListRuns` and one more for each
  * `next_cursor`, its runs oldest first: by when they started, then by id
- * (B24.8, B26.4). A refusal goes through the given reading of it.
+ * (B24.8, B26.4). A refusal goes through the given reading of it, and the
+ * given signal stops the call.
  */
-async function listOldestFirst<E>(
+export async function summariesOldestFirst<E>(
   rpc: Rpc,
   filter: ListingFilter,
   refusal: (error: ConnectError) => E,
   unreadable: (error: TransportError) => E,
-): Promise<Run[]> {
-  const listed: { startedAt: bigint; summary: RunSummary }[] = [];
+  signal?: AbortSignal,
+): Promise<RunSummary[]> {
+  const listed: RunSummary[] = [];
   let cursor: string | undefined;
   for (;;) {
     let page;
     try {
-      page = await rpc.listRuns(create(ListRunsRequestSchema, { ...filter, cursor }));
+      page = await rpc.listRuns(create(ListRunsRequestSchema, { ...filter, cursor }), { signal });
     } catch (thrown) {
       throw refusal(ConnectError.from(thrown));
     }
     for (const run of page.runs) {
       try {
-        listed.push({ startedAt: run.startedAtUnixMs, summary: runSummaryFromProto(run) });
+        listed.push(runSummaryFromProto(run));
       } catch (error) {
         throw unreadable(error as TransportError);
       }
@@ -63,15 +65,26 @@ async function listOldestFirst<E>(
     }
     cursor = page.nextCursor;
   }
-  listed.sort((left, right) => {
-    if (left.startedAt !== right.startedAt) {
-      return left.startedAt < right.startedAt ? -1 : 1;
+  return listed.sort((left, right) => {
+    const byStart = left.startedAt.getTime() - right.startedAt.getTime();
+    if (byStart !== 0) {
+      return byStart;
     }
-    const leftId = left.summary.id.text;
-    const rightId = right.summary.id.text;
+    const leftId = left.id.text;
+    const rightId = right.id.text;
     return leftId < rightId ? -1 : leftId > rightId ? 1 : 0;
   });
-  return listed.map(({ summary }) => new Run(summary, rpc));
+}
+
+/** Every page of a listing as runs, oldest first. */
+async function listOldestFirst<E>(
+  rpc: Rpc,
+  filter: ListingFilter,
+  refusal: (error: ConnectError) => E,
+  unreadable: (error: TransportError) => E,
+): Promise<Run[]> {
+  const listed = await summariesOldestFirst(rpc, filter, refusal, unreadable);
+  return listed.map((summary) => new Run(summary, rpc));
 }
 
 /**
