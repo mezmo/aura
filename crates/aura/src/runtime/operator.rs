@@ -90,6 +90,8 @@ pub enum StartIngress {
     RunsApi,
     /// A chat completion on the runtime path.
     ChatCompletions,
+    /// `StartRun` on the runtime contract's service.
+    RuntimeService,
 }
 
 impl StartIngress {
@@ -98,6 +100,7 @@ impl StartIngress {
         match self {
             Self::RunsApi => "runs_api",
             Self::ChatCompletions => "chat_completions",
+            Self::RuntimeService => "runtime_service",
         }
     }
 }

@@ -1,6 +1,9 @@
 //! Following a run's events for the webhooks its start named, and posting
-//! each event a webhook asks for.
+//! each event a webhook asks for, for `POST /aura/runs` and the runtime
+//! service's `StartRun` alike.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use aura::journal::{JournalItem, JournalSubscription};
@@ -8,6 +11,8 @@ use aura::runtime::RunSnapshot;
 use aura_events::event_types::EventTypeFilter;
 use aura_events::run::{LifecycleEvent, SessionEvent, SessionEventPayload};
 use aura_events::webhooks::Webhook;
+use aura_runtime_service::{RunWebhooks, WebhookRefusal};
+use axum::http::HeaderMap;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use reqwest::Url;
@@ -15,20 +20,38 @@ use reqwest::Url;
 use super::events::{event_data, event_for_clients};
 use super::shutdown_with_no_run_going;
 use crate::types::AppState;
-use crate::webhooks::WebhookOfRun;
+use crate::webhooks::{WebhookOfRun, webhooks_from_headers};
+
+/// The server's webhooks for the runtime service's starts: read with the
+/// server's allowlist and posted by its delivery, as `POST /aura/runs` reads
+/// and posts them.
+pub(crate) struct ServerRunWebhooks(pub(crate) Arc<AppState>);
+
+impl RunWebhooks for ServerRunWebhooks {
+    fn webhooks_from_headers(&self, headers: &HeaderMap) -> Result<Vec<Webhook>, WebhookRefusal> {
+        Ok(webhooks_from_headers(headers, &self.0.webhook_allowlist)?)
+    }
+
+    fn follow_run<'a>(
+        &'a self,
+        snapshot: &'a RunSnapshot,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(follow_run_for_webhooks(&self.0, snapshot))
+    }
+}
 
 /// Starts one task for each webhook of the run the given snapshot shows,
 /// read from the run's `Accepted` in the journal store, so a run whose
-/// `Accepted` names none gets no task. Each task reads the run's events from its `Accepted` to
-/// its ending, as `GET /aura/runs/{id}/events` reads them, and posts each
-/// event its webhook asks for ([`post_run_events`]). The tasks of one run
-/// deliver independently of each other.
+/// `Accepted` names none gets no task. Each task reads the run's events
+/// from its `Accepted` to its ending, as `GET /aura/runs/{id}/events` reads
+/// them, and posts each event its webhook asks for ([`post_run_events`]).
+/// The tasks of one run deliver independently of each other.
 ///
 /// A task ends once the server has begun shutting down and the runtime has
 /// no run going, as an events route's body does
 /// ([`shutdown_with_no_run_going`]). What it has not delivered by then is
 /// dropped, and nothing waits for it.
-pub(super) async fn follow_run_for_webhooks(state: &Arc<AppState>, snapshot: &RunSnapshot) {
+pub(crate) async fn follow_run_for_webhooks(state: &Arc<AppState>, snapshot: &RunSnapshot) {
     let facts = snapshot.facts();
     let run = facts.run().run_id;
     let webhooks = match state

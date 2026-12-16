@@ -13,6 +13,8 @@ use crate::types::{ActiveRequestTracker, AppState};
 use aura::instance_id::instance_id as compute_instance_id;
 use aura::runtime::StartRefusalReason;
 use aura_config::load_config;
+use aura_runtime_proto::aura::runtime::v1::RUNTIME_SERVICE_SERVICE_NAME;
+use aura_runtime_service::{AuraRuntimeService, ServiceState};
 use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::Response;
@@ -118,6 +120,19 @@ pub struct ServerArgs {
         value_parser = clap::builder::BoolishValueParser::new(),
     )]
     pub runtime_api: bool,
+
+    /// Serve the runtime contract the SDK calls (`aura.runtime.v1.RuntimeService`)
+    /// over Connect, gRPC and gRPC-Web on the server's port. When off, it is
+    /// not mounted.
+    /// Accepts the canonical boolean vocabulary (1/0, true/false, yes/no, on/off, t/f, y/n).
+    #[arg(
+        long,
+        env = "AURA_RUNTIME_SERVICE",
+        default_value = "false",
+        action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new(),
+    )]
+    pub runtime_service: bool,
 
     /// Dev-only: surface the raw upstream provider error to clients on failure.
     /// Leave OFF for public-facing deployments — provider error bodies can echo
@@ -301,10 +316,11 @@ fn advertised_base_url(server_url: Option<&str>, host: &str, port: u16) -> Strin
 }
 
 /// The server's own routes, before any layer. The runtime's routes
-/// (`runtime_api::routes`) are among them only when `runtime_api` is on, so
-/// with it off a request for one of them is a 404. They are merged here and
-/// not after the layers, so every layer the caller adds covers them too.
-fn routes(runtime_api: bool) -> Router<Arc<AppState>> {
+/// (`runtime_api::routes`) are among them only when `runtime_api` is on, and
+/// the runtime service's calls only when one is given, so with either off a
+/// request for one of its paths is a 404. They are added here and not after
+/// the layers, so every layer the caller adds covers them too.
+fn routes(runtime_api: bool, runtime_service: Option<AuraRuntimeService>) -> Router<Arc<AppState>> {
     let routes = Router::new()
         .route("/health", get(handlers::health))
         .route("/aura/info", get(handlers::info))
@@ -314,10 +330,19 @@ fn routes(runtime_api: bool) -> Router<Arc<AppState>> {
             "/v1/approvals/{decision_id}",
             post(handlers::resolve_approval),
         );
-    if runtime_api {
+    let routes = if runtime_api {
         routes.merge(crate::runtime_api::routes())
     } else {
         routes
+    };
+    match runtime_service {
+        // The Connect router finds a call by the request's whole path, so the
+        // service is routed with the path kept, not nested under a prefix.
+        Some(service) => routes.route_service(
+            &format!("/{RUNTIME_SERVICE_SERVICE_NAME}/{{*method}}"),
+            service.router().into_axum_service(),
+        ),
+        None => routes,
     }
 }
 
@@ -328,13 +353,18 @@ fn routes(runtime_api: bool) -> Router<Arc<AppState>> {
 /// [`report_refused_starts`](refused_starts::report_refused_starts)), so
 /// the guard's refusals are reported too. The A2A and scrape routes are
 /// merged after, outside these layers.
-pub(crate) fn api_router(state: &Arc<AppState>, runtime_api: bool) -> Router {
+pub(crate) fn api_router(
+    state: &Arc<AppState>,
+    runtime_api: bool,
+    runtime_service: Option<AuraRuntimeService>,
+) -> Router {
     let start_endpoints = refused_starts::StartEndpoints::new(
         Arc::clone(&state.runtime),
         runtime_api,
         state.runtime_chat_completions,
+        runtime_service.is_some(),
     );
-    routes(runtime_api)
+    routes(runtime_api, runtime_service)
         .layer(axum::extract::Extension(handlers::IngressHmac(
             state.hitl_webhook_hmac.clone(),
         )))
@@ -348,6 +378,22 @@ pub(crate) fn api_router(state: &Arc<AppState>, runtime_api: bool) -> Router {
             refused_starts::report_refused_starts,
         ))
         .with_state(Arc::clone(state))
+}
+
+/// The runtime service over what the given state holds, read as the runtime
+/// API's routes read it, with the server's shutdown gate as the signal its
+/// streams end on.
+pub(crate) fn runtime_service(state: &Arc<AppState>) -> AuraRuntimeService {
+    AuraRuntimeService::new(ServiceState {
+        runtime: Arc::clone(&state.runtime),
+        pending_approvals: state.pending_approvals.clone(),
+        agent_configs: Arc::clone(&state.configs),
+        default_agent: state.default_agent.clone(),
+        streaming_timeout: handlers::optional_secs(state.streaming_timeout_secs),
+        shutting_down: state.shutdown_token.clone(),
+        debug_provider_errors: state.debug_provider_errors,
+        run_webhooks: Arc::new(crate::runtime_api::ServerRunWebhooks(Arc::clone(state))),
+    })
 }
 
 /// Middleware that rejects new requests with 503 when shutdown_token is
@@ -604,6 +650,14 @@ async fn run(args: ServerArgs) -> std::io::Result<()> {
             .collect();
         info!("Webhooks: AURA may post to {}", patterns.join(", "));
     }
+    info!(
+        "Runtime service: {}",
+        if args.runtime_service {
+            "on (AURA_RUNTIME_SERVICE=true)"
+        } else {
+            "off"
+        }
+    );
 
     // HITL webhook HMAC (AURA_HITL_WEBHOOK_SECRET*): fail startup loud on a
     // misconfiguration instead of silently serving unsigned, unverified
@@ -713,7 +767,8 @@ async fn run(args: ServerArgs) -> std::io::Result<()> {
         args.host, args.port
     );
 
-    let app = api_router(&app_state, args.runtime_api);
+    let runtime_service = args.runtime_service.then(|| runtime_service(&app_state));
+    let app = api_router(&app_state, args.runtime_api, runtime_service);
 
     // Build the A2A router only when explicitly enabled.
     // A2A server:
@@ -922,7 +977,8 @@ mod timeout_warning_tests {
     }
 }
 
-/// Tests of the server's routes with the runtime's routes turned on and off.
+/// Tests of the server's routes with the runtime's routes and the runtime
+/// service turned on and off.
 #[cfg(test)]
 mod router_tests {
     use std::sync::Arc;
@@ -931,17 +987,20 @@ mod router_tests {
     use aura::runtime::{AgentForRun, AgentRuntime, RunTarget, RuntimeStores, StartRun};
     use aura::session_store::RunFilter;
     use aura_events::{EmittingAgent, RunId, SessionId};
+    use aura_runtime_proto::aura::runtime::v1 as pb;
+    use aura_runtime_proto::aura::runtime::v1::__buffa::oneof::watch_sessions_response::Item as WatchItem;
     use aura_test_utils::mock_agent::{MockAgent, Step, items};
     use axum::body::Body;
     use axum::http::{Method, Request, StatusCode};
     use axum::response::Response;
+    use connectrpc::Protocol;
+    use connectrpc::client::{CallOptions, ClientConfig, HttpClient};
     use tower::ServiceExt;
 
     use crate::types::AppState;
 
-    /// A state with one ended run on the session `s1`, so each runtime
-    /// route has a session or a run to return.
-    async fn state_with_an_ended_run() -> (Arc<AppState>, RunId) {
+    /// A state whose one agent, `solo`, answers "answer".
+    fn answering_state() -> AppState {
         let config = aura_config::Config {
             agent: aura_config::AgentConfig {
                 name: "solo".to_owned(),
@@ -964,7 +1023,13 @@ mod router_tests {
                 })
             },
         ));
-        let state = Arc::new(state);
+        state
+    }
+
+    /// A state with one ended run on the session `s1`, so each runtime
+    /// route has a session or a run to return.
+    async fn state_with_an_ended_run() -> (Arc<AppState>, RunId) {
+        let state = Arc::new(answering_state());
         let run = state
             .runtime
             .start(StartRun {
@@ -1011,7 +1076,7 @@ mod router_tests {
     }
 
     async fn send(state: &Arc<AppState>, runtime_api: bool, method: Method, uri: &str) -> Response {
-        super::routes(runtime_api)
+        super::routes(runtime_api, None)
             .with_state(Arc::clone(state))
             .oneshot(
                 Request::builder()
@@ -1047,6 +1112,299 @@ mod router_tests {
             let response = send(&state, true, method.clone(), &uri).await;
             assert_ne!(response.status(), StatusCode::NOT_FOUND, "{method} {uri}");
         }
+    }
+
+    /// The server's routes with the given state, served on a local port as
+    /// the server serves them. Returns the port's address and the task
+    /// serving it.
+    async fn serve_routes(
+        state: &Arc<AppState>,
+        runtime_service: bool,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let runtime_service = runtime_service.then(|| super::runtime_service(state));
+        let app = super::routes(false, runtime_service).with_state(Arc::clone(state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a free port");
+        let address = listener.local_addr().expect("the bound address");
+        let serving = tokio::spawn(async move {
+            super::serve_until_shutdown(
+                listener,
+                app,
+                std::future::pending(),
+                Duration::from_secs(1),
+            )
+            .await
+            .expect("the server serves");
+        });
+        (address, serving)
+    }
+
+    /// A client of the runtime service at the given address, over the given
+    /// HTTP client and protocol.
+    fn client(
+        address: std::net::SocketAddr,
+        http: HttpClient,
+        protocol: Protocol,
+    ) -> pb::RuntimeServiceClient<HttpClient> {
+        pb::RuntimeServiceClient::new(
+            http,
+            ClientConfig::new(
+                format!("http://{address}")
+                    .parse()
+                    .expect("the address is a URI"),
+            )
+            .with_protocol(protocol),
+        )
+    }
+
+    #[tokio::test]
+    async fn with_the_service_on_each_protocol_lists_the_runtimes_runs() {
+        let (state, run) = state_with_an_ended_run().await;
+        let (address, serving) = serve_routes(&state, true).await;
+        // gRPC needs HTTP/2, which a plaintext client speaks only when told
+        // to; Connect and gRPC-Web go over HTTP/1.1.
+        for (http, protocol) in [
+            (HttpClient::plaintext(), Protocol::Connect),
+            (HttpClient::plaintext_http2_only(), Protocol::Grpc),
+            (HttpClient::plaintext(), Protocol::GrpcWeb),
+        ] {
+            let listed = client(address, http, protocol)
+                .list_runs(pb::ListRunsRequest::default())
+                .await
+                .unwrap_or_else(|error| panic!("{protocol:?}: {error:?}"))
+                .into_owned();
+            let run_ids: Vec<String> = listed.runs.into_iter().map(|run| run.run_id).collect();
+            assert_eq!(run_ids, [run.to_string()], "{protocol:?}");
+        }
+        serving.abort();
+    }
+
+    /// The service's streams end on the signal the runtime API's events
+    /// streams end on: the server's shutdown, once no run is going.
+    #[tokio::test]
+    async fn the_services_watch_closes_when_the_server_begins_shutting_down() {
+        let (state, _run) = state_with_an_ended_run().await;
+        let (address, serving) = serve_routes(&state, true).await;
+        let mut stream = client(address, HttpClient::plaintext(), Protocol::Connect)
+            .watch_sessions(pb::WatchSessionsRequest::default())
+            .await
+            .expect("the watch opens");
+        let mut next = async || {
+            tokio::time::timeout(Duration::from_secs(10), stream.message())
+                .await
+                .expect("a message or the end in time")
+                .expect("the stream sends no error")
+                .map(|message| message.to_owned_message().item)
+        };
+        assert!(matches!(next().await, Some(Some(WatchItem::Heartbeat(_)))));
+        assert!(matches!(next().await, Some(Some(WatchItem::Sessions(_)))));
+
+        state.shutdown_token.cancel();
+        let Some(Some(WatchItem::Closing(closing))) = next().await else {
+            panic!("the watch sends its closing");
+        };
+        assert_eq!(
+            closing.reason,
+            pb::StreamClosingReason::STREAM_CLOSING_REASON_SERVER_SHUTTING_DOWN
+        );
+        assert!(next().await.is_none(), "the watch ends after its closing");
+        serving.abort();
+    }
+
+    /// With the service off its path does not exist: a plain request gets
+    /// axum's 404, which a Connect client reads as `unimplemented`.
+    #[tokio::test]
+    async fn with_the_service_off_its_path_is_not_found() {
+        let (state, _run) = state_with_an_ended_run().await;
+        let (address, serving) = serve_routes(&state, false).await;
+        let error = client(address, HttpClient::plaintext(), Protocol::Connect)
+            .list_runs(pb::ListRunsRequest::default())
+            .await
+            .expect_err("nothing answers the call");
+        assert_eq!(
+            error.code,
+            connectrpc::ErrorCode::Unimplemented,
+            "{error:?}"
+        );
+        let response = reqwest::Client::new()
+            .post(format!(
+                "http://{address}/aura.runtime.v1.RuntimeService/ListRuns"
+            ))
+            .header("content-type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .expect("the server answers");
+        assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+        serving.abort();
+    }
+
+    /// A local HTTP server that answers every request 200 and keeps the
+    /// path and JSON body of each.
+    struct Receiver {
+        /// The receiver's `http://127.0.0.1:<port>`.
+        origin: String,
+        requests: Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl Receiver {
+        async fn start() -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("a free port");
+            let origin = format!("http://{}", listener.local_addr().expect("an address"));
+            let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let app = axum::Router::new().fallback({
+                let requests = Arc::clone(&requests);
+                move |uri: axum::http::Uri, body: bytes::Bytes| {
+                    let requests = Arc::clone(&requests);
+                    async move {
+                        let body = serde_json::from_slice(&body).expect("a posted body is JSON");
+                        requests
+                            .lock()
+                            .expect("the lock holds")
+                            .push((uri.to_string(), body));
+                        StatusCode::OK
+                    }
+                }
+            });
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app)
+                    .await
+                    .expect("the receiver serves");
+            });
+            Self {
+                origin,
+                requests,
+                server,
+            }
+        }
+
+        fn requests(&self) -> Vec<(String, serde_json::Value)> {
+            self.requests.lock().expect("the lock holds").clone()
+        }
+    }
+
+    impl Drop for Receiver {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    /// The given state, posting webhooks to the given origin.
+    fn posting_to(mut state: AppState, origin: &str) -> Arc<AppState> {
+        state.webhook_allowlist = crate::webhooks::WebhookAllowlist::new(vec![
+            crate::webhooks::allowlist_pattern(origin).expect("a pattern"),
+        ]);
+        Arc::new(state)
+    }
+
+    /// Starts a run of the service at the given address with one
+    /// `x-aura-webhook` header holding the given value.
+    async fn start_with_webhook(
+        address: std::net::SocketAddr,
+        webhook: &str,
+    ) -> Result<pb::StartRunResponse, connectrpc::ConnectError> {
+        client(address, HttpClient::plaintext(), Protocol::Connect)
+            .start_run_with_options(
+                pb::StartRunRequest {
+                    messages: vec![pb::ChatMessage {
+                        role: pb::ChatRole::CHAT_ROLE_USER.into(),
+                        content: Some("q".to_owned()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                CallOptions::default().with_header(aura_runtime_proto::WEBHOOK_HEADER, webhook),
+            )
+            .await
+            .map(|answer| answer.into_owned())
+    }
+
+    async fn run_count(state: &AppState) -> usize {
+        state
+            .runtime
+            .list(&RunFilter::default())
+            .await
+            .expect("the run store lists runs")
+            .len()
+    }
+
+    /// A start over the service reads its webhooks as `POST /aura/runs`
+    /// does, and the server posts the run's ending to its webhook's URL
+    /// whole, and nothing else when the webhook asks only for it.
+    #[tokio::test]
+    async fn a_start_over_the_service_posts_its_runs_ending_to_its_webhook() {
+        let receiver = Receiver::start().await;
+        let state = posting_to(answering_state(), &receiver.origin);
+        let (address, serving) = serve_routes(&state, true).await;
+
+        let answer = start_with_webhook(
+            address,
+            &format!("{}/hook?token=SECRET; events=finished", receiver.origin),
+        )
+        .await
+        .expect("the start is accepted");
+        let run = answer
+            .run
+            .into_option()
+            .expect("the start answers with the run");
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while state.webhook_delivery.followers_running() > 0 || receiver.requests().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the run's ending is posted and its follower ends in time");
+        let requests = receiver.requests();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        let (path, body) = &requests[0];
+        assert_eq!(path, "/hook?token=SECRET");
+        assert_eq!(body["run_id"], serde_json::json!(run.run_id));
+        assert_eq!(body["payload"]["event"]["type"], "finished");
+        serving.abort();
+    }
+
+    /// A webhook the allowlist refuses, and with no allowlist any webhook,
+    /// is an invalid request over the service whose words hold no URL, and
+    /// the start starts nothing.
+    #[tokio::test]
+    async fn a_start_over_the_service_with_a_refused_webhook_starts_nothing() {
+        let receiver = Receiver::start().await;
+        for (case, state, words) in [
+            (
+                "not allowed",
+                posting_to(answering_state(), &receiver.origin),
+                "matches no pattern",
+            ),
+            (
+                "no allowlist",
+                Arc::new(answering_state()),
+                crate::webhooks::ALLOWLIST_SETTING,
+            ),
+        ] {
+            let (address, serving) = serve_routes(&state, true).await;
+            let error = start_with_webhook(
+                address,
+                "https://elsewhere.example.com/hook?token=SECRET; events=finished",
+            )
+            .await
+            .map(|_| ())
+            .expect_err("the start is refused");
+
+            assert_eq!(error.code, connectrpc::ErrorCode::InvalidArgument, "{case}");
+            let message = error.message.as_deref().unwrap_or_default();
+            assert!(message.contains(words), "{case}: {message}");
+            let all_words = format!("{error} {error:?}");
+            assert!(!all_words.contains("SECRET"), "{case}: {all_words}");
+            assert!(!all_words.contains("/hook"), "{case}: {all_words}");
+            assert_eq!(run_count(&state).await, 0, "{case}");
+            serving.abort();
+        }
+        assert!(receiver.requests().is_empty());
     }
 }
 

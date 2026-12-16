@@ -10,7 +10,11 @@ repository.workspace = true
 aura = { path = "../aura" }
 aura-config = { path = "../aura-config" }
 aura-events = { path = "../aura-events" }
-axum = { version = "0.8", features = ["json"] }
+aura-runtime-proto = { path = "../aura-runtime-proto" }
+aura-runtime-service = { path = "../aura-runtime-service" }
+# `http2` serves HTTP/2 over cleartext beside HTTP/1.1, which gRPC needs.
+axum = { version = "0.8", features = ["json", "http2"] }
+connectrpc = { workspace = true, features = ["axum"] }
 tower-http = { version = "0.6", features = ["trace", "timeout"] }
 bytes = "1"
 async-stream = "0.3"
@@ -117,6 +121,8 @@ futures-util = "0.3"
 uuid = { version = "1.0", features = ["v4"] }
 aura-test-utils = { path = "../aura-test-utils" }
 aura-events = { path = "../aura-events" }
+aura-runtime-proto = { path = "../aura-runtime-proto", features = ["client"] }
+connectrpc = { workspace = true, features = ["client"] }
 # `test-support` turns on aura's test seams, which the runtime-path tests,
 # the SSE parity suite among them, are built on.
 aura = { path = "../aura", features = ["test-support"] }

@@ -18,6 +18,8 @@ mod runtime_stream;
 mod webhook_follower;
 mod wire;
 
+pub(crate) use webhook_follower::ServerRunWebhooks;
+
 #[cfg(test)]
 mod tests;
 

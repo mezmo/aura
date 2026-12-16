@@ -1,0 +1,45 @@
+[package]
+name = "aura-runtime-service"
+version.workspace = true
+edition.workspace = true
+description = "Serves the AURA runtime contract over the agent runtime"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+aura = { path = "../aura" }
+aura-config = { path = "../aura-config" }
+aura-events = { path = "../aura-events" }
+aura-runtime-proto = { path = "../aura-runtime-proto", features = ["events"] }
+async-stream = { workspace = true }
+buffa = { workspace = true }
+buffa-types = { workspace = true }
+connectrpc = { workspace = true, features = ["server"] }
+futures-util = "0.3"
+http = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tokio-util = "0.7"
+tracing = { workspace = true }
+workspace-hack.workspace = true
+
+[dev-dependencies]
+# `test-support` gives the tests `AgentRuntime::over_agents`, a runtime over
+# scripted agents.
+aura = { path = "../aura", features = ["test-support"] }
+aura-runtime-proto = { path = "../aura-runtime-proto", features = ["client"] }
+aura-test-utils = { path = "../aura-test-utils" }
+async-trait = "0.1"
+base64 = { workspace = true }
+connectrpc = { workspace = true, features = ["client"] }
+# The scripted agents end with a provider's final response, which holds
+# rig's usage.
+rig-core = { workspace = true }
+serde = { workspace = true }
+# Stands in for an MCP server, to read the headers a run forwards to it.
+wiremock = "0.6"
+
+[lints]
+workspace = true

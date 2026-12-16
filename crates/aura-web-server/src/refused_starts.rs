@@ -12,6 +12,8 @@ use std::sync::Arc;
 
 use aura::runtime::{AgentRuntime, StartIngress, StartRefusalReason, StartRefused};
 use aura_events::SessionId;
+use aura_runtime_proto::aura::runtime::v1::RUNTIME_SERVICE_SERVICE_NAME;
+use aura_runtime_service::StartRunReached;
 use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
@@ -63,6 +65,8 @@ pub(crate) struct StartEndpoints {
     runs_api: bool,
     /// Whether chat completions start their runs on the runtime.
     runtime_chat_completions: bool,
+    /// Whether the runtime service is served.
+    runtime_service: bool,
 }
 
 impl StartEndpoints {
@@ -70,12 +74,25 @@ impl StartEndpoints {
         runtime: Arc<AgentRuntime>,
         runs_api: bool,
         runtime_chat_completions: bool,
+        runtime_service: bool,
     ) -> Self {
         Self {
             runtime,
             runs_api,
             runtime_chat_completions,
+            runtime_service,
         }
+    }
+
+    /// Reports the given refused start to the runtime's operator events.
+    fn report(&self, ingress: StartIngress, refused: RefusedStart, status: StatusCode) {
+        self.runtime.report_start_refused(StartRefused {
+            ingress,
+            session_id: refused.session_id,
+            agent: refused.agent,
+            reason: refused.reason,
+            status: status.as_u16(),
+        });
     }
 
     /// Where the given request comes in, when it asks a start endpoint to
@@ -84,14 +101,25 @@ impl StartEndpoints {
         if request.method() != Method::POST {
             return None;
         }
-        match request.uri().path() {
+        let path = request.uri().path();
+        match path {
             "/aura/runs" if self.runs_api => Some(StartIngress::RunsApi),
             "/v1/chat/completions" if self.runtime_chat_completions => {
                 Some(StartIngress::ChatCompletions)
             }
+            _ if self.runtime_service && is_service_start_run(path) => {
+                Some(StartIngress::RuntimeService)
+            }
             _ => None,
         }
     }
+}
+
+/// Whether the given path is the runtime service's `StartRun`.
+fn is_service_start_run(path: &str) -> bool {
+    path.strip_prefix('/')
+        .and_then(|method| method.strip_prefix(RUNTIME_SERVICE_SERVICE_NAME))
+        == Some("/StartRun")
 }
 
 /// Middleware around the start endpoints that reports each start they
@@ -101,7 +129,8 @@ impl StartEndpoints {
 /// refusal whatever its status. Otherwise the refusal is what the answer
 /// says it is ([`StartAdmission::Refused`]), or, for an answer that says
 /// nothing, such as an extractor's rejection, what its status says
-/// ([`reason_from_status`]).
+/// ([`reason_from_status`]). The runtime service's `StartRun` is read
+/// apart ([`report_refused_service_start`]).
 pub(crate) async fn report_refused_starts(
     State(endpoints): State<StartEndpoints>,
     request: Request,
@@ -110,6 +139,9 @@ pub(crate) async fn report_refused_starts(
     let Some(ingress) = endpoints.ingress_of(&request) else {
         return next.run(request).await;
     };
+    if ingress == StartIngress::RuntimeService {
+        return report_refused_service_start(&endpoints, request, next).await;
+    }
     let mut response = next.run(request).await;
     let admission = response.extensions_mut().remove::<StartAdmission>();
     let status = response.status();
@@ -125,13 +157,48 @@ pub(crate) async fn report_refused_starts(
             agent: None,
         },
     };
-    endpoints.runtime.report_start_refused(StartRefused {
-        ingress,
-        session_id: refused.session_id,
-        agent: refused.agent,
-        reason: refused.reason,
-        status: status.as_u16(),
-    });
+    endpoints.report(ingress, refused, status);
+    response
+}
+
+/// [`report_refused_starts`] for the runtime service's `StartRun`, whose
+/// method reports the refusals it makes itself. A gRPC answer's status is
+/// 200 whatever the call's outcome, so what is reported here is read from
+/// the answer's own word and from whether the call reached the method
+/// ([`StartRunReached`]): the shutdown guard's refusal, with its status,
+/// and a call the framework refused before the method, one whose message
+/// could not be read, as `invalid_request`, with the answer's status when
+/// it is a 4xx, as Connect gives one, and 400, the status `POST
+/// /aura/runs` gives a body it cannot read, otherwise.
+async fn report_refused_service_start(
+    endpoints: &StartEndpoints,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let reached = StartRunReached::default();
+    request.extensions_mut().insert(reached.clone());
+    let mut response = next.run(request).await;
+    let status = response.status();
+    match response.extensions_mut().remove::<StartAdmission>() {
+        Some(StartAdmission::Refused(refused)) => {
+            endpoints.report(StartIngress::RuntimeService, refused, status);
+        }
+        Some(StartAdmission::Admitted) => {}
+        None if reached.was_reached() => {}
+        None => endpoints.report(
+            StartIngress::RuntimeService,
+            RefusedStart {
+                reason: StartRefusalReason::InvalidRequest,
+                session_id: None,
+                agent: None,
+            },
+            if status.is_client_error() {
+                status
+            } else {
+                StatusCode::BAD_REQUEST
+            },
+        ),
+    }
     response
 }
 
@@ -171,27 +238,41 @@ mod tests {
         status: StatusCode,
         admission: Option<StartAdmission>,
     ) -> Vec<StartRefused> {
+        reported_for_post_to("/aura/runs", status, admission, false).await
+    }
+
+    /// The refused starts reported for a POST to the given path answered
+    /// with the given status, saying the given thing of its start, by a
+    /// handler that notes it reached the service's `StartRun` when told to.
+    async fn reported_for_post_to(
+        path: &str,
+        status: StatusCode,
+        admission: Option<StartAdmission>,
+        reaches_start_run: bool,
+    ) -> Vec<StartRefused> {
         let runtime = AppState::for_tests(Vec::new()).runtime;
         let mut events = runtime.operator_events();
-        let answer = move || async move {
+        let answer = move |request: Request| async move {
+            if reaches_start_run
+                && let Some(reached) = request.extensions().get::<StartRunReached>()
+            {
+                reached.mark();
+            }
             let response = status.into_response();
             match admission {
                 Some(admission) => admission.on(response),
                 None => response,
             }
         };
-        let router = Router::new().route("/aura/runs", post(answer)).layer(
-            axum::middleware::from_fn_with_state(
-                StartEndpoints::new(Arc::clone(&runtime), true, false),
-                report_refused_starts,
-            ),
-        );
+        let router =
+            Router::new()
+                .route(path, post(answer))
+                .layer(axum::middleware::from_fn_with_state(
+                    StartEndpoints::new(Arc::clone(&runtime), true, false, true),
+                    report_refused_starts,
+                ));
         router
-            .oneshot(
-                Request::post("/aura/runs")
-                    .body(Body::empty())
-                    .expect("a request"),
-            )
+            .oneshot(Request::post(path).body(Body::empty()).expect("a request"))
             .await
             .expect("the router answers");
         let mut reported = Vec::new();
@@ -271,5 +352,63 @@ mod tests {
                 "{status}"
             );
         }
+    }
+
+    /// On the runtime service's `StartRun`, whose method reports its own
+    /// refusals, the shutdown guard's refusal is reported with its status,
+    /// a call the method never reached as `invalid_request`, and a call it
+    /// reached as nothing, whatever the answer's status. Its other methods
+    /// report nothing.
+    #[tokio::test]
+    async fn the_services_start_run_reports_the_guards_refusal_and_a_call_its_method_never_got() {
+        let start_run = format!("/{RUNTIME_SERVICE_SERVICE_NAME}/StartRun");
+        let guard_refusal = StartAdmission::refused(StartRefusalReason::ShuttingDown);
+        let refused = |reason, status| StartRefused {
+            ingress: StartIngress::RuntimeService,
+            session_id: None,
+            agent: None,
+            reason,
+            status,
+        };
+        assert_eq!(
+            reported_for_post_to(
+                &start_run,
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some(guard_refusal.clone()),
+                false,
+            )
+            .await,
+            [refused(StartRefusalReason::ShuttingDown, 503)]
+        );
+        for (status, reported) in [
+            (StatusCode::OK, 400),
+            (StatusCode::BAD_REQUEST, 400),
+            (StatusCode::UNSUPPORTED_MEDIA_TYPE, 415),
+            (StatusCode::INTERNAL_SERVER_ERROR, 400),
+        ] {
+            assert_eq!(
+                reported_for_post_to(&start_run, status, None, false).await,
+                [refused(StartRefusalReason::InvalidRequest, reported)],
+                "{status}"
+            );
+        }
+        for status in [StatusCode::OK, StatusCode::SERVICE_UNAVAILABLE] {
+            assert_eq!(
+                reported_for_post_to(&start_run, status, None, true).await,
+                [],
+                "{status}"
+            );
+        }
+        let list_runs = format!("/{RUNTIME_SERVICE_SERVICE_NAME}/ListRuns");
+        assert_eq!(
+            reported_for_post_to(
+                &list_runs,
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some(guard_refusal),
+                false,
+            )
+            .await,
+            []
+        );
     }
 }

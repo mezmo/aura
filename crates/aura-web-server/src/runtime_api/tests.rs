@@ -904,7 +904,7 @@ async fn post_start(state: &Arc<AppState>, body: &Value) -> Response {
 /// `POST /aura/runs` with the given body, sent as JSON through every layer
 /// the server puts in front of its routes.
 async fn post_start_through_the_server(state: &Arc<AppState>, body: &Value) -> Response {
-    crate::server::api_router(state, true)
+    crate::server::api_router(state, true, None)
         .oneshot(
             Request::post("/aura/runs")
                 .header("content-type", "application/json")
@@ -11113,7 +11113,7 @@ mod refused_starts_at_the_server {
     /// A request to the given state's server, through every layer the
     /// server puts in front of its routes, with the runtime API on.
     async fn send_to_server(state: &Arc<AppState>, request: Request<Body>) -> Response {
-        crate::server::api_router(state, true)
+        crate::server::api_router(state, true, None)
             .oneshot(request)
             .await
             .expect("the server answers")
@@ -11233,6 +11233,84 @@ mod refused_starts_at_the_server {
         .await;
         assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_sent_once(&mut events, &refused, "runs_api", "shutting_down");
+    }
+    /// A request to the given state's server with the runtime service on,
+    /// through every layer the server puts in front of its routes.
+    async fn send_to_server_with_service(
+        state: &Arc<AppState>,
+        request: Request<Body>,
+    ) -> Response {
+        crate::server::api_router(state, true, Some(crate::server::runtime_service(state)))
+            .oneshot(request)
+            .await
+            .expect("the server answers")
+    }
+
+    /// The runtime service's `StartRun`, sent as Connect JSON or gRPC
+    /// with the given body.
+    async fn service_start_run(
+        state: &Arc<AppState>,
+        content_type: &str,
+        body: Vec<u8>,
+    ) -> Response {
+        send_to_server_with_service(
+            state,
+            Request::post("/aura.runtime.v1.RuntimeService/StartRun")
+                .header("content-type", content_type)
+                .header("connect-protocol-version", "1")
+                .header("te", "trailers")
+                .body(Body::from(body))
+                .expect("a request"),
+        )
+        .await
+    }
+
+    /// A service `StartRun` whose message the framework cannot read, as
+    /// Connect JSON or as gRPC, is sent once as `invalid_request`; one the
+    /// service itself refuses is sent once, by the service, and an
+    /// answered one sends nothing.
+    #[tokio::test]
+    async fn each_service_start_run_refused_before_its_run_is_sent_once() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let mut events = state.runtime.operator_events();
+
+        let not_json = service_start_run(&state, "application/json", b"{not json".to_vec()).await;
+        assert_eq!(not_json.status(), StatusCode::BAD_REQUEST);
+        assert_sent_once(&mut events, &not_json, "runtime_service", "invalid_request");
+
+        let not_a_message = service_start_run(
+            &state,
+            "application/grpc",
+            vec![0, 0, 0, 0, 3, 0xff, 0xff, 0xff],
+        )
+        .await;
+        let sent = refused_starts_sent(&mut events);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].ingress.as_str(), "runtime_service");
+        assert_eq!(sent[0].reason.as_str(), "invalid_request");
+        assert_eq!(sent[0].status, 400, "{not_a_message:?}");
+
+        let user = |agent: &str| {
+            json!({
+                "agent": agent,
+                "messages": [{ "role": "CHAT_ROLE_USER", "content": "hello" }],
+            })
+            .to_string()
+            .into_bytes()
+        };
+        let unknown_agent = service_start_run(&state, "application/json", user("nobody")).await;
+        assert!(
+            unknown_agent.status().is_client_error(),
+            "{unknown_agent:?}"
+        );
+        let sent = refused_starts_sent(&mut events);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0].reason.as_str(), "agent_not_found");
+
+        let answered = service_start_run(&state, "application/json", user(AGENT)).await;
+        assert_eq!(answered.status(), StatusCode::OK);
+        assert_eq!(refused_starts_sent(&mut events), []);
     }
 
     /// A chat completion on the runtime path that is refused before it

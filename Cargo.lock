@@ -350,6 +350,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "aura-runtime-service"
+version = "0.3.1"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "aura",
+ "aura-config",
+ "aura-events",
+ "aura-runtime-proto",
+ "aura-test-utils",
+ "base64",
+ "buffa",
+ "buffa-types",
+ "connectrpc",
+ "futures-util",
+ "http 1.4.0",
+ "rig-core",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "wiremock",
+ "workspace-hack",
+]
+
+[[package]]
 name = "aura-telemetry"
 version = "0.3.1"
 dependencies = [
@@ -404,12 +431,15 @@ dependencies = [
  "aura",
  "aura-config",
  "aura-events",
+ "aura-runtime-proto",
+ "aura-runtime-service",
  "aura-test-utils",
  "axum 0.8.9",
  "base64",
  "bytes",
  "chrono",
  "clap",
+ "connectrpc",
  "dotenvy",
  "env_logger",
  "epoch-journal",
@@ -1384,6 +1414,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "179d899e8b2aa52194add45e0b7e66d6e47dfd46f56233c37b1b5770876cbf1e"
 dependencies = [
  "async-trait",
+ "axum 0.8.9",
  "base64",
  "buffa",
  "bytes",
@@ -1393,6 +1424,7 @@ dependencies = [
  "http-body-util",
  "hyper 1.9.0",
  "hyper-util",
+ "libc",
  "percent-encoding",
  "pin-project",
  "serde",
@@ -1402,6 +1434,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tower 0.5.3",
+ "tower-http",
  "tracing",
  "wasm-bindgen-futures",
 ]
@@ -5540,6 +5573,7 @@ dependencies = [
  "futures-util",
  "http 1.4.0",
  "http-body 1.0.1",
+ "http-body-util",
  "pin-project-lite",
  "tokio",
  "tower 0.5.3",
@@ -6460,15 +6494,20 @@ name = "workspace-hack"
 version = "0.3.1"
 dependencies = [
  "aho-corasick",
+ "axum 0.8.9",
+ "axum-core 0.5.6",
  "bitflags",
  "bstr",
+ "buffa",
  "bytes",
  "cc",
  "chrono",
  "clap",
  "clap_builder",
+ "connectrpc",
  "either",
  "errno",
+ "foldhash",
  "futures-channel",
  "futures-core",
  "futures-executor",
@@ -6477,6 +6516,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.2.17",
  "getrandom 0.4.2",
+ "hashbrown 0.15.5",
  "hyper 1.9.0",
  "hyper-rustls 0.27.9",
  "hyper-util",
