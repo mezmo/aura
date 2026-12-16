@@ -1,0 +1,24 @@
+[
+ {
+  "run": {
+   "runId": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+   "agent": "mezmo-single",
+   "status": "RUN_STATUS_PREPARING",
+   "liveness": {
+    "policy": "LIVENESS_POLICY_CONTINUE"
+   },
+   "startedAtUnixMs": "1797110856878",
+   "usage": {},
+   "firstEvent": {
+    "id": "01a26c27-7cae-7e42-9080-4fdac92c3cf4",
+    "seq": "1"
+   },
+   "latestEvent": {
+    "id": "01a26c27-7cae-7e42-9080-4fdac92c3cf4",
+    "seq": "1"
+   },
+   "sessionId": "cs_0714d7b6ccce574fa4cde0d8a17b7c1c",
+   "observers": {}
+  }
+ }
+]

@@ -1,0 +1,29 @@
+[
+ {
+  "run": {
+   "runId": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+   "agent": "mezmo-single",
+   "status": "RUN_STATUS_STOPPING",
+   "liveness": {
+    "policy": "LIVENESS_POLICY_CONTINUE"
+   },
+   "startedAtUnixMs": "1797110856878",
+   "usage": {
+    "promptTokens": "28560",
+    "completionTokens": "14",
+    "totalTokens": "28574"
+   },
+   "firstEvent": {
+    "id": "01a26c27-7cae-7e42-9080-4fdac92c3cf4",
+    "seq": "1"
+   },
+   "latestEvent": {
+    "id": "01a26c27-9c53-7193-ac5e-3dec5af803e3",
+    "seq": "11"
+   },
+   "sessionId": "cs_0714d7b6ccce574fa4cde0d8a17b7c1c",
+   "observers": {}
+  },
+  "outcome": "CANCEL_OUTCOME_STOPPING"
+ }
+]

@@ -1,0 +1,34 @@
+[package]
+name = "aura-runtime-proto"
+version.workspace = true
+edition.workspace = true
+description = "Generated types and client for the AURA runtime contract"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# Generated code, and the contract versions. `client` gates the generated
+# `RuntimeServiceClient` and turns on connectrpc's client transports;
+# nothing here turns on connectrpc's `server` feature. `events` adds the
+# mapping from a journaled `aura-events` event to the contract's message,
+# which the service sends and the SDK reads a webhook's body with.
+[features]
+default = []
+client = ["connectrpc/client"]
+events = ["dep:aura-events"]
+
+[dependencies]
+aura-events = { path = "../aura-events", optional = true }
+buffa = { workspace = true }
+buffa-types = { workspace = true }
+connectrpc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[build-dependencies]
+connectrpc-build = { workspace = true }
+protox = { workspace = true }
+
+[lints]
+workspace = true

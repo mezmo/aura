@@ -1,0 +1,81 @@
+[
+ {
+  "runs": [
+   {
+    "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+    "agent": "mezmo-single",
+    "status": "RUN_STATUS_FINISHED",
+    "liveness": {
+     "policy": "LIVENESS_POLICY_CONTINUE"
+    },
+    "startedAtUnixMs": "1797110851349",
+    "endedAtUnixMs": "1797110856701",
+    "usage": {
+     "promptTokens": "57220",
+     "completionTokens": "37",
+     "totalTokens": "57257"
+    },
+    "firstEvent": {
+     "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+     "seq": "1"
+    },
+    "latestEvent": {
+     "id": "01a26c27-7bfd-7ae2-a1f7-5034f1d1ce85",
+     "seq": "34"
+    },
+    "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+    "observers": {}
+   },
+   {
+    "runId": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+    "agent": "mezmo-single",
+    "status": "RUN_STATUS_CANCELLED",
+    "liveness": {
+     "policy": "LIVENESS_POLICY_CONTINUE"
+    },
+    "startedAtUnixMs": "1797110856878",
+    "endedAtUnixMs": "1797110865159",
+    "usage": {
+     "promptTokens": "58442",
+     "completionTokens": "223",
+     "totalTokens": "58665"
+    },
+    "firstEvent": {
+     "id": "01a26c27-7cae-7e42-9080-4fdac92c3cf4",
+     "seq": "1"
+    },
+    "latestEvent": {
+     "id": "01a26c27-9d07-70b0-9095-d990987b8ab0",
+     "seq": "19"
+    },
+    "sessionId": "cs_0714d7b6ccce574fa4cde0d8a17b7c1c",
+    "observers": {}
+   },
+   {
+    "runId": "01a26c27-9d3f-7173-a0ae-fa677eb1359e",
+    "agent": "mezmo-orchestrated",
+    "status": "RUN_STATUS_FINISHED",
+    "liveness": {
+     "policy": "LIVENESS_POLICY_CONTINUE"
+    },
+    "startedAtUnixMs": "1797110865215",
+    "endedAtUnixMs": "1797110869335",
+    "usage": {
+     "promptTokens": "5200",
+     "completionTokens": "84",
+     "totalTokens": "5284"
+    },
+    "firstEvent": {
+     "id": "01a26c27-9d3f-7173-a0ae-fa7d6eb7fc27",
+     "seq": "1"
+    },
+    "latestEvent": {
+     "id": "01a26c27-ad57-7701-99a0-354bd4de3178",
+     "seq": "13"
+    },
+    "sessionId": "cs_44396487a96b5958816661f85751cf90",
+    "observers": {}
+   }
+  ]
+ }
+]

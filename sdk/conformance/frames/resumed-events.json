@@ -1,0 +1,523 @@
+[
+ {
+  "event": {
+   "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+   "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "id": "01a26c27-73d6-7be0-b285-526cc5ba9d44",
+   "seq": "5",
+   "atUnixMs": "1797110854614",
+   "agent": {
+    "agentId": "main",
+    "type": "tool_requested",
+    "toolRequested": {
+     "toolCallId": "call_ZyNxYs8EchrcYNoYkAqvHmIn",
+     "toolName": "get_current_time",
+     "arguments": {}
+    }
+   }
+  }
+ },
+ {
+  "event": {
+   "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+   "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "id": "01a26c27-73d7-71a1-a876-bfc39b5da63e",
+   "seq": "6",
+   "atUnixMs": "1797110854615",
+   "agent": {
+    "agentId": "main",
+    "type": "tool_start",
+    "toolStart": {
+     "toolCallId": "call_ZyNxYs8EchrcYNoYkAqvHmIn",
+     "toolName": "get_current_time",
+     "progressToken": {
+      "number": "1"
+     }
+    }
+   }
+  }
+ },
+ {
+  "event": {
+   "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+   "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "id": "01a26c27-740d-7ea3-810d-91fd57d9cd4a",
+   "seq": "7",
+   "atUnixMs": "1797110854669",
+   "agent": {
+    "agentId": "main",
+    "type": "tool_complete",
+    "toolComplete": {
+     "toolCallId": "call_ZyNxYs8EchrcYNoYkAqvHmIn",
+     "toolName": "get_current_time",
+     "durationMs": "54",
+     "outcome": "success",
+     "result": "{\n  \"now\": \"2026-12-12T21:27:34.735Z\",\n  \"one_day_ago\": \"2026-12-11T21:27:34.735Z\",\n  \"one_hour_ago\": \"2026-12-12T20:27:34.735Z\"\n}"
+    }
+   }
+  }
+ },
+ {
+  "event": {
+   "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+   "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "id": "01a26c27-740d-7ea3-810d-920d733370cd",
+   "seq": "8",
+   "atUnixMs": "1797110854669",
+   "agent": {
+    "agentId": "main",
+    "type": "usage_recorded",
+    "usageRecorded": {
+     "usage": {
+      "promptTokens": "28559",
+      "completionTokens": "14",
+      "totalTokens": "28573"
+     }
+    }
+   }
+  }
+ },
+ {
+  "event": {
+   "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+   "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "id": "01a26c27-7aa2-7a21-9b27-bcf999102a54",
+   "seq": "9",
+   "atUnixMs": "1797110856354",
+   "agent": {
+    "agentId": "main",
+    "type": "text_delta",
+    "textDelta": {
+     "content": "The"
+    }
+   }
+  }
+ },
+ {
+  "event": {
+   "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+   "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "id": "01a26c27-7aa5-7860-aacc-b9cbce7df5bb",
+   "seq": "10",
+   "atUnixMs": "1797110856357",
+   "agent": {
+    "agentId": "main",
+    "type": "text_delta",
+    "textDelta": {
+     "content": " current"
+    }
+   }
+  }
+ },
+ {
+  "event": {
+   "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+   "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "id": "01a26c27-7aa6-79b1-a73e-174dab2e2dad",
+   "seq": "11",
+   "atUnixMs": "1797110856358",
+   "agent": {
+    "agentId": "main",
+    "type": "text_delta",
+    "textDelta": {
+     "content": " time"
+    }
+   }
+  }
+ },
+ {
+  "event": {
+   "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+   "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "id": "01a26c27-7aa6-79b1-a73e-175a105ddf14",
+   "seq": "12",
+   "atUnixMs": "1797110856358",
+   "agent": {
+    "agentId": "main",
+    "type": "text_delta",
+    "textDelta": {
+     "content": " is"
+    }
+   }
+  }
+ },
+ {
+  "event": {
+   "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+   "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "id": "01a26c27-7aca-7190-a9af-43a29244ccc9",
+   "seq": "13",
+   "atUnixMs": "1797110856394",
+   "agent": {
+    "agentId": "main",
+    "type": "text_delta",
+    "textDelta": {
+     "content": " "
+    }
+   }
+  }
+ },
+ {
+  "event": {
+   "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+   "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "id": "01a26c27-7acb-7400-9a79-5aef3684a8aa",
+   "seq": "14",
+   "atUnixMs": "1797110856395",
+   "agent": {
+    "agentId": "main",
+    "type": "text_delta",
+    "textDelta": {
+     "content": "21"
+    }
+   }
+  }
+ },
+ {
+  "event": {
+   "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+   "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "id": "01a26c27-7ace-7bd3-ac4b-55c470773b5c",
+   "seq": "15",
+   "atUnixMs": "1797110856398",
+   "agent": {
+    "agentId": "main",
+    "type": "text_delta",
+    "textDelta": {
+     "content": ":"
+    }
+   }
+  }
+ },
+ {
+  "event": {
+   "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+   "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "id": "01a26c27-7acf-7d13-84a6-995f8a580118",
+   "seq": "16",
+   "atUnixMs": "1797110856399",
+   "agent": {
+    "agentId": "main",
+    "type": "text_delta",
+    "textDelta": {
+     "content": "27"
+    }
+   }
+  }
+ },
+ {
+  "event": {
+   "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+   "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "id": "01a26c27-7aea-7ed0-8df8-8fa6758636de",
+   "seq": "17",
+   "atUnixMs": "1797110856426",
+   "agent": {
+    "agentId": "main",
+    "type": "text_delta",
+    "textDelta": {
+     "content": ":"
+    }
+   }
+  }
+ },
+ {
+  "event": {
+   "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+   "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "id": "01a26c27-7aeb-7eb3-8dd5-22a0e184f8fa",
+   "seq": "18",
+   "atUnixMs": "1797110856427",
+   "agent": {
+    "agentId": "main",
+    "type": "text_delta",
+    "textDelta": {
+     "content": "34"
+    }
+   }
+  }
+ },
+ {
+  "event": {
+   "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+   "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "id": "01a26c27-7afc-7790-a77f-88e3f6c62d1e",
+   "seq": "19",
+   "atUnixMs": "1797110856444",
+   "agent": {
+    "agentId": "main",
+    "type": "text_delta",
+    "textDelta": {
+     "content": " UTC"
+    }
+   }
+  }
+ },
+ {
+  "event": {
+   "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+   "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "id": "01a26c27-7afd-7df3-8e17-6cd250a27c9b",
+   "seq": "20",
+   "atUnixMs": "1797110856445",
+   "agent": {
+    "agentId": "main",
+    "type": "text_delta",
+    "textDelta": {
+     "content": " on"
+    }
+   }
+  }
+ },
+ {
+  "event": {
+   "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+   "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "id": "01a26c27-7b14-7103-9f3e-6216108c411c",
+   "seq": "21",
+   "atUnixMs": "1797110856468",
+   "agent": {
+    "agentId": "main",
+    "type": "text_delta",
+    "textDelta": {
+     "content": " December"
+    }
+   }
+  }
+ },
+ {
+  "event": {
+   "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+   "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "id": "01a26c27-7b16-7871-91f0-fb64ed6c019e",
+   "seq": "22",
+   "atUnixMs": "1797110856470",
+   "agent": {
+    "agentId": "main",
+    "type": "text_delta",
+    "textDelta": {
+     "content": " "
+    }
+   }
+  }
+ },
+ {
+  "event": {
+   "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+   "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "id": "01a26c27-7b24-78e3-a122-e59fbfe17e14",
+   "seq": "23",
+   "atUnixMs": "1797110856484",
+   "agent": {
+    "agentId": "main",
+    "type": "text_delta",
+    "textDelta": {
+     "content": "12"
+    }
+   }
+  }
+ },
+ {
+  "event": {
+   "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+   "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "id": "01a26c27-7b25-71b3-a5b6-6a2ea4f83ca7",
+   "seq": "24",
+   "atUnixMs": "1797110856485",
+   "agent": {
+    "agentId": "main",
+    "type": "text_delta",
+    "textDelta": {
+     "content": ","
+    }
+   }
+  }
+ },
+ {
+  "event": {
+   "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+   "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "id": "01a26c27-7b3e-7a70-a729-e6aff4951cdc",
+   "seq": "25",
+   "atUnixMs": "1797110856510",
+   "agent": {
+    "agentId": "main",
+    "type": "text_delta",
+    "textDelta": {
+     "content": " "
+    }
+   }
+  }
+ },
+ {
+  "event": {
+   "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+   "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "id": "01a26c27-7b40-7b13-856e-74482bd32aba",
+   "seq": "26",
+   "atUnixMs": "1797110856512",
+   "agent": {
+    "agentId": "main",
+    "type": "text_delta",
+    "textDelta": {
+     "content": "202"
+    }
+   }
+  }
+ },
+ {
+  "event": {
+   "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+   "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "id": "01a26c27-7b9e-7530-bf4e-5e281be07c3d",
+   "seq": "27",
+   "atUnixMs": "1797110856606",
+   "agent": {
+    "agentId": "main",
+    "type": "text_delta",
+    "textDelta": {
+     "content": "6"
+    }
+   }
+  }
+ },
+ {
+  "event": {
+   "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+   "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "id": "01a26c27-7ba0-7001-80ac-e5d5ab9c7541",
+   "seq": "28",
+   "atUnixMs": "1797110856608",
+   "agent": {
+    "agentId": "main",
+    "type": "text_delta",
+    "textDelta": {
+     "content": "."
+    }
+   }
+  }
+ },
+ {
+  "event": {
+   "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+   "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "id": "01a26c27-7bf5-7be0-9de6-042ebc7fadee",
+   "seq": "29",
+   "atUnixMs": "1797110856693",
+   "agent": {
+    "agentId": "main",
+    "type": "usage_recorded",
+    "usageRecorded": {
+     "usage": {
+      "promptTokens": "57220",
+      "completionTokens": "37",
+      "totalTokens": "57257"
+     }
+    }
+   }
+  }
+ },
+ {
+  "event": {
+   "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+   "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "id": "01a26c27-7bf7-7bb0-8a48-318022ea6e05",
+   "seq": "30",
+   "atUnixMs": "1797110856696",
+   "agent": {
+    "agentId": "main",
+    "type": "tool_usage",
+    "toolUsage": {
+     "toolCallIds": [
+      "call_ZyNxYs8EchrcYNoYkAqvHmIn"
+     ],
+     "usage": {
+      "promptTokens": "28661",
+      "completionTokens": "23",
+      "totalTokens": "28684"
+     }
+    }
+   }
+  }
+ },
+ {
+  "event": {
+   "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+   "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "id": "01a26c27-7bfb-7370-b1c3-2b247ba1f629",
+   "seq": "31",
+   "atUnixMs": "1797110856699",
+   "agent": {
+    "agentId": "main",
+    "type": "completed",
+    "completed": {
+     "content": "The current time is 21:27:34 UTC on December 12, 2026.",
+     "usage": {
+      "promptTokens": "57220",
+      "completionTokens": "37",
+      "totalTokens": "57257"
+     }
+    }
+   }
+  }
+ },
+ {
+  "event": {
+   "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+   "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "id": "01a26c27-7bfd-7ae2-a1f7-5016251c97d6",
+   "seq": "32",
+   "atUnixMs": "1797110856701",
+   "agent": {
+    "agentId": "main",
+    "type": "usage",
+    "usage": {
+     "usage": {
+      "promptTokens": "57220",
+      "completionTokens": "37",
+      "totalTokens": "57257"
+     },
+     "cacheReadInputTokens": "57112",
+     "cacheCreationInputTokens": "0"
+    }
+   }
+  }
+ },
+ {
+  "event": {
+   "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+   "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "id": "01a26c27-7bfd-7ae2-a1f7-502fb1dcdb3a",
+   "seq": "33",
+   "atUnixMs": "1797110856701",
+   "agent": {
+    "agentId": "main",
+    "type": "context_usage",
+    "contextUsage": {
+     "contextTokens": "28661",
+     "responseTokens": "23",
+     "contextWindow": "1000000"
+    }
+   }
+  }
+ },
+ {
+  "event": {
+   "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+   "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "id": "01a26c27-7bfd-7ae2-a1f7-5034f1d1ce85",
+   "seq": "34",
+   "atUnixMs": "1797110856701",
+   "lifecycle": {
+    "type": "finished",
+    "finished": {
+     "usage": {
+      "promptTokens": "57220",
+      "completionTokens": "37",
+      "totalTokens": "57257"
+     }
+    }
+   }
+  }
+ }
+]

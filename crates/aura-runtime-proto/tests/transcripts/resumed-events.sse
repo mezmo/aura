@@ -1,0 +1,69 @@
+HTTP/1.1 200 OK
+content-type: text/event-stream
+cache-control: no-cache
+x-accel-buffering: no
+transfer-encoding: chunked
+date: Sat, 12 Dec 2026 21:27:36 GMT
+
+: heartbeat
+
+data: {"session_id":"cs_17da359a8f64504a9a8460d7dd8b6450","run_id":"01a26c27-6715-78c0-b5c4-cfbcdeffeec5","id":"01a26c27-73d6-7be0-b285-526cc5ba9d44","seq":5,"at":1797110854614,"payload":{"kind":"agent","event":{"agent":{"agent_id":"main"},"payload":{"type":"tool_requested","tool_call_id":"call_ZyNxYs8EchrcYNoYkAqvHmIn","tool_name":"get_current_time","arguments":{}}}}}
+
+data: {"session_id":"cs_17da359a8f64504a9a8460d7dd8b6450","run_id":"01a26c27-6715-78c0-b5c4-cfbcdeffeec5","id":"01a26c27-73d7-71a1-a876-bfc39b5da63e","seq":6,"at":1797110854615,"payload":{"kind":"agent","event":{"agent":{"agent_id":"main"},"payload":{"type":"tool_start","tool_call_id":"call_ZyNxYs8EchrcYNoYkAqvHmIn","tool_name":"get_current_time","progress_token":1}}}}
+
+data: {"session_id":"cs_17da359a8f64504a9a8460d7dd8b6450","run_id":"01a26c27-6715-78c0-b5c4-cfbcdeffeec5","id":"01a26c27-740d-7ea3-810d-91fd57d9cd4a","seq":7,"at":1797110854669,"payload":{"kind":"agent","event":{"agent":{"agent_id":"main"},"payload":{"type":"tool_complete","tool_call_id":"call_ZyNxYs8EchrcYNoYkAqvHmIn","tool_name":"get_current_time","duration_ms":54,"outcome":"success","result":"{\n  \"now\": \"2026-12-12T21:27:34.735Z\",\n  \"one_day_ago\": \"2026-12-11T21:27:34.735Z\",\n  \"one_hour_ago\": \"2026-12-12T20:27:34.735Z\"\n}"}}}}
+
+data: {"session_id":"cs_17da359a8f64504a9a8460d7dd8b6450","run_id":"01a26c27-6715-78c0-b5c4-cfbcdeffeec5","id":"01a26c27-740d-7ea3-810d-920d733370cd","seq":8,"at":1797110854669,"payload":{"kind":"agent","event":{"agent":{"agent_id":"main"},"payload":{"type":"usage_recorded","prompt_tokens":28559,"completion_tokens":14,"total_tokens":28573}}}}
+
+data: {"session_id":"cs_17da359a8f64504a9a8460d7dd8b6450","run_id":"01a26c27-6715-78c0-b5c4-cfbcdeffeec5","id":"01a26c27-7aa2-7a21-9b27-bcf999102a54","seq":9,"at":1797110856354,"payload":{"kind":"agent","event":{"agent":{"agent_id":"main"},"payload":{"type":"text_delta","content":"The"}}}}
+
+data: {"session_id":"cs_17da359a8f64504a9a8460d7dd8b6450","run_id":"01a26c27-6715-78c0-b5c4-cfbcdeffeec5","id":"01a26c27-7aa5-7860-aacc-b9cbce7df5bb","seq":10,"at":1797110856357,"payload":{"kind":"agent","event":{"agent":{"agent_id":"main"},"payload":{"type":"text_delta","content":" current"}}}}
+
+data: {"session_id":"cs_17da359a8f64504a9a8460d7dd8b6450","run_id":"01a26c27-6715-78c0-b5c4-cfbcdeffeec5","id":"01a26c27-7aa6-79b1-a73e-174dab2e2dad","seq":11,"at":1797110856358,"payload":{"kind":"agent","event":{"agent":{"agent_id":"main"},"payload":{"type":"text_delta","content":" time"}}}}
+
+data: {"session_id":"cs_17da359a8f64504a9a8460d7dd8b6450","run_id":"01a26c27-6715-78c0-b5c4-cfbcdeffeec5","id":"01a26c27-7aa6-79b1-a73e-175a105ddf14","seq":12,"at":1797110856358,"payload":{"kind":"agent","event":{"agent":{"agent_id":"main"},"payload":{"type":"text_delta","content":" is"}}}}
+
+data: {"session_id":"cs_17da359a8f64504a9a8460d7dd8b6450","run_id":"01a26c27-6715-78c0-b5c4-cfbcdeffeec5","id":"01a26c27-7aca-7190-a9af-43a29244ccc9","seq":13,"at":1797110856394,"payload":{"kind":"agent","event":{"agent":{"agent_id":"main"},"payload":{"type":"text_delta","content":" "}}}}
+
+data: {"session_id":"cs_17da359a8f64504a9a8460d7dd8b6450","run_id":"01a26c27-6715-78c0-b5c4-cfbcdeffeec5","id":"01a26c27-7acb-7400-9a79-5aef3684a8aa","seq":14,"at":1797110856395,"payload":{"kind":"agent","event":{"agent":{"agent_id":"main"},"payload":{"type":"text_delta","content":"21"}}}}
+
+data: {"session_id":"cs_17da359a8f64504a9a8460d7dd8b6450","run_id":"01a26c27-6715-78c0-b5c4-cfbcdeffeec5","id":"01a26c27-7ace-7bd3-ac4b-55c470773b5c","seq":15,"at":1797110856398,"payload":{"kind":"agent","event":{"agent":{"agent_id":"main"},"payload":{"type":"text_delta","content":":"}}}}
+
+data: {"session_id":"cs_17da359a8f64504a9a8460d7dd8b6450","run_id":"01a26c27-6715-78c0-b5c4-cfbcdeffeec5","id":"01a26c27-7acf-7d13-84a6-995f8a580118","seq":16,"at":1797110856399,"payload":{"kind":"agent","event":{"agent":{"agent_id":"main"},"payload":{"type":"text_delta","content":"27"}}}}
+
+data: {"session_id":"cs_17da359a8f64504a9a8460d7dd8b6450","run_id":"01a26c27-6715-78c0-b5c4-cfbcdeffeec5","id":"01a26c27-7aea-7ed0-8df8-8fa6758636de","seq":17,"at":1797110856426,"payload":{"kind":"agent","event":{"agent":{"agent_id":"main"},"payload":{"type":"text_delta","content":":"}}}}
+
+data: {"session_id":"cs_17da359a8f64504a9a8460d7dd8b6450","run_id":"01a26c27-6715-78c0-b5c4-cfbcdeffeec5","id":"01a26c27-7aeb-7eb3-8dd5-22a0e184f8fa","seq":18,"at":1797110856427,"payload":{"kind":"agent","event":{"agent":{"agent_id":"main"},"payload":{"type":"text_delta","content":"34"}}}}
+
+data: {"session_id":"cs_17da359a8f64504a9a8460d7dd8b6450","run_id":"01a26c27-6715-78c0-b5c4-cfbcdeffeec5","id":"01a26c27-7afc-7790-a77f-88e3f6c62d1e","seq":19,"at":1797110856444,"payload":{"kind":"agent","event":{"agent":{"agent_id":"main"},"payload":{"type":"text_delta","content":" UTC"}}}}
+
+data: {"session_id":"cs_17da359a8f64504a9a8460d7dd8b6450","run_id":"01a26c27-6715-78c0-b5c4-cfbcdeffeec5","id":"01a26c27-7afd-7df3-8e17-6cd250a27c9b","seq":20,"at":1797110856445,"payload":{"kind":"agent","event":{"agent":{"agent_id":"main"},"payload":{"type":"text_delta","content":" on"}}}}
+
+data: {"session_id":"cs_17da359a8f64504a9a8460d7dd8b6450","run_id":"01a26c27-6715-78c0-b5c4-cfbcdeffeec5","id":"01a26c27-7b14-7103-9f3e-6216108c411c","seq":21,"at":1797110856468,"payload":{"kind":"agent","event":{"agent":{"agent_id":"main"},"payload":{"type":"text_delta","content":" December"}}}}
+
+data: {"session_id":"cs_17da359a8f64504a9a8460d7dd8b6450","run_id":"01a26c27-6715-78c0-b5c4-cfbcdeffeec5","id":"01a26c27-7b16-7871-91f0-fb64ed6c019e","seq":22,"at":1797110856470,"payload":{"kind":"agent","event":{"agent":{"agent_id":"main"},"payload":{"type":"text_delta","content":" "}}}}
+
+data: {"session_id":"cs_17da359a8f64504a9a8460d7dd8b6450","run_id":"01a26c27-6715-78c0-b5c4-cfbcdeffeec5","id":"01a26c27-7b24-78e3-a122-e59fbfe17e14","seq":23,"at":1797110856484,"payload":{"kind":"agent","event":{"agent":{"agent_id":"main"},"payload":{"type":"text_delta","content":"12"}}}}
+
+data: {"session_id":"cs_17da359a8f64504a9a8460d7dd8b6450","run_id":"01a26c27-6715-78c0-b5c4-cfbcdeffeec5","id":"01a26c27-7b25-71b3-a5b6-6a2ea4f83ca7","seq":24,"at":1797110856485,"payload":{"kind":"agent","event":{"agent":{"agent_id":"main"},"payload":{"type":"text_delta","content":","}}}}
+
+data: {"session_id":"cs_17da359a8f64504a9a8460d7dd8b6450","run_id":"01a26c27-6715-78c0-b5c4-cfbcdeffeec5","id":"01a26c27-7b3e-7a70-a729-e6aff4951cdc","seq":25,"at":1797110856510,"payload":{"kind":"agent","event":{"agent":{"agent_id":"main"},"payload":{"type":"text_delta","content":" "}}}}
+
+data: {"session_id":"cs_17da359a8f64504a9a8460d7dd8b6450","run_id":"01a26c27-6715-78c0-b5c4-cfbcdeffeec5","id":"01a26c27-7b40-7b13-856e-74482bd32aba","seq":26,"at":1797110856512,"payload":{"kind":"agent","event":{"agent":{"agent_id":"main"},"payload":{"type":"text_delta","content":"202"}}}}
+
+data: {"session_id":"cs_17da359a8f64504a9a8460d7dd8b6450","run_id":"01a26c27-6715-78c0-b5c4-cfbcdeffeec5","id":"01a26c27-7b9e-7530-bf4e-5e281be07c3d","seq":27,"at":1797110856606,"payload":{"kind":"agent","event":{"agent":{"agent_id":"main"},"payload":{"type":"text_delta","content":"6"}}}}
+
+data: {"session_id":"cs_17da359a8f64504a9a8460d7dd8b6450","run_id":"01a26c27-6715-78c0-b5c4-cfbcdeffeec5","id":"01a26c27-7ba0-7001-80ac-e5d5ab9c7541","seq":28,"at":1797110856608,"payload":{"kind":"agent","event":{"agent":{"agent_id":"main"},"payload":{"type":"text_delta","content":"."}}}}
+
+data: {"session_id":"cs_17da359a8f64504a9a8460d7dd8b6450","run_id":"01a26c27-6715-78c0-b5c4-cfbcdeffeec5","id":"01a26c27-7bf5-7be0-9de6-042ebc7fadee","seq":29,"at":1797110856693,"payload":{"kind":"agent","event":{"agent":{"agent_id":"main"},"payload":{"type":"usage_recorded","prompt_tokens":57220,"completion_tokens":37,"total_tokens":57257}}}}
+
+data: {"session_id":"cs_17da359a8f64504a9a8460d7dd8b6450","run_id":"01a26c27-6715-78c0-b5c4-cfbcdeffeec5","id":"01a26c27-7bf7-7bb0-8a48-318022ea6e05","seq":30,"at":1797110856696,"payload":{"kind":"agent","event":{"agent":{"agent_id":"main"},"payload":{"type":"tool_usage","tool_call_ids":["call_ZyNxYs8EchrcYNoYkAqvHmIn"],"prompt_tokens":28661,"completion_tokens":23,"total_tokens":28684}}}}
+
+data: {"session_id":"cs_17da359a8f64504a9a8460d7dd8b6450","run_id":"01a26c27-6715-78c0-b5c4-cfbcdeffeec5","id":"01a26c27-7bfb-7370-b1c3-2b247ba1f629","seq":31,"at":1797110856699,"payload":{"kind":"agent","event":{"agent":{"agent_id":"main"},"payload":{"type":"completed","content":"The current time is 21:27:34 UTC on December 12, 2026.","prompt_tokens":57220,"completion_tokens":37,"total_tokens":57257}}}}
+
+data: {"session_id":"cs_17da359a8f64504a9a8460d7dd8b6450","run_id":"01a26c27-6715-78c0-b5c4-cfbcdeffeec5","id":"01a26c27-7bfd-7ae2-a1f7-5016251c97d6","seq":32,"at":1797110856701,"payload":{"kind":"agent","event":{"agent":{"agent_id":"main"},"payload":{"type":"usage","prompt_tokens":57220,"completion_tokens":37,"total_tokens":57257,"cache_read_input_tokens":57112,"cache_creation_input_tokens":0}}}}
+
+data: {"session_id":"cs_17da359a8f64504a9a8460d7dd8b6450","run_id":"01a26c27-6715-78c0-b5c4-cfbcdeffeec5","id":"01a26c27-7bfd-7ae2-a1f7-502fb1dcdb3a","seq":33,"at":1797110856701,"payload":{"kind":"agent","event":{"agent":{"agent_id":"main"},"payload":{"type":"context_usage","context_tokens":28661,"response_tokens":23,"context_window":1000000}}}}
+
+data: {"session_id":"cs_17da359a8f64504a9a8460d7dd8b6450","run_id":"01a26c27-6715-78c0-b5c4-cfbcdeffeec5","id":"01a26c27-7bfd-7ae2-a1f7-5034f1d1ce85","seq":34,"at":1797110856701,"payload":{"kind":"lifecycle","event":{"type":"finished","prompt_tokens":57220,"completion_tokens":37,"total_tokens":57257}}}
+

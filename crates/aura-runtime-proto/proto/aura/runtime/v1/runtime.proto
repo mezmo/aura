@@ -1,0 +1,1193 @@
+// The contract for the AURA runtime API, served with Connect.
+// Draft: names and numbers are not final.
+//
+// A field that AURA may leave out is `optional`, or a message, so a reader
+// tells "not sent" from zero or empty: every `Option` in the events AURA
+// journals (`aura-events`) is one here. A list that may be left out, apart
+// from an empty one, is a message holding the list.
+syntax = "proto3";
+
+package aura.runtime.v1;
+
+import "google/protobuf/struct.proto";
+
+// The calls of the minimal SDK.
+//
+// Request headers are call metadata on every transport. Headers the contract
+// reads:
+//
+// - `x-aura-contract-version`: the contract version the client was generated
+//   from, on every call. AURA sends an event kind newer than that version as
+//   `unknown`, with the event's JSON, and a run status newer than it as the
+//   nearest status that version has: `QUEUED`, from version 2, as
+//   `PREPARING`. An `accepted` event's history message that names its
+//   author is `{"author", "message"}` from version 3; to an older version
+//   it is the message alone, as that version's history holds it.
+//   `observers_reset` is from version 4, and so are the runtime event kinds
+//   `session_journal_stalled` and `start_refused`.
+// - `x-aura-metadata`: a run's labels on StartRun, `key:value` pairs joined
+//   by commas.
+// - `x-aura-webhook`: on StartRun, a URL and the event type names to POST
+//   there, for example `https://example.com/hook; events=finished,failed`.
+//   It is read as `POST /aura/runs` reads it: at most 8 webhooks, in a
+//   header each or joined by commas, each to an origin the server's
+//   `AURA_WEBHOOK_ALLOWLIST` matches. A webhook refused is
+//   `invalid_request_error`, checked after the idempotency key and before
+//   the request's fields, in words that never hold a URL, and the start
+//   starts nothing. The run's `accepted` event names its webhooks.
+//   Each POST body is one event as the runtime API's
+//   `GET /aura/runs/{id}/events` sends it, `id` and `seq` included, as
+//   `application/json`: the JSON of the journal's event, not this
+//   contract's SessionEvent in proto3 JSON.
+// - `x-aura-claim-token`: the token a session's claim is held with, a UUID
+//   in its hyphenated form (8-4-4-4-12 hex digits, in either case), of any
+//   version. On FollowSession with `claim`, the claim is taken or joined
+//   with it. On StartRun, it lets the start go ahead on a session whose
+//   claim it holds; on a session nobody claims, the start goes as it does
+//   without one and takes no claim. Which calls read it:
+//   - StartRun and FollowSession read it, and refuse a token that is not
+//     a hyphenated UUID before anything but the contract version is
+//     checked, since the version says what every other header means;
+//   - FollowRun refuses any token, since reading a run claims nothing;
+//   - every other call ignores it.
+// - `idempotency-key`: on StartRun, a key the client gives the start so it
+//   can send the start again: 1 to 255 characters, each from `!` to `~`
+//   (0x21 to 0x7E). A start whose key AURA holds a run for starts nothing
+//   and answers with that run, whether it is queued, running or ended. AURA
+//   keeps a key as long as it keeps its run's summary, and never sends it to
+//   a client. A key that is malformed, or sent twice, is refused after the
+//   claim token and before the request's fields. Every other call ignores
+//   it.
+//
+// Response headers the contract sets:
+//
+// - `x-aura-claim-token`: on a FollowSession whose claim is granted, the
+//   claim's token: the one the call sent, or a new random one (a version 4
+//   UUID) AURA makes when it sent none. A follow that only collects gets
+//   none.
+//
+// Every refusal carries one ErrorDetail as its error detail. Its `type` is
+// the word the HTTP routes put in the OpenAI error envelope, or a finer word
+// where the HTTP routes tell two refusals apart only by their message. The
+// table goes by the envelope's word, whatever HTTP status carries it:
+//
+// | Envelope type word (HTTP status)       | Refusal                                              | Code                | ErrorDetail.type        |
+// |----------------------------------------|------------------------------------------------------|---------------------|-------------------------|
+// | `session_busy` (409)                   | the session has a live run                           | FAILED_PRECONDITION | `session_busy`          |
+// | `session_claimed` (409)                | the session has a claimant                           | FAILED_PRECONDITION | `session_claimed`       |
+// | `invalid_request_error` (400)          | the session's newest run is another agent's, on a start that asked for the same agent | FAILED_PRECONDITION | `agent_mismatch` |
+// | `invalid_request_error` (400)          | no loaded agent has the given name                   | INVALID_ARGUMENT    | `agent_not_found`       |
+// | `client_tools_not_taken` (400)         | a start offers client tools to an agent that takes none | INVALID_ARGUMENT | `client_tools_not_taken` |
+// | `invalid_request_error` (any other 4xx)| the route's own checks, a malformed run or decision id among them, and body rejections such as 413 and 415 | INVALID_ARGUMENT | `invalid_request_error` |
+// | `not_found` (404)                      | no such run or session, or no approval with the given decision id that the run waits on | NOT_FOUND | `not_found` |
+// | `service_unavailable` (503)            | shutting down, or the store refuses for now          | UNAVAILABLE         | `service_unavailable`   |
+// | `internal_error` (500)                 | anything else AURA failed at                         | INTERNAL            | `internal_error`        |
+service RuntimeService {
+  // Starts a run and answers once its `accepted` event is journaled, or
+  // answers with the run an earlier start with the same `idempotency-key`
+  // started. A start on a session with a run going or waiting is refused as
+  // `session_busy` unless it asks to queue.
+  rpc StartRun(StartRunRequest) returns (StartRunResponse);
+  // Streams a run's events to its ending.
+  rpc FollowRun(FollowRunRequest) returns (stream FollowRunResponse);
+  // Streams a session's events, across its runs, from a position, attached
+  // to the session as an observer that collects or claims. It mirrors
+  // `GET /aura/sessions/{id}/events`. Refusals, checked in this order:
+  //
+  // - an `x-aura-claim-token` that is not a hyphenated UUID:
+  //   INVALID_ARGUMENT `invalid_request_error`,
+  // - an event type filter that does not parse (see FollowRunRequest):
+  //   INVALID_ARGUMENT `invalid_request_error`,
+  // - an `x-aura-claim-token` without `claim`, which has nothing to claim:
+  //   INVALID_ARGUMENT `invalid_request_error`,
+  // - a session with no run: NOT_FOUND `not_found`,
+  // - with `claim`, a claim held with another token: FAILED_PRECONDITION
+  //   `session_claimed`.
+  rpc FollowSession(FollowSessionRequest) returns (stream FollowSessionResponse);
+  // Stops a run.
+  rpc CancelRun(CancelRunRequest) returns (CancelRunResponse);
+  // Answers an approval a run waits on, as
+  // `POST /v1/approvals/{decision_id}` does: an allowed call runs, and a
+  // denied one does not, the model reading the denial and its reason as
+  // the call's error, and the run goes on. It takes no claim token.
+  // Refusals, checked in this order:
+  //
+  // - a `run_id` or `decision_id` that is not a UUID, or no answer:
+  //   INVALID_ARGUMENT `invalid_request_error`,
+  // - no such run: NOT_FOUND `not_found`,
+  // - no approval with that decision id that the run waits on, such as
+  //   one already answered or timed out, or another run's: NOT_FOUND
+  //   `not_found`.
+  rpc AnswerApproval(AnswerApprovalRequest) returns (AnswerApprovalResponse);
+  // Streams every session's lifecycle events from the moment it opens.
+  rpc WatchSessions(WatchSessionsRequest) returns (stream WatchSessionsResponse);
+  // Streams every run's events across sessions from the moment it opens,
+  // as `GET /aura/runs` does when asked for `text/event-stream`. A reader
+  // that falls behind gets one `resync` with how many events it missed,
+  // and goes on. An event type filter, an agent or a session that does not
+  // parse is INVALID_ARGUMENT `invalid_request_error`, refused before the
+  // watch opens.
+  rpc WatchRuns(WatchRunsRequest) returns (stream WatchRunsResponse);
+  // Streams what the runtime tells an operator from the moment it opens, as
+  // `GET /aura/runtime` does: events no session's journal records, such as
+  // a journal that keeps refusing an event its session owes it, or a start
+  // refused before its run was admitted. It replays nothing and reads no
+  // store, so it goes on while the store fails. A reader that falls behind
+  // gets one `resync` with how many events it missed, and goes on. An
+  // event type filter that does not parse is INVALID_ARGUMENT
+  // `invalid_request_error`, refused before the watch opens.
+  rpc WatchRuntime(WatchRuntimeRequest) returns (stream WatchRuntimeResponse);
+  // Lists a page of run summaries.
+  rpc ListRuns(ListRunsRequest) returns (ListRunsResponse);
+}
+
+// The error detail of every refusal: the word that names the refusal. The
+// table on RuntimeService lists each word.
+message ErrorDetail {
+  string type = 1;
+}
+
+// ---------------------------------------------------------------- requests
+
+message StartRunRequest {
+  repeated ChatMessage messages = 1;
+  // The loaded agent's alias, or its name when it has none.
+  optional string agent = 2;
+  // A session id or any name.
+  optional string session_id = 3;
+  optional uint32 timeout_secs = 4;
+  bool fail_on_agent_mismatch = 5;
+  StartLivenessPolicy liveness_policy = 6;
+  // Text added after the agent's own system prompt for this run, and to
+  // every worker's preamble under orchestration: not blank, and at most
+  // 32 KiB (32768 bytes) of UTF-8. Anything else is an invalid request.
+  optional string instructions = 7;
+  // MCP servers this run may use beside the agent's own, at most 8, no name
+  // twice. AURA connects them for this run alone and closes them when it
+  // ends. A start naming any is an invalid request, and nothing is dialled,
+  // unless each one's URL matches the agent's `mcp_server_allowlist` and
+  // none has the name of one of the agent's own servers.
+  repeated McpServer mcp_servers = 8;
+  // What the start does on a session with a run going or waiting.
+  StartWhenBusy when_busy = 9;
+  // Tools the client offers the run and runs itself, no name twice. A run
+  // that calls one ends `finished`, with the call as its `tool_requested`
+  // event, and the client sends the result in the next start's `messages`.
+  // A start that offers any to an agent whose config does not set
+  // `[agent].enable_client_tools = true`, or to an orchestrated agent, is
+  // refused as `client_tools_not_taken`, and starts nothing.
+  repeated ClientTool client_tools = 10;
+  // Where the run's history comes from. With `HISTORY_SOURCE_SESSION`,
+  // `messages` is exactly one user message, which may name its author, and
+  // anything else is an invalid request that starts nothing.
+  HistorySource history = 11;
+}
+
+// Where a run's history comes from. Unset is `SUPPLIED`.
+enum HistorySource {
+  HISTORY_SOURCE_UNSPECIFIED = 0;
+  // The start's `messages`: the whole conversation, ending with the prompt.
+  HISTORY_SOURCE_SUPPLIED = 1;
+  // The session's journal, read when the run starts: each earlier run's
+  // prompt, by its author, and its answer, after the history of the newest
+  // run that supplied its own.
+  HISTORY_SOURCE_SESSION = 2;
+}
+
+// A tool the client offers a run and runs itself, as an OpenAI function tool
+// describes one. A blank name is an invalid request.
+message ClientTool {
+  string name = 1;
+  string description = 2;
+  // The JSON Schema of the tool's arguments. Absent is `{}`.
+  google.protobuf.Struct parameters = 3;
+}
+
+// What a start does on a session with a run going or waiting. Unset is
+// `REFUSE`.
+enum StartWhenBusy {
+  START_WHEN_BUSY_UNSPECIFIED = 0;
+  // Refused as `session_busy`.
+  START_WHEN_BUSY_REFUSE = 1;
+  // Accepted, and queued behind the session's runs: it reads `QUEUED` and
+  // starts once the runs ahead of it have ended, oldest first. A start on a
+  // chat's lane cannot queue, and is an invalid request.
+  START_WHEN_BUSY_QUEUE = 2;
+}
+
+// An MCP server named on a start, for that run only. A server that breaks
+// a rule below is an invalid request whose words never hold a header's
+// value.
+message McpServer {
+  // The namespace of the server's tools on this run: 1 to 64 of ASCII
+  // letters, digits, `_` and `-`.
+  string name = 1;
+  // An `http` or `https` URL with a host and no user or password.
+  string url = 2;
+  // Headers sent on every call to the server, each name once whatever its
+  // case, each value one HTTP takes. Secret: never journaled, never in an
+  // event or a refusal.
+  map<string, string> headers = 3;
+  // The tool names the run may call, none blank. Empty means every tool the
+  // server lists.
+  repeated string tools = 4;
+}
+
+// An MCP server a start connected for its run alone, as the run's
+// `accepted` records it: never its headers.
+message McpServerOfRun {
+  string name = 1;
+  string url = 2;
+  // The tool names the run may call. Empty means every tool the server lists.
+  repeated string tools = 3;
+}
+
+message StartRunResponse {
+  Run run = 1;
+  // The run is the one an earlier start with the same `idempotency-key`
+  // started, and this start started nothing. The HTTP route answers 200
+  // for it and 202 for a run the start started.
+  bool found_by_key = 2;
+}
+
+// An event type filter, on FollowRunRequest, FollowSessionRequest and
+// WatchRunsRequest, as `types` and `skip_types` are on the HTTP events
+// routes and on `GET /aura/runs`'s stream:
+//
+// - `include_types` sends only the events of the types it names, and
+//   `skip_types` every event but those. A name is an event's `type`, such
+//   as `text_delta`, `reasoning` or `finished`. Both empty sends every
+//   event.
+// - Both given, or a name that is not an event type AURA knows, names in
+//   another case included, is INVALID_ARGUMENT `invalid_request_error`,
+//   refused before the call has any effect, such as FollowSession's
+//   attach.
+// - Sent whatever the filter: a run's ending, an event whose type AURA
+//   cannot read, a gap, `stream_closing` and heartbeats. A filtered reader
+//   sees a run end, learns what it missed, and knows where to resume.
+// - A filtered stream skips the sequence numbers of the events it holds
+//   back. Only a `gap` item means events were missed, never a jump in
+//   `seq`. A gap's `after` and `stream_closing`'s `resume_after` name the
+//   last event sent, and a follow that resumes after it sends no gap for
+//   the events held back.
+message FollowRunRequest {
+  string run_id = 1;
+  // Resume after this event. Id and seq travel together.
+  optional EventRef after = 2;
+  // The event types to send. Empty means every type.
+  repeated string include_types = 3;
+  // The event types not to send. Empty means none.
+  repeated string skip_types = 4;
+}
+
+message FollowRunResponse {
+  oneof item {
+    SessionEvent event = 1;
+    Gap gap = 2;
+    StreamClosing closing = 3;
+    Heartbeat heartbeat = 4;
+  }
+}
+
+message FollowSessionRequest {
+  // A session id: `cs_` or `cl_`, then 32 lowercase hex digits.
+  string session_id = 1;
+  // Resume after this event. Id and seq travel together.
+  optional EventRef after = 2;
+  // Claim the session, with the call's `x-aura-claim-token`.
+  bool claim = 3;
+  // Whether the observer can answer a prompt.
+  bool presence = 4;
+  // The event types to send, as on FollowRunRequest. Empty means every
+  // type.
+  repeated string include_types = 5;
+  // The event types not to send, as on FollowRunRequest. Empty means none.
+  repeated string skip_types = 6;
+}
+
+// The items of FollowRunResponse, on a session's stream.
+message FollowSessionResponse {
+  oneof item {
+    SessionEvent event = 1;
+    Gap gap = 2;
+    StreamClosing closing = 3;
+    Heartbeat heartbeat = 4;
+  }
+}
+
+message CancelRunRequest {
+  string run_id = 1;
+  optional string reason = 2;
+}
+
+message CancelRunResponse {
+  Run run = 1;
+  CancelOutcome outcome = 2;
+}
+
+// What a cancel did. The HTTP route answers 202 for the first and 200 for
+// the second.
+enum CancelOutcome {
+  CANCEL_OUTCOME_UNSPECIFIED = 0;
+  // The cancel stopped the run.
+  CANCEL_OUTCOME_STOPPING = 1;
+  // The run had ended before the cancel.
+  CANCEL_OUTCOME_ALREADY_ENDED = 2;
+}
+
+message AnswerApprovalRequest {
+  string run_id = 1;
+  // The `decision_id` of the run's `approval_pending` event.
+  string decision_id = 2;
+  oneof answer {
+    AllowCall allow = 3;
+    DenyCall deny = 4;
+  }
+}
+
+// The answer that runs the call an approval holds.
+message AllowCall {}
+
+// The answer that does not run the call an approval holds.
+message DenyCall {
+  // Why the call is denied, which the model reads with the denial.
+  optional string reason = 1;
+}
+
+message AnswerApprovalResponse {}
+
+message WatchSessionsRequest {}
+
+message WatchSessionsResponse {
+  oneof item {
+    SessionChange change = 1;
+    Resync resync = 2;
+    StreamClosing closing = 3;
+    Heartbeat heartbeat = 4;
+    SessionsSnapshot sessions = 5;
+  }
+}
+
+message WatchRunsRequest {
+  // The event types to send. Empty means every type.
+  repeated string include_types = 1;
+  // Only runs of this agent: the loaded agent's alias, or its name when it
+  // has none. Blank is INVALID_ARGUMENT `invalid_request_error`.
+  optional string agent = 2;
+  // Only runs on this session, by its id as a run's `session_id` holds it.
+  // Blank, or longer than 255 characters, is INVALID_ARGUMENT
+  // `invalid_request_error`.
+  optional string session_id = 3;
+  // The event types not to send. Empty means none.
+  repeated string skip_types = 4;
+}
+
+message WatchRunsResponse {
+  oneof item {
+    SessionEvent event = 1;
+    Resync resync = 2;
+    StreamClosing closing = 3;
+    Heartbeat heartbeat = 4;
+  }
+}
+
+// A runtime event type filter, as `types` and `skip_types` are on
+// `GET /aura/runtime`:
+//
+// - `include_types` sends only the events of the types it names, and
+//   `skip_types` every event but those. A name is a runtime event's `type`:
+//   `session_journal_stalled` or `start_refused`. Both empty sends every
+//   event.
+// - Both given, or a name that is not a runtime event type AURA knows, is
+//   INVALID_ARGUMENT `invalid_request_error`.
+// - Sent whatever the filter: `resync`, `stream_closing` and heartbeats.
+message WatchRuntimeRequest {
+  // The runtime event types to send. Empty means every type.
+  repeated string include_types = 1;
+  // The runtime event types not to send. Empty means none.
+  repeated string skip_types = 2;
+}
+
+message WatchRuntimeResponse {
+  oneof item {
+    RuntimeEvent event = 1;
+    Resync resync = 2;
+    StreamClosing closing = 3;
+    Heartbeat heartbeat = 4;
+  }
+}
+
+// One event of what the runtime tells an operator. AURA sends a kind newer
+// than the client's contract version as `unknown`, with its type name and
+// the event's JSON as `GET /aura/runtime` sends it.
+message RuntimeEvent {
+  // The event's wire type name, such as `start_refused`. Always set.
+  string type = 1;
+  oneof kind {
+    SessionJournalStalled session_journal_stalled = 10;
+    StartRefused start_refused = 11;
+    // A runtime event kind this contract does not know yet.
+    UnknownEvent unknown = 99;
+  }
+}
+
+// The journal store refused, again, an event a session owes its journal.
+// AURA sends one for each refused try from the event's fifth, and the
+// event landing on the session's stream with this id says the journal
+// goes on. It holds no payload and no store error; AURA logs the error.
+message SessionJournalStalled {
+  string session_id = 1;
+  optional string run_id = 2;
+  // The id of the event the store refused.
+  string event_id = 3;
+  // The wire type of the event the store refused, such as
+  // `observer_detached`.
+  optional string event_type = 4;
+  // The try's number among the event's tries, from 1.
+  uint32 attempt = 5;
+  // The kind of the store's refusal: `backend_unavailable`, `invalid_url`,
+  // `connect`, `connect_timeout`, `request`, `recoverable`, `decode` or
+  // `conflict`.
+  string refusal_class = 6;
+}
+
+// A start refused before its run was admitted. It holds no request body,
+// no message and no secret.
+message StartRefused {
+  // Where the start came in: `runs_api` (`POST /aura/runs`),
+  // `chat_completions` (a chat completion on the runtime path) or
+  // `runtime_service` (StartRun on this contract).
+  string ingress = 1;
+  // The runtime session the start named.
+  optional string session_id = 2;
+  // The agent the start named: on a chat completion, the model it named.
+  optional string agent = 3;
+  // Why it was refused: `invalid_request`, `agent_not_found`,
+  // `agent_required`, `session_busy`, `session_claimed`, `agent_mismatch`,
+  // `client_tools_not_taken`, `mcp_server_not_allowed`,
+  // `liveness_policy_unsupported`, `shutting_down`, `store_unavailable` or
+  // `internal_error`.
+  string reason = 4;
+  // The HTTP status number the refusal was answered with, such as 409 for
+  // `session_busy`. A StartRun refusal has the number `POST /aura/runs`
+  // answers the same refusal with.
+  uint32 status = 5;
+}
+
+message ListRunsRequest {
+  optional string session_id = 1;
+  optional string agent = 2;
+  optional RunStatus status = 3;
+  // Only runs whose metadata holds every pair given. Each value is a list of
+  // `key:value` pairs joined by commas, read as `x-aura-metadata` is read.
+  repeated string metadata = 4;
+  optional uint32 limit = 5;
+  // The previous page's `next_cursor`.
+  optional string cursor = 6;
+}
+
+message ListRunsResponse {
+  repeated Run runs = 1;
+  optional string next_cursor = 2;
+}
+
+message SessionChange {
+  SessionEvent event = 1;
+  // Absent for a session with no run.
+  Session session = 2;
+  // Absent for an event with no run id.
+  optional Run run = 3;
+}
+
+// Every session AURA holds, with each session's newest run. The session
+// watch sends one first, and one again after each `resync`.
+message SessionsSnapshot {
+  repeated Session sessions = 1;
+  repeated Run runs = 2;
+}
+
+// A sign the stream is alive, sent every 15s, the first one at once.
+message Heartbeat {}
+
+message Resync {
+  uint64 missed_events = 1;
+}
+
+message Gap {
+  optional EventRef after = 1;
+}
+
+message StreamClosing {
+  StreamClosingReason reason = 1;
+  optional EventRef resume_after = 2;
+}
+
+enum StreamClosingReason {
+  STREAM_CLOSING_REASON_UNSPECIFIED = 0;
+  STREAM_CLOSING_REASON_SERVER_SHUTTING_DOWN = 1;
+  STREAM_CLOSING_REASON_STORE_UNAVAILABLE = 2;
+}
+
+// ---------------------------------------------------------------- summaries
+
+message ChatMessage {
+  ChatRole role = 1;
+  // The message's text, or on a tool message the tool's result. Empty text
+  // is a result like any other; a tool message with no content is an
+  // invalid request.
+  optional string content = 2;
+  // Who wrote the message, as OpenAI's `name` names them: 1 to 64
+  // characters, not blank, with no control character or line break. Only a
+  // user's message names one; a name on any other message, or one that
+  // breaks these rules, is an invalid request. AURA puts it before the
+  // message's text, as `<name>: <text>`, where it builds the model's
+  // messages. A tool message's `name` is its tool's, and AURA does not read
+  // it.
+  optional string name = 3;
+  // An assistant's calls of tools the client runs.
+  repeated ChatToolCall tool_calls = 4;
+  // On a tool message, the id of the call it answers, which an assistant
+  // message before it makes. A tool message with none, or with an id no
+  // earlier assistant message calls, is an invalid request.
+  optional string tool_call_id = 5;
+}
+
+// A call an assistant's message makes of a tool the client runs, as OpenAI's
+// `tool_calls` hold one.
+message ChatToolCall {
+  string id = 1;
+  // The tool's name.
+  string name = 2;
+  // The call's arguments as JSON text, as the model wrote them.
+  string arguments = 3;
+}
+
+// A start that offers no client tools drops tool messages and an assistant's
+// tool calls from its history, and only a start that offers some may end
+// with a tool message, whose prompt is then the last user message.
+enum ChatRole {
+  CHAT_ROLE_UNSPECIFIED = 0;
+  CHAT_ROLE_SYSTEM = 1;
+  CHAT_ROLE_USER = 2;
+  CHAT_ROLE_ASSISTANT = 3;
+  CHAT_ROLE_TOOL = 4;
+}
+
+// The liveness policies a start can ask for.
+enum StartLivenessPolicy {
+  START_LIVENESS_POLICY_UNSPECIFIED = 0;
+  START_LIVENESS_POLICY_CANCEL = 1;
+  START_LIVENESS_POLICY_CONTINUE = 2;
+}
+
+// A run's liveness policy, as AURA reports it.
+enum LivenessPolicy {
+  LIVENESS_POLICY_UNSPECIFIED = 0;
+  LIVENESS_POLICY_CANCEL = 1;
+  LIVENESS_POLICY_CONTINUE = 2;
+  LIVENESS_POLICY_PARK = 3;
+}
+
+message Liveness {
+  LivenessPolicy policy = 1;
+  uint64 grace_ms = 2;
+}
+
+message EventRef {
+  string id = 1;
+  uint64 seq = 2;
+}
+
+message Usage {
+  uint64 prompt_tokens = 1;
+  uint64 completion_tokens = 2;
+  uint64 total_tokens = 3;
+}
+
+message Observers {
+  uint32 collecting = 1;
+  uint32 claiming = 2;
+  uint32 present = 3;
+}
+
+enum RunStatus {
+  RUN_STATUS_UNSPECIFIED = 0;
+  RUN_STATUS_PREPARING = 1;
+  RUN_STATUS_RUNNING = 2;
+  RUN_STATUS_STOPPING = 3;
+  RUN_STATUS_FINISHED = 4;
+  RUN_STATUS_CANCELLED = 5;
+  RUN_STATUS_FAILED = 6;
+  RUN_STATUS_PARKED = 7;
+  // Accepted, and waiting for the session's runs ahead of it to end.
+  RUN_STATUS_QUEUED = 8;
+}
+
+message Run {
+  string run_id = 1;
+  string agent = 2;
+  RunStatus status = 3;
+  Liveness liveness = 4;
+  int64 started_at_unix_ms = 5;
+  optional int64 ended_at_unix_ms = 6;
+  Usage usage = 7;
+  EventRef first_event = 8;
+  EventRef latest_event = 9;
+  repeated string pending_approvals = 10;
+  string session_id = 11;
+  optional string client_session_id = 12;
+  Observers observers = 13;
+  // The run's labels, from its start's `x-aura-metadata`.
+  map<string, string> metadata = 14;
+  // Where a parked run can be resumed from.
+  optional string checkpoint = 15;
+}
+
+enum SessionState {
+  SESSION_STATE_UNSPECIFIED = 0;
+  // Not sent: every session AURA lists has a run.
+  SESSION_STATE_IDLE = 1;
+  SESSION_STATE_PREPARING = 2;
+  SESSION_STATE_RUNNING = 3;
+  SESSION_STATE_STOPPING = 4;
+  SESSION_STATE_DONE = 5;
+  // A run waits on people to answer approvals.
+  SESSION_STATE_BLOCKED = 6;
+  // The newest run parked, and can be resumed.
+  SESSION_STATE_PARKED = 7;
+}
+
+message Session {
+  string session_id = 1;
+  optional string client_session_id = 2;
+  string agent = 3;
+  SessionState state = 4;
+  optional string current_run = 5;
+  optional string last_run = 6;
+  EventRef latest_event = 7;
+  Observers observers = 8;
+  // The approvals a blocked session waits on.
+  repeated string blocked_on_decisions = 9;
+}
+
+// ---------------------------------------------------------------- events
+
+// One event on a session's stream.
+message SessionEvent {
+  string session_id = 1;
+  optional string run_id = 2;
+  string id = 3;
+  uint64 seq = 4;
+  int64 at_unix_ms = 5;
+  oneof payload {
+    AgentEvent agent = 10;
+    LifecycleEvent lifecycle = 11;
+    // A payload kind this contract does not know yet.
+    UnknownEvent unknown = 12;
+  }
+}
+
+// An event kind newer than this contract: its type name and the event's JSON,
+// exactly as the HTTP stream sends it.
+message UnknownEvent {
+  string type = 1;
+  string json = 2;
+}
+
+message AgentEvent {
+  // `main` for a single agent; `coordinator` or a worker's name under orchestration.
+  string agent_id = 1;
+  // The event's wire type name, such as `text_delta`. Always set.
+  string type = 2;
+  // The sending agent's name for people.
+  optional string agent_name = 3;
+  // The agent above the sending one, under orchestration.
+  optional string parent_agent_id = 4;
+  oneof kind {
+    SessionInfo session_info = 10;
+    McpStatus mcp_status = 11;
+    ToolRequested tool_requested = 12;
+    ToolStart tool_start = 13;
+    ToolComplete tool_complete = 14;
+    UsageRecorded usage_recorded = 15;
+    TextDelta text_delta = 16;
+    Reasoning reasoning = 17;
+    ToolUsage tool_usage = 18;
+    Completed completed = 19;
+    UsageReading usage = 20;
+    ContextUsage context_usage = 21;
+    ScratchpadUsage scratchpad_usage = 22;
+    PlanCreated plan_created = 23;
+    TaskStarted task_started = 24;
+    TaskCompleted task_completed = 25;
+    Synthesizing synthesizing = 26;
+    DirectAnswer direct_answer = 27;
+    IterationComplete iteration_complete = 28;
+    SkillsRehydrated skills_rehydrated = 29;
+    ToolProgress tool_progress = 30;
+    WorkerPhase worker_phase = 31;
+    ApprovalRequested approval_requested = 32;
+    ApprovalPending approval_pending = 33;
+    ApprovalCompleted approval_completed = 34;
+    ClarificationNeeded clarification_needed = 35;
+    TaskBlocked task_blocked = 36;
+    RunParked run_parked = 37;
+    ReplanStarted replan_started = 38;
+    UnknownEvent unknown = 99;
+  }
+}
+
+message SessionInfo {
+  string model = 1;
+  optional uint64 model_context_limit = 2;
+}
+
+message McpServerStatus {
+  string server_name = 1;
+  string transport = 2;
+  string status = 3;
+  uint32 tools_count = 4;
+  // Why the server failed to connect.
+  optional string reason = 5;
+}
+
+message McpStatus {
+  repeated McpServerStatus servers = 1;
+}
+
+message SkillsRehydrated {
+  // One label for each skill call put back into the conversation.
+  repeated string skills = 1;
+}
+
+// An MCP progress token: a number or text.
+message ProgressToken {
+  oneof value {
+    int64 number = 1;
+    string text = 2;
+  }
+}
+
+message ToolRequested {
+  string tool_call_id = 1;
+  string tool_name = 2;
+  google.protobuf.Struct arguments = 3;
+  // The arguments' text as the model sent it, when it is not JSON.
+  optional string unparsed_arguments = 4;
+}
+
+message ToolStart {
+  string tool_call_id = 1;
+  string tool_name = 2;
+  optional ProgressToken progress_token = 3;
+  optional google.protobuf.Struct arguments = 4;
+  optional uint32 task_id = 5;
+}
+
+message ToolComplete {
+  string tool_call_id = 1;
+  string tool_name = 2;
+  uint64 duration_ms = 3;
+  // `success` or `failure`.
+  string outcome = 4;
+  // The tool's output, on success.
+  optional string result = 5;
+  // `text` or `json`, on success.
+  optional string format = 6;
+  optional uint32 task_id = 7;
+  // The tool's error, on failure.
+  optional string error = 8;
+}
+
+message ToolProgress {
+  ProgressToken progress_token = 1;
+  double current = 2;
+  optional double total = 3;
+  optional string message = 4;
+}
+
+message WorkerPhase {
+  enum Phase {
+    PHASE_UNSPECIFIED = 0;
+    PHASE_PLANNING = 1;
+    PHASE_EXECUTING = 2;
+    PHASE_ANALYZING = 3;
+  }
+  Phase phase = 1;
+  optional uint32 task_id = 2;
+}
+
+message UsageRecorded {
+  Usage usage = 1;
+}
+
+message TextDelta {
+  string content = 1;
+}
+
+message Reasoning {
+  string content = 1;
+  optional uint32 task_id = 2;
+}
+
+message ToolUsage {
+  repeated string tool_call_ids = 1;
+  Usage usage = 2;
+}
+
+message Completed {
+  string content = 1;
+  Usage usage = 2;
+}
+
+message UsageReading {
+  Usage usage = 1;
+  optional uint64 cache_read_input_tokens = 2;
+  optional uint64 cache_creation_input_tokens = 3;
+}
+
+message ContextUsage {
+  uint64 context_tokens = 1;
+  uint64 response_tokens = 2;
+  optional uint64 context_window = 3;
+}
+
+message ScratchpadUsage {
+  uint64 tokens_intercepted = 1;
+  uint64 tokens_extracted = 2;
+}
+
+// Why an approval was asked for.
+message ApprovalOrigin {
+  oneof kind {
+    ConfigGateOrigin config_gate = 1;
+    AgentRequestOrigin agent_requested = 2;
+  }
+}
+
+// A `[hitl]` pattern in the agent's config matched the tool.
+message ConfigGateOrigin {
+  string matched_pattern = 1;
+  string agent_name = 2;
+}
+
+// The agent asked for approval itself.
+message AgentRequestOrigin {
+  string reason = 1;
+  string agent_name = 2;
+}
+
+// Which agent asks for an approval.
+message ApprovalScope {
+  oneof kind {
+    SingleAgentScope single = 1;
+    WorkerScope worker = 2;
+    CoordinatorScope coordinator = 3;
+  }
+}
+
+message SingleAgentScope {
+  optional string session_id = 1;
+}
+
+message WorkerScope {
+  string run_id = 1;
+  uint32 task_id = 2;
+  optional string worker = 3;
+  optional string session_id = 4;
+}
+
+message CoordinatorScope {
+  string run_id = 1;
+}
+
+message ApprovalRequested {
+  string decision_id = 1;
+  string tool_name = 2;
+  // The MCP server the tool came from.
+  optional string tool_namespace = 3;
+  ApprovalOrigin origin = 4;
+  ApprovalScope scope = 5;
+}
+
+message ApprovalPending {
+  string decision_id = 1;
+  string tool_name = 2;
+  // The MCP server the tool came from.
+  optional string tool_namespace = 3;
+  google.protobuf.Struct arguments = 4;
+  ApprovalOrigin origin = 5;
+  ApprovalScope scope = 6;
+  // RFC 3339 time the approval expires at.
+  string expires_at = 7;
+}
+
+// How an approval ended.
+message ApprovalOutcome {
+  oneof kind {
+    ApprovalApproved approved = 1;
+    ApprovalDenied denied = 2;
+    ApprovalTimedOut timed_out = 3;
+    ApprovalCancelled cancelled = 4;
+    ApprovalErrored errored = 5;
+  }
+}
+
+message ApprovalApproved {}
+
+message ApprovalDenied {
+  optional string reason = 1;
+}
+
+message ApprovalTimedOut {
+  uint64 waited_ms = 1;
+}
+
+message ApprovalCancelled {
+  enum Reason {
+    REASON_UNSPECIFIED = 0;
+    REASON_CLIENT_DISCONNECTED = 1;
+    REASON_SHUTDOWN = 2;
+    REASON_SENDER_DROPPED = 3;
+  }
+  Reason reason = 1;
+}
+
+message ApprovalErrored {
+  string message = 1;
+}
+
+message ApprovalCompleted {
+  string decision_id = 1;
+  ApprovalOutcome outcome = 2;
+  uint64 duration_ms = 3;
+  ApprovalScope scope = 4;
+}
+
+message PlanCreated {
+  string goal = 1;
+  repeated string tasks = 2;
+  string routing_mode = 3;
+  string routing_rationale = 4;
+  string planning_response = 5;
+}
+
+message TaskStarted {
+  uint32 task_id = 1;
+  string description = 2;
+  string orchestrator_id = 3;
+}
+
+message TaskCompleted {
+  uint32 task_id = 1;
+  uint64 duration_ms = 2;
+  string orchestrator_id = 3;
+  // `success` or `failure`.
+  string outcome = 4;
+  // The task's output, on success.
+  optional string result = 5;
+  // The task's error, on failure.
+  optional string error = 6;
+  // `text` or `json`, on success.
+  optional string format = 7;
+}
+
+message TaskBlocked {
+  uint32 task_id = 1;
+  string tool_call_id = 2;
+  string decision_id = 3;
+  string tool_name = 4;
+  string orchestrator_id = 5;
+}
+
+message RunParked {
+  string run_id = 1;
+  repeated string decision_ids = 2;
+  // RFC 3339 time the parked run expires at.
+  string expires_at = 3;
+  uint32 iteration = 4;
+}
+
+// The answers a clarifying question offers.
+message ClarificationOptions {
+  repeated string options = 1;
+}
+
+message ClarificationNeeded {
+  string question = 1;
+  optional ClarificationOptions options = 2;
+  string routing_rationale = 3;
+}
+
+message Synthesizing {
+  uint32 iteration = 1;
+}
+
+message DirectAnswer {
+  string response = 1;
+  string routing_rationale = 2;
+}
+
+message IterationTimings {
+  uint64 planning_ms = 1;
+  uint64 execution_ms = 2;
+  uint64 task_compute_ms = 3;
+  uint64 tool_ms = 4;
+}
+
+message IterationComplete {
+  uint32 iteration = 1;
+  bool will_replan = 2;
+  string reasoning = 3;
+  repeated string gaps = 4;
+  IterationTimings timings = 5;
+}
+
+message ReplanStarted {
+  uint32 iteration = 1;
+  string trigger = 2;
+}
+
+message LifecycleEvent {
+  // The event's wire type name, such as `finished`. Always set.
+  string type = 1;
+  oneof kind {
+    Accepted accepted = 10;
+    Started started = 11;
+    StopRequested stop_requested = 12;
+    Finished finished = 13;
+    Cancelled cancelled = 14;
+    Failed failed = 15;
+    ObserverAttached observer_attached = 16;
+    ObserverDetached observer_detached = 17;
+    ClaimsExhausted claims_exhausted = 18;
+    LivenessDecided liveness_decided = 19;
+    Parked parked = 20;
+    Queued queued = 21;
+    ObserversReset observers_reset = 22;
+    UnknownEvent unknown = 99;
+  }
+}
+
+// One of a chat's sessions.
+message ChatLane {
+  string chat = 1;
+  uint32 number = 2;
+}
+
+message Accepted {
+  string agent = 1;
+  Liveness liveness = 2;
+  optional ChatLane lane = 3;
+  // The run's labels, from its start's `x-aura-metadata`.
+  map<string, string> metadata = 4;
+  // The prompt the run answers.
+  string prompt = 5;
+  // The conversation before the prompt, as the start gave it: each message
+  // as the JSON object the runtime's model client reads, or, for a message
+  // that names its author, `{"author": <name>, "message": <that object>}`.
+  repeated google.protobuf.Struct history = 6;
+  // Who wrote the prompt, as the start named them.
+  optional string prompt_author = 7;
+  // The run's own instructions, as the start gave them.
+  optional string instructions = 8;
+  // The MCP servers the start connected for this run alone.
+  repeated McpServerOfRun mcp_servers = 9;
+  // The tools the start's client offered the run, which the client runs
+  // itself.
+  repeated ClientTool client_tools = 10;
+  // The webhooks the start named in `x-aura-webhook`.
+  repeated Webhook webhooks = 11;
+  // Where the run's history comes from, unset for one its start supplied,
+  // as the HTTP events routes leave it out. A run whose history comes from
+  // the session has an empty `history`.
+  HistorySource history_source = 12;
+}
+
+// A URL a start asked AURA to post its run's events to, and the types of
+// the events to post there.
+message Webhook {
+  string url = 1;
+  // Event type names, such as `finished`.
+  repeated string events = 2;
+}
+
+// The run waits for the session's runs ahead of it to end.
+message Queued {}
+
+message Started {
+  string agent = 1;
+  string prompt = 2;
+  optional uint64 timeout_ms = 3;
+  Liveness liveness = 4;
+}
+
+message Observer {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    KIND_COLLECTING = 1;
+    KIND_CLAIMING = 2;
+  }
+  string id = 1;
+  Kind kind = 2;
+  // Whether the observer can answer a prompt.
+  bool presence = 3;
+}
+
+message ObserverAttached {
+  Observer observer = 1;
+}
+
+message ObserverDetached {
+  enum Cause {
+    CAUSE_UNSPECIFIED = 0;
+    CAUSE_RELEASED = 1;
+    CAUSE_EXPIRED = 2;
+    CAUSE_DISPLACED = 3;
+  }
+  Observer observer = 1;
+  Cause because = 2;
+}
+
+message ClaimsExhausted {}
+
+// No observer attached before this event is attached any more. AURA writes
+// it the first time a process opens a session whose journal holds events,
+// before anything else it writes there.
+message ObserversReset {}
+
+message LivenessDecided {
+  LivenessPolicy policy = 1;
+}
+
+// `cause` is `deadline`, `external`, `unclaimed` or `shutdown`.
+message StopRequested {
+  string cause = 1;
+  optional string reason = 2;
+  // How long a `deadline` stop let the run take.
+  optional uint64 deadline_after_ms = 3;
+}
+
+message Parked {
+  string checkpoint = 1;
+  repeated string decision_ids = 2;
+  Usage usage = 3;
+}
+
+message Finished {
+  Usage usage = 1;
+}
+
+// `cause` is `deadline`, `external`, `unclaimed` or `shutdown`.
+message Cancelled {
+  string cause = 1;
+  optional string reason = 2;
+  Usage usage = 3;
+  // How long a `deadline` stop let the run take.
+  optional uint64 deadline_after_ms = 4;
+}
+
+message Failed {
+  string error = 1;
+  Usage usage = 2;
+}
