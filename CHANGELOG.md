@@ -1,5 +1,152 @@
 ## Changelog
 
+## [0.3.1](https://github.com/mezmo/aura/compare/v0.3.0...v0.3.1) (2026-12-15)
+
+
+### Bug Fixes
+
+* **build**: keep sqlite dependencies optional under hakari [0bae8de](https://github.com/mezmo/aura/commit/0bae8decc248681a13f8502e32f2ef4bb7c9a955) - Mike Shearer
+
+* **cli**: draw reasoning taller than the screen whole [d8d14bf](https://github.com/mezmo/aura/commit/d8d14bfdc96cf086eb5f5a0c7dae5101ee69105e) - Justin Gross
+
+* **cli**: echo an auto-submitted prompt once [c04921f](https://github.com/mezmo/aura/commit/c04921f99e94a4640a1dd93dd538c46654cecc03) - Justin Gross
+
+* **cli**: keep the last reasoning row when the answer starts [24e097f](https://github.com/mezmo/aura/commit/24e097f64c98314231b2d7c83dab39b09ed08026) - Justin Gross
+
+* **cli**: read a session onto a blank view before taking it up [1517e6c](https://github.com/mezmo/aura/commit/1517e6c182427932232a9de4b4dda20717ebb5af) - Justin Gross
+
+* **cli**: start a cleared conversation with the starting model [34784d4](https://github.com/mezmo/aura/commit/34784d45f62e7e1284c7edee63858485e32bfcbc) - Justin Gross
+
+* **compose**: publish every port on 127.0.0.1 only [ac49d14](https://github.com/mezmo/aura/commit/ac49d14014b250fc4f48db530a500699b035701e) - Mike Shearer
+
+* **events**: enforce session and sequence invariants in types [a16333f](https://github.com/mezmo/aura/commit/a16333f8db8d7aab0368df07c9cfda1e924ea2a9) - Mike Shearer [#1036](https://github.com/mezmo/aura/issues/1036)
+
+* **hitl**: end the 207 poll wait at the route deadline [7b97e78](https://github.com/mezmo/aura/commit/7b97e78c143429d72401ce398f06a74b135fa980) - Sven Delmas
+
+* **hitl**: name response_type on the unsigned webhook post [a3a6a51](https://github.com/mezmo/aura/commit/a3a6a51f657e5581c051a36153c156651df67099) - Sven Delmas
+
+* **hitl**: recheck a 207 webhook answer by decision id [842e960](https://github.com/mezmo/aura/commit/842e960acf707c608dadb06effa807cb360bbf25) - Sven Delmas
+
+* **make**: run cargo-hakari from a local install or the runner image [f6ac7a5](https://github.com/mezmo/aura/commit/f6ac7a5400ccfe318d17788a4648ca406fe786d4) - Jacob Hull
+
+* **session-store**: enforce the full journal key bound [6c48011](https://github.com/mezmo/aura/commit/6c48011677784b657db214cb89c4a0e8ff878ca8) - Mike Shearer
+
+* **session-store**: read stored epoch stream positions [482054e](https://github.com/mezmo/aura/commit/482054ea7c7b4da39416178c750ec719ef1e2703) - Mike Shearer [#1036](https://github.com/mezmo/aura/issues/1036)
+
+* **sqlite**: upgrade epoch journal and use native paths [5123e4e](https://github.com/mezmo/aura/commit/5123e4e5b350e61e7ff72a39a6a8acb2de05fcb3) - Mike Shearer
+
+
+
+### Chores
+
+* **deps**: use epoch journal beta.2 [b2d6060](https://github.com/mezmo/aura/commit/b2d606097f2c497b09b20516534ae7644f2052c9) - Mike Shearer
+
+* **lint**: deny lossy as casts across the workspace [a6d0d0f](https://github.com/mezmo/aura/commit/a6d0d0f7f3d0087fbebe91fbe1209ab5f37f9e53) - Mike Shearer
+
+
+
+### Code Refactoring
+
+* **aura-events**: share parse_bool and the passthrough marker [46f6b26](https://github.com/mezmo/aura/commit/46f6b26a874391adc66dc39a5589d26a9f41d209) - Justin Gross
+
+* **aura-events**: share the approval decision body [1cb2cf9](https://github.com/mezmo/aura/commit/1cb2cf9a8f75cefd1c461e06ae859b830295d502) - Justin Gross
+
+* **aura-events**: share the chat completions flag's name [f1b12cc](https://github.com/mezmo/aura/commit/f1b12cc49e64749bcf5ef7c6da1e5702075b7930) - Justin Gross
+
+* **aura-events**: share the events stream wire types [4ac4b76](https://github.com/mezmo/aura/commit/4ac4b7628fa879c306d79f7ab4a8d820a65b369c) - Justin Gross
+
+* **cli**: share the aura event dispatch of the chat stream [69ca6a3](https://github.com/mezmo/aura/commit/69ca6a31a53870d75758192529975f29cf6c4c47) - Justin Gross
+
+* **events**: drop the run a start continues [c29d5ec](https://github.com/mezmo/aura/commit/c29d5ecca4438f77c8db5cd0ffd28c1d83dcd848) - Justin Gross
+
+* **journal**: rename the item for a stored event to recorded [7d8d775](https://github.com/mezmo/aura/commit/7d8d7757e2c59aeabf72d555051ffe4f8a78c151) - Justin Gross
+
+* **runtime**: name the step after a run's ending finish_run [827acb4](https://github.com/mezmo/aura/commit/827acb439eb162afdadd17fc62bdc101a5c2b68c) - Justin Gross
+
+* **session-store**: make epoch event identity explicit [abd5dc7](https://github.com/mezmo/aura/commit/abd5dc7abb723ebafd609befc0f9ac2276162818) - Mike Shearer [#1036](https://github.com/mezmo/aura/issues/1036)
+
+
+
+### Documentation
+
+* **hitl**: mark the 207 poll loop as a holdover for true park [e88c2a0](https://github.com/mezmo/aura/commit/e88c2a01677b48a27e912f7dbcb22454e7bd8f5a) - Sven Delmas [mezmo/aura#271](https://github.com/mezmo/aura/issues/271) [mezmo/aura#210](https://github.com/mezmo/aura/issues/210)
+
+* mark sqlite journal adapter as experimental [0f4191d](https://github.com/mezmo/aura/commit/0f4191da59f4ed6a8051123fd3a40c4164c016a8) - Mike Shearer
+
+* **session-store**: correct the sqlite journal design record [d443a29](https://github.com/mezmo/aura/commit/d443a291ac25c66865c145bfaba07014b8a4b200) - Mike Shearer
+
+* **session-store**: describe explicit sqlite memory selection [4bd1cb6](https://github.com/mezmo/aura/commit/4bd1cb6e9df98c565c3a653d1b93537a4ff636b8) - Mike Shearer
+
+* **session-store**: reconcile the filled sqlite journal records [b2bb2df](https://github.com/mezmo/aura/commit/b2bb2df8f87723b40718ec2630c87577847266a2) - Mike Shearer
+
+* **session-store**: reconcile the first-red journal test map [1c49d4d](https://github.com/mezmo/aura/commit/1c49d4d3e6a48056839a89bd7265f383ad18b6fc) - Mike Shearer
+
+* **session-store**: trim sqlite experiment notes and comments [375730a](https://github.com/mezmo/aura/commit/375730ad781ae93dd4322e9ecd86b410a8b7d7e1) - Mike Shearer
+
+
+
+### Features
+
+* **cli**: run http mode over the runtime api [5ce0bcf](https://github.com/mezmo/aura/commit/5ce0bcf855a3b142a17c561aea2b05401560aba2) - Justin Gross
+
+* **events**: give each session event an id the journal store mints [153e58a](https://github.com/mezmo/aura/commit/153e58a7e3924f704e34abb9adb78efd0393e848) - Justin Gross
+
+* **events**: turn a session name into a session id [15db35f](https://github.com/mezmo/aura/commit/15db35f4eb87cdeddadc7769c07e4aa0dc365035) - Justin Gross
+
+* **runtime**: answer every waiter while the journal refuses writes [14243b2](https://github.com/mezmo/aura/commit/14243b270622a325304b8241d79be01a38f8b509) - Justin Gross
+
+* **runtime**: give each chat lane a cl_ session id [ff9cbb1](https://github.com/mezmo/aura/commit/ff9cbb140874c2630467f8e758a0c71d6c8fc72a) - Justin Gross
+
+* **runtime**: list sessions and runs and report a stopping run [c760106](https://github.com/mezmo/aura/commit/c76010637ee24cea5c112b4de831fb88ae1ffb95) - Justin Gross
+
+* **runtime**: make the session journal the system of record for runs [ec29722](https://github.com/mezmo/aura/commit/ec29722bfc02a83236308a5ad5a3b4046549a78b) - Justin Gross
+
+* **runtime**: start a run and wait until it is accepted [599272d](https://github.com/mezmo/aura/commit/599272d94bdbcca61c8f6ae444275dee9fa1a2ce) - Justin Gross
+
+* **runtime**: write a run's ending until the journal takes it [b0e2040](https://github.com/mezmo/aura/commit/b0e2040932e4f0326084512897316705be299f09) - Justin Gross
+
+* **session-store**: implement the sqlite journal operations [101fc53](https://github.com/mezmo/aura/commit/101fc53d08528796fbd049545a5d7c1ccbab4de8) - Mike Shearer
+
+* **session-store**: keep every run that hasn't ended in the run store [5b2989a](https://github.com/mezmo/aura/commit/5b2989a59f50004497bf59ebc75f41bd02939967) - Justin Gross
+
+* **session-store**: lay the sqlite journal type surface [590fb34](https://github.com/mezmo/aura/commit/590fb34a4a430c346773af6e57212372ca7eb9a7) - Mike Shearer
+
+* **session-store**: tell a refusal that can pass from one that cannot [1d080a6](https://github.com/mezmo/aura/commit/1d080a6b68751414ec4e399beb3519f83292890e) - Justin Gross
+
+* **session-store**: version the stored form of a session event [415f698](https://github.com/mezmo/aura/commit/415f698173c99a36f80acee0e03da8cfef3ab763) - Justin Gross
+
+* **session-store**: wire sqlite journals into server configuration [9870a2a](https://github.com/mezmo/aura/commit/9870a2a9fc93096064b20b18d42e68ec9bbb554d) - Mike Shearer
+
+* **web-server**: add routes to see, attach to and cancel runs [3a47174](https://github.com/mezmo/aura/commit/3a471742b9af372d2a01dc1e52ecd943fa8eb8b2) - Justin Gross
+
+* **web-server**: name the run and its session on a streamed chat [5aef9e9](https://github.com/mezmo/aura/commit/5aef9e9791b91bbb7ba818c42fa4c65914e1f3e0) - Justin Gross
+
+* **web-server**: start a run over http with no client attached [1b873bb](https://github.com/mezmo/aura/commit/1b873bb8a339df7af645067dc1814bd3073080cd) - Justin Gross
+
+
+
+### Miscellaneous
+
+* Merge pull request #1026 from mezmo/sync/main-to-nightly [f3b4aaf](https://github.com/mezmo/aura/commit/f3b4aaf34f8fbb59553c25ba9cc559cc6945ddb2) - GitHub [#1026](https://github.com/mezmo/aura/issues/1026)
+
+* Merge pull request #1074 from mezmo/nightly [fc6e7af](https://github.com/mezmo/aura/commit/fc6e7afce91f637074ded91fbdc07ed6ed13aa96) - GitHub [#1074](https://github.com/mezmo/aura/issues/1074)
+
+
+
+### Tests
+
+* **hitl**: split the response_type test into default and kept [e4553df](https://github.com/mezmo/aura/commit/e4553df4bd6961202c23f486fd60a979e3e895d7) - Sven Delmas
+
+* **runtime**: wait for the run to end before starting the next one [4f5dcc4](https://github.com/mezmo/aura/commit/4f5dcc41f31aa73d7708cda1b80af6655a9f76d0) - Justin Gross
+
+* **session-store**: add first-red sqlite journal oracles [4cf9308](https://github.com/mezmo/aura/commit/4cf93082f7f8bdf7b116261840f81bca795c7cfb) - Mike Shearer
+
+* **session-store**: cover sqlite memory and key boundaries [7faf31f](https://github.com/mezmo/aura/commit/7faf31f6d13537fbfbc13ea7002afe33b7c87cf4) - Mike Shearer
+
+* **session-store**: cover the colliding lower journal head [28ef853](https://github.com/mezmo/aura/commit/28ef853f5a771c4430fc307fa7b478ca5c7e0605) - Mike Shearer
+
+* **session-store**: race independent sqlite journal writers [a705ee8](https://github.com/mezmo/aura/commit/a705ee870d36360fd31b14f35b9de45a8067a98f) - Mike Shearer
+
 # [0.3.0](https://github.com/mezmo/aura/compare/v0.2.20...v0.3.0) (2026-12-03)
 
 
