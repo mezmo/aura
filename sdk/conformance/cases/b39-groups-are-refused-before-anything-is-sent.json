@@ -1,0 +1,67 @@
+{
+ "rules": [
+  "B39.1"
+ ],
+ "calls": [
+  "slack-from-sdk: Aura::newest_run_of_each_group"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "newest_run_of_each_group",
+   "labels": [],
+   "group_keys": [
+    "message"
+   ]
+  },
+  {
+   "op": "newest_run_of_each_group",
+   "labels": [
+    [
+     "bot",
+     "U1"
+    ]
+   ],
+   "group_keys": []
+  },
+  {
+   "op": "newest_run_of_each_group",
+   "labels": [
+    [
+     "bot",
+     "U1"
+    ]
+   ],
+   "group_keys": [
+    "channel",
+    "message",
+    "channel"
+   ]
+  }
+ ],
+ "server": {},
+ "expect": {
+  "result": [
+   {
+    "error": {
+     "error": "RunGroupsError",
+     "case": "NoLabels"
+    }
+   },
+   {
+    "error": {
+     "error": "RunGroupsError",
+     "case": "NoGroupKeys"
+    }
+   },
+   {
+    "error": {
+     "error": "RunGroupsError",
+     "case": "DuplicateGroupKey",
+     "key": "channel"
+    }
+   }
+  ],
+  "calls": []
+ }
+}

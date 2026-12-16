@@ -1,0 +1,232 @@
+{
+ "rules": [
+  "B21.3"
+ ],
+ "calls": [
+  "slack-from-sdk: Aura::start_and_reply"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "start_and_reply",
+   "start": {
+    "prompt": "What is the current time in UTC?"
+   }
+  },
+  {
+   "op": "start_and_reply",
+   "start": {
+    "prompt": "What is the current time in UTC?"
+   }
+  },
+  {
+   "op": "start_and_reply",
+   "start": {
+    "prompt": "What is the current time in UTC?"
+   }
+  },
+  {
+   "op": "start_and_reply",
+   "start": {
+    "prompt": "What is the current time in UTC?"
+   }
+  },
+  {
+   "op": "start_and_reply",
+   "start": {
+    "prompt": "What is the current time in UTC?"
+   }
+  },
+  {
+   "op": "start_and_reply",
+   "start": {
+    "prompt": "What is the current time in UTC?"
+   }
+  },
+  {
+   "op": "start_and_reply",
+   "start": {
+    "prompt": "What is the current time in UTC?"
+   }
+  }
+ ],
+ "server": {
+  "StartRun": [
+   {
+    "error": {
+     "code": "failed_precondition",
+     "type": "session_busy"
+    }
+   },
+   {
+    "error": {
+     "code": "failed_precondition",
+     "type": "session_claimed"
+    }
+   },
+   {
+    "error": {
+     "code": "failed_precondition",
+     "type": "agent_mismatch"
+    }
+   },
+   {
+    "error": {
+     "code": "invalid_argument",
+     "type": "agent_not_found"
+    }
+   },
+   {
+    "error": {
+     "code": "invalid_argument",
+     "type": "invalid_request_error"
+    }
+   },
+   {
+    "error": {
+     "code": "unavailable",
+     "type": "service_unavailable"
+    }
+   },
+   {
+    "error": {
+     "code": "internal",
+     "type": "internal_error"
+    }
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "refused": {
+     "error": "StartRefusal",
+     "case": "SessionBusy"
+    }
+   },
+   {
+    "refused": {
+     "error": "StartRefusal",
+     "case": "SessionClaimed"
+    }
+   },
+   {
+    "refused": {
+     "error": "StartRefusal",
+     "case": "AgentMismatch"
+    }
+   },
+   {
+    "refused": {
+     "error": "StartRefusal",
+     "case": "UnknownAgent"
+    }
+   },
+   {
+    "refused": {
+     "error": "StartRefusal",
+     "case": "InvalidRequest"
+    }
+   },
+   {
+    "refused": {
+     "error": "StartRefusal",
+     "case": "Unavailable"
+    }
+   },
+   {
+    "refused": {
+     "error": "StartRefusal",
+     "case": "Internal",
+     "printed": {
+      "contains": [
+       "internal"
+      ],
+      "lacks": [
+       "refused by the conformance case"
+      ]
+     }
+    }
+   }
+  ],
+  "calls": [
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "What is the current time in UTC?"
+      }
+     ]
+    }
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "What is the current time in UTC?"
+      }
+     ]
+    }
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "What is the current time in UTC?"
+      }
+     ]
+    }
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "What is the current time in UTC?"
+      }
+     ]
+    }
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "What is the current time in UTC?"
+      }
+     ]
+    }
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "What is the current time in UTC?"
+      }
+     ]
+    }
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "What is the current time in UTC?"
+      }
+     ]
+    }
+   }
+  ]
+ }
+}

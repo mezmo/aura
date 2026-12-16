@@ -1,0 +1,131 @@
+{
+ "rules": [
+  "B32.2"
+ ],
+ "calls": [
+  "terminal_chat: ClientTools::insert"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "client_tools",
+   "tools": [
+    {
+     "name": "lookup",
+     "description": "Looks a pipeline up by name.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "q": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "q"
+      ]
+     }
+    },
+    {
+     "name": "working_directory",
+     "description": "The directory the user's terminal chat runs in."
+    }
+   ]
+  },
+  {
+   "op": "client_tools",
+   "tools": [
+    {
+     "name": "lookup",
+     "description": "Looks a pipeline up by name.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "q": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "q"
+      ]
+     }
+    },
+    {
+     "name": "working_directory",
+     "description": "The directory the user's terminal chat runs in."
+    },
+    {
+     "name": "lookup",
+     "description": "Another lookup.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "q": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "q"
+      ]
+     }
+    }
+   ]
+  }
+ ],
+ "expect": {
+  "result": [
+   {
+    "ok": [
+     {
+      "name": "lookup",
+      "description": "Looks a pipeline up by name.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "q": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "q"
+       ]
+      }
+     },
+     {
+      "name": "working_directory",
+      "description": "The directory the user's terminal chat runs in.",
+      "parameters": {}
+     }
+    ]
+   },
+   {
+    "error": {
+     "error": "ClientToolsError",
+     "case": "DuplicateName",
+     "name": "lookup"
+    },
+    "tools": [
+     {
+      "name": "lookup",
+      "description": "Looks a pipeline up by name.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "q": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "q"
+       ]
+      }
+     },
+     {
+      "name": "working_directory",
+      "description": "The directory the user's terminal chat runs in.",
+      "parameters": {}
+     }
+    ]
+   }
+  ]
+ }
+}

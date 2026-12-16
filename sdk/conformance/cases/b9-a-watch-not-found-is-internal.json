@@ -1,0 +1,189 @@
+{
+ "rules": [
+  "B9.3@session-watch",
+  "B9.3@run-watch"
+ ],
+ "calls": [
+  "watcher: Aura::watch_sessions",
+  "watcher: Aura::watch_runs"
+ ],
+ "source": "contract",
+ "clock": "paused",
+ "client": {
+  "builder": {
+   "protocol": "grpc"
+  }
+ },
+ "do": [
+  {
+   "op": "watch_sessions",
+   "take": 1
+  },
+  {
+   "op": "watch_runs",
+   "include": [
+    "finished",
+    "cancelled"
+   ],
+   "take": 1
+  },
+  {
+   "op": "watch_sessions",
+   "take": 1
+  },
+  {
+   "op": "watch_runs",
+   "include": [
+    "finished",
+    "cancelled"
+   ],
+   "take": 1
+  }
+ ],
+ "server": {
+  "WatchSessions": [
+   {
+    "refuse": {
+     "code": "not_found",
+     "type": "not_found"
+    }
+   },
+   {
+    "frames": [],
+    "end": {
+     "error": {
+      "code": "unauthenticated"
+     }
+    }
+   }
+  ],
+  "WatchRuns": [
+   {
+    "refuse": {
+     "code": "not_found",
+     "type": "not_found"
+    }
+   },
+   {
+    "frames": [],
+    "end": {
+     "error": {
+      "code": "unauthenticated"
+     }
+    }
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "items": [
+     {
+      "error": {
+       "error": "SessionWatchError",
+       "case": "Internal",
+       "printed": {
+        "contains": [
+         "not_found"
+        ],
+        "lacks": [
+         "refused by the conformance case"
+        ]
+       }
+      }
+     }
+    ],
+    "end": "taken"
+   },
+   {
+    "items": [
+     {
+      "error": {
+       "error": "RunWatchError",
+       "case": "Internal",
+       "printed": {
+        "contains": [
+         "not_found"
+        ],
+        "lacks": [
+         "refused by the conformance case"
+        ]
+       }
+      }
+     }
+    ],
+    "end": "taken"
+   },
+   {
+    "items": [
+     {
+      "error": {
+       "error": "SessionWatchError",
+       "case": "Internal",
+       "printed": {
+        "contains": [
+         "unauthenticated"
+        ],
+        "lacks": [
+         "refused by the conformance case"
+        ]
+       }
+      }
+     }
+    ],
+    "end": "taken"
+   },
+   {
+    "items": [
+     {
+      "error": {
+       "error": "RunWatchError",
+       "case": "Internal",
+       "printed": {
+        "contains": [
+         "unauthenticated"
+        ],
+        "lacks": [
+         "refused by the conformance case"
+        ]
+       }
+      }
+     }
+    ],
+    "end": "taken"
+   }
+  ],
+  "calls": [
+   {
+    "call": "WatchSessions",
+    "request": {},
+    "at_ms": 0
+   },
+   {
+    "call": "WatchRuns",
+    "request": {
+     "includeTypes": [
+      "cancelled",
+      "finished"
+     ]
+    },
+    "at_ms": 0
+   },
+   {
+    "call": "WatchSessions",
+    "request": {},
+    "at_ms": 0
+   },
+   {
+    "call": "WatchRuns",
+    "request": {
+     "includeTypes": [
+      "cancelled",
+      "finished"
+     ]
+    },
+    "at_ms": 0
+   }
+  ]
+ }
+}

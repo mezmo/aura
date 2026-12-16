@@ -1,0 +1,52 @@
+{
+ "rules": [
+  "B38.15"
+ ],
+ "calls": [
+  "slack-from-sdk: Aura::answer_in_rounds",
+  "terminal_chat: Aura::answer_in_rounds"
+ ],
+ "source": "contract",
+ "do": {
+  "op": "answer_in_rounds",
+  "start": {
+   "prompt": "Which pipelines failed today?",
+   "idempotency_key": "msg-1"
+  },
+  "toolbox": [
+   {
+    "name": "lookup",
+    "description": "Looks a pipeline up by name.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "q": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "q"
+     ]
+    },
+    "output": {
+     "status": "failed"
+    }
+   }
+  ],
+  "most_runs": 2,
+  "first_round": 3
+ },
+ "server": {},
+ "expect": {
+  "result": {
+   "error": {
+    "error": "RoundsError",
+    "case": "FirstRoundPastMostRuns",
+    "round": 3,
+    "most_runs": 2
+   },
+   "runs": []
+  },
+  "calls": []
+ }
+}

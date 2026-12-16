@@ -1,0 +1,126 @@
+{
+ "rules": [
+  "B22.3",
+  "B22.6"
+ ],
+ "calls": [
+  "slack-from-sdk: Run::reply",
+  "terminal_chat: Aura::history"
+ ],
+ "source": {
+  "recorded": [
+   "finished-events.sse"
+  ]
+ },
+ "clock": "paused",
+ "client": {
+  "builder": {
+   "unreachable_limit_ms": 20000
+  }
+ },
+ "do": [
+  {
+   "op": "reply",
+   "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+  },
+  {
+   "op": "history",
+   "session": "cs_17da359a8f64504a9a8460d7dd8b6450"
+  }
+ ],
+ "server": {
+  "ListRuns": [
+   {
+    "response": {
+     "runs": [
+      {
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "agent": "mezmo-single",
+       "status": "RUN_STATUS_FINISHED",
+       "liveness": {
+        "policy": "LIVENESS_POLICY_CONTINUE"
+       },
+       "startedAtUnixMs": "1797110851349",
+       "usage": {},
+       "firstEvent": {
+        "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+        "seq": "1"
+       },
+       "latestEvent": {
+        "id": "01a26c27-7bfd-7ae2-a1f7-5034f1d1ce85",
+        "seq": "34"
+       },
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "observers": {}
+      }
+     ]
+    }
+   }
+  ],
+  "FollowRun": [
+   {
+    "frames": [
+     {
+      "heartbeat": {}
+     },
+     {
+      "from": "finished-events.json",
+      "last": 4
+     }
+    ],
+    "end": "hold"
+   },
+   {
+    "frames": [
+     {
+      "heartbeat": {}
+     },
+     {
+      "from": "finished-events.json",
+      "last": 4
+     }
+    ],
+    "end": "hold"
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "error": {
+     "error": "ReplyError",
+     "case": "Unreachable"
+    }
+   },
+   {
+    "error": {
+     "error": "ReadError",
+     "case": "Unreachable"
+    }
+   }
+  ],
+  "calls": [
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+    },
+    "at_ms": 0
+   },
+   {
+    "call": "ListRuns",
+    "request": {
+     "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450"
+    },
+    "at_ms": 20000
+   },
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+    },
+    "at_ms": 20000
+   }
+  ]
+ }
+}

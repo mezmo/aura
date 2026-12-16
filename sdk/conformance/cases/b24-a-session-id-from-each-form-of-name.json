@@ -1,0 +1,177 @@
+{
+ "rules": [
+  "B24.1",
+  "B24.2",
+  "B24.3"
+ ],
+ "calls": [
+  "all: SessionId::from_name"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "parse",
+   "type": "SessionIdFromName",
+   "text": "cs_0123456789abcdef0123456789abcdef"
+  },
+  {
+   "op": "parse",
+   "type": "SessionIdFromName",
+   "text": "CS_0123456789ABCDEF0123456789ABCDEF"
+  },
+  {
+   "op": "parse",
+   "type": "SessionIdFromName",
+   "text": "0123456789abcdef0123456789abcdef"
+  },
+  {
+   "op": "parse",
+   "type": "SessionIdFromName",
+   "text": "0123456789ABCDEF0123456789ABCDEF"
+  },
+  {
+   "op": "parse",
+   "type": "SessionIdFromName",
+   "text": "01234567-89ab-cdef-0123-456789abcdef"
+  },
+  {
+   "op": "parse",
+   "type": "SessionIdFromName",
+   "text": "01234567-89AB-CDEF-0123-456789ABCDEF"
+  },
+  {
+   "op": "parse",
+   "type": "SessionIdFromName",
+   "text": "nightly-report"
+  },
+  {
+   "op": "parse",
+   "type": "SessionIdFromName",
+   "text": "Nightly-Report"
+  },
+  {
+   "op": "parse",
+   "type": "SessionIdFromName",
+   "text": " nightly-report "
+  },
+  {
+   "op": "parse",
+   "type": "SessionIdFromName",
+   "text": "Ünïcode Thread"
+  },
+  {
+   "op": "parse",
+   "type": "SessionIdFromName",
+   "text": "ünïcode thread"
+  },
+  {
+   "op": "parse",
+   "type": "SessionIdFromName",
+   "text": "cl_0123456789abcdef0123456789abcdef"
+  },
+  {
+   "op": "parse",
+   "type": "SessionIdFromName",
+   "text": "{01234567-89ab-cdef-0123-456789abcdef}"
+  },
+  {
+   "op": "parse",
+   "type": "SessionIdFromName",
+   "text": "urn:uuid:01234567-89ab-cdef-0123-456789abcdef"
+  },
+  {
+   "op": "parse",
+   "type": "SessionIdFromName",
+   "text": "cs_0123456789abcdef0123456789abcde"
+  },
+  {
+   "op": "parse",
+   "type": "SessionIdFromName",
+   "text": "cs_0123456789abcdef0123456789abcdeg"
+  },
+  {
+   "op": "parse",
+   "type": "SessionIdFromName",
+   "text": "0123456789abcdef0123456789abcdef0"
+  },
+  {
+   "op": "parse",
+   "type": "SessionIdFromName",
+   "text": "01234567-89ab-cdef-0123-456789abcdeg"
+  },
+  {
+   "op": "parse",
+   "type": "SessionIdFromName",
+   "text": "0123456789abcdef-0123-456789abcdef0"
+  },
+  {
+   "op": "parse",
+   "type": "SessionIdFromName",
+   "text": "C123/1765432100.000100"
+  }
+ ],
+ "expect": {
+  "result": [
+   {
+    "ok": "cs_0123456789abcdef0123456789abcdef"
+   },
+   {
+    "ok": "cs_0123456789abcdef0123456789abcdef"
+   },
+   {
+    "ok": "cs_0123456789abcdef0123456789abcdef"
+   },
+   {
+    "ok": "cs_0123456789abcdef0123456789abcdef"
+   },
+   {
+    "ok": "cs_0123456789abcdef0123456789abcdef"
+   },
+   {
+    "ok": "cs_0123456789abcdef0123456789abcdef"
+   },
+   {
+    "ok": "cs_62475d7a5c56575bae87d9286bd844ef"
+   },
+   {
+    "ok": "cs_62475d7a5c56575bae87d9286bd844ef"
+   },
+   {
+    "ok": "cs_2c3aafb9f000560da51a6884a11853a3"
+   },
+   {
+    "ok": "cs_c59628b432105463bce2311d8cdbbc98"
+   },
+   {
+    "ok": "cs_01c4459674f45fa2afe537d34b97819f"
+   },
+   {
+    "ok": "cs_affde84b9acc5abb958c7bb66ed4fe7e"
+   },
+   {
+    "ok": "cs_5314a568641a5a3cb30dbe5cee90d57c"
+   },
+   {
+    "ok": "cs_d34822802cb35c269c93c68889551475"
+   },
+   {
+    "ok": "cs_34ef3c5ee3b258b6a5f03ce94743ab63"
+   },
+   {
+    "ok": "cs_303c6417fe6e5cc78b91a7ffd61ae34d"
+   },
+   {
+    "ok": "cs_6bcef75475875e88ac2c645116accda5"
+   },
+   {
+    "ok": "cs_bc8cbf6da768573bb154953bbafeca24"
+   },
+   {
+    "ok": "cs_e14d9ece63d05ae7acbd22d606a5b694"
+   },
+   {
+    "ok": "cs_beaf4f0e91495f3196202d5886b933ae"
+   }
+  ]
+ }
+}

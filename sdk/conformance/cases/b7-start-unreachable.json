@@ -1,0 +1,29 @@
+{
+ "rules": [
+  "B7.6"
+ ],
+ "calls": [
+  "webhook: Aura::start_run"
+ ],
+ "source": "contract",
+ "client": {
+  "builder": {
+   "url": "http://127.0.0.1:1"
+  }
+ },
+ "do": {
+  "op": "start_run",
+  "start": {
+   "prompt": "What is the current time in UTC?"
+  }
+ },
+ "server": {},
+ "expect": {
+  "result": {
+   "error": {
+    "error": "StartError",
+    "case": "Transport"
+   }
+  }
+ }
+}

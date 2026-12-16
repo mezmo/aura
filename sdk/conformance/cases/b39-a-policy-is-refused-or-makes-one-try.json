@@ -1,0 +1,131 @@
+{
+ "rules": [
+  "B39.10"
+ ],
+ "calls": [
+  "slack-from-sdk: Aura::newest_run_of_each_group"
+ ],
+ "source": "contract",
+ "clock": "paused",
+ "do": [
+  {
+   "op": "newest_run_of_each_group",
+   "labels": [
+    [
+     "bot",
+     "U1"
+    ]
+   ],
+   "group_keys": [
+    "message"
+   ],
+   "policy": {
+    "deadline_per_try_ms": 0,
+    "first_wait_ms": 1000,
+    "longest_wait_ms": 1000,
+    "window_ms": 1000
+   }
+  },
+  {
+   "op": "newest_run_of_each_group",
+   "labels": [
+    [
+     "bot",
+     "U1"
+    ]
+   ],
+   "group_keys": [
+    "message"
+   ],
+   "policy": {
+    "deadline_per_try_ms": 1000,
+    "first_wait_ms": 0,
+    "longest_wait_ms": 1000,
+    "window_ms": 1000
+   }
+  },
+  {
+   "op": "newest_run_of_each_group",
+   "labels": [
+    [
+     "bot",
+     "U1"
+    ]
+   ],
+   "group_keys": [
+    "message"
+   ],
+   "policy": {
+    "deadline_per_try_ms": 1000,
+    "first_wait_ms": 2000,
+    "longest_wait_ms": 1000,
+    "window_ms": 1000
+   }
+  },
+  {
+   "op": "newest_run_of_each_group",
+   "labels": [
+    [
+     "bot",
+     "U1"
+    ]
+   ],
+   "group_keys": [
+    "message"
+   ],
+   "policy": {
+    "deadline_per_try_ms": 1000,
+    "first_wait_ms": 1000,
+    "longest_wait_ms": 1000,
+    "window_ms": 0
+   }
+  }
+ ],
+ "server": {
+  "ListRuns": [
+   {
+    "drop_connection": true
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "error": {
+     "error": "ListingRetryPolicyError",
+     "case": "ZeroDeadline"
+    }
+   },
+   {
+    "error": {
+     "error": "ListingRetryPolicyError",
+     "case": "ZeroFirstWait"
+    }
+   },
+   {
+    "error": {
+     "error": "ListingRetryPolicyError",
+     "case": "LongestWaitShorterThanFirst"
+    }
+   },
+   {
+    "error": {
+     "error": "NewestRunsError",
+     "case": "Unanswered",
+     "tries": 1
+    }
+   }
+  ],
+  "calls": [
+   {
+    "call": "ListRuns",
+    "request": {
+     "metadata": [
+      "bot:U1"
+     ]
+    },
+    "at_ms": 0
+   }
+  ]
+ }
+}

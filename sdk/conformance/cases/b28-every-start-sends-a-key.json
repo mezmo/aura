@@ -1,0 +1,144 @@
+{
+ "rules": [
+  "B28.1"
+ ],
+ "calls": [
+  "webhook: StartRun::idempotency_key",
+  "webhook: Aura::start_run"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "hi"
+   }
+  },
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "hi"
+   }
+  },
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "hi",
+    "idempotency_key": "ticket-42:Ev01"
+   }
+  }
+ ],
+ "server": {
+  "StartRun": [
+   {
+    "response_from": "finished-start.json"
+   },
+   {
+    "response_from": "finished-start.json"
+   },
+   {
+    "response_from": "finished-start.json"
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "ok": {
+     "started": {
+      "id": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+      "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+      "agent": "mezmo-single",
+      "status": "preparing",
+      "labels": {},
+      "usage": {
+       "prompt": 0,
+       "completion": 0,
+       "total": 0
+      }
+     }
+    }
+   },
+   {
+    "ok": {
+     "started": {
+      "id": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+      "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+      "agent": "mezmo-single",
+      "status": "preparing",
+      "labels": {},
+      "usage": {
+       "prompt": 0,
+       "completion": 0,
+       "total": 0
+      }
+     }
+    }
+   },
+   {
+    "ok": {
+     "started": {
+      "id": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+      "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+      "agent": "mezmo-single",
+      "status": "preparing",
+      "labels": {},
+      "usage": {
+       "prompt": 0,
+       "completion": 0,
+       "total": 0
+      }
+     }
+    }
+   }
+  ],
+  "calls": [
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "hi"
+      }
+     ]
+    },
+    "headers": {
+     "idempotency-key": {
+      "bind": "first start"
+     }
+    }
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "hi"
+      }
+     ]
+    },
+    "headers": {
+     "idempotency-key": {
+      "bind": "second start"
+     }
+    }
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "hi"
+      }
+     ]
+    },
+    "headers": {
+     "idempotency-key": "ticket-42:Ev01"
+    }
+   }
+  ]
+ }
+}

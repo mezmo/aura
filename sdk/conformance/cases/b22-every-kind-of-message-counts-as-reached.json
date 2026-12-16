@@ -1,0 +1,88 @@
+{
+ "rules": [
+  "B22.1"
+ ],
+ "calls": [
+  "slack-from-sdk: Run::reply"
+ ],
+ "source": {
+  "recorded": [
+   "finished-events.sse"
+  ]
+ },
+ "clock": "paused",
+ "client": {
+  "builder": {
+   "unreachable_limit_ms": 20000
+  }
+ },
+ "do": {
+  "op": "reply",
+  "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+ },
+ "server": {
+  "FollowRun": [
+   {
+    "frames": [
+     {
+      "from": "finished-events.json",
+      "last": 1
+     },
+     {
+      "wait_ms": 15000
+     },
+     {
+      "from": "finished-events.json",
+      "first": 2,
+      "last": 4
+     },
+     {
+      "wait_ms": 15000
+     },
+     {
+      "gap": {
+       "after": {
+        "id": "01a26c27-73d6-7be0-b285-526cc5ba9d44",
+        "seq": "5"
+       }
+      }
+     },
+     {
+      "wait_ms": 15000
+     },
+     {},
+     {
+      "wait_ms": 15000
+     },
+     {
+      "from": "finished-events.json",
+      "first": 5
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "ok": {
+    "answered": {
+     "text": "The current time is 21:27:34 UTC on December 12, 2026.",
+     "usage": {
+      "prompt": 57220,
+      "completion": 37,
+      "total": 57257
+     }
+    }
+   }
+  },
+  "calls": [
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+    },
+    "at_ms": 0
+   }
+  ]
+ }
+}

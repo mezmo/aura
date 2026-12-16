@@ -1,0 +1,132 @@
+{
+ "rules": [
+  "B38.11"
+ ],
+ "calls": [
+  "slack-from-sdk: Aura::answer_in_rounds",
+  "terminal_chat: Aura::answer_in_rounds"
+ ],
+ "source": "contract",
+ "do": {
+  "op": "answer_in_rounds",
+  "start": {
+   "prompt": "Which pipelines failed today?"
+  },
+  "toolbox": [
+   {
+    "name": "lookup",
+    "description": "Looks a pipeline up by name.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "q": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "q"
+     ]
+    },
+    "output": {
+     "status": "failed"
+    }
+   }
+  ],
+  "most_runs": 3
+ },
+ "server": {
+  "StartRun": [
+   {
+    "response": {
+     "run": {
+      "runId": "01a26c27-9a1e-7a00-8000-00000000000a",
+      "agent": "mezmo-single",
+      "status": "RUN_STATUS_PREPARING",
+      "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450"
+     }
+    }
+   }
+  ],
+  "FollowRun": [
+   {
+    "refuse": {
+     "code": "not_found",
+     "type": "not_found"
+    }
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "error": {
+    "error": "RoundsError",
+    "case": "Reply",
+    "round": 1,
+    "run": "01a26c27-9a1e-7a00-8000-00000000000a",
+    "cause": {
+     "error": "ReplyError",
+     "case": "Stream",
+     "cause": {
+      "error": "RunStreamError",
+      "case": "RunNotFound"
+     }
+    }
+   },
+   "runs": [
+    {
+     "round": 1,
+     "outcome": {
+      "started": {
+       "id": "01a26c27-9a1e-7a00-8000-00000000000a",
+       "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "agent": "mezmo-single",
+       "status": "preparing",
+       "labels": {},
+       "usage": {
+        "prompt": 0,
+        "completion": 0,
+        "total": 0
+       }
+      }
+     }
+    }
+   ]
+  },
+  "calls": [
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "Which pipelines failed today?"
+      }
+     ],
+     "clientTools": [
+      {
+       "name": "lookup",
+       "description": "Looks a pipeline up by name.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "q": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "q"
+        ]
+       }
+      }
+     ]
+    }
+   },
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-9a1e-7a00-8000-00000000000a"
+    }
+   }
+  ]
+ }
+}

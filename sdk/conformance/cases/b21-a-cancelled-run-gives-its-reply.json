@@ -1,0 +1,85 @@
+{
+ "rules": [
+  "B21.2"
+ ],
+ "calls": [
+  "slack-from-sdk: Aura::start_and_reply"
+ ],
+ "source": {
+  "recorded": [
+   "cancelled-start.http",
+   "cancelled-events.sse"
+  ]
+ },
+ "do": {
+  "op": "start_and_reply",
+  "start": {
+   "prompt": "What is the current time in UTC?"
+  }
+ },
+ "server": {
+  "StartRun": [
+   {
+    "response_from": "cancelled-start.json"
+   }
+  ],
+  "FollowRun": [
+   {
+    "frames": [
+     {
+      "from": "cancelled-events.json"
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "replied": {
+    "run": {
+     "id": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+     "session": "cs_0714d7b6ccce574fa4cde0d8a17b7c1c",
+     "agent": "mezmo-single",
+     "status": "preparing",
+     "labels": {},
+     "usage": {
+      "prompt": 0,
+      "completion": 0,
+      "total": 0
+     }
+    },
+    "reply": {
+     "cancelled": {
+      "cause": "external",
+      "reason": "S77 baseline: cancelled on purpose",
+      "partial": "",
+      "usage": {
+       "prompt": 58442,
+       "completion": 223,
+       "total": 58665
+      }
+     }
+    }
+   }
+  },
+  "calls": [
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "What is the current time in UTC?"
+      }
+     ]
+    }
+   },
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f"
+    }
+   }
+  ]
+ }
+}

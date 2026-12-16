@@ -1,0 +1,169 @@
+{
+ "rules": [
+  "B26.3",
+  "B26.5",
+  "B19.4"
+ ],
+ "calls": [
+  "watcher: Aura::runs"
+ ],
+ "source": "contract",
+ "client": {
+  "builder": {
+   "token": "t0k3n-listing",
+   "headers": [
+    [
+     "x-api-key",
+     "k3y-listing"
+    ]
+   ]
+  }
+ },
+ "do": [
+  {
+   "op": "runs",
+   "agent": "nobody"
+  },
+  {
+   "op": "runs",
+   "agent": "nobody"
+  },
+  {
+   "op": "runs",
+   "agent": "nobody"
+  },
+  {
+   "op": "runs",
+   "agent": "nobody"
+  },
+  {
+   "op": "runs",
+   "agent": "nobody"
+  }
+ ],
+ "server": {
+  "ListRuns": [
+   {
+    "error": {
+     "code": "invalid_argument",
+     "type": "agent_not_found",
+     "message": "no agent `nobody`"
+    }
+   },
+   {
+    "error": {
+     "code": "not_found",
+     "type": "agent_not_found"
+    }
+   },
+   {
+    "error": {
+     "code": "invalid_argument",
+     "type": "invalid_request_error",
+     "message": "refused: token t0k3n-listing, key k3y-listing"
+    }
+   },
+   {
+    "error": {
+     "code": "permission_denied",
+     "message": "refused: token t0k3n-listing, key k3y-listing"
+    }
+   },
+   {
+    "response": {
+     "runs": [
+      {}
+     ]
+    }
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "error": {
+     "error": "RunListingError",
+     "case": "UnknownAgent"
+    }
+   },
+   {
+    "error": {
+     "error": "RunListingError",
+     "case": "UnknownAgent"
+    }
+   },
+   {
+    "error": {
+     "error": "RunListingError",
+     "case": "Refused",
+     "printed": {
+      "contains": [
+       "invalid_argument"
+      ],
+      "lacks": [
+       "t0k3n-listing",
+       "k3y-listing",
+       "refused:",
+       "nobody"
+      ]
+     }
+    }
+   },
+   {
+    "error": {
+     "error": "RunListingError",
+     "case": "Refused",
+     "printed": {
+      "contains": [
+       "permission_denied"
+      ],
+      "lacks": [
+       "t0k3n-listing",
+       "k3y-listing",
+       "refused:",
+       "nobody"
+      ]
+     }
+    }
+   },
+   {
+    "error": {
+     "error": "RunListingError",
+     "case": "Transport"
+    }
+   }
+  ],
+  "calls": [
+   {
+    "call": "ListRuns",
+    "request": {
+     "agent": "nobody"
+    }
+   },
+   {
+    "call": "ListRuns",
+    "request": {
+     "agent": "nobody"
+    }
+   },
+   {
+    "call": "ListRuns",
+    "request": {
+     "agent": "nobody"
+    }
+   },
+   {
+    "call": "ListRuns",
+    "request": {
+     "agent": "nobody"
+    }
+   },
+   {
+    "call": "ListRuns",
+    "request": {
+     "agent": "nobody"
+    }
+   }
+  ]
+ }
+}

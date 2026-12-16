@@ -1,0 +1,219 @@
+{
+ "rules": [
+  "B16.5"
+ ],
+ "calls": [
+  "terminal_chat: Aura::history"
+ ],
+ "source": "contract",
+ "do": {
+  "op": "history",
+  "session": "cs_17da359a8f64504a9a8460d7dd8b6450"
+ },
+ "server": {
+  "ListRuns": [
+   {
+    "response": {
+     "runs": [
+      {
+       "runId": "01a26c28-0000-7000-8000-0000000000f1",
+       "agent": "mezmo-single",
+       "status": "RUN_STATUS_FINISHED",
+       "liveness": {
+        "policy": "LIVENESS_POLICY_CONTINUE"
+       },
+       "startedAtUnixMs": "1797111352349",
+       "usage": {},
+       "firstEvent": {
+        "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+        "seq": "1"
+       },
+       "latestEvent": {
+        "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+        "seq": "1"
+       },
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "observers": {}
+      },
+      {
+       "runId": "01a26c28-0000-7000-8000-0000000000f8",
+       "agent": "mezmo-single",
+       "status": "RUN_STATUS_FINISHED",
+       "liveness": {
+        "policy": "LIVENESS_POLICY_CONTINUE"
+       },
+       "startedAtUnixMs": "1797111351349",
+       "usage": {},
+       "firstEvent": {
+        "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+        "seq": "1"
+       },
+       "latestEvent": {
+        "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+        "seq": "1"
+       },
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "observers": {}
+      }
+     ]
+    }
+   }
+  ],
+  "FollowRun": [
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0000-7000-8000-0000000000f8",
+       "id": "01a26c28-0000-7000-8000-0000000000b1",
+       "seq": "1",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "started",
+        "started": {
+         "agent": "mezmo-single",
+         "prompt": "First question?",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0000-7000-8000-0000000000f8",
+       "id": "01a26c28-0000-7000-8000-0000000000b2",
+       "seq": "2",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "completed",
+        "completed": {
+         "content": "First answer."
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0000-7000-8000-0000000000f8",
+       "id": "01a26c28-0000-7000-8000-0000000000b3",
+       "seq": "3",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "finished",
+        "finished": {
+         "usage": {
+          "promptTokens": "100",
+          "completionTokens": "5",
+          "totalTokens": "105"
+         }
+        }
+       }
+      }
+     }
+    ]
+   },
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0000-7000-8000-0000000000f1",
+       "id": "01a26c28-0000-7000-8000-0000000000c1",
+       "seq": "4",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "started",
+        "started": {
+         "agent": "mezmo-single",
+         "prompt": "Second question?",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0000-7000-8000-0000000000f1",
+       "id": "01a26c28-0000-7000-8000-0000000000c2",
+       "seq": "5",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "completed",
+        "completed": {
+         "content": "Second answer."
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0000-7000-8000-0000000000f1",
+       "id": "01a26c28-0000-7000-8000-0000000000c3",
+       "seq": "6",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "finished",
+        "finished": {
+         "usage": {
+          "promptTokens": "100",
+          "completionTokens": "5",
+          "totalTokens": "105"
+         }
+        }
+       }
+      }
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "ok": [
+    {
+     "user": "First question?"
+    },
+    {
+     "assistant": "First answer."
+    },
+    {
+     "user": "Second question?"
+    },
+    {
+     "assistant": "Second answer."
+    }
+   ]
+  },
+  "calls": [
+   {
+    "call": "ListRuns",
+    "request": {
+     "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450"
+    }
+   },
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c28-0000-7000-8000-0000000000f8"
+    }
+   },
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c28-0000-7000-8000-0000000000f1"
+    }
+   }
+  ]
+ }
+}

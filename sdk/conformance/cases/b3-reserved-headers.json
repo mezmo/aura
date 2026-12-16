@@ -1,0 +1,163 @@
+{
+ "rules": [
+  "B3.4",
+  "B4.10"
+ ],
+ "calls": [
+  "all: ExtraHeader::new"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "extra_header",
+   "name": "Authorization",
+   "value": "v"
+  },
+  {
+   "op": "extra_header",
+   "name": "content-type",
+   "value": "v"
+  },
+  {
+   "op": "extra_header",
+   "name": "x-aura-contract-version",
+   "value": "v"
+  },
+  {
+   "op": "extra_header",
+   "name": "X-Aura-Metadata",
+   "value": "v"
+  },
+  {
+   "op": "extra_header",
+   "name": "x-aura-webhook",
+   "value": "v"
+  },
+  {
+   "op": "extra_header",
+   "name": "X-Aura-Claim-Token",
+   "value": "v"
+  },
+  {
+   "op": "extra_header",
+   "name": "host",
+   "value": "v"
+  },
+  {
+   "op": "extra_header",
+   "name": "content-length",
+   "value": "v"
+  },
+  {
+   "op": "extra_header",
+   "name": "te",
+   "value": "v"
+  },
+  {
+   "op": "extra_header",
+   "name": "bad name",
+   "value": "v"
+  },
+  {
+   "op": "extra_header",
+   "name": "x-team",
+   "value": "line\nbreak"
+  },
+  {
+   "op": "extra_header",
+   "name": "x-team",
+   "value": "sre"
+  }
+ ],
+ "server": {},
+ "expect": {
+  "result": [
+   {
+    "error": {
+     "error": "ExtraHeaderError",
+     "case": "Reserved",
+     "name": "authorization"
+    }
+   },
+   {
+    "error": {
+     "error": "ExtraHeaderError",
+     "case": "Reserved",
+     "name": "content-type"
+    }
+   },
+   {
+    "error": {
+     "error": "ExtraHeaderError",
+     "case": "Reserved",
+     "name": "x-aura-contract-version"
+    }
+   },
+   {
+    "error": {
+     "error": "ExtraHeaderError",
+     "case": "Reserved",
+     "name": "x-aura-metadata"
+    }
+   },
+   {
+    "error": {
+     "error": "ExtraHeaderError",
+     "case": "Reserved",
+     "name": "x-aura-webhook"
+    }
+   },
+   {
+    "error": {
+     "error": "ExtraHeaderError",
+     "case": "Reserved",
+     "name": "x-aura-claim-token"
+    }
+   },
+   {
+    "error": {
+     "error": "ExtraHeaderError",
+     "case": "Reserved",
+     "name": "host"
+    }
+   },
+   {
+    "error": {
+     "error": "ExtraHeaderError",
+     "case": "Reserved",
+     "name": "content-length"
+    }
+   },
+   {
+    "error": {
+     "error": "ExtraHeaderError",
+     "case": "Reserved",
+     "name": "te"
+    }
+   },
+   {
+    "error": {
+     "error": "ExtraHeaderError",
+     "case": "Name",
+     "cause": {
+      "error": "HeaderNameError",
+      "case": "HeaderNameError"
+     }
+    }
+   },
+   {
+    "error": {
+     "error": "ExtraHeaderError",
+     "case": "Value",
+     "cause": {
+      "error": "HeaderValueError",
+      "case": "HeaderValueError"
+     }
+    }
+   },
+   {
+    "ok": "made"
+   }
+  ]
+ }
+}

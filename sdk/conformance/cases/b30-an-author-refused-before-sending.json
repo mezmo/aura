@@ -1,0 +1,122 @@
+{
+ "rules": [
+  "B30.2"
+ ],
+ "calls": [
+  "all: the values a program makes"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "parse",
+   "type": "MessageAuthor",
+   "text": ""
+  },
+  {
+   "op": "parse",
+   "type": "MessageAuthor",
+   "text": " \t "
+  },
+  {
+   "op": "parse",
+   "type": "MessageAuthor",
+   "text": " 　"
+  },
+  {
+   "op": "parse",
+   "type": "MessageAuthor",
+   "text": "é",
+   "repeat": 65
+  },
+  {
+   "op": "parse",
+   "type": "MessageAuthor",
+   "text": "U1\nU2"
+  },
+  {
+   "op": "parse",
+   "type": "MessageAuthor",
+   "text": "\tU1"
+  },
+  {
+   "op": "parse",
+   "type": "MessageAuthor",
+   "text": "U1 "
+  },
+  {
+   "op": "parse",
+   "type": "MessageAuthor",
+   "text": "U1"
+  },
+  {
+   "op": "parse",
+   "type": "MessageAuthor",
+   "text": "Ada Lovelace"
+  },
+  {
+   "op": "parse",
+   "type": "MessageAuthor",
+   "text": "é",
+   "repeat": 64
+  }
+ ],
+ "expect": {
+  "result": [
+   {
+    "error": {
+     "error": "MessageAuthorError",
+     "case": "Blank"
+    }
+   },
+   {
+    "error": {
+     "error": "MessageAuthorError",
+     "case": "Blank"
+    }
+   },
+   {
+    "error": {
+     "error": "MessageAuthorError",
+     "case": "Blank"
+    }
+   },
+   {
+    "error": {
+     "error": "MessageAuthorError",
+     "case": "TooLong",
+     "chars": 65
+    }
+   },
+   {
+    "error": {
+     "error": "MessageAuthorError",
+     "case": "ControlCharacter"
+    }
+   },
+   {
+    "error": {
+     "error": "MessageAuthorError",
+     "case": "ControlCharacter"
+    }
+   },
+   {
+    "error": {
+     "error": "MessageAuthorError",
+     "case": "ControlCharacter"
+    }
+   },
+   {
+    "error": {
+     "error": "MessageAuthorError",
+     "case": "ControlCharacter"
+    }
+   },
+   {
+    "ok": "Ada Lovelace"
+   },
+   {
+    "ok": "made"
+   }
+  ]
+ }
+}

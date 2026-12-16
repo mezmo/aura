@@ -1,0 +1,135 @@
+{
+ "rules": [
+  "B25.1"
+ ],
+ "calls": [
+  "terminal_chat: Aura::start_run",
+  "terminal_chat: Run::events"
+ ],
+ "source": {
+  "recorded": [
+   "finished-start.http",
+   "finished-events.sse"
+  ]
+ },
+ "tls": {
+  "root_store": "trusted",
+  "alpn": [
+   "http/1.1"
+  ]
+ },
+ "client": {
+  "builder": {
+   "protocol": "connect"
+  }
+ },
+ "do": [
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "What is the current time in UTC?"
+   }
+  },
+  {
+   "op": "follow",
+   "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "take": 1
+  }
+ ],
+ "server": {
+  "StartRun": [
+   {
+    "response_from": "finished-start.json"
+   }
+  ],
+  "FollowRun": [
+   {
+    "frames": [
+     {
+      "from": "finished-events.json"
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "ok": {
+     "started": {
+      "id": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+      "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+      "agent": "mezmo-single",
+      "status": "preparing",
+      "labels": {},
+      "usage": {
+       "prompt": 0,
+       "completion": 0,
+       "total": 0
+      }
+     }
+    }
+   },
+   {
+    "items": [
+     {
+      "other": {
+       "type": "accepted",
+       "event": {
+        "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+        "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+        "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+        "seq": "1",
+        "atUnixMs": "1797110851349",
+        "lifecycle": {
+         "type": "accepted",
+         "accepted": {
+          "agent": "mezmo-single",
+          "liveness": {
+           "policy": "LIVENESS_POLICY_CONTINUE"
+          }
+         }
+        }
+       }
+      }
+     }
+    ],
+    "end": "taken",
+    "resume_point": {
+     "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "after": {
+      "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+      "seq": 1
+     }
+    }
+   }
+  ],
+  "calls": [
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "What is the current time in UTC?"
+      }
+     ]
+    },
+    "headers": {
+     "content-type": "application/proto"
+    },
+    "http_version": "HTTP/1.1"
+   },
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+    },
+    "headers": {
+     "content-type": "application/connect+proto"
+    },
+    "http_version": "HTTP/1.1"
+   }
+  ]
+ }
+}

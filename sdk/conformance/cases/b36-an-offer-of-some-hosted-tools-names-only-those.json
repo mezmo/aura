@@ -1,0 +1,111 @@
+{
+ "rules": [
+  "B36.14"
+ ],
+ "calls": [
+  "slack-from-sdk: ToolHost::only_tools"
+ ],
+ "source": "contract",
+ "do": {
+  "op": "start_run",
+  "start": {
+   "prompt": "Search Slack for the outage."
+  },
+  "hosted": {
+   "toolbox": [
+    {
+     "name": "slack_search",
+     "description": "Searches Slack messages.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "query": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "query"
+      ]
+     },
+     "output": {
+      "hits": []
+     }
+    },
+    {
+     "name": "slack_post_message",
+     "description": "Posts a message as the bot.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "text": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "text"
+      ]
+     },
+     "output": {
+      "posted": true
+     }
+    }
+   ],
+   "url": "http://tools.example.com:8090/mcp",
+   "token": "tools-s3cret",
+   "server_name": "slack",
+   "only": [
+    "slack_search"
+   ]
+  }
+ },
+ "server": {
+  "StartRun": [
+   {
+    "response_from": "finished-start.json"
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "ok": {
+    "started": {
+     "id": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+     "agent": "mezmo-single",
+     "status": "preparing",
+     "labels": {},
+     "usage": {
+      "prompt": 0,
+      "completion": 0,
+      "total": 0
+     }
+    }
+   }
+  },
+  "calls": [
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "Search Slack for the outage."
+      }
+     ],
+     "mcpServers": [
+      {
+       "name": "slack",
+       "url": "http://tools.example.com:8090/mcp",
+       "headers": {
+        "authorization": "Bearer tools-s3cret"
+       },
+       "tools": [
+        "slack_search"
+       ]
+      }
+     ]
+    }
+   }
+  ]
+ }
+}

@@ -1,0 +1,312 @@
+{
+ "rules": [
+  "B12.5@follow",
+  "B12.7@follow",
+  "B12.8@follow"
+ ],
+ "calls": [
+  "terminal_chat: Run::events"
+ ],
+ "source": "contract",
+ "do": {
+  "op": "follow",
+  "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+ },
+ "server": {
+  "FollowRun": [
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000001",
+       "seq": "1",
+       "atUnixMs": "1797110851349",
+       "unknown": {
+        "type": "run_paused_for_budget",
+        "json": "{\"type\":\"run_paused_for_budget\",\"budget\":3}"
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000002",
+       "seq": "2",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "screenshot",
+        "unknown": {
+         "type": "screenshot",
+         "json": "{\"type\":\"screenshot\",\"png\":\"...\"}"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000003",
+       "seq": "3",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "handed_over",
+        "unknown": {
+         "type": "handed_over",
+         "json": "{\"type\":\"handed_over\"}"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000004",
+       "seq": "4",
+       "atUnixMs": "1797110851349",
+       "unknown": {
+        "json": "{}"
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000005",
+       "seq": "5",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "unknown": {
+         "json": "{}"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000006",
+       "seq": "6",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "Screen Shot!",
+        "unknown": {
+         "type": "Screen Shot!",
+         "json": "{\"type\":\"Screen Shot!\"}"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000007",
+       "seq": "7",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "unknown": {
+         "json": "{}"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000008",
+       "seq": "8",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "Handed-Over",
+        "unknown": {
+         "type": "Handed-Over",
+         "json": "{\"type\":\"Handed-Over\"}"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000009",
+       "seq": "9",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "tool_complete",
+        "toolComplete": {
+         "toolCallId": "call_1",
+         "toolName": "github:get_issue",
+         "durationMs": "12",
+         "outcome": "partial"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-00000000000a",
+       "seq": "10",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "tool_complete",
+        "toolComplete": {
+         "toolCallId": "call_2",
+         "toolName": "github:get_issue",
+         "durationMs": "40",
+         "outcome": "failure",
+         "error": "404 from GitHub"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-00000000000b",
+       "seq": "11",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "cancelled",
+        "cancelled": {
+         "cause": "budget",
+         "reason": "",
+         "usage": {
+          "promptTokens": "10",
+          "completionTokens": "2",
+          "totalTokens": "12"
+         }
+        }
+       }
+      }
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "items": [
+    {
+     "unknown": {
+      "type": "run_paused_for_budget",
+      "json": "{\"type\":\"run_paused_for_budget\",\"budget\":3}"
+     }
+    },
+    {
+     "unknown": {
+      "type": "screenshot",
+      "json": "{\"type\":\"screenshot\",\"png\":\"...\"}"
+     }
+    },
+    {
+     "unknown": {
+      "type": "handed_over",
+      "json": "{\"type\":\"handed_over\"}"
+     }
+    },
+    {
+     "unknown": {
+      "type": "",
+      "json": "{}"
+     }
+    },
+    {
+     "unknown": {
+      "type": "",
+      "json": "{}"
+     }
+    },
+    {
+     "unknown": {
+      "type": "Screen Shot!",
+      "json": "{\"type\":\"Screen Shot!\"}"
+     }
+    },
+    {
+     "unknown": {
+      "type": "",
+      "json": "{}"
+     }
+    },
+    {
+     "unknown": {
+      "type": "Handed-Over",
+      "json": "{\"type\":\"Handed-Over\"}"
+     }
+    },
+    {
+     "tool_finished": {
+      "agent": "main",
+      "call": "call_1",
+      "tool": "github:get_issue",
+      "outcome": {
+       "unknown": "partial"
+      },
+      "duration_ms": 12
+     }
+    },
+    {
+     "tool_finished": {
+      "agent": "main",
+      "call": "call_2",
+      "tool": "github:get_issue",
+      "outcome": {
+       "failed": {
+        "error": "404 from GitHub"
+       }
+      },
+      "duration_ms": 40
+     }
+    },
+    {
+     "ended": {
+      "cancelled": {
+       "cause": {
+        "unknown": "budget"
+       },
+       "reason": "",
+       "usage": {
+        "prompt": 10,
+        "completion": 2,
+        "total": 12
+       }
+      }
+     }
+    }
+   ],
+   "end": "ended",
+   "resume_point": {
+    "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+    "after": {
+     "id": "01a26c27-0000-7000-8000-00000000000b",
+     "seq": 11
+    }
+   }
+  },
+  "calls": [
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+    }
+   }
+  ]
+ }
+}

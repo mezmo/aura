@@ -1,0 +1,23 @@
+{
+ "B5.10": "It says what AURA does, which the test server only imitates. The service's filter is checked in aura-runtime-service, and what the SDK sends in B24.",
+ "B7.7": "It says what AURA sends, which the test server only imitates.",
+ "B7.8": "It says what AURA sends. The service's refusals are written in aura-runtime-service and checked there (S82).",
+ "B28.5": "It says what AURA does, which the test server only imitates. The service's lookup by key is checked in aura-runtime-service.",
+ "B34.3": "It says what AURA does, which the test server only imitates. The service's history from the session is checked in aura-runtime-service.",
+ "B35.1": "It says what AURA writes, which the test server only imitates. The write is checked in aura's runtime tests, and the service sending it, to a client of each version, in aura-runtime-proto and aura-runtime-service.",
+ "B35.3": "It says what a program does with a session's events. The SDK counts no observers, so it has nothing a case can check.",
+ "B36.1": "It says what the program's own tools do, which never reach the test server; the Rust SDK checks it in crates/aura-sdk/tests/tools.rs.",
+ "B36.2": "It says what the program's own tools do, which never reach the test server; the Rust SDK checks it in crates/aura-sdk/tests/tools.rs.",
+ "B36.3": "What reaches AURA is the start's client tools, which the B32.1 cases check, and the answers happen in the program; the Rust SDK checks both in crates/aura-sdk/tests/tools.rs and the tools module's tests.",
+ "B36.4": "It says what the program's own tools do, which never reach the test server; the Rust SDK checks it in crates/aura-sdk/tests/tools.rs.",
+ "B36.5": "It says what the program's hosted MCP server does, which AURA calls and the test server does not; the Rust SDK checks it against an MCP client in crates/aura-sdk/tests/tools.rs.",
+ "B36.6": "It says what the program's own tools do, which never reach the test server; the Rust SDK checks it in crates/aura-sdk/tests/tools.rs.",
+ "B36.7": "It says what the program's hosted MCP server does, which AURA calls and the test server does not; the Rust SDK checks it against an MCP client in crates/aura-sdk/tests/tools.rs.",
+ "B36.8": "It says what the program's hosted MCP server does, which AURA calls and the test server does not; the Rust SDK checks it against an MCP client in crates/aura-sdk/tests/tools.rs.",
+ "B36.9": "What reaches AURA is the start's MCP server, which the B31 cases check, and the rest is the program's hosted server; the Rust SDK checks both in crates/aura-sdk/tests/tools.rs and the host module's tests.",
+ "B36.10": "What reaches AURA is the start's client tools or MCP server, which the B31 and B32 cases check; the Rust SDK checks the choice in the tools and host modules' tests.",
+ "B36.11": "It says what the program's hosted MCP server does, which AURA calls and the test server does not; the Rust SDK checks it against an MCP client in crates/aura-sdk/tests/tools.rs.",
+ "B36.12": "It says what a value prints, which no call carries; the Rust SDK checks it in crates/aura-sdk/tests/tools.rs.",
+ "B38.7": "It says what AURA does with a hosted server's tools, which the test server only imitates; what the rounds do with any reply but a calling one is checked by the B38.6 cases.",
+ "B38.10": "The runner offers its toolbox as client tools, which no start refuses; a hosted entry a start refuses is checked in the B31.3 cases and in the tools module's tests."
+}

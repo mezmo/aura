@@ -1,0 +1,212 @@
+{
+ "rules": [
+  "B24.4",
+  "B24.6",
+  "B24.7",
+  "B24.8"
+ ],
+ "calls": [
+  "webhook: Aura::runs_with_labels"
+ ],
+ "source": "contract",
+ "do": {
+  "op": "runs_with_labels",
+  "labels": [
+   [
+    "consumer",
+    "slack-bot"
+   ],
+   [
+    "workspace",
+    "T1"
+   ]
+  ]
+ },
+ "server": {
+  "ListRuns": [
+   {
+    "response": {
+     "runs": [
+      {
+       "runId": "01a26c28-0000-7000-8000-0000000000a2",
+       "agent": "mezmo-single",
+       "status": "RUN_STATUS_CANCELLED",
+       "startedAtUnixMs": "1797111353000",
+       "usage": {},
+       "sessionId": "cs_beaf4f0e91495f3196202d5886b933ae",
+       "metadata": {
+        "consumer": "slack-bot",
+        "workspace": "T1",
+        "thread": "C123/1765432100.000100"
+       }
+      },
+      {
+       "runId": "01a26c28-0000-7000-8000-0000000000a1",
+       "agent": "mezmo-single",
+       "status": "RUN_STATUS_FINISHED",
+       "startedAtUnixMs": "1797111351000",
+       "usage": {},
+       "sessionId": "cs_beaf4f0e91495f3196202d5886b933ae",
+       "metadata": {
+        "consumer": "slack-bot",
+        "workspace": "T1",
+        "thread": "C123/1765432100.000100"
+       }
+      },
+      {
+       "runId": "01a26c28-0000-7000-8000-0000000000a3",
+       "agent": "mezmo-single",
+       "status": "RUN_STATUS_RUNNING",
+       "startedAtUnixMs": "1797111352000",
+       "usage": {},
+       "sessionId": "cs_5f5574c761a754a587056d4c99f14c39",
+       "metadata": {
+        "consumer": "slack-bot",
+        "workspace": "T1",
+        "thread": "C123/1765432200.000200"
+       }
+      }
+     ],
+     "nextCursor": "page-2"
+    }
+   },
+   {
+    "response": {
+     "runs": [
+      {
+       "runId": "01a26c28-0000-7000-8000-0000000000a5",
+       "agent": "mezmo-single",
+       "status": "RUN_STATUS_PARKED",
+       "startedAtUnixMs": "1797111354000",
+       "usage": {},
+       "sessionId": "cs_beaf4f0e91495f3196202d5886b933ae",
+       "metadata": {
+        "consumer": "slack-bot",
+        "workspace": "T1",
+        "thread": "C123/1765432100.000100"
+       }
+      },
+      {
+       "runId": "01a26c28-0000-7000-8000-0000000000a4",
+       "agent": "mezmo-single",
+       "status": "RUN_STATUS_FAILED",
+       "startedAtUnixMs": "1797111353000",
+       "usage": {},
+       "sessionId": "cs_23e952df2d325ea0805ec9dcb2dda920",
+       "metadata": {
+        "consumer": "slack-bot",
+        "workspace": "T1",
+        "thread": "D456/1765432300.000300"
+       }
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "ok": [
+    {
+     "id": "01a26c28-0000-7000-8000-0000000000a1",
+     "session": "cs_beaf4f0e91495f3196202d5886b933ae",
+     "agent": "mezmo-single",
+     "status": "finished",
+     "labels": {
+      "consumer": "slack-bot",
+      "thread": "C123/1765432100.000100",
+      "workspace": "T1"
+     },
+     "usage": {
+      "prompt": 0,
+      "completion": 0,
+      "total": 0
+     }
+    },
+    {
+     "id": "01a26c28-0000-7000-8000-0000000000a3",
+     "session": "cs_5f5574c761a754a587056d4c99f14c39",
+     "agent": "mezmo-single",
+     "status": "running",
+     "labels": {
+      "consumer": "slack-bot",
+      "thread": "C123/1765432200.000200",
+      "workspace": "T1"
+     },
+     "usage": {
+      "prompt": 0,
+      "completion": 0,
+      "total": 0
+     }
+    },
+    {
+     "id": "01a26c28-0000-7000-8000-0000000000a2",
+     "session": "cs_beaf4f0e91495f3196202d5886b933ae",
+     "agent": "mezmo-single",
+     "status": "cancelled",
+     "labels": {
+      "consumer": "slack-bot",
+      "thread": "C123/1765432100.000100",
+      "workspace": "T1"
+     },
+     "usage": {
+      "prompt": 0,
+      "completion": 0,
+      "total": 0
+     }
+    },
+    {
+     "id": "01a26c28-0000-7000-8000-0000000000a4",
+     "session": "cs_23e952df2d325ea0805ec9dcb2dda920",
+     "agent": "mezmo-single",
+     "status": "failed",
+     "labels": {
+      "consumer": "slack-bot",
+      "thread": "D456/1765432300.000300",
+      "workspace": "T1"
+     },
+     "usage": {
+      "prompt": 0,
+      "completion": 0,
+      "total": 0
+     }
+    },
+    {
+     "id": "01a26c28-0000-7000-8000-0000000000a5",
+     "session": "cs_beaf4f0e91495f3196202d5886b933ae",
+     "agent": "mezmo-single",
+     "status": "parked",
+     "labels": {
+      "consumer": "slack-bot",
+      "thread": "C123/1765432100.000100",
+      "workspace": "T1"
+     },
+     "usage": {
+      "prompt": 0,
+      "completion": 0,
+      "total": 0
+     }
+    }
+   ]
+  },
+  "calls": [
+   {
+    "call": "ListRuns",
+    "request": {
+     "metadata": [
+      "consumer:slack-bot,workspace:T1"
+     ]
+    }
+   },
+   {
+    "call": "ListRuns",
+    "request": {
+     "metadata": [
+      "consumer:slack-bot,workspace:T1"
+     ],
+     "cursor": "page-2"
+    }
+   }
+  ]
+ }
+}

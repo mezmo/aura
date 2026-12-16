@@ -1,0 +1,74 @@
+{
+ "rules": [
+  "B23.1"
+ ],
+ "calls": [
+  "slack-from-sdk: History::from_iter"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "build_history",
+   "messages": [
+    {
+     "assistant": "Welcome to the channel"
+    },
+    {
+     "user": "Which pipelines failed?"
+    },
+    {
+     "user": "And yesterday?"
+    },
+    {
+     "assistant": "Two of them."
+    },
+    {
+     "assistant": "Both in export."
+    },
+    {
+     "user": "Why export?"
+    },
+    {
+     "assistant": "A full disk."
+    }
+   ]
+  },
+  {
+   "op": "build_history",
+   "messages": []
+  }
+ ],
+ "server": {},
+ "expect": {
+  "result": [
+   {
+    "ok": [
+     {
+      "assistant": "Welcome to the channel"
+     },
+     {
+      "user": "Which pipelines failed?"
+     },
+     {
+      "user": "And yesterday?"
+     },
+     {
+      "assistant": "Two of them."
+     },
+     {
+      "assistant": "Both in export."
+     },
+     {
+      "user": "Why export?"
+     },
+     {
+      "assistant": "A full disk."
+     }
+    ]
+   },
+   {
+    "ok": []
+   }
+  ]
+ }
+}

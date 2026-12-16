@@ -1,0 +1,145 @@
+{
+ "rules": [
+  "B9.3@follow"
+ ],
+ "calls": [
+  "terminal_chat: Run::events"
+ ],
+ "source": "contract",
+ "clock": "paused",
+ "client": {
+  "builder": {
+   "protocol": "connect"
+  }
+ },
+ "do": [
+  {
+   "op": "follow",
+   "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+  },
+  {
+   "op": "follow",
+   "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+  },
+  {
+   "op": "follow",
+   "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+  }
+ ],
+ "server": {
+  "FollowRun": [
+   {
+    "frames": [],
+    "end": {
+     "error": {
+      "code": "failed_precondition"
+     }
+    }
+   },
+   {
+    "frames": [],
+    "end": {
+     "error": {
+      "code": "invalid_argument"
+     }
+    }
+   },
+   {
+    "frames": [],
+    "end": {
+     "error": {
+      "code": "internal"
+     }
+    }
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "items": [
+     {
+      "error": {
+       "error": "RunStreamError",
+       "case": "Internal",
+       "printed": {
+        "contains": [
+         "failed_precondition"
+        ],
+        "lacks": [
+         "refused by the conformance case"
+        ]
+       }
+      }
+     }
+    ],
+    "end": "ended",
+    "resume_point": {
+     "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "after": null
+    }
+   },
+   {
+    "items": [
+     {
+      "error": {
+       "error": "RunStreamError",
+       "case": "Refused"
+      }
+     }
+    ],
+    "end": "ended",
+    "resume_point": {
+     "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "after": null
+    }
+   },
+   {
+    "items": [
+     {
+      "error": {
+       "error": "RunStreamError",
+       "case": "Internal",
+       "printed": {
+        "contains": [
+         "internal"
+        ],
+        "lacks": [
+         "refused by the conformance case"
+        ]
+       }
+      }
+     }
+    ],
+    "end": "ended",
+    "resume_point": {
+     "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "after": null
+    }
+   }
+  ],
+  "calls": [
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+    },
+    "at_ms": 0
+   },
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+    },
+    "at_ms": 0
+   },
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+    },
+    "at_ms": 0
+   }
+  ]
+ }
+}

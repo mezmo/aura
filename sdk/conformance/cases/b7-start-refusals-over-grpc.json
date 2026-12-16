@@ -1,0 +1,296 @@
+{
+ "rules": [
+  "B7.6"
+ ],
+ "calls": [
+  "webhook: Aura::start_run"
+ ],
+ "source": "contract",
+ "client": {
+  "builder": {
+   "protocol": "grpc"
+  }
+ },
+ "do": [
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "What is the current time in UTC?"
+   }
+  },
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "What is the current time in UTC?"
+   }
+  },
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "What is the current time in UTC?"
+   }
+  },
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "What is the current time in UTC?"
+   }
+  },
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "What is the current time in UTC?"
+   }
+  },
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "What is the current time in UTC?"
+   }
+  },
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "What is the current time in UTC?"
+   }
+  },
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "What is the current time in UTC?"
+   }
+  }
+ ],
+ "server": {
+  "StartRun": [
+   {
+    "error": {
+     "code": "failed_precondition",
+     "type": "session_busy"
+    }
+   },
+   {
+    "error": {
+     "code": "failed_precondition",
+     "type": "session_claimed"
+    }
+   },
+   {
+    "error": {
+     "code": "failed_precondition",
+     "type": "agent_mismatch"
+    }
+   },
+   {
+    "error": {
+     "code": "invalid_argument",
+     "type": "agent_not_found"
+    }
+   },
+   {
+    "error": {
+     "code": "invalid_argument",
+     "type": "a_word_from_a_newer_server"
+    }
+   },
+   {
+    "error": {
+     "code": "failed_precondition",
+     "type": "a_word_from_a_newer_server"
+    }
+   },
+   {
+    "error": {
+     "code": "invalid_argument"
+    }
+   },
+   {
+    "error": {
+     "code": "unavailable"
+    }
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "error": {
+     "error": "StartError",
+     "case": "SessionBusy"
+    }
+   },
+   {
+    "error": {
+     "error": "StartError",
+     "case": "SessionClaimed"
+    }
+   },
+   {
+    "error": {
+     "error": "StartError",
+     "case": "AgentMismatch"
+    }
+   },
+   {
+    "error": {
+     "error": "StartError",
+     "case": "UnknownAgent"
+    }
+   },
+   {
+    "error": {
+     "error": "StartError",
+     "case": "InvalidRequest"
+    }
+   },
+   {
+    "error": {
+     "error": "StartError",
+     "case": "Internal",
+     "printed": {
+      "contains": [
+       "failed_precondition"
+      ],
+      "lacks": [
+       "refused by the conformance case"
+      ]
+     }
+    }
+   },
+   {
+    "error": {
+     "error": "StartError",
+     "case": "InvalidRequest"
+    }
+   },
+   {
+    "error": {
+     "error": "StartError",
+     "case": "Unavailable"
+    }
+   }
+  ],
+  "calls": [
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "What is the current time in UTC?"
+      }
+     ]
+    },
+    "headers": {
+     "content-type": "application/grpc+proto"
+    },
+    "http_version": "HTTP/2.0"
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "What is the current time in UTC?"
+      }
+     ]
+    },
+    "headers": {
+     "content-type": "application/grpc+proto"
+    },
+    "http_version": "HTTP/2.0"
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "What is the current time in UTC?"
+      }
+     ]
+    },
+    "headers": {
+     "content-type": "application/grpc+proto"
+    },
+    "http_version": "HTTP/2.0"
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "What is the current time in UTC?"
+      }
+     ]
+    },
+    "headers": {
+     "content-type": "application/grpc+proto"
+    },
+    "http_version": "HTTP/2.0"
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "What is the current time in UTC?"
+      }
+     ]
+    },
+    "headers": {
+     "content-type": "application/grpc+proto"
+    },
+    "http_version": "HTTP/2.0"
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "What is the current time in UTC?"
+      }
+     ]
+    },
+    "headers": {
+     "content-type": "application/grpc+proto"
+    },
+    "http_version": "HTTP/2.0"
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "What is the current time in UTC?"
+      }
+     ]
+    },
+    "headers": {
+     "content-type": "application/grpc+proto"
+    },
+    "http_version": "HTTP/2.0"
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "What is the current time in UTC?"
+      }
+     ]
+    },
+    "headers": {
+     "content-type": "application/grpc+proto"
+    },
+    "http_version": "HTTP/2.0"
+   }
+  ]
+ }
+}

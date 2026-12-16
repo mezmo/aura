@@ -1,0 +1,199 @@
+{
+ "rules": [
+  "B11.3@session-follow",
+  "B11.5@session-follow",
+  "B11.6@session-follow"
+ ],
+ "calls": [
+  "terminal_chat: FollowSession::include"
+ ],
+ "source": "contract",
+ "clock": "paused",
+ "do": {
+  "op": "follow_session",
+  "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+  "include": [
+   "text_delta"
+  ],
+  "take": 5
+ },
+ "server": {
+  "FollowSession": [
+   {
+    "frames": [
+     {
+      "heartbeat": {}
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000004",
+       "seq": "4",
+       "atUnixMs": "1797110852000",
+       "agent": {
+        "agentId": "main",
+        "type": "text_delta",
+        "textDelta": {
+         "content": "a"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000005",
+       "seq": "5",
+       "atUnixMs": "1797110852000",
+       "unknown": {
+        "type": "run_paused_for_budget",
+        "json": "{\"type\":\"run_paused_for_budget\",\"budget\":3}"
+       }
+      }
+     },
+     {
+      "gap": {}
+     },
+     {
+      "closing": {
+       "reason": "STREAM_CLOSING_REASON_SERVER_SHUTTING_DOWN",
+       "resumeAfter": {
+        "id": "01a26c27-0000-7000-8000-000000000009",
+        "seq": "9"
+       }
+      }
+     }
+    ],
+    "end": "ok"
+   },
+   {
+    "frames": [
+     {
+      "heartbeat": {}
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000012",
+       "seq": "12",
+       "atUnixMs": "1797110852000",
+       "agent": {
+        "agentId": "main",
+        "type": "text_delta",
+        "textDelta": {
+         "content": "b"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000015",
+       "seq": "15",
+       "atUnixMs": "1797110852000",
+       "lifecycle": {
+        "type": "finished",
+        "finished": {
+         "usage": {
+          "promptTokens": "10",
+          "completionTokens": "2",
+          "totalTokens": "12"
+         }
+        }
+       }
+      }
+     }
+    ],
+    "end": "hold"
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "items": [
+    {
+     "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "event": {
+      "text": {
+       "agent": "main",
+       "text": "a"
+      }
+     }
+    },
+    {
+     "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "event": {
+      "unknown": {
+       "type": "run_paused_for_budget",
+       "json": "{\"type\":\"run_paused_for_budget\",\"budget\":3}"
+      }
+     }
+    },
+    {
+     "run": null,
+     "event": "gap"
+    },
+    {
+     "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "event": {
+      "text": {
+       "agent": "main",
+       "text": "b"
+      }
+     }
+    },
+    {
+     "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "event": {
+      "ended": {
+       "finished": {
+        "usage": {
+         "prompt": 10,
+         "completion": 2,
+         "total": 12
+        }
+       }
+      }
+     }
+    }
+   ],
+   "end": "taken",
+   "position": {
+    "id": "01a26c27-0000-7000-8000-000000000015",
+    "seq": 15
+   },
+   "claim_token": null
+  },
+  "calls": [
+   {
+    "call": "FollowSession",
+    "request": {
+     "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+     "includeTypes": [
+      "text_delta"
+     ]
+    },
+    "at_ms": 0
+   },
+   {
+    "call": "FollowSession",
+    "request": {
+     "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+     "after": {
+      "id": "01a26c27-0000-7000-8000-000000000009",
+      "seq": "9"
+     },
+     "includeTypes": [
+      "text_delta"
+     ]
+    },
+    "at_ms": 1000
+   }
+  ]
+ }
+}

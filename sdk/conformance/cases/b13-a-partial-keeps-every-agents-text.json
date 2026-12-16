@@ -1,0 +1,372 @@
+{
+ "rules": [
+  "B12.1@follow",
+  "B13.3",
+  "B13.5"
+ ],
+ "calls": [
+  "webhook: Run::reply"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "reply",
+   "run": "01a26c28-119b-7c72-8769-753e987de72f"
+  },
+  {
+   "op": "reply",
+   "run": "01a26c28-119b-7c72-8769-753e987de72f"
+  }
+ ],
+ "server": {
+  "FollowRun": [
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-0000-7000-8000-000000000001",
+       "seq": "1",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "accepted",
+        "accepted": {
+         "agent": "mezmo-single",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-0000-7000-8000-000000000002",
+       "seq": "2",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "started",
+        "started": {
+         "agent": "mezmo-single",
+         "prompt": "Ask the time worker and the pipeline worker.",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-0000-7000-8000-000000000003",
+       "seq": "3",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "coordinator",
+        "type": "text_delta",
+        "textDelta": {
+         "content": "  Plan: "
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-0000-7000-8000-000000000004",
+       "seq": "4",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "time",
+        "type": "text_delta",
+        "parentAgentId": "coordinator",
+        "textDelta": {
+         "content": " 21:28 UTC\n"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-0000-7000-8000-000000000005",
+       "seq": "5",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "pipeline",
+        "type": "text_delta",
+        "parentAgentId": "coordinator",
+        "textDelta": {
+         "content": "\t5 pipelines  "
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-0000-7000-8000-000000000006",
+       "seq": "6",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "coordinator",
+        "type": "text_delta",
+        "textDelta": {
+         "content": " and then "
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-0000-7000-8000-000000000007",
+       "seq": "7",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "time",
+        "type": "text_delta",
+        "parentAgentId": "coordinator",
+        "textDelta": {
+         "content": "done "
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-0000-7000-8000-000000000008",
+       "seq": "8",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "coordinator",
+        "type": "completed",
+        "completed": {}
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-0000-7000-8000-000000000009",
+       "seq": "9",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "cancelled",
+        "cancelled": {
+         "cause": "deadline",
+         "reason": "took too long",
+         "usage": {
+          "promptTokens": "100",
+          "completionTokens": "5",
+          "totalTokens": "105"
+         }
+        }
+       }
+      }
+     }
+    ]
+   },
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-0000-7000-8000-000000000001",
+       "seq": "1",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "accepted",
+        "accepted": {
+         "agent": "mezmo-single",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-0000-7000-8000-000000000002",
+       "seq": "2",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "started",
+        "started": {
+         "agent": "mezmo-single",
+         "prompt": "Ask the time worker and the pipeline worker.",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-0000-7000-8000-000000000003",
+       "seq": "3",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "coordinator",
+        "type": "text_delta",
+        "textDelta": {
+         "content": "  Plan: "
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-0000-7000-8000-000000000004",
+       "seq": "4",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "time",
+        "type": "text_delta",
+        "parentAgentId": "coordinator",
+        "textDelta": {
+         "content": " 21:28 UTC\n"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-0000-7000-8000-000000000005",
+       "seq": "5",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "pipeline",
+        "type": "text_delta",
+        "parentAgentId": "coordinator",
+        "textDelta": {
+         "content": "\t5 pipelines  "
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-0000-7000-8000-000000000006",
+       "seq": "6",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "coordinator",
+        "type": "text_delta",
+        "textDelta": {
+         "content": " and then "
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-0000-7000-8000-000000000007",
+       "seq": "7",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "time",
+        "type": "text_delta",
+        "parentAgentId": "coordinator",
+        "textDelta": {
+         "content": "done "
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-0000-7000-8000-000000000008",
+       "seq": "8",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "parked",
+        "parked": {
+         "checkpoint": "ckpt_01",
+         "usage": {
+          "promptTokens": "100",
+          "completionTokens": "5",
+          "totalTokens": "105"
+         }
+        }
+       }
+      }
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "ok": {
+     "cancelled": {
+      "cause": "deadline",
+      "reason": "took too long",
+      "partial": "  Plan:  21:28 UTC\n\t5 pipelines   and then done ",
+      "usage": {
+       "prompt": 100,
+       "completion": 5,
+       "total": 105
+      }
+     }
+    }
+   },
+   {
+    "ok": {
+     "parked": {
+      "partial": "  Plan:  21:28 UTC\n\t5 pipelines   and then done ",
+      "usage": {
+       "prompt": 100,
+       "completion": 5,
+       "total": 105
+      }
+     }
+    }
+   }
+  ],
+  "calls": [
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c28-119b-7c72-8769-753e987de72f"
+    }
+   },
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c28-119b-7c72-8769-753e987de72f"
+    }
+   }
+  ]
+ }
+}

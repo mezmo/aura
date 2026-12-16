@@ -1,0 +1,23 @@
+{
+ "rules": [
+  "B24.5"
+ ],
+ "calls": [
+  "webhook: Aura::runs_with_labels"
+ ],
+ "source": "contract",
+ "do": {
+  "op": "runs_with_labels",
+  "labels": []
+ },
+ "server": {},
+ "expect": {
+  "result": {
+   "error": {
+    "error": "ListRunsError",
+    "case": "NoLabels"
+   }
+  },
+  "calls": []
+ }
+}

@@ -1,0 +1,35 @@
+{
+ "rules": [
+  "B1.2",
+  "B1.3",
+  "B4.10"
+ ],
+ "calls": [
+  "all: Aura::from_env"
+ ],
+ "source": "contract",
+ "client": {
+  "env": {
+   "AURA_TOKEN": ""
+  }
+ },
+ "do": {
+  "op": "start_run",
+  "start": {
+   "prompt": "What is the current time in UTC?"
+  }
+ },
+ "server": {},
+ "expect": {
+  "result": {
+   "error": {
+    "error": "ConfigError",
+    "case": "Token",
+    "cause": {
+     "error": "HeaderValueError",
+     "case": "HeaderValueError"
+    }
+   }
+  }
+ }
+}

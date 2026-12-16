@@ -1,0 +1,518 @@
+{
+ "rules": [
+  "B20.6"
+ ],
+ "calls": [
+  "terminal_chat: Aura::start_run"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "hi",
+    "session": {
+     "named": "cs_17da359a8f64504a9a8460d7dd8b6450"
+    }
+   }
+  },
+  {
+   "op": "follow_session",
+   "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+   "claim": true,
+   "take": 1
+  },
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "hi",
+    "session": {
+     "named": "cs_17da359a8f64504a9a8460d7dd8b6450"
+    }
+   }
+  },
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "hi",
+    "session": {
+     "named_for_agent": "cs_17da359a8f64504a9a8460d7dd8b6450"
+    }
+   }
+  },
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "hi",
+    "session": {
+     "named": "cs_17da359a8f64504a9a8460d7dd8b6450"
+    },
+    "claim_token": "0191e8c0-3333-7000-8000-00000000cafe"
+   }
+  },
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "hi",
+    "session": {
+     "named": "thread-1"
+    }
+   }
+  },
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "hi",
+    "session": {
+     "named": "thread-1"
+    },
+    "claim_token": "0191e8c0-3333-7000-8000-00000000cafe"
+   }
+  },
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "hi"
+   }
+  },
+  {
+   "op": "follow_session",
+   "session": "cl_0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+   "claim": true,
+   "take": 1
+  },
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "hi",
+    "session": {
+     "named": "cl_0a1b2c3d4e5f60718293a4b5c6d7e8f9"
+    }
+   }
+  }
+ ],
+ "server": {
+  "StartRun": [
+   {
+    "response_from": "finished-start.json"
+   },
+   {
+    "response_from": "finished-start.json"
+   },
+   {
+    "response_from": "finished-start.json"
+   },
+   {
+    "response_from": "finished-start.json"
+   },
+   {
+    "response_from": "finished-start.json"
+   },
+   {
+    "response_from": "finished-start.json"
+   },
+   {
+    "response_from": "finished-start.json"
+   },
+   {
+    "response_from": "finished-start.json"
+   }
+  ],
+  "FollowSession": [
+   {
+    "headers": {
+     "x-aura-claim-token": "0191e8c0-1111-4000-8000-00000000abcd"
+    },
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "id": "01a26c27-0000-7000-8000-000000000002",
+       "seq": "2",
+       "atUnixMs": "1797110852000",
+       "lifecycle": {
+        "type": "observer_attached",
+        "observerAttached": {
+         "observer": {
+          "id": "o1",
+          "kind": "KIND_CLAIMING",
+          "presence": true
+         }
+        }
+       }
+      }
+     }
+    ],
+    "end": "hold"
+   },
+   {
+    "headers": {
+     "x-aura-claim-token": "0191e8c0-2222-5000-8000-00000000beef"
+    },
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cl_0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+       "id": "01a26c27-0000-7000-8000-000000000002",
+       "seq": "2",
+       "atUnixMs": "1797110852000",
+       "lifecycle": {
+        "type": "observer_attached",
+        "observerAttached": {
+         "observer": {
+          "id": "o1",
+          "kind": "KIND_CLAIMING",
+          "presence": true
+         }
+        }
+       }
+      }
+     }
+    ],
+    "end": "hold"
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "ok": {
+     "started": {
+      "id": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+      "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+      "agent": "mezmo-single",
+      "status": "preparing",
+      "labels": {},
+      "usage": {
+       "prompt": 0,
+       "completion": 0,
+       "total": 0
+      }
+     }
+    }
+   },
+   {
+    "items": [
+     {
+      "run": null,
+      "event": {
+       "other": {
+        "type": "observer_attached",
+        "event": {
+         "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+         "id": "01a26c27-0000-7000-8000-000000000002",
+         "seq": "2",
+         "atUnixMs": "1797110852000",
+         "lifecycle": {
+          "type": "observer_attached",
+          "observerAttached": {
+           "observer": {
+            "id": "o1",
+            "kind": "KIND_CLAIMING",
+            "presence": true
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    ],
+    "end": "taken",
+    "position": {
+     "id": "01a26c27-0000-7000-8000-000000000002",
+     "seq": 2
+    },
+    "claim_token": "0191e8c0-1111-4000-8000-00000000abcd"
+   },
+   {
+    "ok": {
+     "started": {
+      "id": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+      "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+      "agent": "mezmo-single",
+      "status": "preparing",
+      "labels": {},
+      "usage": {
+       "prompt": 0,
+       "completion": 0,
+       "total": 0
+      }
+     }
+    }
+   },
+   {
+    "ok": {
+     "started": {
+      "id": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+      "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+      "agent": "mezmo-single",
+      "status": "preparing",
+      "labels": {},
+      "usage": {
+       "prompt": 0,
+       "completion": 0,
+       "total": 0
+      }
+     }
+    }
+   },
+   {
+    "ok": {
+     "started": {
+      "id": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+      "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+      "agent": "mezmo-single",
+      "status": "preparing",
+      "labels": {},
+      "usage": {
+       "prompt": 0,
+       "completion": 0,
+       "total": 0
+      }
+     }
+    }
+   },
+   {
+    "ok": {
+     "started": {
+      "id": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+      "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+      "agent": "mezmo-single",
+      "status": "preparing",
+      "labels": {},
+      "usage": {
+       "prompt": 0,
+       "completion": 0,
+       "total": 0
+      }
+     }
+    }
+   },
+   {
+    "ok": {
+     "started": {
+      "id": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+      "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+      "agent": "mezmo-single",
+      "status": "preparing",
+      "labels": {},
+      "usage": {
+       "prompt": 0,
+       "completion": 0,
+       "total": 0
+      }
+     }
+    }
+   },
+   {
+    "ok": {
+     "started": {
+      "id": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+      "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+      "agent": "mezmo-single",
+      "status": "preparing",
+      "labels": {},
+      "usage": {
+       "prompt": 0,
+       "completion": 0,
+       "total": 0
+      }
+     }
+    }
+   },
+   {
+    "items": [
+     {
+      "run": null,
+      "event": {
+       "other": {
+        "type": "observer_attached",
+        "event": {
+         "sessionId": "cl_0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+         "id": "01a26c27-0000-7000-8000-000000000002",
+         "seq": "2",
+         "atUnixMs": "1797110852000",
+         "lifecycle": {
+          "type": "observer_attached",
+          "observerAttached": {
+           "observer": {
+            "id": "o1",
+            "kind": "KIND_CLAIMING",
+            "presence": true
+           }
+          }
+         }
+        }
+       }
+      }
+     }
+    ],
+    "end": "taken",
+    "position": {
+     "id": "01a26c27-0000-7000-8000-000000000002",
+     "seq": 2
+    },
+    "claim_token": "0191e8c0-2222-5000-8000-00000000beef"
+   },
+   {
+    "ok": {
+     "started": {
+      "id": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+      "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+      "agent": "mezmo-single",
+      "status": "preparing",
+      "labels": {},
+      "usage": {
+       "prompt": 0,
+       "completion": 0,
+       "total": 0
+      }
+     }
+    }
+   }
+  ],
+  "calls": [
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "hi"
+      }
+     ],
+     "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450"
+    },
+    "headers": {
+     "x-aura-claim-token": null
+    }
+   },
+   {
+    "call": "FollowSession",
+    "request": {
+     "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+     "claim": true
+    },
+    "headers": {
+     "x-aura-claim-token": null
+    }
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "hi"
+      }
+     ],
+     "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450"
+    },
+    "headers": {
+     "x-aura-claim-token": "0191e8c0-1111-4000-8000-00000000abcd"
+    }
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "hi"
+      }
+     ],
+     "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+     "failOnAgentMismatch": true
+    },
+    "headers": {
+     "x-aura-claim-token": "0191e8c0-1111-4000-8000-00000000abcd"
+    }
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "hi"
+      }
+     ],
+     "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450"
+    },
+    "headers": {
+     "x-aura-claim-token": "0191e8c0-3333-7000-8000-00000000cafe"
+    }
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "hi"
+      }
+     ],
+     "sessionId": "thread-1"
+    },
+    "headers": {
+     "x-aura-claim-token": null
+    }
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "hi"
+      }
+     ],
+     "sessionId": "thread-1"
+    },
+    "headers": {
+     "x-aura-claim-token": "0191e8c0-3333-7000-8000-00000000cafe"
+    }
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "hi"
+      }
+     ]
+    },
+    "headers": {
+     "x-aura-claim-token": null
+    }
+   },
+   {
+    "call": "FollowSession",
+    "request": {
+     "sessionId": "cl_0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+     "claim": true
+    },
+    "headers": {
+     "x-aura-claim-token": null
+    }
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "hi"
+      }
+     ],
+     "sessionId": "cl_0a1b2c3d4e5f60718293a4b5c6d7e8f9"
+    },
+    "headers": {
+     "x-aura-claim-token": null
+    }
+   }
+  ]
+ }
+}

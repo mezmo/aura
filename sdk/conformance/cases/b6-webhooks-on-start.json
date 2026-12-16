@@ -1,0 +1,78 @@
+{
+ "rules": [
+  "B6.1",
+  "B6.3",
+  "B7.2"
+ ],
+ "calls": [
+  "webhook: StartRun::webhook"
+ ],
+ "source": "contract",
+ "do": {
+  "op": "start_run",
+  "start": {
+   "prompt": "What is the current time in UTC?",
+   "webhooks": [
+    {
+     "url": "https://example.com/hook",
+     "events": [
+      "finished",
+      "failed",
+      "cancelled"
+     ]
+    },
+    {
+     "url": "https://example.com/approvals",
+     "events": [
+      "tool_requested"
+     ]
+    }
+   ]
+  }
+ },
+ "server": {
+  "StartRun": [
+   {
+    "response_from": "finished-start.json"
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "ok": {
+    "started": {
+     "id": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+     "agent": "mezmo-single",
+     "status": "preparing",
+     "labels": {},
+     "usage": {
+      "prompt": 0,
+      "completion": 0,
+      "total": 0
+     }
+    }
+   }
+  },
+  "calls": [
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "What is the current time in UTC?"
+      }
+     ]
+    },
+    "headers": {
+     "x-aura-webhook": [
+      "https://example.com/hook; events=cancelled,failed,finished",
+      "https://example.com/approvals; events=tool_requested"
+     ],
+     "x-aura-contract-version": "4"
+    }
+   }
+  ]
+ }
+}

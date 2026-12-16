@@ -1,0 +1,212 @@
+{
+ "rules": [
+  "B33.4",
+  "B19.4"
+ ],
+ "calls": [
+  "terminal_chat: Aura::answer_approval"
+ ],
+ "source": "contract",
+ "client": {
+  "builder": {
+   "token": "t0k3n-approval",
+   "headers": [
+    [
+     "x-api-key",
+     "k3y-approval"
+    ]
+   ]
+  }
+ },
+ "do": [
+  {
+   "op": "answer_approval",
+   "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "decision": "7b0e3c52-2f7d-4c55-9c39-4a3c2f8e1d01",
+   "allow": true
+  },
+  {
+   "op": "answer_approval",
+   "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "decision": "7b0e3c52-2f7d-4c55-9c39-4a3c2f8e1d01",
+   "allow": true
+  },
+  {
+   "op": "answer_approval",
+   "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "decision": "7b0e3c52-2f7d-4c55-9c39-4a3c2f8e1d01",
+   "allow": true
+  },
+  {
+   "op": "answer_approval",
+   "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "decision": "7b0e3c52-2f7d-4c55-9c39-4a3c2f8e1d01",
+   "allow": true
+  },
+  {
+   "op": "answer_approval",
+   "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "decision": "7b0e3c52-2f7d-4c55-9c39-4a3c2f8e1d01",
+   "allow": true
+  },
+  {
+   "op": "answer_approval",
+   "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "decision": "7b0e3c52-2f7d-4c55-9c39-4a3c2f8e1d01",
+   "allow": true
+  }
+ ],
+ "server": {
+  "AnswerApproval": [
+   {
+    "error": {
+     "code": "not_found",
+     "type": "not_found",
+     "message": "refused: token t0k3n-approval, key k3y-approval"
+    }
+   },
+   {
+    "error": {
+     "code": "invalid_argument",
+     "type": "invalid_request_error",
+     "message": "refused: token t0k3n-approval, key k3y-approval"
+    }
+   },
+   {
+    "error": {
+     "code": "unavailable",
+     "type": "service_unavailable",
+     "message": "refused: token t0k3n-approval, key k3y-approval"
+    }
+   },
+   {
+    "error": {
+     "code": "internal",
+     "type": "internal_error",
+     "message": "refused: token t0k3n-approval, key k3y-approval"
+    }
+   },
+   {
+    "error": {
+     "code": "failed_precondition",
+     "message": "refused: token t0k3n-approval, key k3y-approval"
+    }
+   },
+   {
+    "drop_connection": true
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "error": {
+     "error": "ApprovalAnswerError",
+     "case": "NotFound"
+    }
+   },
+   {
+    "error": {
+     "error": "ApprovalAnswerError",
+     "case": "InvalidRequest"
+    }
+   },
+   {
+    "error": {
+     "error": "ApprovalAnswerError",
+     "case": "Unavailable"
+    }
+   },
+   {
+    "error": {
+     "error": "ApprovalAnswerError",
+     "case": "Internal",
+     "printed": {
+      "contains": [
+       "internal"
+      ],
+      "lacks": [
+       "t0k3n-approval",
+       "k3y-approval",
+       "refused:",
+       "<redacted>"
+      ]
+     }
+    }
+   },
+   {
+    "error": {
+     "error": "ApprovalAnswerError",
+     "case": "Internal",
+     "printed": {
+      "contains": [
+       "failed_precondition"
+      ],
+      "lacks": [
+       "t0k3n-approval",
+       "k3y-approval",
+       "refused:",
+       "<redacted>"
+      ]
+     }
+    }
+   },
+   {
+    "error": {
+     "error": "ApprovalAnswerError",
+     "case": "Transport"
+    }
+   }
+  ],
+  "calls": [
+   {
+    "call": "AnswerApproval",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "decisionId": "7b0e3c52-2f7d-4c55-9c39-4a3c2f8e1d01",
+     "allow": {}
+    }
+   },
+   {
+    "call": "AnswerApproval",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "decisionId": "7b0e3c52-2f7d-4c55-9c39-4a3c2f8e1d01",
+     "allow": {}
+    }
+   },
+   {
+    "call": "AnswerApproval",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "decisionId": "7b0e3c52-2f7d-4c55-9c39-4a3c2f8e1d01",
+     "allow": {}
+    }
+   },
+   {
+    "call": "AnswerApproval",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "decisionId": "7b0e3c52-2f7d-4c55-9c39-4a3c2f8e1d01",
+     "allow": {}
+    }
+   },
+   {
+    "call": "AnswerApproval",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "decisionId": "7b0e3c52-2f7d-4c55-9c39-4a3c2f8e1d01",
+     "allow": {}
+    }
+   },
+   {
+    "call": "AnswerApproval",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "decisionId": "7b0e3c52-2f7d-4c55-9c39-4a3c2f8e1d01",
+     "allow": {}
+    }
+   }
+  ]
+ }
+}

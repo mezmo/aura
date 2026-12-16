@@ -1,0 +1,276 @@
+{
+ "rules": [
+  "B12.1@follow"
+ ],
+ "calls": [
+  "terminal_chat: Run::events"
+ ],
+ "source": "contract",
+ "do": {
+  "op": "follow",
+  "run": "01a26c28-119b-7c72-8769-753e987de72f"
+ },
+ "server": {
+  "FollowRun": [
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_d063797932685f11b486876471ce9a5f",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-0000-7000-8000-000000000001",
+       "seq": "1",
+       "atUnixMs": "1797110907193",
+       "agent": {
+        "agentId": "coordinator",
+        "type": "reasoning",
+        "reasoning": {
+         "content": "Ask the time worker and the pipeline worker."
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_d063797932685f11b486876471ce9a5f",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-0000-7000-8000-000000000002",
+       "seq": "2",
+       "atUnixMs": "1797110907193",
+       "agent": {
+        "agentId": "time",
+        "type": "reasoning",
+        "parentAgentId": "coordinator",
+        "reasoning": {
+         "content": "Read the clock."
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_d063797932685f11b486876471ce9a5f",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-0000-7000-8000-000000000003",
+       "seq": "3",
+       "atUnixMs": "1797110907193",
+       "agent": {
+        "agentId": "pipeline",
+        "type": "reasoning",
+        "parentAgentId": "coordinator",
+        "reasoning": {
+         "content": "Count the pipelines."
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_d063797932685f11b486876471ce9a5f",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-0000-7000-8000-000000000004",
+       "seq": "4",
+       "atUnixMs": "1797110907193",
+       "agent": {
+        "agentId": "time",
+        "type": "text_delta",
+        "parentAgentId": "coordinator",
+        "textDelta": {
+         "content": "21:28 UTC"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_d063797932685f11b486876471ce9a5f",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-0000-7000-8000-000000000005",
+       "seq": "5",
+       "atUnixMs": "1797110907193",
+       "agent": {
+        "agentId": "pipeline",
+        "type": "text_delta",
+        "parentAgentId": "coordinator",
+        "textDelta": {
+         "content": "5 pipelines"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_d063797932685f11b486876471ce9a5f",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-0000-7000-8000-000000000006",
+       "seq": "6",
+       "atUnixMs": "1797110907193",
+       "agent": {
+        "agentId": "coordinator",
+        "type": "text_delta",
+        "textDelta": {
+         "content": "UTC time: "
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_d063797932685f11b486876471ce9a5f",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-0000-7000-8000-000000000007",
+       "seq": "7",
+       "atUnixMs": "1797110907193",
+       "agent": {
+        "agentId": "coordinator",
+        "type": "text_delta",
+        "textDelta": {
+         "content": "21:28"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_d063797932685f11b486876471ce9a5f",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-0000-7000-8000-000000000008",
+       "seq": "8",
+       "atUnixMs": "1797110907193",
+       "agent": {
+        "agentId": "coordinator",
+        "type": "completed",
+        "completed": {
+         "content": "UTC time: 21:28 UTC\nPipelines: 5",
+         "usage": {
+          "promptTokens": "900",
+          "completionTokens": "40",
+          "totalTokens": "940"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_d063797932685f11b486876471ce9a5f",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-0000-7000-8000-000000000009",
+       "seq": "9",
+       "atUnixMs": "1797110907193",
+       "lifecycle": {
+        "type": "finished",
+        "finished": {
+         "usage": {
+          "promptTokens": "900",
+          "completionTokens": "40",
+          "totalTokens": "940"
+         }
+        }
+       }
+      }
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "items": [
+    {
+     "reasoning": {
+      "agent": "coordinator",
+      "text": "Ask the time worker and the pipeline worker."
+     }
+    },
+    {
+     "reasoning": {
+      "agent": "time",
+      "text": "Read the clock."
+     }
+    },
+    {
+     "reasoning": {
+      "agent": "pipeline",
+      "text": "Count the pipelines."
+     }
+    },
+    {
+     "text": {
+      "agent": "time",
+      "text": "21:28 UTC"
+     }
+    },
+    {
+     "text": {
+      "agent": "pipeline",
+      "text": "5 pipelines"
+     }
+    },
+    {
+     "text": {
+      "agent": "coordinator",
+      "text": "UTC time: "
+     }
+    },
+    {
+     "text": {
+      "agent": "coordinator",
+      "text": "21:28"
+     }
+    },
+    {
+     "other": {
+      "type": "completed",
+      "event": {
+       "sessionId": "cs_d063797932685f11b486876471ce9a5f",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-0000-7000-8000-000000000008",
+       "seq": "8",
+       "atUnixMs": "1797110907193",
+       "agent": {
+        "agentId": "coordinator",
+        "type": "completed",
+        "completed": {
+         "content": "UTC time: 21:28 UTC\nPipelines: 5",
+         "usage": {
+          "promptTokens": "900",
+          "completionTokens": "40",
+          "totalTokens": "940"
+         }
+        }
+       }
+      }
+     }
+    },
+    {
+     "ended": {
+      "finished": {
+       "usage": {
+        "prompt": 900,
+        "completion": 40,
+        "total": 940
+       }
+      }
+     }
+    }
+   ],
+   "end": "ended",
+   "resume_point": {
+    "run": "01a26c28-119b-7c72-8769-753e987de72f",
+    "after": {
+     "id": "01a26c28-0000-7000-8000-000000000009",
+     "seq": 9
+    }
+   }
+  },
+  "calls": [
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c28-119b-7c72-8769-753e987de72f"
+    }
+   }
+  ]
+ }
+}

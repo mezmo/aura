@@ -1,0 +1,123 @@
+{
+ "rules": [
+  "B24.9",
+  "B19.4"
+ ],
+ "calls": [
+  "webhook: Aura::runs_with_labels"
+ ],
+ "source": "contract",
+ "client": {
+  "builder": {
+   "token": "t0k3n-recovery",
+   "headers": [
+    [
+     "x-api-key",
+     "k3y-recovery"
+    ]
+   ]
+  }
+ },
+ "do": [
+  {
+   "op": "runs_with_labels",
+   "labels": [
+    [
+     "consumer",
+     "slack-bot"
+    ],
+    [
+     "workspace",
+     "T1"
+    ]
+   ]
+  },
+  {
+   "op": "runs_with_labels",
+   "labels": [
+    [
+     "consumer",
+     "slack-bot"
+    ],
+    [
+     "workspace",
+     "T1"
+    ]
+   ]
+  }
+ ],
+ "server": {
+  "ListRuns": [
+   {
+    "error": {
+     "code": "permission_denied",
+     "type": "internal_error",
+     "message": "refused: token t0k3n-recovery, key k3y-recovery"
+    }
+   },
+   {
+    "response": {
+     "runs": [
+      {
+       "runId": "01a26c28-0000-7000-8000-0000000000a6",
+       "agent": "mezmo-single",
+       "startedAtUnixMs": "1797111351000",
+       "usage": {},
+       "sessionId": "cs_beaf4f0e91495f3196202d5886b933ae",
+       "metadata": {
+        "consumer": "slack-bot",
+        "workspace": "T1",
+        "thread": "C123/1765432100.000100"
+       }
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "error": {
+     "error": "ListRunsError",
+     "case": "Refused",
+     "printed": {
+      "contains": [
+       "permission_denied"
+      ],
+      "lacks": [
+       "t0k3n-recovery",
+       "k3y-recovery",
+       "refused:",
+       "<redacted>"
+      ]
+     }
+    }
+   },
+   {
+    "error": {
+     "error": "ListRunsError",
+     "case": "Transport"
+    }
+   }
+  ],
+  "calls": [
+   {
+    "call": "ListRuns",
+    "request": {
+     "metadata": [
+      "consumer:slack-bot,workspace:T1"
+     ]
+    }
+   },
+   {
+    "call": "ListRuns",
+    "request": {
+     "metadata": [
+      "consumer:slack-bot,workspace:T1"
+     ]
+    }
+   }
+  ]
+ }
+}

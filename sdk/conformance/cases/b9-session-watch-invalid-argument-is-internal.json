@@ -1,0 +1,57 @@
+{
+ "rules": [
+  "B9.3@session-watch"
+ ],
+ "calls": [
+  "watcher: Aura::watch_sessions"
+ ],
+ "source": "contract",
+ "clock": "paused",
+ "client": {
+  "builder": {
+   "protocol": "grpc"
+  }
+ },
+ "do": {
+  "op": "watch_sessions",
+  "take": 2
+ },
+ "server": {
+  "WatchSessions": [
+   {
+    "refuse": {
+     "code": "invalid_argument",
+     "type": "invalid_request_error"
+    }
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "items": [
+    {
+     "error": {
+      "error": "SessionWatchError",
+      "case": "Internal",
+      "printed": {
+       "contains": [
+        "invalid_argument"
+       ],
+       "lacks": [
+        "refused by the conformance case"
+       ]
+      }
+     }
+    }
+   ],
+   "end": "ended"
+  },
+  "calls": [
+   {
+    "call": "WatchSessions",
+    "request": {},
+    "at_ms": 0
+   }
+  ]
+ }
+}

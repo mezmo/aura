@@ -1,0 +1,177 @@
+{
+ "rules": [
+  "B16.1",
+  "B16.2",
+  "B16.3",
+  "B16.4"
+ ],
+ "calls": [
+  "terminal_chat: Conversation::record"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "record",
+   "earlier": [
+    {
+     "user": "hi"
+    },
+    {
+     "assistant": "hello"
+    }
+   ],
+   "prompt": "Which pipelines failed?",
+   "reply": {
+    "answered": {
+     "text": "Two of them."
+    }
+   }
+  },
+  {
+   "op": "record",
+   "earlier": [],
+   "prompt": "Which pipelines failed?",
+   "reply": {
+    "cancelled": {
+     "cause": "external",
+     "reason": "user left",
+     "partial": "  Checking the pipe  \n"
+    }
+   }
+  },
+  {
+   "op": "record",
+   "earlier": [],
+   "prompt": "Which pipelines failed?",
+   "reply": {
+    "cancelled": {
+     "cause": "deadline",
+     "reason": null,
+     "partial": " \n "
+    }
+   }
+  },
+  {
+   "op": "record",
+   "earlier": [
+    {
+     "assistant": "earlier answer"
+    }
+   ],
+   "prompt": "Which pipelines failed?",
+   "reply": {
+    "failed": {
+     "message": "provider returned 500"
+    }
+   }
+  },
+  {
+   "op": "record",
+   "earlier": [],
+   "prompt": "Which pipelines failed?",
+   "reply": {
+    "parked": {
+     "partial": "Checking"
+    }
+   }
+  },
+  {
+   "op": "record",
+   "earlier": [],
+   "prompt": "Which pipelines failed?",
+   "reply": {
+    "answered": {
+     "text": "  Two of them:\n- ingest\n- export  \n"
+    }
+   }
+  },
+  {
+   "op": "record",
+   "earlier": [],
+   "prompt": "  Which pipelines failed?\n",
+   "reply": {
+    "answered": {
+     "text": "Two of them."
+    }
+   }
+  }
+ ],
+ "server": {},
+ "expect": {
+  "result": [
+   {
+    "ok": [
+     {
+      "user": "hi"
+     },
+     {
+      "assistant": "hello"
+     },
+     {
+      "user": "Which pipelines failed?"
+     },
+     {
+      "assistant": "Two of them."
+     }
+    ]
+   },
+   {
+    "ok": [
+     {
+      "user": "Which pipelines failed?"
+     },
+     {
+      "assistant": "Checking the pipe\n\n[Cancelled before the answer was finished]"
+     }
+    ]
+   },
+   {
+    "ok": [
+     {
+      "user": "Which pipelines failed?"
+     },
+     {
+      "assistant": "[Cancelled before any answer]"
+     }
+    ]
+   },
+   {
+    "ok": [
+     {
+      "assistant": "earlier answer"
+     },
+     {
+      "user": "Which pipelines failed?"
+     }
+    ]
+   },
+   {
+    "ok": [
+     {
+      "user": "Which pipelines failed?"
+     }
+    ]
+   },
+   {
+    "ok": [
+     {
+      "user": "Which pipelines failed?"
+     },
+     {
+      "assistant": "  Two of them:\n- ingest\n- export  \n"
+     }
+    ]
+   },
+   {
+    "ok": [
+     {
+      "user": "  Which pipelines failed?\n"
+     },
+     {
+      "assistant": "Two of them."
+     }
+    ]
+   }
+  ]
+ }
+}

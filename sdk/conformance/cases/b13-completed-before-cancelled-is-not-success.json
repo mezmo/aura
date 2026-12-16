@@ -1,0 +1,53 @@
+{
+ "rules": [
+  "B13.1",
+  "B13.3"
+ ],
+ "calls": [
+  "webhook: Run::reply"
+ ],
+ "source": {
+  "recorded": [
+   "cancelled-events.sse"
+  ]
+ },
+ "do": {
+  "op": "reply",
+  "run": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f"
+ },
+ "server": {
+  "FollowRun": [
+   {
+    "frames": [
+     {
+      "from": "cancelled-events.json"
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "ok": {
+    "cancelled": {
+     "cause": "external",
+     "reason": "S77 baseline: cancelled on purpose",
+     "partial": "",
+     "usage": {
+      "prompt": 58442,
+      "completion": 223,
+      "total": 58665
+     }
+    }
+   }
+  },
+  "calls": [
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f"
+    }
+   }
+  ]
+ }
+}

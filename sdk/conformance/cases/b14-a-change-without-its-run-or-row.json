@@ -1,0 +1,316 @@
+{
+ "rules": [
+  "B14.5",
+  "B17.3"
+ ],
+ "calls": [
+  "watcher: Aura::watch_sessions"
+ ],
+ "source": "contract",
+ "do": {
+  "op": "watch_sessions",
+  "take": 5
+ },
+ "server": {
+  "WatchSessions": [
+   {
+    "frames": [
+     {
+      "sessions": {
+       "sessions": [
+        {
+         "sessionId": "cs_00000000000000000000000000000000",
+         "agent": "mezmo-single",
+         "state": "SESSION_STATE_DONE",
+         "latestEvent": {
+          "id": "e",
+          "seq": "1"
+         },
+         "observers": {},
+         "lastRun": "01a26c27-0000-7000-8000-000000000000"
+        },
+        {
+         "sessionId": "cs_00000000000000000000000000000001",
+         "agent": "mezmo-single",
+         "state": "SESSION_STATE_RUNNING",
+         "latestEvent": {
+          "id": "e",
+          "seq": "1"
+         },
+         "observers": {},
+         "currentRun": "01a26c27-0000-7000-8000-000000000001"
+        }
+       ],
+       "runs": [
+        {
+         "runId": "01a26c27-0000-7000-8000-000000000000",
+         "agent": "mezmo-single",
+         "status": "RUN_STATUS_FINISHED",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         },
+         "startedAtUnixMs": "1797110851349",
+         "usage": {},
+         "firstEvent": {
+          "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+          "seq": "1"
+         },
+         "latestEvent": {
+          "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+          "seq": "1"
+         },
+         "sessionId": "cs_00000000000000000000000000000000",
+         "observers": {},
+         "metadata": {
+          "team": "t0"
+         }
+        },
+        {
+         "runId": "01a26c27-0000-7000-8000-000000000001",
+         "agent": "mezmo-single",
+         "status": "RUN_STATUS_RUNNING",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         },
+         "startedAtUnixMs": "1797110851349",
+         "usage": {},
+         "firstEvent": {
+          "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+          "seq": "1"
+         },
+         "latestEvent": {
+          "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+          "seq": "1"
+         },
+         "sessionId": "cs_00000000000000000000000000000001",
+         "observers": {},
+         "metadata": {
+          "team": "t1"
+         }
+        }
+       ]
+      }
+     },
+     {
+      "change": {
+       "event": {
+        "sessionId": "cs_00000000000000000000000000000000",
+        "id": "01a26c27-0000-7000-8000-000000000102",
+        "seq": "2",
+        "atUnixMs": "1797110851349",
+        "lifecycle": {
+         "type": "observer_attached",
+         "observerAttached": {
+          "observer": {
+           "id": "o1",
+           "kind": "KIND_COLLECTING"
+          }
+         }
+        }
+       },
+       "session": {
+        "sessionId": "cs_00000000000000000000000000000000",
+        "agent": "mezmo-single",
+        "state": "SESSION_STATE_DONE",
+        "latestEvent": {
+         "id": "e",
+         "seq": "1"
+        },
+        "observers": {},
+        "lastRun": "01a26c27-0000-7000-8000-000000000000"
+       }
+      }
+     },
+     {
+      "change": {
+       "event": {
+        "sessionId": "cs_00000000000000000000000000000001",
+        "runId": "01a26c27-0000-7000-8000-000000000001",
+        "id": "01a26c27-0000-7000-8000-000000000200",
+        "seq": "3",
+        "atUnixMs": "1797110851349",
+        "lifecycle": {
+         "type": "finished",
+         "finished": {
+          "usage": {}
+         }
+        }
+       },
+       "session": {
+        "sessionId": "cs_00000000000000000000000000000001",
+        "agent": "mezmo-single",
+        "state": "SESSION_STATE_DONE",
+        "latestEvent": {
+         "id": "e",
+         "seq": "1"
+        },
+        "observers": {},
+        "lastRun": "01a26c27-0000-7000-8000-000000000001"
+       },
+       "run": {
+        "runId": "01a26c27-0000-7000-8000-000000000001",
+        "agent": "mezmo-single",
+        "status": "RUN_STATUS_FINISHED",
+        "liveness": {
+         "policy": "LIVENESS_POLICY_CONTINUE"
+        },
+        "startedAtUnixMs": "1797110851349",
+        "usage": {},
+        "firstEvent": {
+         "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+         "seq": "1"
+        },
+        "latestEvent": {
+         "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+         "seq": "1"
+        },
+        "sessionId": "cs_00000000000000000000000000000001",
+        "observers": {},
+        "metadata": {
+         "team": "t9"
+        }
+       }
+      }
+     },
+     {
+      "change": {
+       "event": {
+        "sessionId": "cs_00000000000000000000000000000000",
+        "id": "01a26c27-0000-7000-8000-000000000103",
+        "seq": "3",
+        "atUnixMs": "1797110851349",
+        "lifecycle": {
+         "type": "observer_attached",
+         "observerAttached": {
+          "observer": {
+           "id": "o1",
+           "kind": "KIND_COLLECTING"
+          }
+         }
+        }
+       }
+      }
+     },
+     {
+      "change": {
+       "event": {
+        "sessionId": "cs_00000000000000000000000000000002",
+        "id": "01a26c27-0000-7000-8000-000000000101",
+        "seq": "1",
+        "atUnixMs": "1797110851349",
+        "lifecycle": {
+         "type": "observer_attached",
+         "observerAttached": {
+          "observer": {
+           "id": "o1",
+           "kind": "KIND_COLLECTING"
+          }
+         }
+        }
+       },
+       "session": {
+        "sessionId": "cs_00000000000000000000000000000002",
+        "agent": "mezmo-single",
+        "state": "SESSION_STATE_DONE",
+        "latestEvent": {
+         "id": "e",
+         "seq": "1"
+        },
+        "observers": {},
+        "lastRun": "01a26c27-0000-7000-8000-000000000000"
+       }
+      }
+     }
+    ],
+    "end": "hold"
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "items": [
+    [
+     {
+      "id": "cs_00000000000000000000000000000000",
+      "agent": "mezmo-single",
+      "activity": "ended",
+      "labels": {
+       "team": "t0"
+      }
+     },
+     {
+      "id": "cs_00000000000000000000000000000001",
+      "agent": "mezmo-single",
+      "activity": {
+       "running": {
+        "run": "01a26c27-0000-7000-8000-000000000001",
+        "waits_on_approval": false
+       }
+      },
+      "labels": {
+       "team": "t1"
+      }
+     }
+    ],
+    [
+     {
+      "id": "cs_00000000000000000000000000000000",
+      "agent": "mezmo-single",
+      "activity": "ended",
+      "labels": {
+       "team": "t0"
+      }
+     },
+     {
+      "id": "cs_00000000000000000000000000000001",
+      "agent": "mezmo-single",
+      "activity": {
+       "running": {
+        "run": "01a26c27-0000-7000-8000-000000000001",
+        "waits_on_approval": false
+       }
+      },
+      "labels": {
+       "team": "t1"
+      }
+     }
+    ],
+    [
+     {
+      "id": "cs_00000000000000000000000000000000",
+      "agent": "mezmo-single",
+      "activity": "ended",
+      "labels": {
+       "team": "t0"
+      }
+     },
+     {
+      "id": "cs_00000000000000000000000000000001",
+      "agent": "mezmo-single",
+      "activity": "ended",
+      "labels": {
+       "team": "t9"
+      }
+     }
+    ],
+    [
+     {
+      "id": "cs_00000000000000000000000000000001",
+      "agent": "mezmo-single",
+      "activity": "ended",
+      "labels": {
+       "team": "t9"
+      }
+     }
+    ],
+    {
+     "error": {
+      "error": "SessionWatchError",
+      "case": "Transport"
+     }
+    }
+   ],
+   "end": "taken"
+  }
+ }
+}

@@ -1,0 +1,119 @@
+{
+ "rules": [
+  "B11.2",
+  "B8.4",
+  "B9.1@follow"
+ ],
+ "calls": [
+  "terminal_chat: Run::events"
+ ],
+ "source": "contract",
+ "clock": "paused",
+ "do": {
+  "op": "follow",
+  "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+  "after": {
+   "id": "01a26c27-740d-7ea3-810d-920d733370cd",
+   "seq": 8
+  }
+ },
+ "server": {
+  "FollowRun": [
+   {
+    "frames": [
+     {
+      "from": "finished-events.json",
+      "first": 8,
+      "last": 9
+     },
+     {
+      "gap": {
+       "after": {
+        "id": "01a26c27-7afd-7df3-8e17-6cd250a27c9b",
+        "seq": "20"
+       }
+      }
+     }
+    ],
+    "end": {
+     "error": {
+      "code": "unavailable",
+      "type": "service_unavailable"
+     }
+    }
+   },
+   {
+    "frames": [
+     {
+      "from": "finished-events.json",
+      "first": 10,
+      "last": 11
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "items": [
+    {
+     "text": {
+      "agent": "main",
+      "text": "The"
+     }
+    },
+    {
+     "text": {
+      "agent": "main",
+      "text": " current"
+     }
+    },
+    "gap",
+    {
+     "text": {
+      "agent": "main",
+      "text": " time"
+     }
+    },
+    {
+     "text": {
+      "agent": "main",
+      "text": " is"
+     }
+    }
+   ],
+   "end": "ended",
+   "resume_point": {
+    "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+    "after": {
+     "id": "01a26c27-7aa6-79b1-a73e-175a105ddf14",
+     "seq": 12
+    }
+   }
+  },
+  "calls": [
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "after": {
+      "id": "01a26c27-740d-7ea3-810d-920d733370cd",
+      "seq": "8"
+     }
+    },
+    "at_ms": 0
+   },
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "after": {
+      "id": "01a26c27-7aa5-7860-aacc-b9cbce7df5bb",
+      "seq": "10"
+     }
+    },
+    "at_ms": 1000
+   }
+  ]
+ }
+}

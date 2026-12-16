@@ -1,0 +1,73 @@
+{
+ "rules": [
+  "B36.15"
+ ],
+ "calls": [
+  "slack-from-sdk: ToolHost::only_tools"
+ ],
+ "source": "contract",
+ "do": {
+  "op": "start_run",
+  "start": {
+   "prompt": "Search Slack for the outage."
+  },
+  "hosted": {
+   "toolbox": [
+    {
+     "name": "slack_search",
+     "description": "Searches Slack messages.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "query": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "query"
+      ]
+     },
+     "output": {
+      "hits": []
+     }
+    },
+    {
+     "name": "slack_post_message",
+     "description": "Posts a message as the bot.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "text": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "text"
+      ]
+     },
+     "output": {
+      "posted": true
+     }
+    }
+   ],
+   "url": "http://tools.example.com:8090/mcp",
+   "token": "tools-s3cret",
+   "server_name": "slack",
+   "only": [
+    "slack_search",
+    "slack_delete_channel",
+    "slack_archive"
+   ]
+  }
+ },
+ "expect": {
+  "result": {
+   "error": {
+    "error": "HostedToolsError",
+    "case": "NotServed",
+    "name": "slack_archive"
+   }
+  },
+  "calls": []
+ }
+}

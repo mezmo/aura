@@ -1,0 +1,65 @@
+{
+ "rules": [
+  "B33.2"
+ ],
+ "calls": [
+  "terminal_chat: Aura::answer_approval"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "answer_approval",
+   "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "decision": "7b0e3c52-2f7d-4c55-9c39-4a3c2f8e1d01",
+   "deny": {
+    "reason": "not on the production cluster"
+   }
+  },
+  {
+   "op": "answer_approval",
+   "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "decision": "7b0e3c52-2f7d-4c55-9c39-4a3c2f8e1d02",
+   "deny": {}
+  }
+ ],
+ "server": {
+  "AnswerApproval": [
+   {
+    "response": {}
+   },
+   {
+    "response": {}
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "ok": "answered"
+   },
+   {
+    "ok": "answered"
+   }
+  ],
+  "calls": [
+   {
+    "call": "AnswerApproval",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "decisionId": "7b0e3c52-2f7d-4c55-9c39-4a3c2f8e1d01",
+     "deny": {
+      "reason": "not on the production cluster"
+     }
+    }
+   },
+   {
+    "call": "AnswerApproval",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "decisionId": "7b0e3c52-2f7d-4c55-9c39-4a3c2f8e1d02",
+     "deny": {}
+    }
+   }
+  ]
+ }
+}

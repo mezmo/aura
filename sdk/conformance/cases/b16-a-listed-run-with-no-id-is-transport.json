@@ -1,0 +1,40 @@
+{
+ "rules": [
+  "B16.8"
+ ],
+ "calls": [
+  "terminal_chat: Aura::history"
+ ],
+ "source": "contract",
+ "do": {
+  "op": "history",
+  "session": "cs_17da359a8f64504a9a8460d7dd8b6450"
+ },
+ "server": {
+  "ListRuns": [
+   {
+    "response": {
+     "runs": [
+      {}
+     ]
+    }
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "error": {
+    "error": "ReadError",
+    "case": "Transport"
+   }
+  },
+  "calls": [
+   {
+    "call": "ListRuns",
+    "request": {
+     "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450"
+    }
+   }
+  ]
+ }
+}

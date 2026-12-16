@@ -1,0 +1,154 @@
+{
+ "rules": [
+  "B14.1",
+  "B14.3"
+ ],
+ "calls": [
+  "watcher: Aura::watch_sessions"
+ ],
+ "source": "contract",
+ "clock": "paused",
+ "do": {
+  "op": "watch_sessions",
+  "take": 3
+ },
+ "server": {
+  "WatchSessions": [
+   {
+    "frames": [
+     {
+      "sessions": {
+       "sessions": [
+        {
+         "sessionId": "cs_000000000000000000000000000000a0",
+         "agent": "mezmo-single",
+         "state": "SESSION_STATE_RUNNING",
+         "latestEvent": {
+          "id": "e",
+          "seq": "1"
+         },
+         "observers": {},
+         "currentRun": "01a26c27-0000-7000-8000-0000000000a1"
+        }
+       ],
+       "runs": [
+        {
+         "runId": "01a26c27-0000-7000-8000-0000000000a1",
+         "agent": "mezmo-single",
+         "status": "RUN_STATUS_RUNNING",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         },
+         "startedAtUnixMs": "1797110851349",
+         "usage": {},
+         "sessionId": "cs_000000000000000000000000000000a0",
+         "observers": {},
+         "metadata": {
+          "team": "t0"
+         }
+        }
+       ]
+      }
+     }
+    ],
+    "end": {
+     "error": {
+      "code": "unavailable",
+      "type": "service_unavailable"
+     }
+    }
+   },
+   {
+    "frames": [
+     {
+      "change": {
+       "event": {
+        "sessionId": "cs_000000000000000000000000000000a0",
+        "runId": "01a26c27-0000-7000-8000-0000000000a1",
+        "id": "01a26c27-0000-7000-8000-000000000002",
+        "seq": "2",
+        "atUnixMs": "1797110851349",
+        "lifecycle": {
+         "type": "observer_attached",
+         "observerAttached": {
+          "observer": {
+           "id": "o1",
+           "kind": "KIND_COLLECTING"
+          }
+         }
+        }
+       },
+       "session": {
+        "sessionId": "cs_000000000000000000000000000000a0",
+        "agent": "mezmo-single",
+        "state": "SESSION_STATE_BLOCKED",
+        "latestEvent": {
+         "id": "e",
+         "seq": "1"
+        },
+        "observers": {},
+        "currentRun": "01a26c27-0000-7000-8000-0000000000a1"
+       },
+       "run": {
+        "runId": "01a26c27-0000-7000-8000-0000000000a1",
+        "agent": "mezmo-single",
+        "status": "RUN_STATUS_RUNNING",
+        "liveness": {
+         "policy": "LIVENESS_POLICY_CONTINUE"
+        },
+        "startedAtUnixMs": "1797110851349",
+        "usage": {},
+        "sessionId": "cs_000000000000000000000000000000a0",
+        "observers": {},
+        "metadata": {
+         "team": "t0"
+        }
+       }
+      }
+     }
+    ],
+    "end": "hold"
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "items": [
+    [
+     {
+      "id": "cs_000000000000000000000000000000a0",
+      "agent": "mezmo-single",
+      "activity": {
+       "running": {
+        "run": "01a26c27-0000-7000-8000-0000000000a1",
+        "waits_on_approval": false
+       }
+      },
+      "labels": {
+       "team": "t0"
+      }
+     }
+    ],
+    {
+     "error": {
+      "error": "SessionWatchError",
+      "case": "Transport"
+     }
+    }
+   ],
+   "end": "ended"
+  },
+  "calls": [
+   {
+    "call": "WatchSessions",
+    "request": {},
+    "at_ms": 0
+   },
+   {
+    "call": "WatchSessions",
+    "request": {},
+    "at_ms": 1000
+   }
+  ]
+ }
+}

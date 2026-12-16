@@ -1,0 +1,84 @@
+{
+ "rules": [
+  "B22.5"
+ ],
+ "calls": [
+  "slack-from-sdk: Run::reply"
+ ],
+ "source": "contract",
+ "clock": "paused",
+ "do": {
+  "op": "reply",
+  "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+ },
+ "server": {
+  "FollowRun": [
+   {
+    "frames": [
+     {
+      "heartbeat": {}
+     },
+     {
+      "from": "finished-events.json",
+      "last": 4
+     },
+     {
+      "wait_ms": 15000
+     },
+     {
+      "heartbeat": {}
+     },
+     {
+      "wait_ms": 15000
+     },
+     {
+      "heartbeat": {}
+     },
+     {
+      "wait_ms": 14000
+     },
+     {
+      "closing": {
+       "reason": "STREAM_CLOSING_REASON_STORE_UNAVAILABLE",
+       "resumeAfter": {
+        "id": "01a26c27-73d6-7be0-b285-526cc5ba9d44",
+        "seq": "5"
+       }
+      }
+     }
+    ]
+   },
+   {
+    "open": "hold"
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "error": {
+    "error": "ReplyError",
+    "case": "Unreachable"
+   }
+  },
+  "calls": [
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+    },
+    "at_ms": 0
+   },
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "after": {
+      "id": "01a26c27-73d6-7be0-b285-526cc5ba9d44",
+      "seq": "5"
+     }
+    },
+    "at_ms": 45000
+   }
+  ]
+ }
+}

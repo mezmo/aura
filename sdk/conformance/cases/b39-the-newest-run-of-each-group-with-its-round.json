@@ -1,0 +1,235 @@
+{
+ "rules": [
+  "B39.2",
+  "B39.4",
+  "B39.5",
+  "B39.6"
+ ],
+ "calls": [
+  "slack-from-sdk: Aura::newest_run_of_each_group"
+ ],
+ "source": "contract",
+ "do": {
+  "op": "newest_run_of_each_group",
+  "labels": [
+   [
+    "bot",
+    "U1"
+   ]
+  ],
+  "group_keys": [
+   "message",
+   "channel"
+  ]
+ },
+ "server": {
+  "ListRuns": [
+   {
+    "response": {
+     "runs": [
+      {
+       "runId": "01a26c28-0000-7000-8000-000000000b05",
+       "agent": "mezmo-single",
+       "status": "RUN_STATUS_RUNNING",
+       "startedAtUnixMs": "1797111354000",
+       "usage": {},
+       "sessionId": "cs_beaf4f0e91495f3196202d5886b933ae",
+       "metadata": {
+        "bot": "U1",
+        "channel": "C1",
+        "message": "m1"
+       }
+      },
+      {
+       "runId": "01a26c28-0000-7000-8000-000000000b02",
+       "agent": "mezmo-single",
+       "status": "RUN_STATUS_FINISHED",
+       "startedAtUnixMs": "1797111352000",
+       "usage": {},
+       "sessionId": "cs_beaf4f0e91495f3196202d5886b933ae",
+       "metadata": {
+        "bot": "U1",
+        "channel": "C1",
+        "message": "m2"
+       }
+      },
+      {
+       "runId": "01a26c28-0000-7000-8000-000000000b04",
+       "agent": "mezmo-single",
+       "status": "RUN_STATUS_FINISHED",
+       "startedAtUnixMs": "1797111353000",
+       "usage": {},
+       "sessionId": "cs_beaf4f0e91495f3196202d5886b933ae",
+       "metadata": {
+        "bot": "U1",
+        "channel": "C2",
+        "message": "m1"
+       }
+      }
+     ],
+     "nextCursor": "page-2"
+    }
+   },
+   {
+    "response": {
+     "runs": [
+      {
+       "runId": "01a26c28-0000-7000-8000-000000000b06",
+       "agent": "mezmo-single",
+       "status": "RUN_STATUS_PARKED",
+       "startedAtUnixMs": "1797111354000",
+       "usage": {},
+       "sessionId": "cs_beaf4f0e91495f3196202d5886b933ae",
+       "metadata": {
+        "bot": "U1",
+        "channel": "C1",
+        "message": "m2"
+       }
+      },
+      {
+       "runId": "01a26c28-0000-7000-8000-000000000b01",
+       "agent": "mezmo-single",
+       "status": "RUN_STATUS_FINISHED",
+       "startedAtUnixMs": "1797111351000",
+       "usage": {},
+       "sessionId": "cs_beaf4f0e91495f3196202d5886b933ae",
+       "metadata": {
+        "bot": "U1",
+        "channel": "C1",
+        "message": "m1"
+       }
+      },
+      {
+       "runId": "01a26c28-0000-7000-8000-000000000b03",
+       "agent": "mezmo-single",
+       "status": "RUN_STATUS_CANCELLED",
+       "startedAtUnixMs": "1797111353000",
+       "usage": {},
+       "sessionId": "cs_beaf4f0e91495f3196202d5886b933ae",
+       "metadata": {
+        "bot": "U1",
+        "channel": "C1",
+        "message": "m1"
+       }
+      }
+     ]
+    }
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "ok": {
+    "groups": [
+     {
+      "group": [
+       [
+        "message",
+        "m1"
+       ],
+       [
+        "channel",
+        "C1"
+       ]
+      ],
+      "round": 3,
+      "run": {
+       "id": "01a26c28-0000-7000-8000-000000000b05",
+       "session": "cs_beaf4f0e91495f3196202d5886b933ae",
+       "agent": "mezmo-single",
+       "status": "running",
+       "labels": {
+        "bot": "U1",
+        "channel": "C1",
+        "message": "m1"
+       },
+       "usage": {
+        "prompt": 0,
+        "completion": 0,
+        "total": 0
+       }
+      }
+     },
+     {
+      "group": [
+       [
+        "message",
+        "m2"
+       ],
+       [
+        "channel",
+        "C1"
+       ]
+      ],
+      "round": 2,
+      "run": {
+       "id": "01a26c28-0000-7000-8000-000000000b06",
+       "session": "cs_beaf4f0e91495f3196202d5886b933ae",
+       "agent": "mezmo-single",
+       "status": "parked",
+       "labels": {
+        "bot": "U1",
+        "channel": "C1",
+        "message": "m2"
+       },
+       "usage": {
+        "prompt": 0,
+        "completion": 0,
+        "total": 0
+       }
+      }
+     },
+     {
+      "group": [
+       [
+        "message",
+        "m1"
+       ],
+       [
+        "channel",
+        "C2"
+       ]
+      ],
+      "round": 1,
+      "run": {
+       "id": "01a26c28-0000-7000-8000-000000000b04",
+       "session": "cs_beaf4f0e91495f3196202d5886b933ae",
+       "agent": "mezmo-single",
+       "status": "finished",
+       "labels": {
+        "bot": "U1",
+        "channel": "C2",
+        "message": "m1"
+       },
+       "usage": {
+        "prompt": 0,
+        "completion": 0,
+        "total": 0
+       }
+      }
+     }
+    ],
+    "runs_without_group": []
+   }
+  },
+  "calls": [
+   {
+    "call": "ListRuns",
+    "request": {
+     "metadata": [
+      "bot:U1"
+     ]
+    }
+   },
+   {
+    "call": "ListRuns",
+    "request": {
+     "metadata": [
+      "bot:U1"
+     ],
+     "cursor": "page-2"
+    }
+   }
+  ]
+ }
+}

@@ -1,0 +1,90 @@
+{
+ "rules": [
+  "B40.7"
+ ],
+ "calls": [
+  "watcher: Aura::watch_runtime"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "watch_runtime",
+   "take": 2
+  },
+  {
+   "op": "watch_runtime",
+   "take": 1
+  }
+ ],
+ "server": {
+  "WatchRuntime": [
+   {
+    "frames": [
+     {
+      "event": {
+       "type": "session_lease_lost",
+       "unknown": {
+        "type": "session_lease_lost",
+        "json": "{\"session_id\":\"cs_17da359a8f64504a9a8460d7dd8b6450\"}"
+       }
+      }
+     },
+     {
+      "event": {
+       "unknown": {
+        "json": "{}"
+       }
+      }
+     }
+    ],
+    "end": "hold"
+   },
+   {
+    "frames": [
+     {
+      "event": {
+       "type": "start_refused"
+      }
+     }
+    ],
+    "end": "hold"
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "items": [
+     {
+      "event": {
+       "unknown": {
+        "type": "session_lease_lost",
+        "json": "{\"session_id\":\"cs_17da359a8f64504a9a8460d7dd8b6450\"}"
+       }
+      }
+     },
+     {
+      "event": {
+       "unknown": {
+        "type": "",
+        "json": "{}"
+       }
+      }
+     }
+    ],
+    "end": "taken"
+   },
+   {
+    "items": [
+     {
+      "error": {
+       "error": "RuntimeWatchError",
+       "case": "Transport"
+      }
+     }
+    ],
+    "end": "taken"
+   }
+  ]
+ }
+}

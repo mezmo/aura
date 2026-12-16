@@ -1,0 +1,50 @@
+{
+ "rules": [
+  "B13.2"
+ ],
+ "calls": [
+  "webhook: Run::reply"
+ ],
+ "source": {
+  "recorded": [
+   "orchestrated-planned-events.sse"
+  ]
+ },
+ "do": {
+  "op": "reply",
+  "run": "01a26c28-119b-7c72-8769-753e987de72f"
+ },
+ "server": {
+  "FollowRun": [
+   {
+    "frames": [
+     {
+      "from": "orchestrated-planned-events.json"
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "ok": {
+    "answered": {
+     "text": "UTC time: 2026-12-12 21:28:20.866 UTC\nPipelines: 5",
+     "usage": {
+      "prompt": 63917,
+      "completion": 771,
+      "total": 64688
+     }
+    }
+   }
+  },
+  "calls": [
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c28-119b-7c72-8769-753e987de72f"
+    }
+   }
+  ]
+ }
+}

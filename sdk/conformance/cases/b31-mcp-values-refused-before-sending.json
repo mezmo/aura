@@ -1,0 +1,156 @@
+{
+ "rules": [
+  "B31.3",
+  "B31.4",
+  "B31.5"
+ ],
+ "calls": [
+  "all: the values a program makes"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "mcp_servers",
+   "servers": [
+    {
+     "name": "s0",
+     "url": "https://mcp.example.com/s0"
+    },
+    {
+     "name": "s1",
+     "url": "https://mcp.example.com/s1"
+    },
+    {
+     "name": "s2",
+     "url": "https://mcp.example.com/s2"
+    },
+    {
+     "name": "s3",
+     "url": "https://mcp.example.com/s3"
+    },
+    {
+     "name": "s4",
+     "url": "https://mcp.example.com/s4"
+    },
+    {
+     "name": "s5",
+     "url": "https://mcp.example.com/s5"
+    },
+    {
+     "name": "s6",
+     "url": "https://mcp.example.com/s6"
+    },
+    {
+     "name": "s7",
+     "url": "https://mcp.example.com/s7"
+    }
+   ]
+  },
+  {
+   "op": "mcp_servers",
+   "servers": [
+    {
+     "name": "s0",
+     "url": "https://mcp.example.com/s0"
+    },
+    {
+     "name": "s1",
+     "url": "https://mcp.example.com/s1"
+    },
+    {
+     "name": "s2",
+     "url": "https://mcp.example.com/s2"
+    },
+    {
+     "name": "s3",
+     "url": "https://mcp.example.com/s3"
+    },
+    {
+     "name": "s4",
+     "url": "https://mcp.example.com/s4"
+    },
+    {
+     "name": "s5",
+     "url": "https://mcp.example.com/s5"
+    },
+    {
+     "name": "s6",
+     "url": "https://mcp.example.com/s6"
+    },
+    {
+     "name": "s7",
+     "url": "https://mcp.example.com/s7"
+    },
+    {
+     "name": "s8",
+     "url": "https://mcp.example.com/s8"
+    }
+   ]
+  },
+  {
+   "op": "parse",
+   "type": "McpServerName",
+   "text": "a",
+   "repeat": 64
+  },
+  {
+   "op": "parse",
+   "type": "McpServerName",
+   "text": "a",
+   "repeat": 65
+  },
+  {
+   "op": "parse",
+   "type": "McpServerUrl",
+   "text": "https://bot:s3cret@mcp.example.com/t"
+  },
+  {
+   "op": "parse",
+   "type": "McpServerUrl",
+   "text": "https://bot@mcp.example.com/t"
+  },
+  {
+   "op": "parse",
+   "type": "McpServerUrl",
+   "text": "https://mcp.example.com/t?key=q"
+  }
+ ],
+ "expect": {
+  "result": [
+   {
+    "ok": "made"
+   },
+   {
+    "error": {
+     "error": "McpServersError",
+     "case": "TooMany"
+    }
+   },
+   {
+    "ok": "made"
+   },
+   {
+    "error": {
+     "error": "McpServerNameError",
+     "case": "TooLong",
+     "chars": 65
+    }
+   },
+   {
+    "error": {
+     "error": "McpServerUrlError",
+     "case": "Credentials"
+    }
+   },
+   {
+    "error": {
+     "error": "McpServerUrlError",
+     "case": "Credentials"
+    }
+   },
+   {
+    "ok": "made"
+   }
+  ]
+ }
+}

@@ -1,0 +1,690 @@
+{
+ "rules": [
+  "B12.1@run-watch",
+  "B12.2@run-watch",
+  "B12.3@run-watch",
+  "B12.4@run-watch",
+  "B12.5@run-watch",
+  "B12.6@run-watch",
+  "B12.7@run-watch",
+  "B12.8@run-watch",
+  "B12.9@run-watch",
+  "B11.3@run-watch"
+ ],
+ "calls": [
+  "watcher: Aura::watch_runs"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "watch_runs",
+   "include": [
+    "cancelled",
+    "failed",
+    "handed_over",
+    "parked",
+    "reasoning",
+    "run_paused_for_budget",
+    "screenshot",
+    "session_info",
+    "text_delta",
+    "tool_complete",
+    "tool_start"
+   ],
+   "take": 15
+  },
+  {
+   "op": "watch_runs",
+   "include": [
+    "finished"
+   ]
+  }
+ ],
+ "server": {
+  "WatchRuns": [
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-6d49-7640-a747-4452f0f059ad",
+       "seq": "3",
+       "atUnixMs": "1797110852937",
+       "agent": {
+        "agentId": "main",
+        "type": "session_info",
+        "sessionInfo": {
+         "model": "openai/gpt-6.1-terra",
+         "modelContextLimit": "1000000"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-73d7-71a1-a876-bfc39b5da63e",
+       "seq": "6",
+       "atUnixMs": "1797110854615",
+       "agent": {
+        "agentId": "main",
+        "type": "tool_start",
+        "toolStart": {
+         "toolCallId": "call_ZyNxYs8EchrcYNoYkAqvHmIn",
+         "toolName": "get_current_time",
+         "progressToken": {
+          "number": "1"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-740d-7ea3-810d-91fd57d9cd4a",
+       "seq": "7",
+       "atUnixMs": "1797110854669",
+       "agent": {
+        "agentId": "main",
+        "type": "tool_complete",
+        "toolComplete": {
+         "toolCallId": "call_ZyNxYs8EchrcYNoYkAqvHmIn",
+         "toolName": "get_current_time",
+         "durationMs": "54",
+         "outcome": "success",
+         "result": "{\n  \"now\": \"2026-12-12T21:27:34.735Z\",\n  \"one_day_ago\": \"2026-12-11T21:27:34.735Z\",\n  \"one_hour_ago\": \"2026-12-12T20:27:34.735Z\"\n}"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-7aa2-7a21-9b27-bcf999102a54",
+       "seq": "9",
+       "atUnixMs": "1797110856354",
+       "agent": {
+        "agentId": "main",
+        "type": "text_delta",
+        "textDelta": {
+         "content": "The"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_d063797932685f11b486876471ce9a5f",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-0000-7000-8000-000000000010",
+       "seq": "10",
+       "atUnixMs": "1797110907193",
+       "agent": {
+        "agentId": "time",
+        "type": "reasoning",
+        "parentAgentId": "coordinator",
+        "reasoning": {
+         "content": "Read the clock."
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_d063797932685f11b486876471ce9a5f",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-4139-7802-b994-bb6c5dd1e6ea",
+       "seq": "37",
+       "atUnixMs": "1797110907193",
+       "agent": {
+        "agentId": "coordinator",
+        "type": "text_delta",
+        "textDelta": {
+         "content": "UTC time: 2026-12-12 21:28:20.866 UTC\nPipelines: 5"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000040",
+       "seq": "40",
+       "atUnixMs": "1797110851349",
+       "unknown": {
+        "type": "run_paused_for_budget",
+        "json": "{\"type\":\"run_paused_for_budget\",\"budget\":3}"
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000041",
+       "seq": "41",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "screenshot",
+        "unknown": {
+         "type": "screenshot",
+         "json": "{\"type\":\"screenshot\",\"png\":\"...\"}"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000042",
+       "seq": "42",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "handed_over",
+        "unknown": {
+         "type": "handed_over",
+         "json": "{\"type\":\"handed_over\"}"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000043",
+       "seq": "43",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "tool_complete",
+        "toolComplete": {
+         "toolCallId": "call_1",
+         "toolName": "github:get_issue",
+         "durationMs": "12",
+         "outcome": "partial"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000044",
+       "seq": "44",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "tool_complete",
+        "toolComplete": {
+         "toolCallId": "call_2",
+         "toolName": "github:get_issue",
+         "durationMs": "40",
+         "outcome": "failure",
+         "error": "404 from GitHub"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000045",
+       "seq": "45",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "cancelled",
+        "cancelled": {
+         "cause": "budget",
+         "reason": "",
+         "usage": {
+          "promptTokens": "10",
+          "completionTokens": "2",
+          "totalTokens": "12"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_0714d7b6ccce574fa4cde0d8a17b7c1c",
+       "runId": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+       "id": "01a26c27-9d07-70b0-9095-d990987b8ab0",
+       "seq": "19",
+       "atUnixMs": "1797110865159",
+       "lifecycle": {
+        "type": "cancelled",
+        "cancelled": {
+         "cause": "external",
+         "reason": "S77 baseline: cancelled on purpose",
+         "usage": {
+          "promptTokens": "58442",
+          "completionTokens": "223",
+          "totalTokens": "58665"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_00000000000000000000000000000002",
+       "runId": "01a26c27-0000-7000-8000-000000000002",
+       "id": "01a26c27-0000-7000-8000-000000000009",
+       "seq": "9",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "parked",
+        "parked": {
+         "checkpoint": "ckpt_01",
+         "decisionIds": [
+          "dec_1"
+         ],
+         "usage": {
+          "promptTokens": "100",
+          "completionTokens": "5",
+          "totalTokens": "105"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_00000000000000000000000000000003",
+       "runId": "01a26c27-0000-7000-8000-000000000003",
+       "id": "01a26c27-0000-7000-8000-000000000009",
+       "seq": "9",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "failed",
+        "failed": {
+         "error": "provider returned 500",
+         "usage": {
+          "promptTokens": "100",
+          "completionTokens": "5",
+          "totalTokens": "105"
+         }
+        }
+       }
+      }
+     }
+    ],
+    "end": "hold"
+   },
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-7bfd-7ae2-a1f7-5034f1d1ce85",
+       "seq": "34",
+       "atUnixMs": "1797110856701",
+       "lifecycle": {
+        "type": "finished",
+        "finished": {
+         "usage": {
+          "promptTokens": "57220",
+          "completionTokens": "37",
+          "totalTokens": "57257"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_0714d7b6ccce574fa4cde0d8a17b7c1c",
+       "runId": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+       "id": "01a26c27-7bfd-7ae2-a1f7-5034f1d1ce85",
+       "seq": "34",
+       "atUnixMs": "1797110856701",
+       "lifecycle": {
+        "type": "finished"
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-7bfd-7ae2-a1f7-5034f1d1ce85",
+       "seq": "34",
+       "atUnixMs": "1797110856701",
+       "lifecycle": {
+        "type": "finished",
+        "finished": {
+         "usage": {
+          "promptTokens": "57220",
+          "completionTokens": "37",
+          "totalTokens": "57257"
+         }
+        }
+       }
+      }
+     }
+    ],
+    "end": "ok"
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "items": [
+     {
+      "event": {
+       "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "event": {
+        "other": {
+         "type": "session_info",
+         "event": {
+          "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+          "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+          "id": "01a26c27-6d49-7640-a747-4452f0f059ad",
+          "seq": "3",
+          "atUnixMs": "1797110852937",
+          "agent": {
+           "agentId": "main",
+           "type": "session_info",
+           "sessionInfo": {
+            "model": "openai/gpt-6.1-terra",
+            "modelContextLimit": "1000000"
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "event": {
+        "tool_started": {
+         "agent": "main",
+         "call": "call_ZyNxYs8EchrcYNoYkAqvHmIn",
+         "tool": "get_current_time"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "event": {
+        "tool_finished": {
+         "agent": "main",
+         "call": "call_ZyNxYs8EchrcYNoYkAqvHmIn",
+         "tool": "get_current_time",
+         "outcome": {
+          "succeeded": {
+           "result": "{\n  \"now\": \"2026-12-12T21:27:34.735Z\",\n  \"one_day_ago\": \"2026-12-11T21:27:34.735Z\",\n  \"one_hour_ago\": \"2026-12-12T20:27:34.735Z\"\n}"
+          }
+         },
+         "duration_ms": 54
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "event": {
+        "text": {
+         "agent": "main",
+         "text": "The"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "run": "01a26c28-119b-7c72-8769-753e987de72f",
+       "session": "cs_d063797932685f11b486876471ce9a5f",
+       "event": {
+        "reasoning": {
+         "agent": "time",
+         "text": "Read the clock."
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "run": "01a26c28-119b-7c72-8769-753e987de72f",
+       "session": "cs_d063797932685f11b486876471ce9a5f",
+       "event": {
+        "text": {
+         "agent": "coordinator",
+         "text": "UTC time: 2026-12-12 21:28:20.866 UTC\nPipelines: 5"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "event": {
+        "unknown": {
+         "type": "run_paused_for_budget",
+         "json": "{\"type\":\"run_paused_for_budget\",\"budget\":3}"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "event": {
+        "unknown": {
+         "type": "screenshot",
+         "json": "{\"type\":\"screenshot\",\"png\":\"...\"}"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "event": {
+        "unknown": {
+         "type": "handed_over",
+         "json": "{\"type\":\"handed_over\"}"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "event": {
+        "tool_finished": {
+         "agent": "main",
+         "call": "call_1",
+         "tool": "github:get_issue",
+         "outcome": {
+          "unknown": "partial"
+         },
+         "duration_ms": 12
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "event": {
+        "tool_finished": {
+         "agent": "main",
+         "call": "call_2",
+         "tool": "github:get_issue",
+         "outcome": {
+          "failed": {
+           "error": "404 from GitHub"
+          }
+         },
+         "duration_ms": 40
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "event": {
+        "ended": {
+         "cancelled": {
+          "cause": {
+           "unknown": "budget"
+          },
+          "reason": "",
+          "usage": {
+           "prompt": 10,
+           "completion": 2,
+           "total": 12
+          }
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "run": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+       "session": "cs_0714d7b6ccce574fa4cde0d8a17b7c1c",
+       "event": {
+        "ended": {
+         "cancelled": {
+          "cause": "external",
+          "reason": "S77 baseline: cancelled on purpose",
+          "usage": {
+           "prompt": 58442,
+           "completion": 223,
+           "total": 58665
+          }
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "run": "01a26c27-0000-7000-8000-000000000002",
+       "session": "cs_00000000000000000000000000000002",
+       "event": {
+        "ended": {
+         "parked": {
+          "checkpoint": "ckpt_01",
+          "usage": {
+           "prompt": 100,
+           "completion": 5,
+           "total": 105
+          }
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "run": "01a26c27-0000-7000-8000-000000000003",
+       "session": "cs_00000000000000000000000000000003",
+       "event": {
+        "ended": {
+         "failed": {
+          "message": "provider returned 500",
+          "usage": {
+           "prompt": 100,
+           "completion": 5,
+           "total": 105
+          }
+         }
+        }
+       }
+      }
+     }
+    ],
+    "end": "taken"
+   },
+   {
+    "items": [
+     {
+      "event": {
+       "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "event": {
+        "ended": {
+         "finished": {
+          "usage": {
+           "prompt": 57220,
+           "completion": 37,
+           "total": 57257
+          }
+         }
+        }
+       }
+      }
+     },
+     {
+      "error": {
+       "error": "RunWatchError",
+       "case": "Transport"
+      }
+     }
+    ],
+    "end": "ended"
+   }
+  ],
+  "calls": [
+   {
+    "call": "WatchRuns",
+    "request": {
+     "includeTypes": [
+      "cancelled",
+      "failed",
+      "handed_over",
+      "parked",
+      "reasoning",
+      "run_paused_for_budget",
+      "screenshot",
+      "session_info",
+      "text_delta",
+      "tool_complete",
+      "tool_start"
+     ]
+    }
+   },
+   {
+    "call": "WatchRuns",
+    "request": {
+     "includeTypes": [
+      "finished"
+     ]
+    }
+   }
+  ]
+ }
+}

@@ -1,0 +1,366 @@
+{
+ "rules": [
+  "B27.3",
+  "B27.5"
+ ],
+ "calls": [
+  "slack-from-sdk: Aura::start_and_reply",
+  "terminal_chat: RunEvents::poll_next"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "start_and_reply",
+   "start": {
+    "prompt": "And now?",
+    "session": {
+     "named": "thread-1"
+    },
+    "when_busy": "queue"
+   }
+  },
+  {
+   "op": "follow",
+   "run": "01a26c28-0a11-7c3e-9d2f-4b6a1e0c7d21"
+  }
+ ],
+ "server": {
+  "StartRun": [
+   {
+    "response": {
+     "run": {
+      "runId": "01a26c28-0a11-7c3e-9d2f-4b6a1e0c7d21",
+      "agent": "mezmo-single",
+      "status": "RUN_STATUS_QUEUED",
+      "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450"
+     }
+    }
+   }
+  ],
+  "FollowRun": [
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0a11-7c3e-9d2f-4b6a1e0c7d21",
+       "id": "01a26c28-0a11-7c3e-9d2f-4b6a1e0c7e01",
+       "seq": "5",
+       "atUnixMs": "1797110860000",
+       "lifecycle": {
+        "type": "accepted",
+        "accepted": {
+         "agent": "mezmo-single",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         },
+         "prompt": "And now?"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0a11-7c3e-9d2f-4b6a1e0c7d21",
+       "id": "01a26c28-0a11-7c3e-9d2f-4b6a1e0c7e02",
+       "seq": "6",
+       "atUnixMs": "1797110860000",
+       "lifecycle": {
+        "type": "queued",
+        "queued": {}
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0a11-7c3e-9d2f-4b6a1e0c7d21",
+       "id": "01a26c28-1b22-7c3e-9d2f-4b6a1e0c7e03",
+       "seq": "9",
+       "atUnixMs": "1797110860000",
+       "lifecycle": {
+        "type": "started",
+        "started": {
+         "agent": "mezmo-single",
+         "prompt": "And now?",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0a11-7c3e-9d2f-4b6a1e0c7d21",
+       "id": "01a26c28-1b22-7c3e-9d2f-4b6a1e0c7e04",
+       "seq": "10",
+       "atUnixMs": "1797110860000",
+       "agent": {
+        "agentId": "main",
+        "type": "text_delta",
+        "textDelta": {
+         "content": "It is 21:30 UTC."
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0a11-7c3e-9d2f-4b6a1e0c7d21",
+       "id": "01a26c28-1b22-7c3e-9d2f-4b6a1e0c7e05",
+       "seq": "11",
+       "atUnixMs": "1797110860000",
+       "agent": {
+        "agentId": "main",
+        "type": "completed",
+        "completed": {
+         "content": "It is 21:30 UTC."
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0a11-7c3e-9d2f-4b6a1e0c7d21",
+       "id": "01a26c28-1b22-7c3e-9d2f-4b6a1e0c7e06",
+       "seq": "12",
+       "atUnixMs": "1797110860000",
+       "lifecycle": {
+        "type": "finished",
+        "finished": {}
+       }
+      }
+     }
+    ]
+   },
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0a11-7c3e-9d2f-4b6a1e0c7d21",
+       "id": "01a26c28-0a11-7c3e-9d2f-4b6a1e0c7e01",
+       "seq": "5",
+       "atUnixMs": "1797110860000",
+       "lifecycle": {
+        "type": "accepted",
+        "accepted": {
+         "agent": "mezmo-single",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         },
+         "prompt": "And now?"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0a11-7c3e-9d2f-4b6a1e0c7d21",
+       "id": "01a26c28-0a11-7c3e-9d2f-4b6a1e0c7e02",
+       "seq": "6",
+       "atUnixMs": "1797110860000",
+       "lifecycle": {
+        "type": "queued",
+        "queued": {}
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0a11-7c3e-9d2f-4b6a1e0c7d21",
+       "id": "01a26c28-1b22-7c3e-9d2f-4b6a1e0c7e03",
+       "seq": "9",
+       "atUnixMs": "1797110860000",
+       "lifecycle": {
+        "type": "started",
+        "started": {
+         "agent": "mezmo-single",
+         "prompt": "And now?",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0a11-7c3e-9d2f-4b6a1e0c7d21",
+       "id": "01a26c28-1b22-7c3e-9d2f-4b6a1e0c7e04",
+       "seq": "10",
+       "atUnixMs": "1797110860000",
+       "agent": {
+        "agentId": "main",
+        "type": "text_delta",
+        "textDelta": {
+         "content": "It is 21:30 UTC."
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0a11-7c3e-9d2f-4b6a1e0c7d21",
+       "id": "01a26c28-1b22-7c3e-9d2f-4b6a1e0c7e05",
+       "seq": "11",
+       "atUnixMs": "1797110860000",
+       "agent": {
+        "agentId": "main",
+        "type": "completed",
+        "completed": {
+         "content": "It is 21:30 UTC."
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0a11-7c3e-9d2f-4b6a1e0c7d21",
+       "id": "01a26c28-1b22-7c3e-9d2f-4b6a1e0c7e06",
+       "seq": "12",
+       "atUnixMs": "1797110860000",
+       "lifecycle": {
+        "type": "finished",
+        "finished": {}
+       }
+      }
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "replied": {
+     "run": {
+      "id": "01a26c28-0a11-7c3e-9d2f-4b6a1e0c7d21",
+      "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+      "agent": "mezmo-single",
+      "status": "queued",
+      "labels": {},
+      "usage": {
+       "prompt": 0,
+       "completion": 0,
+       "total": 0
+      }
+     },
+     "reply": {
+      "answered": {
+       "text": "It is 21:30 UTC.",
+       "usage": {
+        "prompt": 0,
+        "completion": 0,
+        "total": 0
+       }
+      }
+     }
+    }
+   },
+   {
+    "items": [
+     {
+      "other": {
+       "type": "accepted",
+       "event": {
+        "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+        "runId": "01a26c28-0a11-7c3e-9d2f-4b6a1e0c7d21",
+        "id": "01a26c28-0a11-7c3e-9d2f-4b6a1e0c7e01",
+        "seq": "5",
+        "atUnixMs": "1797110860000",
+        "lifecycle": {
+         "type": "accepted",
+         "accepted": {
+          "agent": "mezmo-single",
+          "liveness": {
+           "policy": "LIVENESS_POLICY_CONTINUE"
+          },
+          "prompt": "And now?"
+         }
+        }
+       }
+      }
+     },
+     "queued",
+     {
+      "other": {
+       "type": "started",
+       "event": {
+        "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+        "runId": "01a26c28-0a11-7c3e-9d2f-4b6a1e0c7d21",
+        "id": "01a26c28-1b22-7c3e-9d2f-4b6a1e0c7e03",
+        "seq": "9",
+        "atUnixMs": "1797110860000",
+        "lifecycle": {
+         "type": "started",
+         "started": {
+          "agent": "mezmo-single",
+          "prompt": "And now?",
+          "liveness": {
+           "policy": "LIVENESS_POLICY_CONTINUE"
+          }
+         }
+        }
+       }
+      }
+     },
+     {
+      "text": {
+       "agent": "main",
+       "text": "It is 21:30 UTC."
+      }
+     },
+     {
+      "other": {
+       "type": "completed",
+       "event": {
+        "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+        "runId": "01a26c28-0a11-7c3e-9d2f-4b6a1e0c7d21",
+        "id": "01a26c28-1b22-7c3e-9d2f-4b6a1e0c7e05",
+        "seq": "11",
+        "atUnixMs": "1797110860000",
+        "agent": {
+         "agentId": "main",
+         "type": "completed",
+         "completed": {
+          "content": "It is 21:30 UTC."
+         }
+        }
+       }
+      }
+     },
+     {
+      "ended": {
+       "finished": {
+        "usage": {
+         "prompt": 0,
+         "completion": 0,
+         "total": 0
+        }
+       }
+      }
+     }
+    ],
+    "end": "ended",
+    "resume_point": {
+     "run": "01a26c28-0a11-7c3e-9d2f-4b6a1e0c7d21",
+     "after": {
+      "id": "01a26c28-1b22-7c3e-9d2f-4b6a1e0c7e06",
+      "seq": 12
+     }
+    }
+   }
+  ]
+ }
+}

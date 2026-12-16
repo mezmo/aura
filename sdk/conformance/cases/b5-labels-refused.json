@@ -1,0 +1,455 @@
+{
+ "rules": [
+  "B5.1",
+  "B5.2",
+  "B5.3",
+  "B5.4",
+  "B5.5",
+  "B5.6",
+  "B5.7"
+ ],
+ "calls": [
+  "webhook: StartRun::labels"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "labels",
+   "pairs": [
+    [
+     "k0",
+     "v"
+    ],
+    [
+     "k1",
+     "v"
+    ],
+    [
+     "k2",
+     "v"
+    ],
+    [
+     "k3",
+     "v"
+    ],
+    [
+     "k4",
+     "v"
+    ],
+    [
+     "k5",
+     "v"
+    ],
+    [
+     "k6",
+     "v"
+    ],
+    [
+     "k7",
+     "v"
+    ],
+    [
+     "k8",
+     "v"
+    ],
+    [
+     "k9",
+     "v"
+    ],
+    [
+     "k10",
+     "v"
+    ],
+    [
+     "k11",
+     "v"
+    ],
+    [
+     "k12",
+     "v"
+    ],
+    [
+     "k13",
+     "v"
+    ],
+    [
+     "k14",
+     "v"
+    ],
+    [
+     "k15",
+     "v"
+    ],
+    [
+     "k16",
+     "v"
+    ]
+   ]
+  },
+  {
+   "op": "labels",
+   "pairs": [
+    [
+     "k0",
+     "v"
+    ],
+    [
+     "k1",
+     "v"
+    ],
+    [
+     "k2",
+     "v"
+    ],
+    [
+     "k3",
+     "v"
+    ],
+    [
+     "k4",
+     "v"
+    ],
+    [
+     "k5",
+     "v"
+    ],
+    [
+     "k6",
+     "v"
+    ],
+    [
+     "k7",
+     "v"
+    ],
+    [
+     "k8",
+     "v"
+    ],
+    [
+     "k9",
+     "v"
+    ],
+    [
+     "k10",
+     "v"
+    ],
+    [
+     "k11",
+     "v"
+    ],
+    [
+     "k12",
+     "v"
+    ],
+    [
+     "k13",
+     "v"
+    ],
+    [
+     "k14",
+     "v"
+    ],
+    [
+     "k15",
+     "v"
+    ]
+   ]
+  },
+  {
+   "op": "labels",
+   "pairs": [
+    [
+     "team",
+     "sre"
+    ],
+    [
+     "team",
+     "ops"
+    ]
+   ]
+  },
+  {
+   "op": "labels",
+   "pairs": [
+    [
+     "",
+     "v"
+    ]
+   ]
+  },
+  {
+   "op": "labels",
+   "pairs": [
+    [
+     "a:b",
+     "v"
+    ]
+   ]
+  },
+  {
+   "op": "labels",
+   "pairs": [
+    [
+     "a,b",
+     "v"
+    ]
+   ]
+  },
+  {
+   "op": "labels",
+   "pairs": [
+    [
+     " team",
+     "v"
+    ]
+   ]
+  },
+  {
+   "op": "labels",
+   "pairs": [
+    [
+     "team",
+     "a,b"
+    ]
+   ]
+  },
+  {
+   "op": "labels",
+   "pairs": [
+    [
+     "team",
+     "sre "
+    ]
+   ]
+  },
+  {
+   "op": "labels",
+   "pairs": [
+    [
+     "team",
+     "é"
+    ]
+   ]
+  },
+  {
+   "op": "labels",
+   "pairs": [
+    [
+     "on call",
+     "sre team"
+    ]
+   ]
+  },
+  {
+   "op": "labels",
+   "pairs": [
+    [
+     "ticket",
+     "INC-1:a"
+    ],
+    [
+     "note",
+     ""
+    ]
+   ]
+  },
+  {
+   "op": "labels",
+   "pairs": [
+    [
+     "team ",
+     "v"
+    ]
+   ]
+  },
+  {
+   "op": "labels",
+   "pairs": [
+    [
+     "team",
+     " sre"
+    ]
+   ]
+  },
+  {
+   "op": "labels",
+   "pairs": [
+    [
+     "team",
+     "a\nb"
+    ]
+   ]
+  }
+ ],
+ "server": {},
+ "expect": {
+  "result": [
+   {
+    "error": {
+     "error": "LabelsError",
+     "case": "TooMany"
+    }
+   },
+   {
+    "ok": [
+     [
+      "k0",
+      "v"
+     ],
+     [
+      "k1",
+      "v"
+     ],
+     [
+      "k2",
+      "v"
+     ],
+     [
+      "k3",
+      "v"
+     ],
+     [
+      "k4",
+      "v"
+     ],
+     [
+      "k5",
+      "v"
+     ],
+     [
+      "k6",
+      "v"
+     ],
+     [
+      "k7",
+      "v"
+     ],
+     [
+      "k8",
+      "v"
+     ],
+     [
+      "k9",
+      "v"
+     ],
+     [
+      "k10",
+      "v"
+     ],
+     [
+      "k11",
+      "v"
+     ],
+     [
+      "k12",
+      "v"
+     ],
+     [
+      "k13",
+      "v"
+     ],
+     [
+      "k14",
+      "v"
+     ],
+     [
+      "k15",
+      "v"
+     ]
+    ]
+   },
+   {
+    "error": {
+     "error": "LabelsError",
+     "case": "DuplicateKey",
+     "key": "team"
+    }
+   },
+   {
+    "error": {
+     "error": "LabelKeyError",
+     "case": "Empty"
+    }
+   },
+   {
+    "error": {
+     "error": "LabelKeyError",
+     "case": "Character",
+     "char": ":"
+    }
+   },
+   {
+    "error": {
+     "error": "LabelKeyError",
+     "case": "Character",
+     "char": ","
+    }
+   },
+   {
+    "error": {
+     "error": "LabelKeyError",
+     "case": "SpaceAtEnd"
+    }
+   },
+   {
+    "error": {
+     "error": "LabelValueError",
+     "case": "Character",
+     "char": ","
+    }
+   },
+   {
+    "error": {
+     "error": "LabelValueError",
+     "case": "SpaceAtEnd"
+    }
+   },
+   {
+    "error": {
+     "error": "LabelValueError",
+     "case": "Character",
+     "char": "é"
+    }
+   },
+   {
+    "ok": [
+     [
+      "on call",
+      "sre team"
+     ]
+    ]
+   },
+   {
+    "ok": [
+     [
+      "ticket",
+      "INC-1:a"
+     ],
+     [
+      "note",
+      ""
+     ]
+    ]
+   },
+   {
+    "error": {
+     "error": "LabelKeyError",
+     "case": "SpaceAtEnd"
+    }
+   },
+   {
+    "error": {
+     "error": "LabelValueError",
+     "case": "SpaceAtEnd"
+    }
+   },
+   {
+    "error": {
+     "error": "LabelValueError",
+     "case": "Character",
+     "char": "\n"
+    }
+   }
+  ]
+ }
+}

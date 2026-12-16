@@ -30,6 +30,8 @@ workspace-hack.workspace = true
 # scripted agents.
 aura = { path = "../aura", features = ["test-support"] }
 aura-runtime-proto = { path = "../aura-runtime-proto", features = ["client"] }
+# Reads the served contract as a program does, end to end.
+aura-sdk = { path = "../aura-sdk" }
 aura-test-utils = { path = "../aura-test-utils" }
 async-trait = "0.1"
 base64 = { workspace = true }

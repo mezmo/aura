@@ -1,0 +1,59 @@
+{
+ "rules": [
+  "B37.4"
+ ],
+ "calls": [
+  "slack-from-sdk: Aura::start_run_with_retries"
+ ],
+ "source": "contract",
+ "clock": "paused",
+ "do": {
+  "op": "start_run_with_retries",
+  "start": {
+   "prompt": "hi"
+  },
+  "key": "msg-1",
+  "policy": {
+   "deadline_per_try_ms": 1000,
+   "first_wait_ms": 1000,
+   "longest_wait_ms": 1000,
+   "window_ms": 2000
+  }
+ },
+ "server": {
+  "StartRun": [
+   {
+    "hold": true
+   },
+   {
+    "drop_connection": true
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "error": {
+    "error": "StartError",
+    "case": "Unanswered",
+    "tries": 1
+   }
+  },
+  "calls": [
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "hi"
+      }
+     ]
+    },
+    "headers": {
+     "idempotency-key": "msg-1"
+    },
+    "at_ms": 0
+   }
+  ]
+ }
+}

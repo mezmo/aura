@@ -1,0 +1,124 @@
+{
+ "rules": [
+  "B20.1"
+ ],
+ "calls": [
+  "all: ClaimToken::from_str"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "parse",
+   "type": "ClaimToken",
+   "text": "0191e8c0-1111-4000-8000-00000000abcd"
+  },
+  {
+   "op": "parse",
+   "type": "ClaimToken",
+   "text": "0191E8C0-1111-4000-8000-00000000ABCD"
+  },
+  {
+   "op": "parse",
+   "type": "ClaimToken",
+   "text": "0191e8c0-2222-5000-8000-00000000beef"
+  },
+  {
+   "op": "parse",
+   "type": "ClaimToken",
+   "text": "0191e8c0-3333-7000-8000-00000000cafe"
+  },
+  {
+   "op": "parse",
+   "type": "ClaimToken",
+   "text": "0191e8c011114000800000000000abcd"
+  },
+  {
+   "op": "parse",
+   "type": "ClaimToken",
+   "text": "{0191e8c0-1111-4000-8000-00000000abcd}"
+  },
+  {
+   "op": "parse",
+   "type": "ClaimToken",
+   "text": "urn:uuid:0191e8c0-1111-4000-8000-00000000abcd"
+  },
+  {
+   "op": "parse",
+   "type": "ClaimToken",
+   "text": "0191e8c0-1111-4000-8000-00000000abcg"
+  },
+  {
+   "op": "parse",
+   "type": "ClaimToken",
+   "text": "0191e8c0-11114-000-8000-00000000abcd"
+  },
+  {
+   "op": "parse",
+   "type": "ClaimToken",
+   "text": " 0191e8c0-1111-4000-8000-00000000abcd"
+  },
+  {
+   "op": "parse",
+   "type": "ClaimToken",
+   "text": ""
+  }
+ ],
+ "expect": {
+  "result": [
+   {
+    "ok": "made"
+   },
+   {
+    "ok": "made"
+   },
+   {
+    "ok": "made"
+   },
+   {
+    "ok": "made"
+   },
+   {
+    "error": {
+     "error": "ClaimTokenError",
+     "case": "ClaimTokenError"
+    }
+   },
+   {
+    "error": {
+     "error": "ClaimTokenError",
+     "case": "ClaimTokenError"
+    }
+   },
+   {
+    "error": {
+     "error": "ClaimTokenError",
+     "case": "ClaimTokenError"
+    }
+   },
+   {
+    "error": {
+     "error": "ClaimTokenError",
+     "case": "ClaimTokenError"
+    }
+   },
+   {
+    "error": {
+     "error": "ClaimTokenError",
+     "case": "ClaimTokenError"
+    }
+   },
+   {
+    "error": {
+     "error": "ClaimTokenError",
+     "case": "ClaimTokenError"
+    }
+   },
+   {
+    "error": {
+     "error": "ClaimTokenError",
+     "case": "ClaimTokenError"
+    }
+   }
+  ]
+ }
+}

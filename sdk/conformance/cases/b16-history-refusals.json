@@ -1,0 +1,223 @@
+{
+ "rules": [
+  "B16.6",
+  "B16.7",
+  "B16.8",
+  "B16.9",
+  "B19.4"
+ ],
+ "calls": [
+  "terminal_chat: Aura::history"
+ ],
+ "source": "contract",
+ "client": {
+  "builder": {
+   "token": "t0k3n-history",
+   "headers": [
+    [
+     "x-api-key",
+     "k3y-history"
+    ]
+   ]
+  }
+ },
+ "do": [
+  {
+   "op": "history",
+   "session": "cs_17da359a8f64504a9a8460d7dd8b6450"
+  },
+  {
+   "op": "history",
+   "session": "cs_17da359a8f64504a9a8460d7dd8b6450"
+  },
+  {
+   "op": "history",
+   "session": "cs_17da359a8f64504a9a8460d7dd8b6450"
+  },
+  {
+   "op": "history",
+   "session": "cs_17da359a8f64504a9a8460d7dd8b6450"
+  }
+ ],
+ "server": {
+  "ListRuns": [
+   {
+    "response": {}
+   },
+   {
+    "error": {
+     "code": "permission_denied",
+     "type": "internal_error",
+     "message": "refused: token t0k3n-history, key k3y-history"
+    }
+   },
+   {
+    "response": {
+     "runs": [
+      {
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "agent": "mezmo-single",
+       "status": "RUN_STATUS_FINISHED",
+       "liveness": {
+        "policy": "LIVENESS_POLICY_CONTINUE"
+       },
+       "startedAtUnixMs": "1797110851349",
+       "usage": {},
+       "firstEvent": {
+        "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+        "seq": "1"
+       },
+       "latestEvent": {
+        "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+        "seq": "1"
+       },
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "observers": {}
+      }
+     ]
+    }
+   },
+   {
+    "response": {
+     "runs": [
+      {
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "agent": "mezmo-single",
+       "status": "RUN_STATUS_FINISHED",
+       "liveness": {
+        "policy": "LIVENESS_POLICY_CONTINUE"
+       },
+       "startedAtUnixMs": "1797110851349",
+       "usage": {},
+       "firstEvent": {
+        "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+        "seq": "1"
+       },
+       "latestEvent": {
+        "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+        "seq": "1"
+       },
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "observers": {}
+      }
+     ]
+    }
+   }
+  ],
+  "FollowRun": [
+   {
+    "frames": [
+     {
+      "gap": {}
+     },
+     {
+      "from": "finished-events.json",
+      "first": 5
+     }
+    ]
+   },
+   {
+    "frames": [],
+    "end": {
+     "error": {
+      "code": "internal",
+      "type": "internal_error",
+      "message": "refused: token t0k3n-history, key k3y-history"
+     }
+    }
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "error": {
+     "error": "ReadError",
+     "case": "SessionNotFound"
+    }
+   },
+   {
+    "error": {
+     "error": "ReadError",
+     "case": "ListingRefused",
+     "printed": {
+      "contains": [
+       "permission_denied"
+      ],
+      "lacks": [
+       "t0k3n-history",
+       "k3y-history",
+       "refused:",
+       "<redacted>"
+      ]
+     }
+    }
+   },
+   {
+    "error": {
+     "error": "ReadError",
+     "case": "LostEvents"
+    }
+   },
+   {
+    "error": {
+     "error": "ReadError",
+     "case": "Stream",
+     "cause": {
+      "error": "RunStreamError",
+      "case": "Internal",
+      "printed": {
+       "contains": [
+        "internal"
+       ],
+       "lacks": [
+        "t0k3n-history",
+        "k3y-history",
+        "refused:",
+        "<redacted>"
+       ]
+      }
+     }
+    }
+   }
+  ],
+  "calls": [
+   {
+    "call": "ListRuns",
+    "request": {
+     "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450"
+    }
+   },
+   {
+    "call": "ListRuns",
+    "request": {
+     "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450"
+    }
+   },
+   {
+    "call": "ListRuns",
+    "request": {
+     "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450"
+    }
+   },
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+    }
+   },
+   {
+    "call": "ListRuns",
+    "request": {
+     "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450"
+    }
+   },
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+    }
+   }
+  ]
+ }
+}

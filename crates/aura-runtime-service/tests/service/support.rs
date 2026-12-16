@@ -73,6 +73,8 @@ pub type Client = pb::RuntimeServiceClient<HttpClient>;
 /// A runtime served over the contract on a local port.
 pub struct Served {
     pub client: Client,
+    /// The URL the contract is served at.
+    pub url: String,
     pub runtime: Arc<AgentRuntime>,
     pub shutting_down: CancellationToken,
     /// The permits `gated` runs wait for.
@@ -336,6 +338,7 @@ async fn serve_runtime(
     );
     Served {
         client,
+        url,
         runtime,
         shutting_down,
         gate,

@@ -1,0 +1,146 @@
+{
+ "rules": [
+  "B7.1",
+  "B7.2",
+  "B7.3",
+  "B7.4",
+  "B7.5"
+ ],
+ "calls": [
+  "terminal_chat: StartRun::new",
+  "terminal_chat: Aura::start_run"
+ ],
+ "source": "contract",
+ "do": {
+  "op": "start_run",
+  "start": {
+   "messages": [
+    {
+     "user": "Which pipelines do I have?"
+    },
+    {
+     "assistant": "You have five."
+    }
+   ],
+   "prompt": "Which of them failed today?",
+   "session": {
+    "named": "ops chat"
+   },
+   "agent": "mezmo-single",
+   "liveness": "cancel",
+   "timeout_secs": 300,
+   "instructions": "Answer in one sentence.",
+   "mcp_servers": [
+    {
+     "name": "tickets",
+     "url": "https://mcp.example.com/tickets",
+     "headers": [
+      [
+       "authorization",
+       "Bearer mcp-secret"
+      ]
+     ],
+     "tools": [
+      "open_ticket",
+      "close_ticket"
+     ]
+    },
+    {
+     "name": "alerts",
+     "url": "http://mcp.example.com:8081/alerts",
+     "headers": [
+      [
+       "x-api-key",
+       "alerts-key"
+      ],
+      [
+       "x-team",
+       "sre"
+      ]
+     ],
+     "tools": [
+      "list_alerts"
+     ]
+    }
+   ]
+  }
+ },
+ "server": {
+  "StartRun": [
+   {
+    "response_from": "finished-start.json"
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "ok": {
+    "started": {
+     "id": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+     "agent": "mezmo-single",
+     "status": "preparing",
+     "labels": {},
+     "usage": {
+      "prompt": 0,
+      "completion": 0,
+      "total": 0
+     }
+    }
+   }
+  },
+  "calls": [
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "Which pipelines do I have?"
+      },
+      {
+       "role": "CHAT_ROLE_ASSISTANT",
+       "content": "You have five."
+      },
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "Which of them failed today?"
+      }
+     ],
+     "agent": "mezmo-single",
+     "sessionId": "ops chat",
+     "timeoutSecs": 300,
+     "livenessPolicy": "START_LIVENESS_POLICY_CANCEL",
+     "instructions": "Answer in one sentence.",
+     "mcpServers": [
+      {
+       "name": "alerts",
+       "url": "http://mcp.example.com:8081/alerts",
+       "headers": {
+        "x-api-key": "alerts-key",
+        "x-team": "sre"
+       },
+       "tools": [
+        "list_alerts"
+       ]
+      },
+      {
+       "name": "tickets",
+       "url": "https://mcp.example.com/tickets",
+       "headers": {
+        "authorization": "Bearer mcp-secret"
+       },
+       "tools": [
+        "close_ticket",
+        "open_ticket"
+       ]
+      }
+     ]
+    },
+    "headers": {
+     "x-aura-contract-version": "4"
+    }
+   }
+  ]
+ }
+}

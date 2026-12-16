@@ -1,0 +1,146 @@
+{
+ "rules": [
+  "B9.1@run-watch",
+  "B9.4@run-watch"
+ ],
+ "calls": [
+  "watcher: Aura::watch_runs"
+ ],
+ "source": "contract",
+ "clock": "paused",
+ "do": {
+  "op": "watch_runs",
+  "include": [
+   "finished",
+   "cancelled"
+  ],
+  "take": 3
+ },
+ "server": {
+  "WatchRuns": [
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-7bfd-7ae2-a1f7-5034f1d1ce85",
+       "seq": "34",
+       "atUnixMs": "1797110856701",
+       "lifecycle": {
+        "type": "finished",
+        "finished": {
+         "usage": {
+          "promptTokens": "57220",
+          "completionTokens": "37",
+          "totalTokens": "57257"
+         }
+        }
+       }
+      }
+     }
+    ],
+    "end": {
+     "error": {
+      "code": "unavailable",
+      "type": "service_unavailable"
+     }
+    }
+   },
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_0714d7b6ccce574fa4cde0d8a17b7c1c",
+       "runId": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+       "id": "01a26c27-9d07-70b0-9095-d990987b8ab0",
+       "seq": "19",
+       "atUnixMs": "1797110865159",
+       "lifecycle": {
+        "type": "cancelled",
+        "cancelled": {
+         "cause": "external",
+         "reason": "S77 baseline: cancelled on purpose",
+         "usage": {
+          "promptTokens": "58442",
+          "completionTokens": "223",
+          "totalTokens": "58665"
+         }
+        }
+       }
+      }
+     }
+    ],
+    "end": "hold"
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "items": [
+    {
+     "event": {
+      "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+      "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+      "event": {
+       "ended": {
+        "finished": {
+         "usage": {
+          "prompt": 57220,
+          "completion": 37,
+          "total": 57257
+         }
+        }
+       }
+      }
+     }
+    },
+    {
+     "missed": null
+    },
+    {
+     "event": {
+      "run": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+      "session": "cs_0714d7b6ccce574fa4cde0d8a17b7c1c",
+      "event": {
+       "ended": {
+        "cancelled": {
+         "cause": "external",
+         "reason": "S77 baseline: cancelled on purpose",
+         "usage": {
+          "prompt": 58442,
+          "completion": 223,
+          "total": 58665
+         }
+        }
+       }
+      }
+     }
+    }
+   ],
+   "end": "taken"
+  },
+  "calls": [
+   {
+    "call": "WatchRuns",
+    "request": {
+     "includeTypes": [
+      "cancelled",
+      "finished"
+     ]
+    },
+    "at_ms": 0
+   },
+   {
+    "call": "WatchRuns",
+    "request": {
+     "includeTypes": [
+      "cancelled",
+      "finished"
+     ]
+    },
+    "at_ms": 1000
+   }
+  ]
+ }
+}

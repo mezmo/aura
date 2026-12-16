@@ -1,0 +1,102 @@
+{
+ "rules": [
+  "B11.7@follow",
+  "B11.7@session-follow"
+ ],
+ "calls": [
+  "terminal_chat: FollowRun::skip",
+  "terminal_chat: FollowSession::include"
+ ],
+ "source": "contract",
+ "client": {
+  "builder": {
+   "protocol": "grpc"
+  }
+ },
+ "do": [
+  {
+   "op": "follow",
+   "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "skip": [
+    "no_such_type"
+   ]
+  },
+  {
+   "op": "follow_session",
+   "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+   "include": [
+    "no_such_type"
+   ]
+  }
+ ],
+ "server": {
+  "FollowRun": [
+   {
+    "refuse": {
+     "code": "invalid_argument",
+     "type": "invalid_request_error"
+    }
+   }
+  ],
+  "FollowSession": [
+   {
+    "refuse": {
+     "code": "invalid_argument",
+     "type": "invalid_request_error"
+    }
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "items": [
+     {
+      "error": {
+       "error": "RunStreamError",
+       "case": "Refused"
+      }
+     }
+    ],
+    "end": "ended",
+    "resume_point": {
+     "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "after": null
+    }
+   },
+   {
+    "items": [
+     {
+      "error": {
+       "error": "SessionStreamError",
+       "case": "Refused"
+      }
+     }
+    ],
+    "end": "ended",
+    "position": null,
+    "claim_token": null
+   }
+  ],
+  "calls": [
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "skipTypes": [
+      "no_such_type"
+     ]
+    }
+   },
+   {
+    "call": "FollowSession",
+    "request": {
+     "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+     "includeTypes": [
+      "no_such_type"
+     ]
+    }
+   }
+  ]
+ }
+}

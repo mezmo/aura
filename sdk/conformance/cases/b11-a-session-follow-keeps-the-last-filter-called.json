@@ -1,0 +1,87 @@
+{
+ "rules": [
+  "B11.5@session-follow"
+ ],
+ "calls": [
+  "terminal_chat: FollowSession::include"
+ ],
+ "source": "contract",
+ "do": {
+  "op": "follow_session",
+  "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+  "filters": [
+   {
+    "skip": [
+     "reasoning",
+     "tool_start"
+    ]
+   },
+   {
+    "include": [
+     "text_delta"
+    ]
+   }
+  ],
+  "take": 1
+ },
+ "server": {
+  "FollowSession": [
+   {
+    "frames": [
+     {
+      "heartbeat": {}
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000006",
+       "seq": "6",
+       "atUnixMs": "1797110852000",
+       "agent": {
+        "agentId": "main",
+        "type": "text_delta",
+        "textDelta": {
+         "content": "a"
+        }
+       }
+      }
+     }
+    ],
+    "end": "hold"
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "items": [
+    {
+     "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "event": {
+      "text": {
+       "agent": "main",
+       "text": "a"
+      }
+     }
+    }
+   ],
+   "end": "taken",
+   "position": {
+    "id": "01a26c27-0000-7000-8000-000000000006",
+    "seq": 6
+   },
+   "claim_token": null
+  },
+  "calls": [
+   {
+    "call": "FollowSession",
+    "request": {
+     "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+     "includeTypes": [
+      "text_delta"
+     ]
+    }
+   }
+  ]
+ }
+}

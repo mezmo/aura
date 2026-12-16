@@ -1,0 +1,902 @@
+{
+ "rules": [
+  "B38.1",
+  "B38.2",
+  "B38.3",
+  "B38.5",
+  "B38.6",
+  "B38.8"
+ ],
+ "calls": [
+  "slack-from-sdk: Aura::answer_in_rounds",
+  "terminal_chat: Aura::answer_in_rounds"
+ ],
+ "source": "contract",
+ "do": {
+  "op": "answer_in_rounds",
+  "start": {
+   "messages": [
+    {
+     "user": "Which pipelines do I have?"
+    },
+    {
+     "assistant": "You have five."
+    }
+   ],
+   "prompt": "Which pipelines failed today?",
+   "prompt_author": "ada",
+   "session": {
+    "named": "ops chat"
+   },
+   "agent": "mezmo-single",
+   "liveness": "cancel",
+   "timeout_secs": 300,
+   "labels": [
+    [
+     "team",
+     "sre"
+    ],
+    [
+     "ticket",
+     "INC-1"
+    ]
+   ],
+   "claim_token": "0191e8c0-3333-7000-8000-00000000cafe",
+   "when_busy": "queue",
+   "idempotency_key": "msg-1",
+   "instructions": "Answer in one sentence.",
+   "webhooks": [
+    {
+     "url": "https://example.com/hook",
+     "events": [
+      "finished"
+     ]
+    }
+   ],
+   "mcp_servers": [
+    {
+     "name": "alerts",
+     "url": "http://mcp.example.com:8081/alerts",
+     "headers": [
+      [
+       "x-team",
+       "sre"
+      ]
+     ],
+     "tools": [
+      "list_alerts"
+     ]
+    }
+   ],
+   "client_tools": [
+    {
+     "name": "stale",
+     "description": "A tool the toolbox's offer replaces."
+    }
+   ]
+  },
+  "toolbox": [
+   {
+    "name": "lookup",
+    "description": "Looks a pipeline up by name.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "q": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "q"
+     ]
+    },
+    "output": {
+     "status": "failed"
+    }
+   },
+   {
+    "name": "history",
+    "description": "Counts a pipeline's failures.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "q": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "q"
+     ]
+    },
+    "output": {
+     "failures": 2
+    }
+   }
+  ],
+  "most_runs": 4
+ },
+ "server": {
+  "StartRun": [
+   {
+    "response": {
+     "run": {
+      "runId": "01a26c27-9a1e-7a00-8000-00000000000a",
+      "agent": "mezmo-single",
+      "status": "RUN_STATUS_PREPARING",
+      "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450"
+     }
+    }
+   },
+   {
+    "response": {
+     "run": {
+      "runId": "01a26c27-9a1e-7a00-8000-00000000000b",
+      "agent": "mezmo-single",
+      "status": "RUN_STATUS_PREPARING",
+      "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450"
+     }
+    }
+   },
+   {
+    "response": {
+     "run": {
+      "runId": "01a26c27-9a1e-7a00-8000-00000000000c",
+      "agent": "mezmo-single",
+      "status": "RUN_STATUS_PREPARING",
+      "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450"
+     }
+    }
+   }
+  ],
+  "FollowRun": [
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-9a1e-7a00-8000-00000000000a",
+       "id": "01a26c27-9a1e-7a00-8001-000000000001",
+       "seq": "1",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "accepted",
+        "accepted": {
+         "agent": "mezmo-single",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         },
+         "clientTools": [
+          {
+           "name": "lookup",
+           "description": "Looks a pipeline up by name.",
+           "parameters": {
+            "type": "object",
+            "properties": {
+             "q": {
+              "type": "string"
+             }
+            },
+            "required": [
+             "q"
+            ]
+           }
+          },
+          {
+           "name": "history",
+           "description": "Counts a pipeline's failures.",
+           "parameters": {
+            "type": "object",
+            "properties": {
+             "q": {
+              "type": "string"
+             }
+            },
+            "required": [
+             "q"
+            ]
+           }
+          }
+         ],
+         "prompt": "Which pipelines failed today?"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-9a1e-7a00-8000-00000000000a",
+       "id": "01a26c27-9a1e-7a00-8001-000000000002",
+       "seq": "2",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "started",
+        "started": {
+         "agent": "mezmo-single",
+         "prompt": "Which pipelines failed today?",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-9a1e-7a00-8000-00000000000a",
+       "id": "01a26c27-9a1e-7a00-8001-000000000003",
+       "seq": "3",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "tool_requested",
+        "toolRequested": {
+         "toolName": "lookup",
+         "toolCallId": "call_1",
+         "arguments": {
+          "q": "checkout"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-9a1e-7a00-8000-00000000000a",
+       "id": "01a26c27-9a1e-7a00-8001-000000000004",
+       "seq": "4",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "finished",
+        "finished": {
+         "usage": {
+          "promptTokens": "100",
+          "completionTokens": "10",
+          "totalTokens": "110"
+         }
+        }
+       }
+      }
+     }
+    ]
+   },
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-9a1e-7a00-8000-00000000000b",
+       "id": "01a26c27-9a1e-7a00-8002-000000000001",
+       "seq": "1",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "accepted",
+        "accepted": {
+         "agent": "mezmo-single",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         },
+         "clientTools": [
+          {
+           "name": "lookup",
+           "description": "Looks a pipeline up by name.",
+           "parameters": {
+            "type": "object",
+            "properties": {
+             "q": {
+              "type": "string"
+             }
+            },
+            "required": [
+             "q"
+            ]
+           }
+          },
+          {
+           "name": "history",
+           "description": "Counts a pipeline's failures.",
+           "parameters": {
+            "type": "object",
+            "properties": {
+             "q": {
+              "type": "string"
+             }
+            },
+            "required": [
+             "q"
+            ]
+           }
+          }
+         ],
+         "prompt": "Which pipelines failed today?"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-9a1e-7a00-8000-00000000000b",
+       "id": "01a26c27-9a1e-7a00-8002-000000000002",
+       "seq": "2",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "started",
+        "started": {
+         "agent": "mezmo-single",
+         "prompt": "Which pipelines failed today?",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-9a1e-7a00-8000-00000000000b",
+       "id": "01a26c27-9a1e-7a00-8002-000000000003",
+       "seq": "3",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "tool_requested",
+        "toolRequested": {
+         "toolName": "history",
+         "toolCallId": "call_2",
+         "arguments": {
+          "q": "checkout"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-9a1e-7a00-8000-00000000000b",
+       "id": "01a26c27-9a1e-7a00-8002-000000000004",
+       "seq": "4",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "finished",
+        "finished": {
+         "usage": {
+          "promptTokens": "100",
+          "completionTokens": "10",
+          "totalTokens": "110"
+         }
+        }
+       }
+      }
+     }
+    ]
+   },
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-9a1e-7a00-8000-00000000000c",
+       "id": "01a26c27-9a1e-7a00-8003-000000000001",
+       "seq": "1",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "accepted",
+        "accepted": {
+         "agent": "mezmo-single",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         },
+         "clientTools": [
+          {
+           "name": "lookup",
+           "description": "Looks a pipeline up by name.",
+           "parameters": {
+            "type": "object",
+            "properties": {
+             "q": {
+              "type": "string"
+             }
+            },
+            "required": [
+             "q"
+            ]
+           }
+          },
+          {
+           "name": "history",
+           "description": "Counts a pipeline's failures.",
+           "parameters": {
+            "type": "object",
+            "properties": {
+             "q": {
+              "type": "string"
+             }
+            },
+            "required": [
+             "q"
+            ]
+           }
+          }
+         ],
+         "prompt": "Which pipelines failed today?"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-9a1e-7a00-8000-00000000000c",
+       "id": "01a26c27-9a1e-7a00-8003-000000000002",
+       "seq": "2",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "started",
+        "started": {
+         "agent": "mezmo-single",
+         "prompt": "Which pipelines failed today?",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-9a1e-7a00-8000-00000000000c",
+       "id": "01a26c27-9a1e-7a00-8003-000000000003",
+       "seq": "3",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "text_delta",
+        "textDelta": {
+         "content": "Checkout failed twice today."
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-9a1e-7a00-8000-00000000000c",
+       "id": "01a26c27-9a1e-7a00-8003-000000000004",
+       "seq": "4",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "completed",
+        "completed": {
+         "content": "Checkout failed twice today.",
+         "usage": {
+          "promptTokens": "100",
+          "completionTokens": "10",
+          "totalTokens": "110"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-9a1e-7a00-8000-00000000000c",
+       "id": "01a26c27-9a1e-7a00-8003-000000000005",
+       "seq": "5",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "finished",
+        "finished": {
+         "usage": {
+          "promptTokens": "100",
+          "completionTokens": "10",
+          "totalTokens": "110"
+         }
+        }
+       }
+      }
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "ok": {
+    "run": "01a26c27-9a1e-7a00-8000-00000000000c",
+    "reply": {
+     "answered": {
+      "text": "Checkout failed twice today.",
+      "usage": {
+       "prompt": 100,
+       "completion": 10,
+       "total": 110
+      }
+     }
+    },
+    "rounds": 3,
+    "client_tool_results": [
+     [
+      {
+       "call": {
+        "id": "call_1",
+        "tool": "lookup",
+        "arguments": "{\"q\":\"checkout\"}"
+       },
+       "result": "{\"status\":\"failed\"}"
+      }
+     ],
+     [
+      {
+       "call": {
+        "id": "call_2",
+        "tool": "history",
+        "arguments": "{\"q\":\"checkout\"}"
+       },
+       "result": "{\"failures\":2}"
+      }
+     ]
+    ]
+   },
+   "runs": [
+    {
+     "round": 1,
+     "outcome": {
+      "started": {
+       "id": "01a26c27-9a1e-7a00-8000-00000000000a",
+       "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "agent": "mezmo-single",
+       "status": "preparing",
+       "labels": {},
+       "usage": {
+        "prompt": 0,
+        "completion": 0,
+        "total": 0
+       }
+      }
+     }
+    },
+    {
+     "round": 2,
+     "outcome": {
+      "started": {
+       "id": "01a26c27-9a1e-7a00-8000-00000000000b",
+       "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "agent": "mezmo-single",
+       "status": "preparing",
+       "labels": {},
+       "usage": {
+        "prompt": 0,
+        "completion": 0,
+        "total": 0
+       }
+      }
+     }
+    },
+    {
+     "round": 3,
+     "outcome": {
+      "started": {
+       "id": "01a26c27-9a1e-7a00-8000-00000000000c",
+       "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "agent": "mezmo-single",
+       "status": "preparing",
+       "labels": {},
+       "usage": {
+        "prompt": 0,
+        "completion": 0,
+        "total": 0
+       }
+      }
+     }
+    }
+   ]
+  },
+  "calls": [
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "Which pipelines do I have?"
+      },
+      {
+       "role": "CHAT_ROLE_ASSISTANT",
+       "content": "You have five."
+      },
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "Which pipelines failed today?",
+       "name": "ada"
+      }
+     ],
+     "agent": "mezmo-single",
+     "sessionId": "ops chat",
+     "timeoutSecs": 300,
+     "livenessPolicy": "START_LIVENESS_POLICY_CANCEL",
+     "instructions": "Answer in one sentence.",
+     "mcpServers": [
+      {
+       "name": "alerts",
+       "url": "http://mcp.example.com:8081/alerts",
+       "headers": {
+        "x-team": "sre"
+       },
+       "tools": [
+        "list_alerts"
+       ]
+      }
+     ],
+     "whenBusy": "START_WHEN_BUSY_QUEUE",
+     "clientTools": [
+      {
+       "name": "lookup",
+       "description": "Looks a pipeline up by name.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "q": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "q"
+        ]
+       }
+      },
+      {
+       "name": "history",
+       "description": "Counts a pipeline's failures.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "q": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "q"
+        ]
+       }
+      }
+     ]
+    },
+    "headers": {
+     "idempotency-key": "msg-1",
+     "x-aura-metadata": "team:sre,ticket:INC-1",
+     "x-aura-webhook": [
+      "https://example.com/hook; events=finished"
+     ],
+     "x-aura-claim-token": "0191e8c0-3333-7000-8000-00000000cafe"
+    }
+   },
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-9a1e-7a00-8000-00000000000a"
+    }
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "Which pipelines do I have?"
+      },
+      {
+       "role": "CHAT_ROLE_ASSISTANT",
+       "content": "You have five."
+      },
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "Which pipelines failed today?",
+       "name": "ada"
+      },
+      {
+       "role": "CHAT_ROLE_ASSISTANT",
+       "toolCalls": [
+        {
+         "id": "call_1",
+         "name": "lookup",
+         "arguments": "{\"q\":\"checkout\"}"
+        }
+       ]
+      },
+      {
+       "role": "CHAT_ROLE_TOOL",
+       "content": "{\"status\":\"failed\"}",
+       "toolCallId": "call_1"
+      }
+     ],
+     "agent": "mezmo-single",
+     "sessionId": "ops chat",
+     "timeoutSecs": 300,
+     "livenessPolicy": "START_LIVENESS_POLICY_CANCEL",
+     "instructions": "Answer in one sentence.",
+     "mcpServers": [
+      {
+       "name": "alerts",
+       "url": "http://mcp.example.com:8081/alerts",
+       "headers": {
+        "x-team": "sre"
+       },
+       "tools": [
+        "list_alerts"
+       ]
+      }
+     ],
+     "whenBusy": "START_WHEN_BUSY_QUEUE",
+     "clientTools": [
+      {
+       "name": "lookup",
+       "description": "Looks a pipeline up by name.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "q": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "q"
+        ]
+       }
+      },
+      {
+       "name": "history",
+       "description": "Counts a pipeline's failures.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "q": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "q"
+        ]
+       }
+      }
+     ]
+    },
+    "headers": {
+     "idempotency-key": "msg-1:2",
+     "x-aura-metadata": "team:sre,ticket:INC-1",
+     "x-aura-webhook": [
+      "https://example.com/hook; events=finished"
+     ],
+     "x-aura-claim-token": "0191e8c0-3333-7000-8000-00000000cafe"
+    }
+   },
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-9a1e-7a00-8000-00000000000b"
+    }
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "Which pipelines do I have?"
+      },
+      {
+       "role": "CHAT_ROLE_ASSISTANT",
+       "content": "You have five."
+      },
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "Which pipelines failed today?",
+       "name": "ada"
+      },
+      {
+       "role": "CHAT_ROLE_ASSISTANT",
+       "toolCalls": [
+        {
+         "id": "call_1",
+         "name": "lookup",
+         "arguments": "{\"q\":\"checkout\"}"
+        }
+       ]
+      },
+      {
+       "role": "CHAT_ROLE_TOOL",
+       "content": "{\"status\":\"failed\"}",
+       "toolCallId": "call_1"
+      },
+      {
+       "role": "CHAT_ROLE_ASSISTANT",
+       "toolCalls": [
+        {
+         "id": "call_2",
+         "name": "history",
+         "arguments": "{\"q\":\"checkout\"}"
+        }
+       ]
+      },
+      {
+       "role": "CHAT_ROLE_TOOL",
+       "content": "{\"failures\":2}",
+       "toolCallId": "call_2"
+      }
+     ],
+     "agent": "mezmo-single",
+     "sessionId": "ops chat",
+     "timeoutSecs": 300,
+     "livenessPolicy": "START_LIVENESS_POLICY_CANCEL",
+     "instructions": "Answer in one sentence.",
+     "mcpServers": [
+      {
+       "name": "alerts",
+       "url": "http://mcp.example.com:8081/alerts",
+       "headers": {
+        "x-team": "sre"
+       },
+       "tools": [
+        "list_alerts"
+       ]
+      }
+     ],
+     "whenBusy": "START_WHEN_BUSY_QUEUE",
+     "clientTools": [
+      {
+       "name": "lookup",
+       "description": "Looks a pipeline up by name.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "q": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "q"
+        ]
+       }
+      },
+      {
+       "name": "history",
+       "description": "Counts a pipeline's failures.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "q": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "q"
+        ]
+       }
+      }
+     ]
+    },
+    "headers": {
+     "idempotency-key": "msg-1:3",
+     "x-aura-metadata": "team:sre,ticket:INC-1",
+     "x-aura-webhook": [
+      "https://example.com/hook; events=finished"
+     ],
+     "x-aura-claim-token": "0191e8c0-3333-7000-8000-00000000cafe"
+    }
+   },
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-9a1e-7a00-8000-00000000000c"
+    }
+   }
+  ]
+ }
+}

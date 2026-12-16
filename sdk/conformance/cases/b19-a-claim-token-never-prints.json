@@ -1,0 +1,30 @@
+{
+ "rules": [
+  "B19.6"
+ ],
+ "calls": [
+  "all: ClaimToken::fmt"
+ ],
+ "source": "contract",
+ "do": {
+  "op": "print",
+  "value": {
+   "claim_token": "0191e8c0-1111-4000-8000-00000000abcd"
+  }
+ },
+ "expect": {
+  "result": {
+   "ok": {
+    "contains": [
+     "ClaimToken",
+     "<redacted>"
+    ],
+    "lacks": [
+     "0191",
+     "abcd",
+     "1111"
+    ]
+   }
+  }
+ }
+}

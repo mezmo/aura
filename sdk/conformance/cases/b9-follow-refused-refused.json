@@ -1,0 +1,51 @@
+{
+ "rules": [
+  "B9.3@follow"
+ ],
+ "calls": [
+  "terminal_chat: Run::events"
+ ],
+ "source": "contract",
+ "do": {
+  "op": "follow",
+  "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+ },
+ "server": {
+  "FollowRun": [
+   {
+    "frames": [],
+    "end": {
+     "error": {
+      "code": "invalid_argument",
+      "type": "invalid_request_error"
+     }
+    }
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "items": [
+    {
+     "error": {
+      "error": "RunStreamError",
+      "case": "Refused"
+     }
+    }
+   ],
+   "end": "ended",
+   "resume_point": {
+    "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+    "after": null
+   }
+  },
+  "calls": [
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+    }
+   }
+  ]
+ }
+}

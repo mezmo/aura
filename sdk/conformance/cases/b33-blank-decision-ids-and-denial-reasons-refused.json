@@ -1,0 +1,79 @@
+{
+ "rules": [
+  "B33.3"
+ ],
+ "calls": [
+  "all: the values a program makes"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "parse",
+   "type": "DecisionId",
+   "text": ""
+  },
+  {
+   "op": "parse",
+   "type": "DecisionId",
+   "text": " \t "
+  },
+  {
+   "op": "parse",
+   "type": "DecisionId",
+   "text": "7b0e3c52-2f7d-4c55-9c39-4a3c2f8e1d01"
+  },
+  {
+   "op": "parse",
+   "type": "DenialReason",
+   "text": ""
+  },
+  {
+   "op": "parse",
+   "type": "DenialReason",
+   "text": " \t "
+  },
+  {
+   "op": "parse",
+   "type": "DenialReason",
+   "text": "not on the production cluster"
+  }
+ ],
+ "expect": {
+  "result": [
+   {
+    "error": {
+     "error": "IdError",
+     "case": "IdError",
+     "kind": "DecisionId"
+    }
+   },
+   {
+    "error": {
+     "error": "IdError",
+     "case": "IdError",
+     "kind": "DecisionId"
+    }
+   },
+   {
+    "ok": "7b0e3c52-2f7d-4c55-9c39-4a3c2f8e1d01"
+   },
+   {
+    "error": {
+     "error": "TextError",
+     "case": "TextError",
+     "kind": "DenialReason"
+    }
+   },
+   {
+    "error": {
+     "error": "TextError",
+     "case": "TextError",
+     "kind": "DenialReason"
+    }
+   },
+   {
+    "ok": "not on the production cluster"
+   }
+  ]
+ }
+}

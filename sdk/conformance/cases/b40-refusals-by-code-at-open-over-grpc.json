@@ -1,0 +1,124 @@
+{
+ "rules": [
+  "B40.12"
+ ],
+ "calls": [
+  "watcher: Aura::watch_runtime"
+ ],
+ "source": "contract",
+ "client": {
+  "builder": {
+   "protocol": "grpc"
+  }
+ },
+ "do": [
+  {
+   "op": "watch_runtime",
+   "include": [
+    "start_refused"
+   ],
+   "take": 1
+  },
+  {
+   "op": "watch_runtime",
+   "take": 1
+  },
+  {
+   "op": "watch_runtime",
+   "take": 1
+  }
+ ],
+ "server": {
+  "WatchRuntime": [
+   {
+    "refuse": {
+     "code": "invalid_argument",
+     "type": "invalid_request_error",
+     "message": "`include_types` names `x`"
+    }
+   },
+   {
+    "refuse": {
+     "code": "internal",
+     "type": "internal_error",
+     "message": "secret-words"
+    }
+   },
+   {
+    "refuse": {
+     "code": "not_found",
+     "type": "not_found"
+    }
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "items": [
+     {
+      "error": {
+       "error": "RuntimeWatchError",
+       "case": "Refused",
+       "printed": {
+        "contains": [],
+        "lacks": [
+         "include_types"
+        ]
+       }
+      }
+     }
+    ],
+    "end": "taken"
+   },
+   {
+    "items": [
+     {
+      "error": {
+       "error": "RuntimeWatchError",
+       "case": "Internal",
+       "printed": {
+        "contains": [
+         "internal"
+        ],
+        "lacks": [
+         "secret-words"
+        ]
+       }
+      }
+     }
+    ],
+    "end": "taken"
+   },
+   {
+    "items": [
+     {
+      "error": {
+       "error": "RuntimeWatchError",
+       "case": "Internal"
+      }
+     }
+    ],
+    "end": "taken"
+   }
+  ],
+  "calls": [
+   {
+    "call": "WatchRuntime",
+    "request": {
+     "includeTypes": [
+      "start_refused"
+     ]
+    }
+   },
+   {
+    "call": "WatchRuntime",
+    "request": {}
+   },
+   {
+    "call": "WatchRuntime",
+    "request": {}
+   }
+  ]
+ }
+}

@@ -1,0 +1,59 @@
+{
+ "rules": [
+  "B9.3@session-watch",
+  "B14.4"
+ ],
+ "calls": [
+  "watcher: Aura::watch_sessions"
+ ],
+ "source": "contract",
+ "do": {
+  "op": "watch_sessions",
+  "take": 2
+ },
+ "server": {
+  "WatchSessions": [
+   {
+    "frames": [
+     {
+      "sessions": {}
+     }
+    ],
+    "end": {
+     "error": {
+      "code": "internal",
+      "type": "internal_error"
+     }
+    }
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "items": [
+    [],
+    {
+     "error": {
+      "error": "SessionWatchError",
+      "case": "Internal",
+      "printed": {
+       "contains": [
+        "internal"
+       ],
+       "lacks": [
+        "refused by the conformance case"
+       ]
+      }
+     }
+    }
+   ],
+   "end": "taken"
+  },
+  "calls": [
+   {
+    "call": "WatchSessions",
+    "request": {}
+   }
+  ]
+ }
+}

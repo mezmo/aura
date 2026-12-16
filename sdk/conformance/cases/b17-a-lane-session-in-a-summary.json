@@ -1,0 +1,68 @@
+{
+ "rules": [
+  "B17.7"
+ ],
+ "calls": [
+  "webhook: Aura::start_run"
+ ],
+ "source": "contract",
+ "do": {
+  "op": "start_run",
+  "start": {
+   "prompt": "What is the current time in UTC?"
+  }
+ },
+ "server": {
+  "StartRun": [
+   {
+    "response": {
+     "run": {
+      "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+      "agent": "mezmo-single",
+      "status": "RUN_STATUS_PREPARING",
+      "liveness": {
+       "policy": "LIVENESS_POLICY_CONTINUE"
+      },
+      "startedAtUnixMs": "1797110851349",
+      "usage": {},
+      "firstEvent": {
+       "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+       "seq": "1"
+      },
+      "latestEvent": {
+       "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+       "seq": "1"
+      },
+      "sessionId": "cl_17da359a8f64504a9a8460d7dd8b6450",
+      "observers": {},
+      "metadata": {
+       "team": "sre",
+       "ticket": "INC-1:a"
+      }
+     }
+    }
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "ok": {
+    "started": {
+     "id": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "session": "cl_17da359a8f64504a9a8460d7dd8b6450",
+     "agent": "mezmo-single",
+     "status": "preparing",
+     "labels": {
+      "team": "sre",
+      "ticket": "INC-1:a"
+     },
+     "usage": {
+      "prompt": 0,
+      "completion": 0,
+      "total": 0
+     }
+    }
+   }
+  }
+ }
+}

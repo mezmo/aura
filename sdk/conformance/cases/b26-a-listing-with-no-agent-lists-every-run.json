@@ -1,0 +1,115 @@
+{
+ "rules": [
+  "B26.1"
+ ],
+ "calls": [
+  "watcher: Aura::runs"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "runs"
+  },
+  {
+   "op": "runs"
+  }
+ ],
+ "server": {
+  "ListRuns": [
+   {
+    "response": {
+     "runs": [
+      {
+       "runId": "01a26c28-0000-7000-8000-0000000000b1",
+       "agent": "triage",
+       "status": "RUN_STATUS_FINISHED",
+       "liveness": {
+        "policy": "LIVENESS_POLICY_CONTINUE"
+       },
+       "startedAtUnixMs": "1797111351000",
+       "usage": {},
+       "firstEvent": {
+        "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+        "seq": "1"
+       },
+       "latestEvent": {
+        "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+        "seq": "1"
+       },
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "observers": {}
+      },
+      {
+       "runId": "01a26c28-0000-7000-8000-0000000000a1",
+       "agent": "sre",
+       "status": "RUN_STATUS_FINISHED",
+       "liveness": {
+        "policy": "LIVENESS_POLICY_CONTINUE"
+       },
+       "startedAtUnixMs": "1797111351000",
+       "usage": {},
+       "firstEvent": {
+        "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+        "seq": "1"
+       },
+       "latestEvent": {
+        "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+        "seq": "1"
+       },
+       "sessionId": "cs_8ddf74a55f0e5b3a9774bbf3fcabbcca",
+       "observers": {}
+      }
+     ]
+    }
+   },
+   {
+    "response": {}
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "ok": [
+     {
+      "id": "01a26c28-0000-7000-8000-0000000000a1",
+      "session": "cs_8ddf74a55f0e5b3a9774bbf3fcabbcca",
+      "agent": "sre",
+      "status": "finished",
+      "labels": {},
+      "usage": {
+       "prompt": 0,
+       "completion": 0,
+       "total": 0
+      }
+     },
+     {
+      "id": "01a26c28-0000-7000-8000-0000000000b1",
+      "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+      "agent": "triage",
+      "status": "finished",
+      "labels": {},
+      "usage": {
+       "prompt": 0,
+       "completion": 0,
+       "total": 0
+      }
+     }
+    ]
+   },
+   {
+    "ok": []
+   }
+  ],
+  "calls": [
+   {
+    "call": "ListRuns",
+    "request": {}
+   },
+   {
+    "call": "ListRuns",
+    "request": {}
+   }
+  ]
+ }
+}

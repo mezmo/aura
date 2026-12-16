@@ -1,0 +1,122 @@
+{
+ "rules": [
+  "B32.4"
+ ],
+ "calls": [
+  "terminal_chat: RunEvents::poll_next"
+ ],
+ "source": "contract",
+ "do": {
+  "op": "follow",
+  "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+  "take": 1
+ },
+ "server": {
+  "FollowRun": [
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-6715-78c0-b5c4-000000000001",
+       "seq": "1",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "accepted",
+        "accepted": {
+         "agent": "mezmo-single",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         },
+         "clientTools": [
+          {
+           "name": "lookup",
+           "description": "Looks a pipeline up by name.",
+           "parameters": {
+            "type": "object",
+            "properties": {
+             "q": {
+              "type": "string"
+             }
+            },
+            "required": [
+             "q"
+            ]
+           }
+          },
+          {
+           "name": "working_directory",
+           "description": "The directory the user's terminal chat runs in.",
+           "parameters": {}
+          }
+         ],
+         "prompt": "Which pipelines failed today?"
+        }
+       }
+      }
+     }
+    ],
+    "end": "hold"
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "items": [
+    {
+     "other": {
+      "type": "accepted",
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-6715-78c0-b5c4-000000000001",
+       "seq": "1",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "accepted",
+        "accepted": {
+         "agent": "mezmo-single",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         },
+         "clientTools": [
+          {
+           "name": "lookup",
+           "description": "Looks a pipeline up by name.",
+           "parameters": {
+            "type": "object",
+            "properties": {
+             "q": {
+              "type": "string"
+             }
+            },
+            "required": [
+             "q"
+            ]
+           }
+          },
+          {
+           "name": "working_directory",
+           "description": "The directory the user's terminal chat runs in.",
+           "parameters": {}
+          }
+         ],
+         "prompt": "Which pipelines failed today?"
+        }
+       }
+      }
+     }
+    }
+   ],
+   "end": "taken",
+   "resume_point": {
+    "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+    "after": {
+     "id": "01a26c27-6715-78c0-b5c4-000000000001",
+     "seq": 1
+    }
+   }
+  }
+ }
+}

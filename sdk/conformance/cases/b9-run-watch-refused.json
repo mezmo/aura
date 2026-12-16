@@ -1,0 +1,52 @@
+{
+ "rules": [
+  "B9.3@run-watch"
+ ],
+ "calls": [
+  "watcher: Aura::watch_runs"
+ ],
+ "source": "contract",
+ "do": {
+  "op": "watch_runs",
+  "include": [
+   "finished"
+  ],
+  "take": 1
+ },
+ "server": {
+  "WatchRuns": [
+   {
+    "frames": [],
+    "end": {
+     "error": {
+      "code": "invalid_argument",
+      "type": "invalid_request_error"
+     }
+    }
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "items": [
+    {
+     "error": {
+      "error": "RunWatchError",
+      "case": "Refused"
+     }
+    }
+   ],
+   "end": "taken"
+  },
+  "calls": [
+   {
+    "call": "WatchRuns",
+    "request": {
+     "includeTypes": [
+      "finished"
+     ]
+    }
+   }
+  ]
+ }
+}

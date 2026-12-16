@@ -1,0 +1,72 @@
+{
+ "rules": [
+  "B9.3@follow",
+  "B8.4"
+ ],
+ "calls": [
+  "terminal_chat: Run::events"
+ ],
+ "source": "contract",
+ "clock": "paused",
+ "do": {
+  "op": "follow",
+  "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+  "after": {
+   "id": "01a26c27-740d-7ea3-810d-920d733370cd",
+   "seq": 8
+  }
+ },
+ "server": {
+  "FollowRun": [
+   {
+    "frames": [
+     {
+      "from": "finished-events.json",
+      "first": 8,
+      "last": 9
+     }
+    ]
+   }
+  ]
+ },
+ "unanswered_connections": 1,
+ "expect": {
+  "result": {
+   "items": [
+    {
+     "text": {
+      "agent": "main",
+      "text": "The"
+     }
+    },
+    {
+     "text": {
+      "agent": "main",
+      "text": " current"
+     }
+    }
+   ],
+   "end": "ended",
+   "resume_point": {
+    "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+    "after": {
+     "id": "01a26c27-7aa5-7860-aacc-b9cbce7df5bb",
+     "seq": 10
+    }
+   }
+  },
+  "calls": [
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "after": {
+      "id": "01a26c27-740d-7ea3-810d-920d733370cd",
+      "seq": "8"
+     }
+    },
+    "at_ms": 1000
+   }
+  ]
+ }
+}

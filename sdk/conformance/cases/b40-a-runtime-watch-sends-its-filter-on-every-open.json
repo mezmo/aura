@@ -1,0 +1,95 @@
+{
+ "rules": [
+  "B40.1",
+  "B40.11"
+ ],
+ "calls": [
+  "watcher: Aura::watch_runtime"
+ ],
+ "source": "contract",
+ "clock": "paused",
+ "do": {
+  "op": "watch_runtime",
+  "include": [
+   "session_journal_stalled"
+  ],
+  "take": 2
+ },
+ "server": {
+  "WatchRuntime": [
+   {
+    "frames": [
+     {
+      "heartbeat": {}
+     },
+     {
+      "closing": {
+       "reason": "STREAM_CLOSING_REASON_SERVER_SHUTTING_DOWN"
+      }
+     }
+    ],
+    "end": "hold"
+   },
+   {
+    "frames": [
+     {
+      "event": {
+       "type": "session_journal_stalled",
+       "sessionJournalStalled": {
+        "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+        "eventId": "01a26c27-7bfd-7ae2-a1f7-5034f1d1ce85",
+        "attempt": 5,
+        "refusalClass": "request",
+        "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+        "eventType": "observer_detached"
+       }
+      }
+     }
+    ],
+    "end": "hold"
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "items": [
+    {
+     "missed": null
+    },
+    {
+     "event": {
+      "session_journal_stalled": {
+       "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "event": "01a26c27-7bfd-7ae2-a1f7-5034f1d1ce85",
+       "event_type": "observer_detached",
+       "attempt": 5,
+       "refusal_class": "request"
+      }
+     }
+    }
+   ],
+   "end": "taken"
+  },
+  "calls": [
+   {
+    "call": "WatchRuntime",
+    "request": {
+     "includeTypes": [
+      "session_journal_stalled"
+     ]
+    },
+    "at_ms": 0
+   },
+   {
+    "call": "WatchRuntime",
+    "request": {
+     "includeTypes": [
+      "session_journal_stalled"
+     ]
+    },
+    "at_ms": 1000
+   }
+  ]
+ }
+}

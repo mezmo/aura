@@ -1,0 +1,47 @@
+[package]
+name = "aura-sdk"
+version.workspace = true
+edition.workspace = true
+description = "A small client for the AURA runtime: start runs, follow them, stop them, watch sessions"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+# Serves a toolbox as an MCP server over streamable HTTP, for runs to reach
+# their tools on.
+hosted-tools = ["dep:axum", "dep:http-body", "dep:rmcp", "dep:tokio-util", "tokio/net", "tokio/rt"]
+
+[dependencies]
+aura-events = { path = "../aura-events" }
+aura-runtime-proto = { path = "../aura-runtime-proto", features = ["client", "events"] }
+connectrpc = { workspace = true, features = ["client", "client-tls"] }
+buffa = { workspace = true }
+futures-core = "0.3"
+http = { workspace = true }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
+rustls-native-certs = "0.8"
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { version = "1", features = ["time"] }
+uuid = { workspace = true }
+axum = { version = "0.8", optional = true }
+http-body = { version = "1", optional = true }
+rmcp = { version = "0.12.0", optional = true, features = ["server", "transport-streamable-http-server"] }
+tokio-util = { version = "0.7", optional = true, features = ["rt"] }
+
+[dev-dependencies]
+anyhow = { workspace = true }
+axum = { version = "0.8", features = ["json", "http2"] }
+connectrpc = { workspace = true, features = ["axum"] }
+futures = "0.3"
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
+reqwest = { workspace = true }
+rmcp = { version = "0.12.0", features = ["client", "transport-streamable-http-client-reqwest"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "io-std", "io-util", "net", "fs", "test-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "aws_lc_rs"] }
+
+[lints]
+workspace = true

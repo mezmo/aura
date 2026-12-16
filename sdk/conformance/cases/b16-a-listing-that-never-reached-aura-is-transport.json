@@ -1,0 +1,27 @@
+{
+ "rules": [
+  "B16.8"
+ ],
+ "calls": [
+  "terminal_chat: Aura::history"
+ ],
+ "source": "contract",
+ "client": {
+  "builder": {
+   "url": "http://127.0.0.1:1"
+  }
+ },
+ "do": {
+  "op": "history",
+  "session": "cs_17da359a8f64504a9a8460d7dd8b6450"
+ },
+ "server": {},
+ "expect": {
+  "result": {
+   "error": {
+    "error": "ReadError",
+    "case": "Transport"
+   }
+  }
+ }
+}

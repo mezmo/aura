@@ -1,0 +1,118 @@
+{
+ "rules": [
+  "B33.1@follow"
+ ],
+ "calls": [
+  "terminal_chat: Run::events"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "follow",
+   "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "take": 1
+  },
+  {
+   "op": "follow",
+   "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "take": 1
+  }
+ ],
+ "server": {
+  "FollowRun": [
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000005",
+       "seq": "5",
+       "atUnixMs": "1797110851354",
+       "agent": {
+        "agentId": "main",
+        "type": "approval_pending",
+        "approvalPending": {
+         "toolName": "restart",
+         "expiresAt": "2026-12-14T18:02:00Z"
+        }
+       }
+      }
+     }
+    ],
+    "end": "hold"
+   },
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000005",
+       "seq": "5",
+       "atUnixMs": "1797110851354",
+       "agent": {
+        "agentId": "main",
+        "type": "approval_pending",
+        "approvalPending": {
+         "decisionId": "   ",
+         "toolName": "restart",
+         "expiresAt": "2026-12-14T18:02:00Z"
+        }
+       }
+      }
+     }
+    ],
+    "end": "hold"
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "items": [
+     {
+      "error": {
+       "error": "RunStreamError",
+       "case": "Transport"
+      }
+     }
+    ],
+    "end": "taken",
+    "resume_point": {
+     "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "after": null
+    }
+   },
+   {
+    "items": [
+     {
+      "error": {
+       "error": "RunStreamError",
+       "case": "Transport"
+      }
+     }
+    ],
+    "end": "taken",
+    "resume_point": {
+     "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "after": null
+    }
+   }
+  ],
+  "calls": [
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+    }
+   },
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+    }
+   }
+  ]
+ }
+}

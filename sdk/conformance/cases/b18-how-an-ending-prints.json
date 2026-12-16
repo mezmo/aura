@@ -1,0 +1,194 @@
+{
+ "rules": [
+  "B18.1"
+ ],
+ "calls": [
+  "terminal_chat: Ending"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "print",
+   "value": {
+    "ending": {
+     "finished": {}
+    }
+   }
+  },
+  {
+   "op": "print",
+   "value": {
+    "ending": {
+     "cancelled": {
+      "cause": "external",
+      "reason": "user left"
+     }
+    }
+   }
+  },
+  {
+   "op": "print",
+   "value": {
+    "ending": {
+     "failed": {
+      "message": "provider returned 500"
+     }
+    }
+   }
+  },
+  {
+   "op": "print",
+   "value": {
+    "ending": {
+     "parked": {
+      "checkpoint": "ckpt_01"
+     }
+    }
+   }
+  },
+  {
+   "op": "print",
+   "value": {
+    "ending": {
+     "cancelled": {
+      "cause": "deadline",
+      "reason": "took too long"
+     }
+    }
+   }
+  },
+  {
+   "op": "print",
+   "value": {
+    "ending": {
+     "cancelled": {
+      "cause": "unclaimed"
+     }
+    }
+   }
+  },
+  {
+   "op": "print",
+   "value": {
+    "ending": {
+     "cancelled": {
+      "cause": "shutdown",
+      "reason": "server stopping"
+     }
+    }
+   }
+  },
+  {
+   "op": "print",
+   "value": {
+    "ending": {
+     "cancelled": {
+      "cause": {
+       "unknown": "suspended"
+      },
+      "reason": "paused by ops"
+     }
+    }
+   }
+  }
+ ],
+ "server": {},
+ "expect": {
+  "result": [
+   {
+    "ok": {
+     "contains": [
+      "finished"
+     ],
+     "lacks": [
+      "cancelled",
+      "failed",
+      "parked"
+     ]
+    }
+   },
+   {
+    "ok": {
+     "contains": [
+      "cancelled",
+      "external",
+      "user left"
+     ],
+     "lacks": [
+      "finished"
+     ]
+    }
+   },
+   {
+    "ok": {
+     "contains": [
+      "failed",
+      "provider returned 500"
+     ],
+     "lacks": [
+      "finished"
+     ]
+    }
+   },
+   {
+    "ok": {
+     "contains": [
+      "parked"
+     ],
+     "lacks": [
+      "finished",
+      "cancelled"
+     ]
+    }
+   },
+   {
+    "ok": {
+     "contains": [
+      "cancelled",
+      "deadline",
+      "took too long"
+     ],
+     "lacks": [
+      "external"
+     ]
+    }
+   },
+   {
+    "ok": {
+     "contains": [
+      "cancelled",
+      "unclaimed"
+     ],
+     "lacks": [
+      "external",
+      ": "
+     ]
+    }
+   },
+   {
+    "ok": {
+     "contains": [
+      "cancelled",
+      "shutdown",
+      "server stopping"
+     ],
+     "lacks": [
+      "external"
+     ]
+    }
+   },
+   {
+    "ok": {
+     "contains": [
+      "cancelled",
+      "suspended",
+      "paused by ops"
+     ],
+     "lacks": [
+      "external"
+     ]
+    }
+   }
+  ]
+ }
+}

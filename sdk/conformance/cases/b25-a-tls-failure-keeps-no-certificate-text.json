@@ -1,0 +1,45 @@
+{
+ "rules": [
+  "B25.2",
+  "B25.4",
+  "B19.4"
+ ],
+ "calls": [
+  "webhook: Aura::start_run"
+ ],
+ "source": "contract",
+ "tls": {
+  "root_store": "trusted",
+  "certificate_name": "aura-sent-secret.invalid"
+ },
+ "do": {
+  "op": "start_run",
+  "start": {
+   "prompt": "What is the current time in UTC?"
+  }
+ },
+ "server": {
+  "StartRun": [
+   {
+    "response_from": "finished-start.json"
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "error": {
+    "error": "StartError",
+    "case": "Transport",
+    "printed": {
+     "contains": [
+      "invalid certificate: not valid for name"
+     ],
+     "lacks": [
+      "aura-sent-secret"
+     ]
+    }
+   }
+  },
+  "calls": []
+ }
+}

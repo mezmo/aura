@@ -1,0 +1,269 @@
+{
+ "rules": [
+  "B32.9"
+ ],
+ "calls": [
+  "terminal_chat: Aura::history"
+ ],
+ "source": "contract",
+ "do": {
+  "op": "history",
+  "session": "cs_17da359a8f64504a9a8460d7dd8b6450"
+ },
+ "server": {
+  "ListRuns": [
+   {
+    "response": {
+     "runs": [
+      {
+       "runId": "01a26c28-0000-7000-8000-000000000102",
+       "agent": "mezmo-single",
+       "status": "RUN_STATUS_FINISHED",
+       "liveness": {
+        "policy": "LIVENESS_POLICY_CONTINUE"
+       },
+       "startedAtUnixMs": "1797110951349",
+       "usage": {},
+       "firstEvent": {
+        "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+        "seq": "1"
+       },
+       "latestEvent": {
+        "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+        "seq": "1"
+       },
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "observers": {}
+      },
+      {
+       "runId": "01a26c28-0000-7000-8000-000000000101",
+       "agent": "mezmo-single",
+       "status": "RUN_STATUS_FINISHED",
+       "liveness": {
+        "policy": "LIVENESS_POLICY_CONTINUE"
+       },
+       "startedAtUnixMs": "1797110851349",
+       "usage": {},
+       "firstEvent": {
+        "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+        "seq": "1"
+       },
+       "latestEvent": {
+        "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+        "seq": "1"
+       },
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "observers": {}
+      }
+     ]
+    }
+   }
+  ],
+  "FollowRun": [
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0000-7000-8000-000000000101",
+       "id": "01a26c28-0000-7000-8000-000000000201",
+       "seq": "1",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "accepted",
+        "accepted": {
+         "agent": "mezmo-single",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         },
+         "clientTools": [
+          {
+           "name": "lookup",
+           "description": "Looks a pipeline up by name.",
+           "parameters": {
+            "type": "object",
+            "properties": {
+             "q": {
+              "type": "string"
+             }
+            },
+            "required": [
+             "q"
+            ]
+           }
+          }
+         ],
+         "prompt": "Which pipelines failed today?"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0000-7000-8000-000000000101",
+       "id": "01a26c28-0000-7000-8000-000000000202",
+       "seq": "2",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "started",
+        "started": {
+         "agent": "mezmo-single",
+         "prompt": "Which pipelines failed today?",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0000-7000-8000-000000000101",
+       "id": "01a26c28-0000-7000-8000-000000000203",
+       "seq": "3",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "tool_requested",
+        "toolRequested": {
+         "toolName": "lookup",
+         "toolCallId": "call_1",
+         "arguments": {
+          "q": "today"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0000-7000-8000-000000000101",
+       "id": "01a26c28-0000-7000-8000-000000000204",
+       "seq": "4",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "finished",
+        "finished": {
+         "usage": {
+          "promptTokens": "1200",
+          "completionTokens": "30",
+          "totalTokens": "1230"
+         }
+        }
+       }
+      }
+     }
+    ]
+   },
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0000-7000-8000-000000000102",
+       "id": "01a26c28-0000-7000-8000-000000000205",
+       "seq": "5",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "accepted",
+        "accepted": {
+         "agent": "mezmo-single",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         },
+         "clientTools": [
+          {
+           "name": "lookup",
+           "description": "Looks a pipeline up by name.",
+           "parameters": {
+            "type": "object",
+            "properties": {
+             "q": {
+              "type": "string"
+             }
+            },
+            "required": [
+             "q"
+            ]
+           }
+          }
+         ],
+         "prompt": "Which pipelines failed today?"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0000-7000-8000-000000000102",
+       "id": "01a26c28-0000-7000-8000-000000000206",
+       "seq": "6",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "started",
+        "started": {
+         "agent": "mezmo-single",
+         "prompt": "Which pipelines failed today?",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0000-7000-8000-000000000102",
+       "id": "01a26c28-0000-7000-8000-000000000207",
+       "seq": "7",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "completed",
+        "completed": {
+         "content": "Two failed."
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0000-7000-8000-000000000102",
+       "id": "01a26c28-0000-7000-8000-000000000208",
+       "seq": "8",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "finished",
+        "finished": {
+         "usage": {
+          "promptTokens": "1200",
+          "completionTokens": "30",
+          "totalTokens": "1230"
+         }
+        }
+       }
+      }
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "ok": [
+    {
+     "user": "Which pipelines failed today?"
+    },
+    {
+     "assistant": "Two failed."
+    }
+   ]
+  }
+ }
+}

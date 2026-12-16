@@ -1,0 +1,226 @@
+{
+ "rules": [
+  "B14.1",
+  "B14.2",
+  "B17.4",
+  "B10.2@session-watch"
+ ],
+ "calls": [
+  "watcher: Aura::watch_sessions"
+ ],
+ "source": {
+  "recorded": [
+   "lifecycle.sse"
+  ]
+ },
+ "do": {
+  "op": "watch_sessions",
+  "take": 11
+ },
+ "server": {
+  "WatchSessions": [
+   {
+    "frames": [
+     {
+      "sessions": {}
+     },
+     {
+      "heartbeat": {}
+     },
+     {
+      "from": "lifecycle.json"
+     }
+    ],
+    "end": "hold"
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "items": [
+    [],
+    [
+     {
+      "id": "cs_17da359a8f64504a9a8460d7dd8b6450",
+      "agent": "mezmo-single",
+      "activity": {
+       "preparing": {
+        "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+       }
+      },
+      "labels": {}
+     }
+    ],
+    [
+     {
+      "id": "cs_17da359a8f64504a9a8460d7dd8b6450",
+      "agent": "mezmo-single",
+      "activity": {
+       "running": {
+        "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+        "waits_on_approval": false
+       }
+      },
+      "labels": {}
+     }
+    ],
+    [
+     {
+      "id": "cs_17da359a8f64504a9a8460d7dd8b6450",
+      "agent": "mezmo-single",
+      "activity": "ended",
+      "labels": {}
+     }
+    ],
+    [
+     {
+      "id": "cs_0714d7b6ccce574fa4cde0d8a17b7c1c",
+      "agent": "mezmo-single",
+      "activity": {
+       "preparing": {
+        "run": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f"
+       }
+      },
+      "labels": {}
+     },
+     {
+      "id": "cs_17da359a8f64504a9a8460d7dd8b6450",
+      "agent": "mezmo-single",
+      "activity": "ended",
+      "labels": {}
+     }
+    ],
+    [
+     {
+      "id": "cs_0714d7b6ccce574fa4cde0d8a17b7c1c",
+      "agent": "mezmo-single",
+      "activity": {
+       "running": {
+        "run": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+        "waits_on_approval": false
+       }
+      },
+      "labels": {}
+     },
+     {
+      "id": "cs_17da359a8f64504a9a8460d7dd8b6450",
+      "agent": "mezmo-single",
+      "activity": "ended",
+      "labels": {}
+     }
+    ],
+    [
+     {
+      "id": "cs_0714d7b6ccce574fa4cde0d8a17b7c1c",
+      "agent": "mezmo-single",
+      "activity": {
+       "stopping": {
+        "run": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f"
+       }
+      },
+      "labels": {}
+     },
+     {
+      "id": "cs_17da359a8f64504a9a8460d7dd8b6450",
+      "agent": "mezmo-single",
+      "activity": "ended",
+      "labels": {}
+     }
+    ],
+    [
+     {
+      "id": "cs_0714d7b6ccce574fa4cde0d8a17b7c1c",
+      "agent": "mezmo-single",
+      "activity": "ended",
+      "labels": {}
+     },
+     {
+      "id": "cs_17da359a8f64504a9a8460d7dd8b6450",
+      "agent": "mezmo-single",
+      "activity": "ended",
+      "labels": {}
+     }
+    ],
+    [
+     {
+      "id": "cs_0714d7b6ccce574fa4cde0d8a17b7c1c",
+      "agent": "mezmo-single",
+      "activity": "ended",
+      "labels": {}
+     },
+     {
+      "id": "cs_17da359a8f64504a9a8460d7dd8b6450",
+      "agent": "mezmo-single",
+      "activity": "ended",
+      "labels": {}
+     },
+     {
+      "id": "cs_44396487a96b5958816661f85751cf90",
+      "agent": "mezmo-orchestrated",
+      "activity": {
+       "preparing": {
+        "run": "01a26c27-9d3f-7173-a0ae-fa677eb1359e"
+       }
+      },
+      "labels": {}
+     }
+    ],
+    [
+     {
+      "id": "cs_0714d7b6ccce574fa4cde0d8a17b7c1c",
+      "agent": "mezmo-single",
+      "activity": "ended",
+      "labels": {}
+     },
+     {
+      "id": "cs_17da359a8f64504a9a8460d7dd8b6450",
+      "agent": "mezmo-single",
+      "activity": "ended",
+      "labels": {}
+     },
+     {
+      "id": "cs_44396487a96b5958816661f85751cf90",
+      "agent": "mezmo-orchestrated",
+      "activity": {
+       "running": {
+        "run": "01a26c27-9d3f-7173-a0ae-fa677eb1359e",
+        "waits_on_approval": false
+       }
+      },
+      "labels": {}
+     }
+    ],
+    [
+     {
+      "id": "cs_0714d7b6ccce574fa4cde0d8a17b7c1c",
+      "agent": "mezmo-single",
+      "activity": "ended",
+      "labels": {}
+     },
+     {
+      "id": "cs_17da359a8f64504a9a8460d7dd8b6450",
+      "agent": "mezmo-single",
+      "activity": "ended",
+      "labels": {}
+     },
+     {
+      "id": "cs_44396487a96b5958816661f85751cf90",
+      "agent": "mezmo-orchestrated",
+      "activity": "ended",
+      "labels": {}
+     }
+    ]
+   ],
+   "end": "taken"
+  },
+  "calls": [
+   {
+    "call": "WatchSessions",
+    "request": {},
+    "headers": {
+     "x-aura-contract-version": "4"
+    }
+   }
+  ]
+ }
+}

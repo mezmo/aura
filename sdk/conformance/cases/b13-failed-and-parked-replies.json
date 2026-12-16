@@ -1,0 +1,353 @@
+{
+ "rules": [
+  "B13.3",
+  "B13.4",
+  "B13.5"
+ ],
+ "calls": [
+  "webhook: Run::reply"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "reply",
+   "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+  },
+  {
+   "op": "reply",
+   "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+  },
+  {
+   "op": "reply",
+   "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+  }
+ ],
+ "server": {
+  "FollowRun": [
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000001",
+       "seq": "1",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "text_delta",
+        "textDelta": {
+         "content": "Checking the "
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000002",
+       "seq": "2",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "reasoning",
+        "reasoning": {
+         "content": "think"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000003",
+       "seq": "3",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "text_delta",
+        "textDelta": {
+         "content": "pipelines"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000004",
+       "seq": "4",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "completed",
+        "completed": {}
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000009",
+       "seq": "9",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "failed",
+        "failed": {
+         "error": "provider returned 500",
+         "usage": {
+          "promptTokens": "100",
+          "completionTokens": "5",
+          "totalTokens": "105"
+         }
+        }
+       }
+      }
+     }
+    ]
+   },
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000001",
+       "seq": "1",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "text_delta",
+        "textDelta": {
+         "content": "Checking the "
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000002",
+       "seq": "2",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "reasoning",
+        "reasoning": {
+         "content": "think"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000003",
+       "seq": "3",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "text_delta",
+        "textDelta": {
+         "content": "pipelines"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000004",
+       "seq": "4",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "completed",
+        "completed": {}
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000009",
+       "seq": "9",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "parked",
+        "parked": {
+         "checkpoint": "ckpt_01",
+         "decisionIds": [
+          "dec_1"
+         ],
+         "usage": {
+          "promptTokens": "100",
+          "completionTokens": "5",
+          "totalTokens": "105"
+         }
+        }
+       }
+      }
+     }
+    ]
+   },
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000001",
+       "seq": "1",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "text_delta",
+        "textDelta": {
+         "content": "Checking the "
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000002",
+       "seq": "2",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "reasoning",
+        "reasoning": {
+         "content": "think"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000003",
+       "seq": "3",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "text_delta",
+        "textDelta": {
+         "content": "pipelines"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000004",
+       "seq": "4",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "completed",
+        "completed": {}
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000009",
+       "seq": "9",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "cancelled",
+        "cancelled": {
+         "cause": "deadline",
+         "reason": "took too long",
+         "usage": {
+          "promptTokens": "100",
+          "completionTokens": "5",
+          "totalTokens": "105"
+         }
+        }
+       }
+      }
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "ok": {
+     "failed": {
+      "message": "provider returned 500",
+      "usage": {
+       "prompt": 100,
+       "completion": 5,
+       "total": 105
+      }
+     }
+    }
+   },
+   {
+    "ok": {
+     "parked": {
+      "partial": "Checking the pipelines",
+      "usage": {
+       "prompt": 100,
+       "completion": 5,
+       "total": 105
+      }
+     }
+    }
+   },
+   {
+    "ok": {
+     "cancelled": {
+      "cause": "deadline",
+      "reason": "took too long",
+      "partial": "Checking the pipelines",
+      "usage": {
+       "prompt": 100,
+       "completion": 5,
+       "total": 105
+      }
+     }
+    }
+   }
+  ],
+  "calls": [
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+    }
+   },
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+    }
+   },
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+    }
+   }
+  ]
+ }
+}

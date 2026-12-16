@@ -1,0 +1,307 @@
+{
+ "rules": [
+  "B6.4",
+  "B6.5"
+ ],
+ "calls": [
+  "webhook: webhook::parse"
+ ],
+ "source": {
+  "recorded": [
+   "finished-events.sse",
+   "cancelled-events.sse"
+  ]
+ },
+ "do": [
+  {
+   "op": "webhook_parse",
+   "body": "{\"session_id\":\"cs_17da359a8f64504a9a8460d7dd8b6450\",\"run_id\":\"01a26c27-6715-78c0-b5c4-cfbcdeffeec5\",\"id\":\"01a26c27-7bfd-7ae2-a1f7-5034f1d1ce85\",\"seq\":34,\"at\":1797110856701,\"payload\":{\"kind\":\"lifecycle\",\"event\":{\"type\":\"finished\",\"prompt_tokens\":57220,\"completion_tokens\":37,\"total_tokens\":57257}}}"
+  },
+  {
+   "op": "webhook_parse",
+   "body": "{\"session_id\":\"cs_0714d7b6ccce574fa4cde0d8a17b7c1c\",\"run_id\":\"01a26c27-7cae-7e42-9080-4fcc2bfc3b6f\",\"id\":\"01a26c27-9d07-70b0-9095-d990987b8ab0\",\"seq\":19,\"at\":1797110865159,\"payload\":{\"kind\":\"lifecycle\",\"event\":{\"type\":\"cancelled\",\"cause\":\"external\",\"reason\":\"S77 baseline: cancelled on purpose\",\"prompt_tokens\":58442,\"completion_tokens\":223,\"total_tokens\":58665}}}"
+  },
+  {
+   "op": "webhook_parse",
+   "body": "{\"session_id\":\"cs_17da359a8f64504a9a8460d7dd8b6450\",\"run_id\":\"01a26c27-6715-78c0-b5c4-cfbcdeffeec5\",\"id\":\"01a26c27-73d7-71a1-a876-bfc39b5da63e\",\"seq\":6,\"at\":1797110854615,\"payload\":{\"kind\":\"agent\",\"event\":{\"agent\":{\"agent_id\":\"main\"},\"payload\":{\"type\":\"tool_start\",\"tool_call_id\":\"call_ZyNxYs8EchrcYNoYkAqvHmIn\",\"tool_name\":\"get_current_time\",\"progress_token\":1}}}}"
+  },
+  {
+   "op": "webhook_parse",
+   "body": "{\"session_id\":\"cs_17da359a8f64504a9a8460d7dd8b6450\",\"run_id\":\"01a26c27-6715-78c0-b5c4-cfbcdeffeec5\",\"id\":\"01a26c27-740d-7ea3-810d-91fd57d9cd4a\",\"seq\":7,\"at\":1797110854669,\"payload\":{\"kind\":\"agent\",\"event\":{\"agent\":{\"agent_id\":\"main\"},\"payload\":{\"type\":\"tool_complete\",\"tool_call_id\":\"call_ZyNxYs8EchrcYNoYkAqvHmIn\",\"tool_name\":\"get_current_time\",\"duration_ms\":54,\"outcome\":\"success\",\"result\":\"{\\n  \\\"now\\\": \\\"2026-12-12T21:27:34.735Z\\\",\\n  \\\"one_day_ago\\\": \\\"2026-12-11T21:27:34.735Z\\\",\\n  \\\"one_hour_ago\\\": \\\"2026-12-12T20:27:34.735Z\\\"\\n}\"}}}}"
+  },
+  {
+   "op": "webhook_parse",
+   "body": "{\"session_id\":\"cs_17da359a8f64504a9a8460d7dd8b6450\",\"run_id\":\"01a26c27-6715-78c0-b5c4-cfbcdeffeec5\",\"id\":\"01a26c27-7aa2-7a21-9b27-bcf999102a54\",\"seq\":9,\"at\":1797110856354,\"payload\":{\"kind\":\"agent\",\"event\":{\"agent\":{\"agent_id\":\"main\"},\"payload\":{\"type\":\"text_delta\",\"content\":\"The\"}}}}"
+  },
+  {
+   "op": "webhook_parse",
+   "body": "{\"session_id\":\"cs_17da359a8f64504a9a8460d7dd8b6450\",\"run_id\":\"01a26c27-6715-78c0-b5c4-cfbcdeffeec5\",\"id\":\"01a26c27-6715-78c0-b5c4-cfcf78f5c126\",\"seq\":1,\"at\":1797110851349,\"payload\":{\"kind\":\"lifecycle\",\"event\":{\"type\":\"accepted\",\"agent\":\"mezmo-single\",\"liveness\":{\"policy\":\"continue\",\"grace_ms\":0}}}}"
+  },
+  {
+   "op": "webhook_parse",
+   "body": "{\"session_id\":\"cs_17da359a8f64504a9a8460d7dd8b6450\",\"run_id\":\"01a26c27-6715-78c0-b5c4-cfbcdeffeec5\",\"id\":\"01a26c27-7aa2-7a21-9b27-bcf999102a54\",\"seq\":9,\"at\":1797110856354,\"payload\":{\"kind\":\"agent\",\"event\":{\"agent\":{\"agent_id\":\"main\"},\"payload\":{\"type\":\"tool_paused\",\"tool_call_id\":\"call_ZyNxYs8EchrcYNoYkAqvHmIn\",\"reason\":\"waiting for a person\"}}}}"
+  },
+  {
+   "op": "webhook_parse",
+   "body": "{\"session_id\":\"cs_17da359a8f64504a9a8460d7dd8b6450\",\"run_id\":\"01a26c27-6715-78c0-b5c4-cfbcdeffeec5\",\"id\":\"01a26c27-73a0-7b11-8c3e-0f5a1d2b4c6e\",\"seq\":5,\"at\":1797110854560,\"payload\":{\"kind\":\"agent\",\"event\":{\"agent\":{\"agent_id\":\"main\"},\"payload\":{\"type\":\"tool_requested\",\"tool_call_id\":\"call_ZyNxYs8EchrcYNoYkAqvHmIn\",\"tool_name\":\"get_current_time\",\"arguments\":[1]}}}}"
+  },
+  {
+   "op": "webhook_parse",
+   "body": "{\"session_id\":\"cs_17da359a8f64504a9a8460d7dd8b6450\",\"run_id\":\"01a26c27-6715-78c0-b5c4-cfbcdeffeec5\",\"id\":\"01a26c27-7bfd-7ae2-a1f7-5034f1d1ce85\",\"seq\":34,\"at\":1797110856701,\"payload\":{\"kind\":\"lifecycle\",\"event\":{\"type\":\"handed_over\",\"to\":\"ob_5d1f0c4a2b7e4c1f9a3d6e8b0c2f4a6d\"}}}"
+  },
+  {
+   "op": "webhook_parse",
+   "body": "{\"session_id\":\"cs_0714d7b6ccce574fa4cde0d8a17b7c1c\",\"run_id\":\"01a26c27-7cae-7e42-9080-4fcc2bfc3b6f\",\"id\":\"01a26c27-9d07-70b0-9095-d990987b8ab0\",\"seq\":19,\"at\":1797110865159,\"payload\":{\"kind\":\"lifecycle\",\"event\":{\"type\":\"cancelled\",\"cause\":\"idle_timeout\",\"reason\":\"S77 baseline: cancelled on purpose\",\"prompt_tokens\":58442,\"completion_tokens\":223,\"total_tokens\":58665}}}"
+  },
+  {
+   "op": "webhook_parse",
+   "body": "not json"
+  },
+  {
+   "op": "webhook_parse",
+   "body": "{\"resumed_at\":12}"
+  },
+  {
+   "op": "webhook_parse",
+   "body": "{\"session_id\":\"cs_17da359a8f64504a9a8460d7dd8b6450\",\"id\":\"01a26c27-6715-78c0-b5c4-cfd0a1b2c3d4\",\"seq\":2,\"at\":1797110856701,\"payload\":{\"kind\":\"lifecycle\",\"event\":{\"type\":\"observer_attached\",\"observer\":{\"id\":\"ob_5d1f0c4a2b7e4c1f9a3d6e8b0c2f4a6d\",\"kind\":\"claiming\",\"presence\":true}}}}"
+  },
+  {
+   "op": "webhook_parse",
+   "body": "{\"session_id\":\"cs_17da359a8f64504a9a8460d7dd8b6450\",\"run_id\":\"01a26c27-6715-78c0-b5c4-cfbcdeffeec5\",\"id\":\"01a26c27-7bfd-7ae2-a1f7-5034f1d1ce85\",\"at\":1797110856701,\"payload\":{\"kind\":\"lifecycle\",\"event\":{\"type\":\"finished\",\"prompt_tokens\":57220,\"completion_tokens\":37,\"total_tokens\":57257}}}"
+  },
+  {
+   "op": "webhook_parse",
+   "body": "{\"session_id\":\"cs_17da359a8f64504a9a8460d7dd8b6450\",\"run_id\":\"01a26c27-6715-78c0-b5c4-cfbcdeffeec5\",\"id\":\"01a26c27-7bfd-7ae2-a1f7-5034f1d1ce85\",\"seq\":0,\"at\":1797110856701,\"payload\":{\"kind\":\"lifecycle\",\"event\":{\"type\":\"finished\",\"prompt_tokens\":57220,\"completion_tokens\":37,\"total_tokens\":57257}}}"
+  },
+  {
+   "op": "webhook_parse",
+   "body": "{\"session_id\":\"cs_17da359a8f64504a9a8460d7dd8b6450\",\"run_id\":\"01a26c27-6715-78c0-b5c4-cfbcdeffeec5\",\"id\":\"01a26c27-7aa2-7a21-9b27-bcf999102a54\",\"seq\":9,\"at\":1797110856354,\"payload\":{\"kind\":\"agent\",\"event\":{\"agent\":{\"agent_id\":\"main\"},\"payload\":{\"content\":\"The\"}}}}"
+  }
+ ],
+ "server": {},
+ "expect": {
+  "result": [
+   {
+    "ok": {
+     "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "position": {
+      "id": "01a26c27-7bfd-7ae2-a1f7-5034f1d1ce85",
+      "seq": 34
+     },
+     "event": {
+      "ended": {
+       "finished": {
+        "usage": {
+         "prompt": 57220,
+         "completion": 37,
+         "total": 57257
+        }
+       }
+      }
+     }
+    }
+   },
+   {
+    "ok": {
+     "run": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+     "position": {
+      "id": "01a26c27-9d07-70b0-9095-d990987b8ab0",
+      "seq": 19
+     },
+     "event": {
+      "ended": {
+       "cancelled": {
+        "cause": "external",
+        "reason": "S77 baseline: cancelled on purpose",
+        "usage": {
+         "prompt": 58442,
+         "completion": 223,
+         "total": 58665
+        }
+       }
+      }
+     }
+    }
+   },
+   {
+    "ok": {
+     "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "position": {
+      "id": "01a26c27-73d7-71a1-a876-bfc39b5da63e",
+      "seq": 6
+     },
+     "event": {
+      "tool_started": {
+       "agent": "main",
+       "call": "call_ZyNxYs8EchrcYNoYkAqvHmIn",
+       "tool": "get_current_time"
+      }
+     }
+    }
+   },
+   {
+    "ok": {
+     "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "position": {
+      "id": "01a26c27-740d-7ea3-810d-91fd57d9cd4a",
+      "seq": 7
+     },
+     "event": {
+      "tool_finished": {
+       "agent": "main",
+       "call": "call_ZyNxYs8EchrcYNoYkAqvHmIn",
+       "tool": "get_current_time",
+       "outcome": {
+        "succeeded": {
+         "result": "{\n  \"now\": \"2026-12-12T21:27:34.735Z\",\n  \"one_day_ago\": \"2026-12-11T21:27:34.735Z\",\n  \"one_hour_ago\": \"2026-12-12T20:27:34.735Z\"\n}"
+        }
+       },
+       "duration_ms": 54
+      }
+     }
+    }
+   },
+   {
+    "ok": {
+     "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "position": {
+      "id": "01a26c27-7aa2-7a21-9b27-bcf999102a54",
+      "seq": 9
+     },
+     "event": {
+      "text": {
+       "agent": "main",
+       "text": "The"
+      }
+     }
+    }
+   },
+   {
+    "ok": {
+     "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "position": {
+      "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+      "seq": 1
+     },
+     "event": {
+      "other": {
+       "type": "accepted",
+       "event": {
+        "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+        "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+        "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+        "seq": "1",
+        "atUnixMs": "1797110851349",
+        "lifecycle": {
+         "type": "accepted",
+         "accepted": {
+          "agent": "mezmo-single",
+          "liveness": {
+           "policy": "LIVENESS_POLICY_CONTINUE"
+          }
+         }
+        }
+       }
+      }
+     }
+    }
+   },
+   {
+    "ok": {
+     "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "position": {
+      "id": "01a26c27-7aa2-7a21-9b27-bcf999102a54",
+      "seq": 9
+     },
+     "event": {
+      "unknown": {
+       "type": "tool_paused",
+       "json": "{\"session_id\":\"cs_17da359a8f64504a9a8460d7dd8b6450\",\"run_id\":\"01a26c27-6715-78c0-b5c4-cfbcdeffeec5\",\"id\":\"01a26c27-7aa2-7a21-9b27-bcf999102a54\",\"seq\":9,\"at\":1797110856354,\"payload\":{\"kind\":\"agent\",\"event\":{\"agent\":{\"agent_id\":\"main\"},\"payload\":{\"type\":\"tool_paused\",\"tool_call_id\":\"call_ZyNxYs8EchrcYNoYkAqvHmIn\",\"reason\":\"waiting for a person\"}}}}"
+      }
+     }
+    }
+   },
+   {
+    "ok": {
+     "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "position": {
+      "id": "01a26c27-73a0-7b11-8c3e-0f5a1d2b4c6e",
+      "seq": 5
+     },
+     "event": {
+      "unknown": {
+       "type": "tool_requested",
+       "json": "{\"session_id\":\"cs_17da359a8f64504a9a8460d7dd8b6450\",\"run_id\":\"01a26c27-6715-78c0-b5c4-cfbcdeffeec5\",\"id\":\"01a26c27-73a0-7b11-8c3e-0f5a1d2b4c6e\",\"seq\":5,\"at\":1797110854560,\"payload\":{\"kind\":\"agent\",\"event\":{\"agent\":{\"agent_id\":\"main\"},\"payload\":{\"type\":\"tool_requested\",\"tool_call_id\":\"call_ZyNxYs8EchrcYNoYkAqvHmIn\",\"tool_name\":\"get_current_time\",\"arguments\":[1]}}}}"
+      }
+     }
+    }
+   },
+   {
+    "ok": {
+     "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "position": {
+      "id": "01a26c27-7bfd-7ae2-a1f7-5034f1d1ce85",
+      "seq": 34
+     },
+     "event": {
+      "unknown": {
+       "type": "handed_over",
+       "json": "{\"session_id\":\"cs_17da359a8f64504a9a8460d7dd8b6450\",\"run_id\":\"01a26c27-6715-78c0-b5c4-cfbcdeffeec5\",\"id\":\"01a26c27-7bfd-7ae2-a1f7-5034f1d1ce85\",\"seq\":34,\"at\":1797110856701,\"payload\":{\"kind\":\"lifecycle\",\"event\":{\"type\":\"handed_over\",\"to\":\"ob_5d1f0c4a2b7e4c1f9a3d6e8b0c2f4a6d\"}}}"
+      }
+     }
+    }
+   },
+   {
+    "ok": {
+     "run": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+     "position": {
+      "id": "01a26c27-9d07-70b0-9095-d990987b8ab0",
+      "seq": 19
+     },
+     "event": {
+      "unknown": {
+       "type": "cancelled",
+       "json": "{\"session_id\":\"cs_0714d7b6ccce574fa4cde0d8a17b7c1c\",\"run_id\":\"01a26c27-7cae-7e42-9080-4fcc2bfc3b6f\",\"id\":\"01a26c27-9d07-70b0-9095-d990987b8ab0\",\"seq\":19,\"at\":1797110865159,\"payload\":{\"kind\":\"lifecycle\",\"event\":{\"type\":\"cancelled\",\"cause\":\"idle_timeout\",\"reason\":\"S77 baseline: cancelled on purpose\",\"prompt_tokens\":58442,\"completion_tokens\":223,\"total_tokens\":58665}}}"
+      }
+     }
+    }
+   },
+   {
+    "error": {
+     "error": "DeliveryError",
+     "case": "DeliveryError"
+    }
+   },
+   {
+    "error": {
+     "error": "DeliveryError",
+     "case": "DeliveryError"
+    }
+   },
+   {
+    "error": {
+     "error": "DeliveryError",
+     "case": "DeliveryError"
+    }
+   },
+   {
+    "error": {
+     "error": "DeliveryError",
+     "case": "DeliveryError"
+    }
+   },
+   {
+    "error": {
+     "error": "DeliveryError",
+     "case": "DeliveryError"
+    }
+   },
+   {
+    "error": {
+     "error": "DeliveryError",
+     "case": "DeliveryError"
+    }
+   }
+  ]
+ }
+}

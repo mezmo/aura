@@ -1,0 +1,86 @@
+{
+ "rules": [
+  "B28.3"
+ ],
+ "calls": [
+  "webhook: Aura::start_run"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "hi"
+   }
+  },
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "hi"
+   }
+  }
+ ],
+ "server": {
+  "StartRun": [
+   {
+    "error": {
+     "code": "unavailable",
+     "type": "service_unavailable"
+    }
+   },
+   {
+    "response": {}
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "error": {
+     "error": "StartError",
+     "case": "Unavailable"
+    }
+   },
+   {
+    "error": {
+     "error": "StartError",
+     "case": "Transport"
+    }
+   }
+  ],
+  "calls": [
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "hi"
+      }
+     ]
+    },
+    "headers": {
+     "idempotency-key": {
+      "bind": "first start"
+     }
+    }
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "hi"
+      }
+     ]
+    },
+    "headers": {
+     "idempotency-key": {
+      "bind": "second start"
+     }
+    }
+   }
+  ]
+ }
+}

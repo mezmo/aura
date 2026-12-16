@@ -1,0 +1,430 @@
+{
+ "rules": [
+  "B7.6"
+ ],
+ "calls": [
+  "webhook: Aura::start_run"
+ ],
+ "source": {
+  "recorded": [
+   "busy-409.http"
+  ]
+ },
+ "do": [
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "What is the current time in UTC?"
+   }
+  },
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "What is the current time in UTC?"
+   }
+  },
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "What is the current time in UTC?"
+   }
+  },
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "What is the current time in UTC?"
+   }
+  },
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "What is the current time in UTC?"
+   }
+  },
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "What is the current time in UTC?"
+   }
+  },
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "What is the current time in UTC?"
+   }
+  },
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "What is the current time in UTC?"
+   }
+  },
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "What is the current time in UTC?"
+   }
+  },
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "What is the current time in UTC?"
+   }
+  },
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "What is the current time in UTC?"
+   }
+  },
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "What is the current time in UTC?"
+   }
+  },
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "What is the current time in UTC?"
+   }
+  }
+ ],
+ "server": {
+  "StartRun": [
+   {
+    "error": {
+     "code": "failed_precondition",
+     "type": "session_busy"
+    }
+   },
+   {
+    "error": {
+     "code": "failed_precondition",
+     "type": "session_claimed"
+    }
+   },
+   {
+    "error": {
+     "code": "failed_precondition",
+     "type": "agent_mismatch"
+    }
+   },
+   {
+    "error": {
+     "code": "invalid_argument",
+     "type": "agent_not_found"
+    }
+   },
+   {
+    "error": {
+     "code": "invalid_argument",
+     "type": "invalid_request_error"
+    }
+   },
+   {
+    "error": {
+     "code": "invalid_argument",
+     "type": "a_word_from_a_newer_server"
+    }
+   },
+   {
+    "error": {
+     "code": "invalid_argument"
+    }
+   },
+   {
+    "error": {
+     "code": "unavailable",
+     "type": "service_unavailable"
+    }
+   },
+   {
+    "error": {
+     "code": "unavailable"
+    }
+   },
+   {
+    "error": {
+     "code": "internal",
+     "type": "internal_error"
+    }
+   },
+   {
+    "error": {
+     "code": "failed_precondition"
+    }
+   },
+   {
+    "error": {
+     "code": "failed_precondition",
+     "type": "a_word_from_a_newer_server"
+    }
+   },
+   {
+    "error": {
+     "code": "resource_exhausted"
+    }
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "error": {
+     "error": "StartError",
+     "case": "SessionBusy"
+    }
+   },
+   {
+    "error": {
+     "error": "StartError",
+     "case": "SessionClaimed"
+    }
+   },
+   {
+    "error": {
+     "error": "StartError",
+     "case": "AgentMismatch"
+    }
+   },
+   {
+    "error": {
+     "error": "StartError",
+     "case": "UnknownAgent"
+    }
+   },
+   {
+    "error": {
+     "error": "StartError",
+     "case": "InvalidRequest"
+    }
+   },
+   {
+    "error": {
+     "error": "StartError",
+     "case": "InvalidRequest"
+    }
+   },
+   {
+    "error": {
+     "error": "StartError",
+     "case": "InvalidRequest"
+    }
+   },
+   {
+    "error": {
+     "error": "StartError",
+     "case": "Unavailable"
+    }
+   },
+   {
+    "error": {
+     "error": "StartError",
+     "case": "Unavailable"
+    }
+   },
+   {
+    "error": {
+     "error": "StartError",
+     "case": "Internal",
+     "printed": {
+      "contains": [
+       "internal"
+      ],
+      "lacks": [
+       "refused by the conformance case"
+      ]
+     }
+    }
+   },
+   {
+    "error": {
+     "error": "StartError",
+     "case": "Internal",
+     "printed": {
+      "contains": [
+       "failed_precondition"
+      ],
+      "lacks": [
+       "refused by the conformance case"
+      ]
+     }
+    }
+   },
+   {
+    "error": {
+     "error": "StartError",
+     "case": "Internal",
+     "printed": {
+      "contains": [
+       "failed_precondition"
+      ],
+      "lacks": [
+       "refused by the conformance case"
+      ]
+     }
+    }
+   },
+   {
+    "error": {
+     "error": "StartError",
+     "case": "Internal",
+     "printed": {
+      "contains": [
+       "resource_exhausted"
+      ],
+      "lacks": [
+       "refused by the conformance case"
+      ]
+     }
+    }
+   }
+  ],
+  "calls": [
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "What is the current time in UTC?"
+      }
+     ]
+    }
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "What is the current time in UTC?"
+      }
+     ]
+    }
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "What is the current time in UTC?"
+      }
+     ]
+    }
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "What is the current time in UTC?"
+      }
+     ]
+    }
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "What is the current time in UTC?"
+      }
+     ]
+    }
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "What is the current time in UTC?"
+      }
+     ]
+    }
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "What is the current time in UTC?"
+      }
+     ]
+    }
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "What is the current time in UTC?"
+      }
+     ]
+    }
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "What is the current time in UTC?"
+      }
+     ]
+    }
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "What is the current time in UTC?"
+      }
+     ]
+    }
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "What is the current time in UTC?"
+      }
+     ]
+    }
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "What is the current time in UTC?"
+      }
+     ]
+    }
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "What is the current time in UTC?"
+      }
+     ]
+    }
+   }
+  ]
+ }
+}

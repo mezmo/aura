@@ -1,0 +1,474 @@
+{
+ "rules": [
+  "B13.3",
+  "B16.1",
+  "B16.2",
+  "B16.3",
+  "B16.4",
+  "B16.5"
+ ],
+ "calls": [
+  "terminal_chat: Aura::history"
+ ],
+ "source": "contract",
+ "do": {
+  "op": "history",
+  "session": "cs_17da359a8f64504a9a8460d7dd8b6450"
+ },
+ "server": {
+  "ListRuns": [
+   {
+    "response": {
+     "runs": [
+      {
+       "runId": "01a26c28-0000-7000-8000-000000000001",
+       "agent": "mezmo-single",
+       "status": "RUN_STATUS_CANCELLED",
+       "liveness": {
+        "policy": "LIVENESS_POLICY_CONTINUE"
+       },
+       "startedAtUnixMs": "1797110951349",
+       "usage": {},
+       "firstEvent": {
+        "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+        "seq": "1"
+       },
+       "latestEvent": {
+        "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+        "seq": "1"
+       },
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "observers": {}
+      }
+     ],
+     "nextCursor": "01a26c28-0000-7000-8000-000000000001"
+    }
+   },
+   {
+    "response": {
+     "runs": [
+      {
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "agent": "mezmo-single",
+       "status": "RUN_STATUS_FINISHED",
+       "liveness": {
+        "policy": "LIVENESS_POLICY_CONTINUE"
+       },
+       "startedAtUnixMs": "1797110851349",
+       "usage": {},
+       "firstEvent": {
+        "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+        "seq": "1"
+       },
+       "latestEvent": {
+        "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+        "seq": "1"
+       },
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "observers": {}
+      },
+      {
+       "runId": "01a26c28-0000-7000-8000-0000000000f1",
+       "agent": "mezmo-single",
+       "status": "RUN_STATUS_FAILED",
+       "liveness": {
+        "policy": "LIVENESS_POLICY_CONTINUE"
+       },
+       "startedAtUnixMs": "1797111051349",
+       "usage": {},
+       "firstEvent": {
+        "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+        "seq": "1"
+       },
+       "latestEvent": {
+        "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+        "seq": "1"
+       },
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "observers": {}
+      },
+      {
+       "runId": "01a26c28-0000-7000-8000-0000000000f8",
+       "agent": "mezmo-single",
+       "status": "RUN_STATUS_PARKED",
+       "liveness": {
+        "policy": "LIVENESS_POLICY_CONTINUE"
+       },
+       "startedAtUnixMs": "1797111251349",
+       "usage": {},
+       "firstEvent": {
+        "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+        "seq": "1"
+       },
+       "latestEvent": {
+        "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+        "seq": "1"
+       },
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "observers": {}
+      },
+      {
+       "runId": "01a26c28-0000-7000-8000-0000000000f4",
+       "agent": "mezmo-single",
+       "status": "RUN_STATUS_FAILED",
+       "liveness": {
+        "policy": "LIVENESS_POLICY_CONTINUE"
+       },
+       "startedAtUnixMs": "1797111151349",
+       "usage": {},
+       "firstEvent": {
+        "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+        "seq": "1"
+       },
+       "latestEvent": {
+        "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+        "seq": "1"
+       },
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "observers": {}
+      }
+     ]
+    }
+   }
+  ],
+  "FollowRun": [
+   {
+    "frames": [
+     {
+      "from": "finished-events.json"
+     }
+    ]
+   },
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0000-7000-8000-000000000001",
+       "id": "01a26c28-0000-7000-8000-000000000001",
+       "seq": "35",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "started",
+        "started": {
+         "agent": "mezmo-single",
+         "prompt": "And the pipelines?",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0000-7000-8000-000000000001",
+       "id": "01a26c28-0000-7000-8000-000000000002",
+       "seq": "36",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "text_delta",
+        "textDelta": {
+         "content": "Listing "
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0000-7000-8000-000000000001",
+       "id": "01a26c28-0000-7000-8000-000000000003",
+       "seq": "37",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "completed",
+        "completed": {}
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0000-7000-8000-000000000001",
+       "id": "01a26c28-0000-7000-8000-000000000004",
+       "seq": "38",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "cancelled",
+        "cancelled": {
+         "cause": "external",
+         "usage": {}
+        }
+       }
+      }
+     }
+    ]
+   },
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0000-7000-8000-0000000000f1",
+       "id": "01a26c28-0000-7000-8000-0000000000f2",
+       "seq": "39",
+       "atUnixMs": "1797111051349",
+       "lifecycle": {
+        "type": "accepted",
+        "accepted": {
+         "agent": "mezmo-single",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0000-7000-8000-0000000000f1",
+       "id": "01a26c28-0000-7000-8000-0000000000f3",
+       "seq": "40",
+       "atUnixMs": "1797111051349",
+       "lifecycle": {
+        "type": "failed",
+        "failed": {
+         "error": "the session store refused the run's start",
+         "usage": {}
+        }
+       }
+      }
+     }
+    ]
+   },
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0000-7000-8000-0000000000f4",
+       "id": "01a26c28-0000-7000-8000-0000000000f5",
+       "seq": "41",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "accepted",
+        "accepted": {
+         "agent": "mezmo-single",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0000-7000-8000-0000000000f4",
+       "id": "01a26c28-0000-7000-8000-0000000000f6",
+       "seq": "42",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "started",
+        "started": {
+         "agent": "mezmo-single",
+         "prompt": "Count the pipelines again.",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0000-7000-8000-0000000000f4",
+       "id": "01a26c28-0000-7000-8000-0000000000f7",
+       "seq": "43",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "text_delta",
+        "textDelta": {
+         "content": "Count"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0000-7000-8000-0000000000f4",
+       "id": "01a26c28-0000-7000-8000-0000000000f9",
+       "seq": "44",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "failed",
+        "failed": {
+         "error": "provider returned 500",
+         "usage": {
+          "promptTokens": "100",
+          "completionTokens": "5",
+          "totalTokens": "105"
+         }
+        }
+       }
+      }
+     }
+    ]
+   },
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0000-7000-8000-0000000000f8",
+       "id": "01a26c28-0000-7000-8000-0000000000fa",
+       "seq": "45",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "accepted",
+        "accepted": {
+         "agent": "mezmo-single",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0000-7000-8000-0000000000f8",
+       "id": "01a26c28-0000-7000-8000-0000000000fb",
+       "seq": "46",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "started",
+        "started": {
+         "agent": "mezmo-single",
+         "prompt": "Delete the old pipeline.",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0000-7000-8000-0000000000f8",
+       "id": "01a26c28-0000-7000-8000-0000000000fc",
+       "seq": "47",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "text_delta",
+        "textDelta": {
+         "content": "Waiting"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0000-7000-8000-0000000000f8",
+       "id": "01a26c28-0000-7000-8000-0000000000fd",
+       "seq": "48",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "parked",
+        "parked": {
+         "checkpoint": "ckpt_01",
+         "usage": {
+          "promptTokens": "100",
+          "completionTokens": "5",
+          "totalTokens": "105"
+         }
+        }
+       }
+      }
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "ok": [
+    {
+     "user": "What is the current time in UTC? Use your time tool, then answer in one sentence."
+    },
+    {
+     "assistant": "The current time is 21:27:34 UTC on December 12, 2026."
+    },
+    {
+     "user": "And the pipelines?"
+    },
+    {
+     "assistant": "Listing\n\n[Cancelled before the answer was finished]"
+    },
+    {
+     "user": "Count the pipelines again."
+    },
+    {
+     "user": "Delete the old pipeline."
+    }
+   ]
+  },
+  "calls": [
+   {
+    "call": "ListRuns",
+    "request": {
+     "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450"
+    }
+   },
+   {
+    "call": "ListRuns",
+    "request": {
+     "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+     "cursor": "01a26c28-0000-7000-8000-000000000001"
+    }
+   },
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+    }
+   },
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c28-0000-7000-8000-000000000001"
+    }
+   },
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c28-0000-7000-8000-0000000000f1"
+    }
+   },
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c28-0000-7000-8000-0000000000f4"
+    }
+   },
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c28-0000-7000-8000-0000000000f8"
+    }
+   }
+  ]
+ }
+}

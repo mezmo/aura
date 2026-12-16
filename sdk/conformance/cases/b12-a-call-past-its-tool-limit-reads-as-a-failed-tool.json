@@ -1,0 +1,394 @@
+{
+ "rules": [
+  "B12.10@follow",
+  "B12.10@run-watch"
+ ],
+ "calls": [
+  "terminal_chat: Run::events",
+  "watcher: Aura::watch_runs"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "follow",
+   "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+  },
+  {
+   "op": "watch_runs",
+   "include": [
+    "finished",
+    "tool_complete"
+   ],
+   "take": 3
+  }
+ ],
+ "server": {
+  "FollowRun": [
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000001",
+       "seq": "1",
+       "atUnixMs": "1797110851350",
+       "agent": {
+        "agentId": "main",
+        "type": "tool_requested",
+        "toolRequested": {
+         "toolCallId": "call_1",
+         "toolName": "web_search",
+         "arguments": {
+          "query": "aura sdk"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000002",
+       "seq": "2",
+       "atUnixMs": "1797110851351",
+       "agent": {
+        "agentId": "main",
+        "type": "tool_complete",
+        "toolComplete": {
+         "toolCallId": "call_1",
+         "toolName": "web_search",
+         "durationMs": "41",
+         "outcome": "success",
+         "result": "3 results for aura sdk"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000003",
+       "seq": "3",
+       "atUnixMs": "1797110851352",
+       "agent": {
+        "agentId": "main",
+        "type": "tool_requested",
+        "toolRequested": {
+         "toolCallId": "call_2",
+         "toolName": "web_search",
+         "arguments": {
+          "query": "aura sdk tool limits"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000004",
+       "seq": "4",
+       "atUnixMs": "1797110851353",
+       "agent": {
+        "agentId": "main",
+        "type": "tool_complete",
+        "toolComplete": {
+         "toolCallId": "call_2",
+         "toolName": "web_search",
+         "outcome": "failure",
+         "error": "Toolset error: ToolCallError: ToolCallError: ToolCallError: `web_search` was not called: tool limit `web_search` allows 1 call per run, and this run has used them"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000005",
+       "seq": "5",
+       "atUnixMs": "1797110851354",
+       "agent": {
+        "agentId": "main",
+        "type": "text_delta",
+        "textDelta": {
+         "content": "I searched once; the tool limit stopped a second search."
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000006",
+       "seq": "6",
+       "atUnixMs": "1797110851355",
+       "lifecycle": {
+        "type": "finished",
+        "finished": {
+         "usage": {
+          "promptTokens": "300",
+          "completionTokens": "20",
+          "totalTokens": "320"
+         }
+        }
+       }
+      }
+     }
+    ]
+   }
+  ],
+  "WatchRuns": [
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000002",
+       "seq": "2",
+       "atUnixMs": "1797110851351",
+       "agent": {
+        "agentId": "main",
+        "type": "tool_complete",
+        "toolComplete": {
+         "toolCallId": "call_1",
+         "toolName": "web_search",
+         "durationMs": "41",
+         "outcome": "success",
+         "result": "3 results for aura sdk"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000004",
+       "seq": "4",
+       "atUnixMs": "1797110851353",
+       "agent": {
+        "agentId": "main",
+        "type": "tool_complete",
+        "toolComplete": {
+         "toolCallId": "call_2",
+         "toolName": "web_search",
+         "outcome": "failure",
+         "error": "Toolset error: ToolCallError: ToolCallError: ToolCallError: `web_search` was not called: tool limit `web_search` allows 1 call per run, and this run has used them"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000006",
+       "seq": "6",
+       "atUnixMs": "1797110851355",
+       "lifecycle": {
+        "type": "finished",
+        "finished": {
+         "usage": {
+          "promptTokens": "300",
+          "completionTokens": "20",
+          "totalTokens": "320"
+         }
+        }
+       }
+      }
+     }
+    ],
+    "end": "hold"
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "items": [
+     {
+      "other": {
+       "type": "tool_requested",
+       "event": {
+        "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+        "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+        "id": "01a26c27-0000-7000-8000-000000000001",
+        "seq": "1",
+        "atUnixMs": "1797110851350",
+        "agent": {
+         "agentId": "main",
+         "type": "tool_requested",
+         "toolRequested": {
+          "toolCallId": "call_1",
+          "toolName": "web_search",
+          "arguments": {
+           "query": "aura sdk"
+          }
+         }
+        }
+       }
+      }
+     },
+     {
+      "tool_finished": {
+       "agent": "main",
+       "call": "call_1",
+       "tool": "web_search",
+       "outcome": {
+        "succeeded": {
+         "result": "3 results for aura sdk"
+        }
+       },
+       "duration_ms": 41
+      }
+     },
+     {
+      "other": {
+       "type": "tool_requested",
+       "event": {
+        "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+        "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+        "id": "01a26c27-0000-7000-8000-000000000003",
+        "seq": "3",
+        "atUnixMs": "1797110851352",
+        "agent": {
+         "agentId": "main",
+         "type": "tool_requested",
+         "toolRequested": {
+          "toolCallId": "call_2",
+          "toolName": "web_search",
+          "arguments": {
+           "query": "aura sdk tool limits"
+          }
+         }
+        }
+       }
+      }
+     },
+     {
+      "tool_finished": {
+       "agent": "main",
+       "call": "call_2",
+       "tool": "web_search",
+       "outcome": {
+        "failed": {
+         "error": "Toolset error: ToolCallError: ToolCallError: ToolCallError: `web_search` was not called: tool limit `web_search` allows 1 call per run, and this run has used them"
+        }
+       },
+       "duration_ms": 0
+      }
+     },
+     {
+      "text": {
+       "agent": "main",
+       "text": "I searched once; the tool limit stopped a second search."
+      }
+     },
+     {
+      "ended": {
+       "finished": {
+        "usage": {
+         "prompt": 300,
+         "completion": 20,
+         "total": 320
+        }
+       }
+      }
+     }
+    ],
+    "end": "ended",
+    "resume_point": {
+     "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "after": {
+      "id": "01a26c27-0000-7000-8000-000000000006",
+      "seq": 6
+     }
+    }
+   },
+   {
+    "items": [
+     {
+      "event": {
+       "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "event": {
+        "tool_finished": {
+         "agent": "main",
+         "call": "call_1",
+         "tool": "web_search",
+         "outcome": {
+          "succeeded": {
+           "result": "3 results for aura sdk"
+          }
+         },
+         "duration_ms": 41
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "event": {
+        "tool_finished": {
+         "agent": "main",
+         "call": "call_2",
+         "tool": "web_search",
+         "outcome": {
+          "failed": {
+           "error": "Toolset error: ToolCallError: ToolCallError: ToolCallError: `web_search` was not called: tool limit `web_search` allows 1 call per run, and this run has used them"
+          }
+         },
+         "duration_ms": 0
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "event": {
+        "ended": {
+         "finished": {
+          "usage": {
+           "prompt": 300,
+           "completion": 20,
+           "total": 320
+          }
+         }
+        }
+       }
+      }
+     }
+    ],
+    "end": "taken"
+   }
+  ],
+  "calls": [
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+    }
+   },
+   {
+    "call": "WatchRuns",
+    "request": {
+     "includeTypes": [
+      "finished",
+      "tool_complete"
+     ]
+    }
+   }
+  ]
+ }
+}

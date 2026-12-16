@@ -1,0 +1,149 @@
+{
+ "rules": [
+  "B27.1",
+  "B27.2"
+ ],
+ "calls": [
+  "slack-from-sdk: StartRun::when_busy",
+  "slack-from-sdk: Aura::start_run"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "And now?",
+    "session": {
+     "named": "thread-1"
+    },
+    "when_busy": "queue"
+   }
+  },
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "And now?",
+    "session": {
+     "named": "thread-1"
+    },
+    "when_busy": "refuse"
+   }
+  },
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "And now?",
+    "session": {
+     "named": "thread-1"
+    }
+   }
+  }
+ ],
+ "server": {
+  "StartRun": [
+   {
+    "response": {
+     "run": {
+      "runId": "01a26c28-0a11-7c3e-9d2f-4b6a1e0c7d21",
+      "agent": "mezmo-single",
+      "status": "RUN_STATUS_QUEUED",
+      "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450"
+     }
+    }
+   },
+   {
+    "error": {
+     "code": "failed_precondition",
+     "type": "session_busy"
+    }
+   },
+   {
+    "error": {
+     "code": "failed_precondition",
+     "type": "session_busy"
+    }
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "ok": {
+     "started": {
+      "id": "01a26c28-0a11-7c3e-9d2f-4b6a1e0c7d21",
+      "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+      "agent": "mezmo-single",
+      "status": "queued",
+      "labels": {},
+      "usage": {
+       "prompt": 0,
+       "completion": 0,
+       "total": 0
+      }
+     }
+    }
+   },
+   {
+    "error": {
+     "error": "StartError",
+     "case": "SessionBusy"
+    }
+   },
+   {
+    "error": {
+     "error": "StartError",
+     "case": "SessionBusy"
+    }
+   }
+  ],
+  "calls": [
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "And now?"
+      }
+     ],
+     "sessionId": "thread-1",
+     "whenBusy": "START_WHEN_BUSY_QUEUE"
+    },
+    "headers": {
+     "x-aura-contract-version": "4"
+    }
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "And now?"
+      }
+     ],
+     "sessionId": "thread-1",
+     "whenBusy": "START_WHEN_BUSY_REFUSE"
+    },
+    "headers": {
+     "x-aura-contract-version": "4"
+    }
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "And now?"
+      }
+     ],
+     "sessionId": "thread-1"
+    },
+    "headers": {
+     "x-aura-contract-version": "4"
+    }
+   }
+  ]
+ }
+}

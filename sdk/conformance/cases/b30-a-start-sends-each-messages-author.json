@@ -1,0 +1,85 @@
+{
+ "rules": [
+  "B30.1",
+  "B30.3"
+ ],
+ "calls": [
+  "slack-from-sdk: Message::authored",
+  "slack-from-sdk: Conversation::with_prompt_author"
+ ],
+ "source": "contract",
+ "do": {
+  "op": "start_run",
+  "start": {
+   "messages": [
+    {
+     "user": "Which pipelines do I have?",
+     "author": "U0123ADA"
+    },
+    {
+     "assistant": "You have five."
+    },
+    {
+     "user": "Thanks."
+    }
+   ],
+   "prompt": "Which of them failed today?",
+   "prompt_author": "U0456BOB"
+  }
+ },
+ "server": {
+  "StartRun": [
+   {
+    "response_from": "finished-start.json"
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "ok": {
+    "started": {
+     "id": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+     "agent": "mezmo-single",
+     "status": "preparing",
+     "labels": {},
+     "usage": {
+      "prompt": 0,
+      "completion": 0,
+      "total": 0
+     }
+    }
+   }
+  },
+  "calls": [
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "Which pipelines do I have?",
+       "name": "U0123ADA"
+      },
+      {
+       "role": "CHAT_ROLE_ASSISTANT",
+       "content": "You have five."
+      },
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "Thanks."
+      },
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "Which of them failed today?",
+       "name": "U0456BOB"
+      }
+     ]
+    },
+    "headers": {
+     "x-aura-contract-version": "4"
+    }
+   }
+  ]
+ }
+}

@@ -1,0 +1,86 @@
+{
+ "rules": [
+  "B17.1",
+  "B17.6"
+ ],
+ "calls": [
+  "watcher: Aura::watch_sessions"
+ ],
+ "source": "contract",
+ "do": {
+  "op": "watch_sessions",
+  "take": 3
+ },
+ "server": {
+  "WatchSessions": [
+   {
+    "frames": [
+     {
+      "sessions": {}
+     },
+     {
+      "change": {
+       "event": {
+        "sessionId": "cs_000000000000000000000000000000b0",
+        "runId": "01a26c27-0000-7000-8000-0000000000b1",
+        "id": "01a26c27-0000-7000-8000-000000000003",
+        "seq": "3",
+        "atUnixMs": "1797110851349",
+        "lifecycle": {
+         "type": "observer_attached",
+         "observerAttached": {
+          "observer": {
+           "id": "o1",
+           "kind": "KIND_COLLECTING"
+          }
+         }
+        }
+       },
+       "session": {
+        "sessionId": "cs_000000000000000000000000000000b0",
+        "agent": "mezmo-single",
+        "state": "SESSION_STATE_IDLE",
+        "latestEvent": {
+         "id": "e",
+         "seq": "1"
+        },
+        "observers": {},
+        "currentRun": "01a26c27-0000-7000-8000-0000000000b2"
+       },
+       "run": {
+        "runId": "01a26c27-0000-7000-8000-0000000000b1",
+        "agent": "mezmo-single",
+        "status": "RUN_STATUS_FINISHED",
+        "liveness": {
+         "policy": "LIVENESS_POLICY_CONTINUE"
+        },
+        "startedAtUnixMs": "1797110851349",
+        "usage": {},
+        "sessionId": "cs_000000000000000000000000000000b0",
+        "observers": {},
+        "metadata": {
+         "team": "old"
+        }
+       }
+      }
+     }
+    ],
+    "end": "hold"
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "items": [
+    [],
+    {
+     "error": {
+      "error": "SessionWatchError",
+      "case": "Transport"
+     }
+    }
+   ],
+   "end": "ended"
+  }
+ }
+}

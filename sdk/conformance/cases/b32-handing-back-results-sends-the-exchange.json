@@ -1,0 +1,157 @@
+{
+ "rules": [
+  "B7.1",
+  "B32.7",
+  "B32.8"
+ ],
+ "calls": [
+  "terminal_chat: Conversation::with_client_tool_results"
+ ],
+ "source": "contract",
+ "do": {
+  "op": "start_run",
+  "start": {
+   "messages": [
+    {
+     "user": "Which pipelines failed?"
+    },
+    {
+     "client_tool_results": [
+      {
+       "call": {
+        "id": "call_0",
+        "tool": "lookup",
+        "arguments": "{\"q\":\"pipelines\"}"
+       },
+       "result": "two failed"
+      }
+     ]
+    },
+    {
+     "assistant": "Two failed."
+    }
+   ],
+   "prompt": "Where does the chat run?",
+   "client_tool_results": [
+    [
+     {
+      "call": {
+       "id": "call_1",
+       "tool": "working_directory",
+       "arguments": "{}"
+      },
+      "result": "/home/ada"
+     },
+     {
+      "call": {
+       "id": "call_2",
+       "tool": "working_directory",
+       "arguments": "{}"
+      },
+      "result": ""
+     }
+    ],
+    []
+   ],
+   "client_tools": [
+    {
+     "name": "working_directory",
+     "description": "The directory the user's terminal chat runs in."
+    }
+   ]
+  }
+ },
+ "server": {
+  "StartRun": [
+   {
+    "response_from": "finished-start.json"
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "ok": {
+    "started": {
+     "id": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+     "agent": "mezmo-single",
+     "status": "preparing",
+     "labels": {},
+     "usage": {
+      "prompt": 0,
+      "completion": 0,
+      "total": 0
+     }
+    }
+   }
+  },
+  "calls": [
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "Which pipelines failed?"
+      },
+      {
+       "role": "CHAT_ROLE_ASSISTANT",
+       "toolCalls": [
+        {
+         "id": "call_0",
+         "name": "lookup",
+         "arguments": "{\"q\":\"pipelines\"}"
+        }
+       ]
+      },
+      {
+       "role": "CHAT_ROLE_TOOL",
+       "content": "two failed",
+       "toolCallId": "call_0"
+      },
+      {
+       "role": "CHAT_ROLE_ASSISTANT",
+       "content": "Two failed."
+      },
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "Where does the chat run?"
+      },
+      {
+       "role": "CHAT_ROLE_ASSISTANT",
+       "toolCalls": [
+        {
+         "id": "call_1",
+         "name": "working_directory",
+         "arguments": "{}"
+        },
+        {
+         "id": "call_2",
+         "name": "working_directory",
+         "arguments": "{}"
+        }
+       ]
+      },
+      {
+       "role": "CHAT_ROLE_TOOL",
+       "content": "/home/ada",
+       "toolCallId": "call_1"
+      },
+      {
+       "role": "CHAT_ROLE_TOOL",
+       "content": "",
+       "toolCallId": "call_2"
+      }
+     ],
+     "clientTools": [
+      {
+       "name": "working_directory",
+       "description": "The directory the user's terminal chat runs in.",
+       "parameters": {}
+      }
+     ]
+    }
+   }
+  ]
+ }
+}

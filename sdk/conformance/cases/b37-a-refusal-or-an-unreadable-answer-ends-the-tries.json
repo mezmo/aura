@@ -1,0 +1,84 @@
+{
+ "rules": [
+  "B37.3"
+ ],
+ "calls": [
+  "slack-from-sdk: Aura::start_run_with_retries"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "start_run_with_retries",
+   "start": {
+    "prompt": "hi"
+   },
+   "key": "msg-1"
+  },
+  {
+   "op": "start_run_with_retries",
+   "start": {
+    "prompt": "hi"
+   },
+   "key": "msg-1"
+  }
+ ],
+ "server": {
+  "StartRun": [
+   {
+    "error": {
+     "code": "failed_precondition",
+     "type": "session_busy"
+    }
+   },
+   {
+    "response": {}
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "error": {
+     "error": "StartError",
+     "case": "SessionBusy"
+    }
+   },
+   {
+    "error": {
+     "error": "StartError",
+     "case": "Transport"
+    }
+   }
+  ],
+  "calls": [
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "hi"
+      }
+     ]
+    },
+    "headers": {
+     "idempotency-key": "msg-1"
+    }
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "hi"
+      }
+     ]
+    },
+    "headers": {
+     "idempotency-key": "msg-1"
+    }
+   }
+  ]
+ }
+}

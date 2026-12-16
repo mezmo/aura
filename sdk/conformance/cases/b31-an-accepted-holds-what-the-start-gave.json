@@ -1,0 +1,148 @@
+{
+ "rules": [
+  "B29.3",
+  "B30.6",
+  "B31.6"
+ ],
+ "calls": [
+  "terminal_chat: RunEvents::poll_next"
+ ],
+ "source": "contract",
+ "do": {
+  "op": "follow",
+  "run": "01a26c28-2c33-7c3e-9d2f-4b6a1e0c7d31",
+  "take": 1
+ },
+ "server": {
+  "FollowRun": [
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-2c33-7c3e-9d2f-4b6a1e0c7d31",
+       "id": "01a26c28-2c33-7c3e-9d2f-4b6a1e0c7e01",
+       "seq": "1",
+       "atUnixMs": "1797110860000",
+       "lifecycle": {
+        "type": "accepted",
+        "accepted": {
+         "agent": "mezmo-single",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         },
+         "prompt": "Which of them failed today?",
+         "promptAuthor": "U0456BOB",
+         "history": [
+          {
+           "author": "U0123ADA",
+           "message": {
+            "role": "user",
+            "content": [
+             {
+              "type": "text",
+              "text": "Which pipelines do I have?"
+             }
+            ]
+           }
+          },
+          {
+           "role": "assistant",
+           "content": [
+            {
+             "type": "text",
+             "text": "You have five."
+            }
+           ]
+          }
+         ],
+         "instructions": "The asker is in #ops.",
+         "mcpServers": [
+          {
+           "name": "slack",
+           "url": "https://tools.example.com/mcp",
+           "tools": [
+            "slack_search"
+           ]
+          }
+         ]
+        }
+       }
+      }
+     }
+    ],
+    "end": "hold"
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "items": [
+    {
+     "other": {
+      "type": "accepted",
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-2c33-7c3e-9d2f-4b6a1e0c7d31",
+       "id": "01a26c28-2c33-7c3e-9d2f-4b6a1e0c7e01",
+       "seq": "1",
+       "atUnixMs": "1797110860000",
+       "lifecycle": {
+        "type": "accepted",
+        "accepted": {
+         "agent": "mezmo-single",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         },
+         "prompt": "Which of them failed today?",
+         "promptAuthor": "U0456BOB",
+         "history": [
+          {
+           "author": "U0123ADA",
+           "message": {
+            "role": "user",
+            "content": [
+             {
+              "type": "text",
+              "text": "Which pipelines do I have?"
+             }
+            ]
+           }
+          },
+          {
+           "role": "assistant",
+           "content": [
+            {
+             "type": "text",
+             "text": "You have five."
+            }
+           ]
+          }
+         ],
+         "instructions": "The asker is in #ops.",
+         "mcpServers": [
+          {
+           "name": "slack",
+           "url": "https://tools.example.com/mcp",
+           "tools": [
+            "slack_search"
+           ]
+          }
+         ]
+        }
+       }
+      }
+     }
+    }
+   ],
+   "end": "taken",
+   "resume_point": {
+    "run": "01a26c28-2c33-7c3e-9d2f-4b6a1e0c7d31",
+    "after": {
+     "id": "01a26c28-2c33-7c3e-9d2f-4b6a1e0c7e01",
+     "seq": 1
+    }
+   }
+  }
+ }
+}

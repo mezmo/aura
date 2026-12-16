@@ -1,0 +1,34 @@
+{
+ "rules": [
+  "B25.2"
+ ],
+ "calls": [
+  "webhook: Aura::start_run"
+ ],
+ "source": "contract",
+ "tls": {
+  "root_store": "untrusted"
+ },
+ "do": {
+  "op": "start_run",
+  "start": {
+   "prompt": "What is the current time in UTC?"
+  }
+ },
+ "server": {
+  "StartRun": [
+   {
+    "response_from": "finished-start.json"
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "error": {
+    "error": "StartError",
+    "case": "Transport"
+   }
+  },
+  "calls": []
+ }
+}

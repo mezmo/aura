@@ -1,0 +1,456 @@
+{
+ "rules": [
+  "B32.5"
+ ],
+ "calls": [
+  "terminal_chat: Run::reply"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "start_and_reply",
+   "start": {
+    "prompt": "Which pipelines failed today?",
+    "client_tools": [
+     {
+      "name": "lookup",
+      "description": "Looks a pipeline up by name.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "q": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "q"
+       ]
+      }
+     },
+     {
+      "name": "working_directory",
+      "description": "The directory the user's terminal chat runs in."
+     }
+    ]
+   }
+  },
+  {
+   "op": "reply",
+   "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+  }
+ ],
+ "server": {
+  "StartRun": [
+   {
+    "response_from": "finished-start.json"
+   }
+  ],
+  "FollowRun": [
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-6715-78c0-b5c4-000000000001",
+       "seq": "1",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "accepted",
+        "accepted": {
+         "agent": "mezmo-single",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         },
+         "clientTools": [
+          {
+           "name": "lookup",
+           "description": "Looks a pipeline up by name.",
+           "parameters": {
+            "type": "object",
+            "properties": {
+             "q": {
+              "type": "string"
+             }
+            },
+            "required": [
+             "q"
+            ]
+           }
+          },
+          {
+           "name": "working_directory",
+           "description": "The directory the user's terminal chat runs in.",
+           "parameters": {}
+          }
+         ],
+         "prompt": "Which pipelines failed today?"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-6715-78c0-b5c4-000000000002",
+       "seq": "2",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "started",
+        "started": {
+         "agent": "mezmo-single",
+         "prompt": "Which pipelines failed today?",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-6715-78c0-b5c4-000000000003",
+       "seq": "3",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "text_delta",
+        "textDelta": {
+         "content": "Let me look."
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-6715-78c0-b5c4-000000000004",
+       "seq": "4",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "tool_requested",
+        "toolRequested": {
+         "toolName": "lookup",
+         "toolCallId": "call_1",
+         "arguments": {
+          "q": "checkout"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-6715-78c0-b5c4-000000000005",
+       "seq": "5",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "tool_requested",
+        "toolRequested": {
+         "toolName": "get_current_time",
+         "toolCallId": "call_2",
+         "arguments": {}
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-6715-78c0-b5c4-000000000006",
+       "seq": "6",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "tool_requested",
+        "toolRequested": {
+         "toolName": "working_directory",
+         "toolCallId": "call_3"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-6715-78c0-b5c4-000000000007",
+       "seq": "7",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "tool_requested",
+        "toolRequested": {
+         "toolName": "lookup",
+         "toolCallId": "call_4",
+         "unparsedArguments": "{\"q\": \"check"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-6715-78c0-b5c4-000000000008",
+       "seq": "8",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "tool_complete",
+        "toolComplete": {
+         "toolCallId": "call_2",
+         "toolName": "get_current_time",
+         "durationMs": "1",
+         "outcome": "success",
+         "result": "{\"now\": \"2026-12-14T09:00:00Z\"}"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-6715-78c0-b5c4-000000000009",
+       "seq": "9",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "tool_complete",
+        "toolComplete": {
+         "toolCallId": "call_1",
+         "toolName": "lookup",
+         "durationMs": "1",
+         "outcome": "success",
+         "result": "\"__AURA_CLIENT_TOOL_PENDING__\""
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-6715-78c0-b5c4-00000000000a",
+       "seq": "10",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "tool_complete",
+        "toolComplete": {
+         "toolCallId": "call_3",
+         "toolName": "working_directory",
+         "durationMs": "1",
+         "outcome": "success",
+         "result": "\"__AURA_CLIENT_TOOL_PENDING__\""
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-6715-78c0-b5c4-00000000000b",
+       "seq": "11",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "tool_complete",
+        "toolComplete": {
+         "toolCallId": "call_4",
+         "toolName": "lookup",
+         "durationMs": "1",
+         "outcome": "success",
+         "result": "\"__AURA_CLIENT_TOOL_PENDING__\""
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-6715-78c0-b5c4-00000000000c",
+       "seq": "12",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "finished",
+        "finished": {
+         "usage": {
+          "promptTokens": "1200",
+          "completionTokens": "30",
+          "totalTokens": "1230"
+         }
+        }
+       }
+      }
+     }
+    ]
+   },
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-6715-78c0-b5c4-000000000001",
+       "seq": "1",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "accepted",
+        "accepted": {
+         "agent": "mezmo-single",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         },
+         "clientTools": [
+          {
+           "name": "lookup",
+           "description": "Looks a pipeline up by name.",
+           "parameters": {
+            "type": "object",
+            "properties": {
+             "q": {
+              "type": "string"
+             }
+            },
+            "required": [
+             "q"
+            ]
+           }
+          }
+         ],
+         "prompt": "Which pipelines failed today?"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-6715-78c0-b5c4-000000000002",
+       "seq": "2",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "started",
+        "started": {
+         "agent": "mezmo-single",
+         "prompt": "Which pipelines failed today?",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-6715-78c0-b5c4-000000000003",
+       "seq": "3",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "tool_requested",
+        "toolRequested": {
+         "toolName": "lookup",
+         "arguments": {
+          "q": "checkout"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-6715-78c0-b5c4-000000000004",
+       "seq": "4",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "finished",
+        "finished": {
+         "usage": {
+          "promptTokens": "1200",
+          "completionTokens": "30",
+          "totalTokens": "1230"
+         }
+        }
+       }
+      }
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "replied": {
+     "run": {
+      "id": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+      "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+      "agent": "mezmo-single",
+      "status": "preparing",
+      "labels": {},
+      "usage": {
+       "prompt": 0,
+       "completion": 0,
+       "total": 0
+      }
+     },
+     "reply": {
+      "client_tool_calls": {
+       "calls": [
+        {
+         "id": "call_1",
+         "tool": "lookup",
+         "arguments": "{\"q\":\"checkout\"}"
+        },
+        {
+         "id": "call_3",
+         "tool": "working_directory",
+         "arguments": "{}"
+        },
+        {
+         "id": "call_4",
+         "tool": "lookup",
+         "arguments": "{\"q\": \"check"
+        }
+       ],
+       "usage": {
+        "prompt": 1200,
+        "completion": 30,
+        "total": 1230
+       }
+      }
+     }
+    }
+   },
+   {
+    "error": {
+     "error": "ReplyError",
+     "case": "Stream",
+     "cause": {
+      "error": "RunStreamError",
+      "case": "Transport"
+     }
+    }
+   }
+  ]
+ }
+}

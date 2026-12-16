@@ -1,0 +1,87 @@
+{
+ "rules": [
+  "B37.2",
+  "B37.3",
+  "B37.5"
+ ],
+ "calls": [
+  "slack-from-sdk: Aura::start_run_with_retries"
+ ],
+ "source": "contract",
+ "clock": "paused",
+ "do": {
+  "op": "start_run_with_retries",
+  "start": {
+   "prompt": "hi"
+  },
+  "key": "msg-1"
+ },
+ "server": {
+  "StartRun": [
+   {
+    "hold": true
+   },
+   {
+    "response": {
+     "run": {
+      "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+      "agent": "mezmo-single",
+      "status": "RUN_STATUS_RUNNING",
+      "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450"
+     },
+     "foundByKey": true
+    }
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "ok": {
+    "found_by_key": {
+     "id": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+     "agent": "mezmo-single",
+     "status": "running",
+     "labels": {},
+     "usage": {
+      "prompt": 0,
+      "completion": 0,
+      "total": 0
+     }
+    }
+   }
+  },
+  "calls": [
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "hi"
+      }
+     ]
+    },
+    "headers": {
+     "idempotency-key": "msg-1"
+    },
+    "at_ms": 0
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "hi"
+      }
+     ]
+    },
+    "headers": {
+     "idempotency-key": "msg-1"
+    },
+    "at_ms": 32000
+   }
+  ]
+ }
+}

@@ -1,0 +1,93 @@
+{
+ "rules": [
+  "B34.2"
+ ],
+ "calls": [
+  "slack-from-sdk: StartRun::history_from_session"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "start_run",
+   "start": {
+    "messages": [
+     {
+      "user": "Which pipelines do I have?"
+     },
+     {
+      "assistant": "You have five."
+     }
+    ],
+    "prompt": "Which of them failed today?",
+    "history_from_session": true
+   }
+  },
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "Which of them failed today?",
+    "client_tool_results": [
+     [
+      {
+       "call": {
+        "id": "call_1",
+        "tool": "lookup",
+        "arguments": "{\"q\":\"checkout\"}"
+       },
+       "result": "3 failed"
+      }
+     ]
+    ],
+    "history_from_session": true
+   }
+  },
+  {
+   "op": "start_and_reply",
+   "start": {
+    "messages": [
+     {
+      "user": "Which pipelines do I have?"
+     }
+    ],
+    "prompt": "Which of them failed today?",
+    "client_tool_results": [
+     [
+      {
+       "call": {
+        "id": "call_1",
+        "tool": "lookup",
+        "arguments": "{\"q\":\"checkout\"}"
+       },
+       "result": "3 failed"
+      }
+     ]
+    ],
+    "history_from_session": true
+   }
+  }
+ ],
+ "server": {},
+ "expect": {
+  "result": [
+   {
+    "error": {
+     "error": "HistoryFromSessionError",
+     "case": "EarlierMessages"
+    }
+   },
+   {
+    "error": {
+     "error": "HistoryFromSessionError",
+     "case": "ClientToolResults"
+    }
+   },
+   {
+    "error": {
+     "error": "HistoryFromSessionError",
+     "case": "EarlierMessages"
+    }
+   }
+  ],
+  "calls": []
+ }
+}

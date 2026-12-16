@@ -1,0 +1,491 @@
+{
+ "rules": [
+  "B10.1@follow",
+  "B10.2@follow",
+  "B9.1@follow"
+ ],
+ "calls": [
+  "terminal_chat: Run::events"
+ ],
+ "source": {
+  "recorded": [
+   "finished-events.sse"
+  ]
+ },
+ "clock": "paused",
+ "do": {
+  "op": "follow",
+  "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+ },
+ "server": {
+  "FollowRun": [
+   {
+    "frames": [
+     {
+      "heartbeat": {}
+     },
+     {
+      "from": "finished-events.json",
+      "last": 4
+     }
+    ],
+    "end": "hold"
+   },
+   {
+    "frames": [
+     {
+      "heartbeat": {}
+     },
+     {
+      "from": "finished-events.json",
+      "first": 5
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "items": [
+    {
+     "other": {
+      "type": "accepted",
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-6715-78c0-b5c4-cfcf78f5c126",
+       "seq": "1",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "accepted",
+        "accepted": {
+         "agent": "mezmo-single",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         }
+        }
+       }
+      }
+     }
+    },
+    {
+     "other": {
+      "type": "started",
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-6d48-7391-bc1f-32b74fdb9908",
+       "seq": "2",
+       "atUnixMs": "1797110852936",
+       "lifecycle": {
+        "type": "started",
+        "started": {
+         "agent": "mezmo-single",
+         "prompt": "What is the current time in UTC? Use your time tool, then answer in one sentence.",
+         "timeoutMs": "900000",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         }
+        }
+       }
+      }
+     }
+    },
+    {
+     "other": {
+      "type": "session_info",
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-6d49-7640-a747-4452f0f059ad",
+       "seq": "3",
+       "atUnixMs": "1797110852937",
+       "agent": {
+        "agentId": "main",
+        "type": "session_info",
+        "sessionInfo": {
+         "model": "openai/gpt-6.1-terra",
+         "modelContextLimit": "1000000"
+        }
+       }
+      }
+     }
+    },
+    {
+     "other": {
+      "type": "mcp_status",
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-6d49-7640-a747-446bd3f53db1",
+       "seq": "4",
+       "atUnixMs": "1797110852937",
+       "agent": {
+        "agentId": "main",
+        "type": "mcp_status",
+        "mcpStatus": {
+         "servers": [
+          {
+           "serverName": "github",
+           "transport": "http_streamable",
+           "status": "connected",
+           "toolsCount": 49
+          },
+          {
+           "serverName": "mezmo_log_analysis",
+           "transport": "http_streamable",
+           "status": "connected",
+           "toolsCount": 56
+          }
+         ]
+        }
+       }
+      }
+     }
+    },
+    {
+     "other": {
+      "type": "tool_requested",
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-73d6-7be0-b285-526cc5ba9d44",
+       "seq": "5",
+       "atUnixMs": "1797110854614",
+       "agent": {
+        "agentId": "main",
+        "type": "tool_requested",
+        "toolRequested": {
+         "toolCallId": "call_ZyNxYs8EchrcYNoYkAqvHmIn",
+         "toolName": "get_current_time",
+         "arguments": {}
+        }
+       }
+      }
+     }
+    },
+    {
+     "tool_started": {
+      "agent": "main",
+      "call": "call_ZyNxYs8EchrcYNoYkAqvHmIn",
+      "tool": "get_current_time"
+     }
+    },
+    {
+     "tool_finished": {
+      "agent": "main",
+      "call": "call_ZyNxYs8EchrcYNoYkAqvHmIn",
+      "tool": "get_current_time",
+      "outcome": {
+       "succeeded": {
+        "result": "{\n  \"now\": \"2026-12-12T21:27:34.735Z\",\n  \"one_day_ago\": \"2026-12-11T21:27:34.735Z\",\n  \"one_hour_ago\": \"2026-12-12T20:27:34.735Z\"\n}"
+       }
+      },
+      "duration_ms": 54
+     }
+    },
+    {
+     "other": {
+      "type": "usage_recorded",
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-740d-7ea3-810d-920d733370cd",
+       "seq": "8",
+       "atUnixMs": "1797110854669",
+       "agent": {
+        "agentId": "main",
+        "type": "usage_recorded",
+        "usageRecorded": {
+         "usage": {
+          "promptTokens": "28559",
+          "completionTokens": "14",
+          "totalTokens": "28573"
+         }
+        }
+       }
+      }
+     }
+    },
+    {
+     "text": {
+      "agent": "main",
+      "text": "The"
+     }
+    },
+    {
+     "text": {
+      "agent": "main",
+      "text": " current"
+     }
+    },
+    {
+     "text": {
+      "agent": "main",
+      "text": " time"
+     }
+    },
+    {
+     "text": {
+      "agent": "main",
+      "text": " is"
+     }
+    },
+    {
+     "text": {
+      "agent": "main",
+      "text": " "
+     }
+    },
+    {
+     "text": {
+      "agent": "main",
+      "text": "21"
+     }
+    },
+    {
+     "text": {
+      "agent": "main",
+      "text": ":"
+     }
+    },
+    {
+     "text": {
+      "agent": "main",
+      "text": "27"
+     }
+    },
+    {
+     "text": {
+      "agent": "main",
+      "text": ":"
+     }
+    },
+    {
+     "text": {
+      "agent": "main",
+      "text": "34"
+     }
+    },
+    {
+     "text": {
+      "agent": "main",
+      "text": " UTC"
+     }
+    },
+    {
+     "text": {
+      "agent": "main",
+      "text": " on"
+     }
+    },
+    {
+     "text": {
+      "agent": "main",
+      "text": " December"
+     }
+    },
+    {
+     "text": {
+      "agent": "main",
+      "text": " "
+     }
+    },
+    {
+     "text": {
+      "agent": "main",
+      "text": "12"
+     }
+    },
+    {
+     "text": {
+      "agent": "main",
+      "text": ","
+     }
+    },
+    {
+     "text": {
+      "agent": "main",
+      "text": " "
+     }
+    },
+    {
+     "text": {
+      "agent": "main",
+      "text": "202"
+     }
+    },
+    {
+     "text": {
+      "agent": "main",
+      "text": "6"
+     }
+    },
+    {
+     "text": {
+      "agent": "main",
+      "text": "."
+     }
+    },
+    {
+     "other": {
+      "type": "usage_recorded",
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-7bf5-7be0-9de6-042ebc7fadee",
+       "seq": "29",
+       "atUnixMs": "1797110856693",
+       "agent": {
+        "agentId": "main",
+        "type": "usage_recorded",
+        "usageRecorded": {
+         "usage": {
+          "promptTokens": "57220",
+          "completionTokens": "37",
+          "totalTokens": "57257"
+         }
+        }
+       }
+      }
+     }
+    },
+    {
+     "other": {
+      "type": "tool_usage",
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-7bf7-7bb0-8a48-318022ea6e05",
+       "seq": "30",
+       "atUnixMs": "1797110856696",
+       "agent": {
+        "agentId": "main",
+        "type": "tool_usage",
+        "toolUsage": {
+         "toolCallIds": [
+          "call_ZyNxYs8EchrcYNoYkAqvHmIn"
+         ],
+         "usage": {
+          "promptTokens": "28661",
+          "completionTokens": "23",
+          "totalTokens": "28684"
+         }
+        }
+       }
+      }
+     }
+    },
+    {
+     "other": {
+      "type": "completed",
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-7bfb-7370-b1c3-2b247ba1f629",
+       "seq": "31",
+       "atUnixMs": "1797110856699",
+       "agent": {
+        "agentId": "main",
+        "type": "completed",
+        "completed": {
+         "content": "The current time is 21:27:34 UTC on December 12, 2026.",
+         "usage": {
+          "promptTokens": "57220",
+          "completionTokens": "37",
+          "totalTokens": "57257"
+         }
+        }
+       }
+      }
+     }
+    },
+    {
+     "other": {
+      "type": "usage",
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-7bfd-7ae2-a1f7-5016251c97d6",
+       "seq": "32",
+       "atUnixMs": "1797110856701",
+       "agent": {
+        "agentId": "main",
+        "type": "usage",
+        "usage": {
+         "usage": {
+          "promptTokens": "57220",
+          "completionTokens": "37",
+          "totalTokens": "57257"
+         },
+         "cacheReadInputTokens": "57112",
+         "cacheCreationInputTokens": "0"
+        }
+       }
+      }
+     }
+    },
+    {
+     "other": {
+      "type": "context_usage",
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-7bfd-7ae2-a1f7-502fb1dcdb3a",
+       "seq": "33",
+       "atUnixMs": "1797110856701",
+       "agent": {
+        "agentId": "main",
+        "type": "context_usage",
+        "contextUsage": {
+         "contextTokens": "28661",
+         "responseTokens": "23",
+         "contextWindow": "1000000"
+        }
+       }
+      }
+     }
+    },
+    {
+     "ended": {
+      "finished": {
+       "usage": {
+        "prompt": 57220,
+        "completion": 37,
+        "total": 57257
+       }
+      }
+     }
+    }
+   ],
+   "end": "ended",
+   "resume_point": {
+    "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+    "after": {
+     "id": "01a26c27-7bfd-7ae2-a1f7-5034f1d1ce85",
+     "seq": 34
+    }
+   }
+  },
+  "calls": [
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+    },
+    "at_ms": 0
+   },
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "after": {
+      "id": "01a26c27-73d6-7be0-b285-526cc5ba9d44",
+      "seq": "5"
+     }
+    },
+    "at_ms": 46000
+   }
+  ]
+ }
+}

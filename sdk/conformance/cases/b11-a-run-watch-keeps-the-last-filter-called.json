@@ -1,0 +1,87 @@
+{
+ "rules": [
+  "B11.5@run-watch"
+ ],
+ "calls": [
+  "watcher: WatchRuns::include"
+ ],
+ "source": "contract",
+ "do": {
+  "op": "watch_runs",
+  "filters": [
+   {
+    "include": [
+     "tool_start"
+    ]
+   },
+   {
+    "skip": [
+     "text_delta"
+    ]
+   }
+  ],
+  "take": 1
+ },
+ "server": {
+  "WatchRuns": [
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-7bfd-7ae2-a1f7-5034f1d1ce85",
+       "seq": "34",
+       "atUnixMs": "1797110856701",
+       "lifecycle": {
+        "type": "finished",
+        "finished": {
+         "usage": {
+          "promptTokens": "57220",
+          "completionTokens": "37",
+          "totalTokens": "57257"
+         }
+        }
+       }
+      }
+     }
+    ],
+    "end": "hold"
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "items": [
+    {
+     "event": {
+      "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+      "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+      "event": {
+       "ended": {
+        "finished": {
+         "usage": {
+          "prompt": 57220,
+          "completion": 37,
+          "total": 57257
+         }
+        }
+       }
+      }
+     }
+    }
+   ],
+   "end": "taken"
+  },
+  "calls": [
+   {
+    "call": "WatchRuns",
+    "request": {
+     "skipTypes": [
+      "text_delta"
+     ]
+    }
+   }
+  ]
+ }
+}

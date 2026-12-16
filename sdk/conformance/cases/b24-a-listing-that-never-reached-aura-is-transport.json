@@ -1,0 +1,36 @@
+{
+ "rules": [
+  "B24.9"
+ ],
+ "calls": [
+  "webhook: Aura::runs_with_labels"
+ ],
+ "source": "contract",
+ "client": {
+  "builder": {
+   "url": "http://127.0.0.1:1"
+  }
+ },
+ "do": {
+  "op": "runs_with_labels",
+  "labels": [
+   [
+    "consumer",
+    "slack-bot"
+   ],
+   [
+    "workspace",
+    "T1"
+   ]
+  ]
+ },
+ "server": {},
+ "expect": {
+  "result": {
+   "error": {
+    "error": "ListRunsError",
+    "case": "Transport"
+   }
+  }
+ }
+}

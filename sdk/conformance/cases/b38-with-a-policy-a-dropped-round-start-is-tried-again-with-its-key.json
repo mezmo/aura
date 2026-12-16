@@ -1,0 +1,495 @@
+{
+ "rules": [
+  "B38.1",
+  "B38.4"
+ ],
+ "calls": [
+  "slack-from-sdk: Aura::answer_in_rounds",
+  "terminal_chat: Aura::answer_in_rounds"
+ ],
+ "source": "contract",
+ "clock": "paused",
+ "do": {
+  "op": "answer_in_rounds",
+  "start": {
+   "prompt": "Which pipelines failed today?",
+   "idempotency_key": "msg-1"
+  },
+  "toolbox": [
+   {
+    "name": "lookup",
+    "description": "Looks a pipeline up by name.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "q": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "q"
+     ]
+    },
+    "output": {
+     "status": "failed"
+    }
+   }
+  ],
+  "most_runs": 3,
+  "policy": {
+   "deadline_per_try_ms": 30000,
+   "first_wait_ms": 2000,
+   "longest_wait_ms": 15000,
+   "window_ms": 60000
+  }
+ },
+ "server": {
+  "StartRun": [
+   {
+    "response": {
+     "run": {
+      "runId": "01a26c27-9a1e-7a00-8000-00000000000a",
+      "agent": "mezmo-single",
+      "status": "RUN_STATUS_PREPARING",
+      "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450"
+     }
+    }
+   },
+   {
+    "drop_connection": true
+   },
+   {
+    "response": {
+     "run": {
+      "runId": "01a26c27-9a1e-7a00-8000-00000000000b",
+      "agent": "mezmo-single",
+      "status": "RUN_STATUS_PREPARING",
+      "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450"
+     },
+     "foundByKey": true
+    }
+   }
+  ],
+  "FollowRun": [
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-9a1e-7a00-8000-00000000000a",
+       "id": "01a26c27-9a1e-7a00-8001-000000000001",
+       "seq": "1",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "accepted",
+        "accepted": {
+         "agent": "mezmo-single",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         },
+         "clientTools": [
+          {
+           "name": "lookup",
+           "description": "Looks a pipeline up by name.",
+           "parameters": {
+            "type": "object",
+            "properties": {
+             "q": {
+              "type": "string"
+             }
+            },
+            "required": [
+             "q"
+            ]
+           }
+          }
+         ],
+         "prompt": "Which pipelines failed today?"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-9a1e-7a00-8000-00000000000a",
+       "id": "01a26c27-9a1e-7a00-8001-000000000002",
+       "seq": "2",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "started",
+        "started": {
+         "agent": "mezmo-single",
+         "prompt": "Which pipelines failed today?",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-9a1e-7a00-8000-00000000000a",
+       "id": "01a26c27-9a1e-7a00-8001-000000000003",
+       "seq": "3",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "tool_requested",
+        "toolRequested": {
+         "toolName": "lookup",
+         "toolCallId": "call_1",
+         "arguments": {
+          "q": "checkout"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-9a1e-7a00-8000-00000000000a",
+       "id": "01a26c27-9a1e-7a00-8001-000000000004",
+       "seq": "4",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "finished",
+        "finished": {
+         "usage": {
+          "promptTokens": "100",
+          "completionTokens": "10",
+          "totalTokens": "110"
+         }
+        }
+       }
+      }
+     }
+    ]
+   },
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-9a1e-7a00-8000-00000000000b",
+       "id": "01a26c27-9a1e-7a00-8002-000000000001",
+       "seq": "1",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "accepted",
+        "accepted": {
+         "agent": "mezmo-single",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         },
+         "clientTools": [
+          {
+           "name": "lookup",
+           "description": "Looks a pipeline up by name.",
+           "parameters": {
+            "type": "object",
+            "properties": {
+             "q": {
+              "type": "string"
+             }
+            },
+            "required": [
+             "q"
+            ]
+           }
+          }
+         ],
+         "prompt": "Which pipelines failed today?"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-9a1e-7a00-8000-00000000000b",
+       "id": "01a26c27-9a1e-7a00-8002-000000000002",
+       "seq": "2",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "started",
+        "started": {
+         "agent": "mezmo-single",
+         "prompt": "Which pipelines failed today?",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-9a1e-7a00-8000-00000000000b",
+       "id": "01a26c27-9a1e-7a00-8002-000000000003",
+       "seq": "3",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "text_delta",
+        "textDelta": {
+         "content": "Checkout failed twice today."
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-9a1e-7a00-8000-00000000000b",
+       "id": "01a26c27-9a1e-7a00-8002-000000000004",
+       "seq": "4",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "completed",
+        "completed": {
+         "content": "Checkout failed twice today.",
+         "usage": {
+          "promptTokens": "100",
+          "completionTokens": "10",
+          "totalTokens": "110"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-9a1e-7a00-8000-00000000000b",
+       "id": "01a26c27-9a1e-7a00-8002-000000000005",
+       "seq": "5",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "finished",
+        "finished": {
+         "usage": {
+          "promptTokens": "100",
+          "completionTokens": "10",
+          "totalTokens": "110"
+         }
+        }
+       }
+      }
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "ok": {
+    "run": "01a26c27-9a1e-7a00-8000-00000000000b",
+    "reply": {
+     "answered": {
+      "text": "Checkout failed twice today.",
+      "usage": {
+       "prompt": 100,
+       "completion": 10,
+       "total": 110
+      }
+     }
+    },
+    "rounds": 2,
+    "client_tool_results": [
+     [
+      {
+       "call": {
+        "id": "call_1",
+        "tool": "lookup",
+        "arguments": "{\"q\":\"checkout\"}"
+       },
+       "result": "{\"status\":\"failed\"}"
+      }
+     ]
+    ]
+   },
+   "runs": [
+    {
+     "round": 1,
+     "outcome": {
+      "started": {
+       "id": "01a26c27-9a1e-7a00-8000-00000000000a",
+       "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "agent": "mezmo-single",
+       "status": "preparing",
+       "labels": {},
+       "usage": {
+        "prompt": 0,
+        "completion": 0,
+        "total": 0
+       }
+      }
+     }
+    },
+    {
+     "round": 2,
+     "outcome": {
+      "found_by_key": {
+       "id": "01a26c27-9a1e-7a00-8000-00000000000b",
+       "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "agent": "mezmo-single",
+       "status": "preparing",
+       "labels": {},
+       "usage": {
+        "prompt": 0,
+        "completion": 0,
+        "total": 0
+       }
+      }
+     }
+    }
+   ]
+  },
+  "calls": [
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "Which pipelines failed today?"
+      }
+     ],
+     "clientTools": [
+      {
+       "name": "lookup",
+       "description": "Looks a pipeline up by name.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "q": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "q"
+        ]
+       }
+      }
+     ]
+    },
+    "headers": {
+     "idempotency-key": "msg-1"
+    },
+    "at_ms": 0
+   },
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-9a1e-7a00-8000-00000000000a"
+    }
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "Which pipelines failed today?"
+      },
+      {
+       "role": "CHAT_ROLE_ASSISTANT",
+       "toolCalls": [
+        {
+         "id": "call_1",
+         "name": "lookup",
+         "arguments": "{\"q\":\"checkout\"}"
+        }
+       ]
+      },
+      {
+       "role": "CHAT_ROLE_TOOL",
+       "content": "{\"status\":\"failed\"}",
+       "toolCallId": "call_1"
+      }
+     ],
+     "clientTools": [
+      {
+       "name": "lookup",
+       "description": "Looks a pipeline up by name.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "q": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "q"
+        ]
+       }
+      }
+     ]
+    },
+    "headers": {
+     "idempotency-key": "msg-1:2"
+    },
+    "at_ms": 0
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "Which pipelines failed today?"
+      },
+      {
+       "role": "CHAT_ROLE_ASSISTANT",
+       "toolCalls": [
+        {
+         "id": "call_1",
+         "name": "lookup",
+         "arguments": "{\"q\":\"checkout\"}"
+        }
+       ]
+      },
+      {
+       "role": "CHAT_ROLE_TOOL",
+       "content": "{\"status\":\"failed\"}",
+       "toolCallId": "call_1"
+      }
+     ],
+     "clientTools": [
+      {
+       "name": "lookup",
+       "description": "Looks a pipeline up by name.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "q": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "q"
+        ]
+       }
+      }
+     ]
+    },
+    "headers": {
+     "idempotency-key": "msg-1:2"
+    },
+    "at_ms": 2000
+   },
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-9a1e-7a00-8000-00000000000b"
+    }
+   }
+  ]
+ }
+}

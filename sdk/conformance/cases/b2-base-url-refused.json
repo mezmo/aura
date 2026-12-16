@@ -1,0 +1,65 @@
+{
+ "rules": [
+  "B2.1"
+ ],
+ "calls": [
+  "all: Aura::builder"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "parse",
+   "type": "BaseUrl",
+   "text": "localhost:8080"
+  },
+  {
+   "op": "parse",
+   "type": "BaseUrl",
+   "text": "ftp://aura.example.com/"
+  },
+  {
+   "op": "parse",
+   "type": "BaseUrl",
+   "text": "/relative/path"
+  },
+  {
+   "op": "parse",
+   "type": "BaseUrl",
+   "text": "https://aura.example.com/base"
+  },
+  {
+   "op": "parse",
+   "type": "BaseUrl",
+   "text": "http://localhost:8080"
+  }
+ ],
+ "server": {},
+ "expect": {
+  "result": [
+   {
+    "error": {
+     "error": "UrlError",
+     "case": "NotAbsolute"
+    }
+   },
+   {
+    "error": {
+     "error": "UrlError",
+     "case": "NotHttp"
+    }
+   },
+   {
+    "error": {
+     "error": "UrlError",
+     "case": "NotAbsolute"
+    }
+   },
+   {
+    "ok": "made"
+   },
+   {
+    "ok": "made"
+   }
+  ]
+ }
+}

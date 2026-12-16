@@ -1,0 +1,50 @@
+{
+ "rules": [
+  "B13.2"
+ ],
+ "calls": [
+  "webhook: Run::reply"
+ ],
+ "source": {
+  "recorded": [
+   "finished-events.sse"
+  ]
+ },
+ "do": {
+  "op": "reply",
+  "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+ },
+ "server": {
+  "FollowRun": [
+   {
+    "frames": [
+     {
+      "from": "finished-events.json"
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "ok": {
+    "answered": {
+     "text": "The current time is 21:27:34 UTC on December 12, 2026.",
+     "usage": {
+      "prompt": 57220,
+      "completion": 37,
+      "total": 57257
+     }
+    }
+   }
+  },
+  "calls": [
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+    }
+   }
+  ]
+ }
+}

@@ -1,0 +1,133 @@
+{
+ "rules": [
+  "B20.4",
+  "B19.5"
+ ],
+ "calls": [
+  "terminal_chat: Aura::follow_session"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "follow_session",
+   "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+   "claim": true
+  },
+  {
+   "op": "follow_session",
+   "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+   "claim": true
+  },
+  {
+   "op": "follow_session",
+   "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+   "claim": true
+  }
+ ],
+ "server": {
+  "FollowSession": [
+   {
+    "frames": [
+     {
+      "heartbeat": {}
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "id": "01a26c27-0000-7000-8000-000000000002",
+       "seq": "2",
+       "atUnixMs": "1797110852000",
+       "lifecycle": {
+        "type": "observer_attached",
+        "observerAttached": {
+         "observer": {
+          "id": "o1",
+          "kind": "KIND_CLAIMING",
+          "presence": true
+         }
+        }
+       }
+      }
+     }
+    ],
+    "end": "hold"
+   },
+   {
+    "headers": {
+     "x-aura-claim-token": "secret-not-a-token"
+    },
+    "frames": [
+     {
+      "heartbeat": {}
+     }
+    ],
+    "end": "hold"
+   },
+   {
+    "frames": [],
+    "end": {
+     "error": {
+      "code": "not_found",
+      "type": "not_found"
+     }
+    }
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "items": [
+     {
+      "error": {
+       "error": "SessionStreamError",
+       "case": "Transport",
+       "printed": {
+        "contains": [
+         "claim token"
+        ]
+       }
+      }
+     }
+    ],
+    "end": "ended",
+    "position": null,
+    "claim_token": null
+   },
+   {
+    "items": [
+     {
+      "error": {
+       "error": "SessionStreamError",
+       "case": "Transport",
+       "printed": {
+        "contains": [
+         "claim token"
+        ],
+        "lacks": [
+         "secret-not-a-token"
+        ]
+       }
+      }
+     }
+    ],
+    "end": "ended",
+    "position": null,
+    "claim_token": null
+   },
+   {
+    "items": [
+     {
+      "error": {
+       "error": "SessionStreamError",
+       "case": "SessionNotFound"
+      }
+     }
+    ],
+    "end": "ended",
+    "position": null,
+    "claim_token": null
+   }
+  ]
+ }
+}

@@ -1,6 +1,7 @@
-//! `WatchRuntime`.
+//! `WatchRuntime`, and the SDK's runtime watch reading it.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use aura::runtime::{OPERATOR_EVENTS_CAPACITY, StartIngress, StartRefusalReason, StartRefused};
 use aura::session_store::JournalStore;
@@ -420,5 +421,49 @@ async fn a_client_of_contract_version_3_reads_each_kind_as_unknown() {
             "attempt": 5,
             "refusal_class": "recoverable",
         })
+    );
+}
+
+/// The SDK's runtime watch, reading the served contract: a start the
+/// service refuses reaches the program as a typed refused start.
+#[tokio::test]
+async fn the_sdks_runtime_watch_reads_a_refused_start() {
+    use aura_sdk::{
+        Aura, RefusedStartReason, RuntimeActivity, RuntimeEvent, RuntimeEventFilter,
+        StartIngress as SdkStartIngress,
+    };
+    let served = serve().await;
+    let aura = Aura::builder(served.url.parse().expect("the served URL"))
+        .build()
+        .expect("the client builds");
+    let mut watch = aura.watch_runtime(RuntimeEventFilter::Every);
+
+    // The watch opens on its first poll, and sends only what is refused
+    // after it opens, so a start is refused again until the watch reads one.
+    let activity = tokio::time::timeout(PATIENCE, async {
+        loop {
+            let refused = served.client.start_run(start_on("nobody", "s2")).await;
+            assert!(refused.is_err(), "the start is refused");
+            let next = futures_util::StreamExt::next(&mut watch);
+            if let Ok(item) = tokio::time::timeout(Duration::from_millis(200), next).await {
+                return item;
+            }
+        }
+    })
+    .await
+    .expect("an item in time")
+    .expect("the watch goes on")
+    .expect("the item reads");
+
+    let RuntimeActivity::Event(RuntimeEvent::StartRefused(refused)) = activity else {
+        panic!("not a refused start: {activity:?}");
+    };
+    assert_eq!(refused.ingress(), &SdkStartIngress::RuntimeService);
+    assert_eq!(refused.reason(), &RefusedStartReason::AgentNotFound);
+    assert_eq!(refused.status(), http::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        refused.agent().map(AsRef::as_ref),
+        Some("nobody"),
+        "the agent the start named"
     );
 }

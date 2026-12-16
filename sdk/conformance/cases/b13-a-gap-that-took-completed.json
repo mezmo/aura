@@ -1,0 +1,153 @@
+{
+ "rules": [
+  "B13.7"
+ ],
+ "calls": [
+  "webhook: Run::reply"
+ ],
+ "source": {
+  "recorded": [
+   "finished-events.sse"
+  ]
+ },
+ "do": [
+  {
+   "op": "reply",
+   "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+  },
+  {
+   "op": "reply",
+   "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+  },
+  {
+   "op": "reply",
+   "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+  },
+  {
+   "op": "reply",
+   "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+  }
+ ],
+ "server": {
+  "FollowRun": [
+   {
+    "frames": [
+     {
+      "from": "finished-events.json",
+      "last": 29
+     },
+     {
+      "gap": {
+       "after": {
+        "id": "01a26c27-7bf7-7bb0-8a48-318022ea6e05",
+        "seq": "30"
+       }
+      }
+     },
+     {
+      "from": "finished-events.json",
+      "first": 31
+     }
+    ]
+   },
+   {
+    "frames": [
+     {
+      "from": "finished-events.json",
+      "last": 29
+     },
+     {
+      "from": "finished-events.json",
+      "first": 31
+     }
+    ]
+   },
+   {
+    "frames": [
+     {
+      "from": "finished-events.json",
+      "last": 30
+     },
+     {
+      "gap": {
+       "after": {
+        "id": "01a26c27-7bfb-7370-b1c3-2b247ba1f629",
+        "seq": "31"
+       }
+      }
+     }
+    ]
+   },
+   {
+    "frames": [
+     {
+      "from": "finished-events.json",
+      "last": 29
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "error": {
+     "error": "ReplyError",
+     "case": "LostEvents"
+    }
+   },
+   {
+    "error": {
+     "error": "ReplyError",
+     "case": "Stream",
+     "cause": {
+      "error": "RunStreamError",
+      "case": "Transport"
+     }
+    }
+   },
+   {
+    "error": {
+     "error": "ReplyError",
+     "case": "LostEvents"
+    }
+   },
+   {
+    "error": {
+     "error": "ReplyError",
+     "case": "Stream",
+     "cause": {
+      "error": "RunStreamError",
+      "case": "Transport"
+     }
+    }
+   }
+  ],
+  "calls": [
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+    }
+   },
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+    }
+   },
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+    }
+   },
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+    }
+   }
+  ]
+ }
+}

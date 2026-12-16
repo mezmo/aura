@@ -1,0 +1,329 @@
+{
+ "rules": [
+  "B23.2",
+  "B23.3",
+  "B23.4"
+ ],
+ "calls": [
+  "slack-from-sdk: History::from_iter"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "build_history",
+   "messages": [
+    {
+     "assistant": "Welcome to the channel"
+    },
+    {
+     "user": "Which pipelines failed?"
+    },
+    {
+     "assistant": "Two of them."
+    },
+    {
+     "user": "Why export?"
+    },
+    {
+     "user": "And ingest?"
+    },
+    {
+     "assistant": "Ingest is fine."
+    },
+    {
+     "assistant": "It caught up at noon."
+    }
+   ],
+   "newest_turns": 1
+  },
+  {
+   "op": "build_history",
+   "messages": [
+    {
+     "assistant": "Welcome to the channel"
+    },
+    {
+     "user": "Which pipelines failed?"
+    },
+    {
+     "assistant": "Two of them."
+    },
+    {
+     "user": "Why export?"
+    },
+    {
+     "user": "And ingest?"
+    },
+    {
+     "assistant": "Ingest is fine."
+    },
+    {
+     "assistant": "It caught up at noon."
+    }
+   ],
+   "newest_turns": 2
+  },
+  {
+   "op": "build_history",
+   "messages": [
+    {
+     "assistant": "Welcome to the channel"
+    },
+    {
+     "user": "Which pipelines failed?"
+    },
+    {
+     "assistant": "Two of them."
+    },
+    {
+     "user": "Why export?"
+    },
+    {
+     "user": "And ingest?"
+    },
+    {
+     "assistant": "Ingest is fine."
+    },
+    {
+     "assistant": "It caught up at noon."
+    }
+   ],
+   "newest_turns": 3
+  },
+  {
+   "op": "build_history",
+   "messages": [
+    {
+     "assistant": "Welcome to the channel"
+    },
+    {
+     "user": "Which pipelines failed?"
+    },
+    {
+     "assistant": "Two of them."
+    },
+    {
+     "user": "Why export?"
+    },
+    {
+     "user": "And ingest?"
+    },
+    {
+     "assistant": "Ingest is fine."
+    },
+    {
+     "assistant": "It caught up at noon."
+    }
+   ],
+   "newest_turns": 4
+  },
+  {
+   "op": "build_history",
+   "messages": [
+    {
+     "assistant": "Welcome to the channel"
+    },
+    {
+     "user": "Which pipelines failed?"
+    },
+    {
+     "assistant": "Two of them."
+    },
+    {
+     "user": "Why export?"
+    },
+    {
+     "user": "And ingest?"
+    },
+    {
+     "assistant": "Ingest is fine."
+    },
+    {
+     "assistant": "It caught up at noon."
+    }
+   ],
+   "newest_turns": 10
+  },
+  {
+   "op": "build_history",
+   "messages": [
+    {
+     "assistant": "Welcome to the channel"
+    },
+    {
+     "user": "Which pipelines failed?"
+    },
+    {
+     "assistant": "Two of them."
+    },
+    {
+     "user": "Why export?"
+    },
+    {
+     "user": "And ingest?"
+    },
+    {
+     "assistant": "Ingest is fine."
+    },
+    {
+     "assistant": "It caught up at noon."
+    }
+   ],
+   "newest_turns": 0
+  },
+  {
+   "op": "build_history",
+   "messages": [],
+   "newest_turns": 2
+  },
+  {
+   "op": "build_history",
+   "messages": [
+    {
+     "assistant": "Deploy started."
+    },
+    {
+     "assistant": "Deploy finished."
+    }
+   ],
+   "newest_turns": 1
+  },
+  {
+   "op": "build_history",
+   "messages": [
+    {
+     "assistant": "Deploy started."
+    },
+    {
+     "assistant": "Deploy finished."
+    }
+   ],
+   "newest_turns": 0
+  }
+ ],
+ "server": {},
+ "expect": {
+  "result": [
+   {
+    "ok": [
+     {
+      "user": "And ingest?"
+     },
+     {
+      "assistant": "Ingest is fine."
+     },
+     {
+      "assistant": "It caught up at noon."
+     }
+    ]
+   },
+   {
+    "ok": [
+     {
+      "user": "Why export?"
+     },
+     {
+      "user": "And ingest?"
+     },
+     {
+      "assistant": "Ingest is fine."
+     },
+     {
+      "assistant": "It caught up at noon."
+     }
+    ]
+   },
+   {
+    "ok": [
+     {
+      "user": "Which pipelines failed?"
+     },
+     {
+      "assistant": "Two of them."
+     },
+     {
+      "user": "Why export?"
+     },
+     {
+      "user": "And ingest?"
+     },
+     {
+      "assistant": "Ingest is fine."
+     },
+     {
+      "assistant": "It caught up at noon."
+     }
+    ]
+   },
+   {
+    "ok": [
+     {
+      "assistant": "Welcome to the channel"
+     },
+     {
+      "user": "Which pipelines failed?"
+     },
+     {
+      "assistant": "Two of them."
+     },
+     {
+      "user": "Why export?"
+     },
+     {
+      "user": "And ingest?"
+     },
+     {
+      "assistant": "Ingest is fine."
+     },
+     {
+      "assistant": "It caught up at noon."
+     }
+    ]
+   },
+   {
+    "ok": [
+     {
+      "assistant": "Welcome to the channel"
+     },
+     {
+      "user": "Which pipelines failed?"
+     },
+     {
+      "assistant": "Two of them."
+     },
+     {
+      "user": "Why export?"
+     },
+     {
+      "user": "And ingest?"
+     },
+     {
+      "assistant": "Ingest is fine."
+     },
+     {
+      "assistant": "It caught up at noon."
+     }
+    ]
+   },
+   {
+    "ok": []
+   },
+   {
+    "ok": []
+   },
+   {
+    "ok": [
+     {
+      "assistant": "Deploy started."
+     },
+     {
+      "assistant": "Deploy finished."
+     }
+    ]
+   },
+   {
+    "ok": []
+   }
+  ]
+ }
+}

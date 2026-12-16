@@ -1,0 +1,103 @@
+{
+ "rules": [
+  "B6.2",
+  "B4.11"
+ ],
+ "calls": [
+  "webhook: Webhook::new"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "parse",
+   "type": "WebhookUrl",
+   "text": "https://example.com/hook;x"
+  },
+  {
+   "op": "parse",
+   "type": "WebhookUrl",
+   "text": "https://example.com/hook?a=1,2"
+  },
+  {
+   "op": "parse",
+   "type": "WebhookUrl",
+   "text": "https://example.com/my hook"
+  },
+  {
+   "op": "parse",
+   "type": "WebhookUrl",
+   "text": "example.com/hook"
+  },
+  {
+   "op": "parse",
+   "type": "WebhookUrl",
+   "text": "https://example.com/hook?a=1%2C2"
+  },
+  {
+   "op": "parse",
+   "type": "WebhookUrl",
+   "text": "http://localhost:8080/hook"
+  },
+  {
+   "op": "parse",
+   "type": "WebhookUrl",
+   "text": "https://example.com/my\thook"
+  },
+  {
+   "op": "parse",
+   "type": "WebhookUrl",
+   "text": "https://example.com/café"
+  }
+ ],
+ "server": {},
+ "expect": {
+  "result": [
+   {
+    "error": {
+     "error": "WebhookUrlError",
+     "case": "NotHeaderSafe"
+    }
+   },
+   {
+    "error": {
+     "error": "WebhookUrlError",
+     "case": "NotHeaderSafe"
+    }
+   },
+   {
+    "error": {
+     "error": "WebhookUrlError",
+     "case": "NotHeaderSafe"
+    }
+   },
+   {
+    "error": {
+     "error": "WebhookUrlError",
+     "case": "Url",
+     "cause": {
+      "error": "UrlError",
+      "case": "NotAbsolute"
+     }
+    }
+   },
+   {
+    "ok": "made"
+   },
+   {
+    "ok": "made"
+   },
+   {
+    "error": {
+     "error": "WebhookUrlError",
+     "case": "NotHeaderSafe"
+    }
+   },
+   {
+    "error": {
+     "error": "WebhookUrlError",
+     "case": "NotHeaderSafe"
+    }
+   }
+  ]
+ }
+}

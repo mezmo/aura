@@ -1,0 +1,27 @@
+{
+ "rules": [
+  "B26.5"
+ ],
+ "calls": [
+  "watcher: Aura::runs"
+ ],
+ "source": "contract",
+ "client": {
+  "builder": {
+   "url": "http://127.0.0.1:1"
+  }
+ },
+ "do": {
+  "op": "runs",
+  "agent": "sre"
+ },
+ "server": {},
+ "expect": {
+  "result": {
+   "error": {
+    "error": "RunListingError",
+    "case": "Transport"
+   }
+  }
+ }
+}

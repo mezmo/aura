@@ -1,0 +1,84 @@
+{
+ "rules": [
+  "B21.1",
+  "B21.2"
+ ],
+ "calls": [
+  "slack-from-sdk: Aura::start_and_reply"
+ ],
+ "source": {
+  "recorded": [
+   "finished-start.http",
+   "finished-events.sse"
+  ]
+ },
+ "do": {
+  "op": "start_and_reply",
+  "start": {
+   "prompt": "What is the current time in UTC?"
+  }
+ },
+ "server": {
+  "StartRun": [
+   {
+    "response_from": "finished-start.json"
+   }
+  ],
+  "FollowRun": [
+   {
+    "frames": [
+     {
+      "from": "finished-events.json"
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "replied": {
+    "run": {
+     "id": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+     "agent": "mezmo-single",
+     "status": "preparing",
+     "labels": {},
+     "usage": {
+      "prompt": 0,
+      "completion": 0,
+      "total": 0
+     }
+    },
+    "reply": {
+     "answered": {
+      "text": "The current time is 21:27:34 UTC on December 12, 2026.",
+      "usage": {
+       "prompt": 57220,
+       "completion": 37,
+       "total": 57257
+      }
+     }
+    }
+   }
+  },
+  "calls": [
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "What is the current time in UTC?"
+      }
+     ]
+    }
+   },
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+    }
+   }
+  ]
+ }
+}

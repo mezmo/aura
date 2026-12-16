@@ -1,0 +1,116 @@
+{
+ "rules": [
+  "B40.8",
+  "B40.9",
+  "B40.11"
+ ],
+ "calls": [
+  "watcher: Aura::watch_runtime"
+ ],
+ "source": "contract",
+ "clock": "paused",
+ "do": {
+  "op": "watch_runtime",
+  "take": 3
+ },
+ "server": {
+  "WatchRuntime": [
+   {
+    "frames": [
+     {
+      "heartbeat": {}
+     },
+     {
+      "event": {
+       "type": "session_journal_stalled",
+       "sessionJournalStalled": {
+        "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+        "eventId": "01a26c27-7bfd-7ae2-a1f7-5034f1d1ce85",
+        "attempt": 5,
+        "refusalClass": "request",
+        "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+        "eventType": "observer_detached"
+       }
+      }
+     },
+     {
+      "wait_ms": 15000
+     },
+     {
+      "heartbeat": {}
+     },
+     {
+      "wait_ms": 15000
+     },
+     {}
+    ],
+    "end": "hold"
+   },
+   {
+    "frames": [
+     {
+      "heartbeat": {}
+     },
+     {
+      "event": {
+       "type": "start_refused",
+       "startRefused": {
+        "ingress": "runtime_service",
+        "reason": "session_busy",
+        "status": 409,
+        "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+        "agent": "solo"
+       }
+      }
+     }
+    ],
+    "end": "hold"
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "items": [
+    {
+     "event": {
+      "session_journal_stalled": {
+       "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "event": "01a26c27-7bfd-7ae2-a1f7-5034f1d1ce85",
+       "event_type": "observer_detached",
+       "attempt": 5,
+       "refusal_class": "request"
+      }
+     }
+    },
+    {
+     "missed": null
+    },
+    {
+     "event": {
+      "start_refused": {
+       "ingress": "runtime_service",
+       "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "agent": "solo",
+       "reason": "session_busy",
+       "status": 409
+      }
+     }
+    }
+   ],
+   "end": "taken"
+  },
+  "calls": [
+   {
+    "call": "WatchRuntime",
+    "request": {},
+    "at_ms": 0
+   },
+   {
+    "call": "WatchRuntime",
+    "request": {},
+    "at_ms": 76000
+   }
+  ]
+ }
+}

@@ -1,0 +1,106 @@
+{
+ "rules": [
+  "B32.8"
+ ],
+ "calls": [
+  "terminal_chat: Conversation::record"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "record",
+   "earlier": [],
+   "prompt": "Where does the chat run?",
+   "client_tool_results": [
+    [
+     {
+      "call": {
+       "id": "call_1",
+       "tool": "working_directory",
+       "arguments": "{}"
+      },
+      "result": "/home/ada"
+     }
+    ]
+   ],
+   "reply": {
+    "answered": {
+     "text": "In /home/ada."
+    }
+   }
+  },
+  {
+   "op": "record",
+   "earlier": [],
+   "prompt": "Where does the chat run?",
+   "client_tool_results": [
+    [
+     {
+      "call": {
+       "id": "call_1",
+       "tool": "working_directory",
+       "arguments": "{}"
+      },
+      "result": "/home/ada"
+     }
+    ]
+   ],
+   "reply": {
+    "client_tool_calls": {
+     "calls": [
+      {
+       "id": "call_2",
+       "tool": "working_directory",
+       "arguments": "{}"
+      }
+     ]
+    }
+   }
+  }
+ ],
+ "expect": {
+  "result": [
+   {
+    "ok": [
+     {
+      "user": "Where does the chat run?"
+     },
+     {
+      "client_tool_results": [
+       {
+        "call": {
+         "id": "call_1",
+         "tool": "working_directory",
+         "arguments": "{}"
+        },
+        "result": "/home/ada"
+       }
+      ]
+     },
+     {
+      "assistant": "In /home/ada."
+     }
+    ]
+   },
+   {
+    "ok": [
+     {
+      "user": "Where does the chat run?"
+     },
+     {
+      "client_tool_results": [
+       {
+        "call": {
+         "id": "call_1",
+         "tool": "working_directory",
+         "arguments": "{}"
+        },
+        "result": "/home/ada"
+       }
+      ]
+     }
+    ]
+   }
+  ]
+ }
+}

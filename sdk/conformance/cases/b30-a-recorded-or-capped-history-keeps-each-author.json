@@ -1,0 +1,103 @@
+{
+ "rules": [
+  "B30.4"
+ ],
+ "calls": [
+  "slack-from-sdk: Conversation::record",
+  "slack-from-sdk: History::from_iter"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "record",
+   "earlier": [
+    {
+     "user": "hi",
+     "author": "U1"
+    },
+    {
+     "assistant": "hello"
+    }
+   ],
+   "prompt": "and then?",
+   "prompt_author": "U2",
+   "reply": {
+    "answered": {
+     "text": "then this"
+    }
+   }
+  },
+  {
+   "op": "record",
+   "earlier": [],
+   "prompt": "and then?",
+   "prompt_author": "U2",
+   "reply": {
+    "failed": {
+     "message": "provider returned 500"
+    }
+   }
+  },
+  {
+   "op": "build_history",
+   "messages": [
+    {
+     "user": "q1",
+     "author": "U1"
+    },
+    {
+     "assistant": "a1"
+    },
+    {
+     "user": "q2",
+     "author": "U2"
+    },
+    {
+     "assistant": "a2"
+    }
+   ],
+   "newest_turns": 1
+  }
+ ],
+ "expect": {
+  "result": [
+   {
+    "ok": [
+     {
+      "user": "hi",
+      "author": "U1"
+     },
+     {
+      "assistant": "hello"
+     },
+     {
+      "user": "and then?",
+      "author": "U2"
+     },
+     {
+      "assistant": "then this"
+     }
+    ]
+   },
+   {
+    "ok": [
+     {
+      "user": "and then?",
+      "author": "U2"
+     }
+    ]
+   },
+   {
+    "ok": [
+     {
+      "user": "q2",
+      "author": "U2"
+     },
+     {
+      "assistant": "a2"
+     }
+    ]
+   }
+  ]
+ }
+}

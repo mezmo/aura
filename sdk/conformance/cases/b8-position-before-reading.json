@@ -1,0 +1,46 @@
+{
+ "rules": [
+  "B8.4"
+ ],
+ "calls": [
+  "terminal_chat: RunEvents::resume_point"
+ ],
+ "source": {
+  "recorded": [
+   "resumed-events.sse"
+  ]
+ },
+ "do": {
+  "op": "follow",
+  "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+  "after": {
+   "id": "01a26c27-6d49-7640-a747-446bd3f53db1",
+   "seq": 4
+  },
+  "take": 0
+ },
+ "server": {
+  "FollowRun": [
+   {
+    "frames": [
+     {
+      "from": "resumed-events.json"
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "items": [],
+   "end": "taken",
+   "resume_point": {
+    "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+    "after": {
+     "id": "01a26c27-6d49-7640-a747-446bd3f53db1",
+     "seq": 4
+    }
+   }
+  }
+ }
+}

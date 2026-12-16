@@ -9,6 +9,7 @@ members = [
     "crates/aura-test-utils",
     "crates/aura-cli",
     "crates/aura-runtime-proto",
+    "crates/aura-sdk",
     "crates/aura-runtime-service",
     "crates/workspace-hack",
 ]
@@ -22,6 +23,7 @@ default-members = [
     "crates/aura-test-utils",
     "crates/aura-cli",
     "crates/aura-runtime-proto",
+    "crates/aura-sdk",
     "crates/aura-runtime-service",
 ]
 # Keep a local rig checkout's crates out of this workspace (used when

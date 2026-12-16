@@ -1,0 +1,114 @@
+{
+ "rules": [
+  "B11.5@follow"
+ ],
+ "calls": [
+  "terminal_chat: FollowRun::include"
+ ],
+ "source": "contract",
+ "do": {
+  "op": "follow",
+  "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+  "filters": [
+   {
+    "skip": [
+     "text_delta",
+     "reasoning"
+    ]
+   },
+   {
+    "include": [
+     "tool_start"
+    ]
+   }
+  ]
+ },
+ "server": {
+  "FollowRun": [
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000003",
+       "seq": "3",
+       "atUnixMs": "1797110852000",
+       "agent": {
+        "agentId": "main",
+        "type": "tool_start",
+        "toolStart": {
+         "toolCallId": "call_1",
+         "toolName": "get_current_time"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-00000000000b",
+       "seq": "11",
+       "atUnixMs": "1797110852000",
+       "lifecycle": {
+        "type": "finished",
+        "finished": {
+         "usage": {
+          "promptTokens": "10",
+          "completionTokens": "2",
+          "totalTokens": "12"
+         }
+        }
+       }
+      }
+     }
+    ],
+    "end": "ok"
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "items": [
+    {
+     "tool_started": {
+      "agent": "main",
+      "call": "call_1",
+      "tool": "get_current_time"
+     }
+    },
+    {
+     "ended": {
+      "finished": {
+       "usage": {
+        "prompt": 10,
+        "completion": 2,
+        "total": 12
+       }
+      }
+     }
+    }
+   ],
+   "end": "ended",
+   "resume_point": {
+    "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+    "after": {
+     "id": "01a26c27-0000-7000-8000-00000000000b",
+     "seq": 11
+    }
+   }
+  },
+  "calls": [
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "includeTypes": [
+      "tool_start"
+     ]
+    }
+   }
+  ]
+ }
+}

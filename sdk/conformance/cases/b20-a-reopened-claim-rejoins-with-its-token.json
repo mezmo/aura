@@ -1,0 +1,220 @@
+{
+ "rules": [
+  "B20.5",
+  "B20.8",
+  "B9.1@session-follow",
+  "B9.2@session-follow"
+ ],
+ "calls": [
+  "terminal_chat: Aura::follow_session"
+ ],
+ "source": "contract",
+ "clock": "paused",
+ "do": {
+  "op": "follow_session",
+  "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+  "claim": true,
+  "take": 3
+ },
+ "server": {
+  "FollowSession": [
+   {
+    "headers": {
+     "x-aura-claim-token": "0191e8c0-1111-4000-8000-00000000abcd"
+    },
+    "frames": [
+     {
+      "heartbeat": {}
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000002",
+       "seq": "2",
+       "atUnixMs": "1797110852000",
+       "agent": {
+        "agentId": "main",
+        "type": "text_delta",
+        "textDelta": {
+         "content": "a"
+        }
+       }
+      }
+     }
+    ],
+    "end": {
+     "error": {
+      "code": "unavailable",
+      "type": "service_unavailable"
+     }
+    }
+   },
+   {
+    "frames": [],
+    "end": {
+     "error": {
+      "code": "unavailable",
+      "type": "service_unavailable"
+     }
+    }
+   },
+   {
+    "headers": {
+     "x-aura-claim-token": "0191e8c0-1111-4000-8000-00000000abcd"
+    },
+    "frames": [
+     {
+      "heartbeat": {}
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000003",
+       "seq": "3",
+       "atUnixMs": "1797110852000",
+       "agent": {
+        "agentId": "main",
+        "type": "text_delta",
+        "textDelta": {
+         "content": "b"
+        }
+       }
+      }
+     }
+    ],
+    "end": {
+     "error": {
+      "code": "unavailable",
+      "type": "service_unavailable"
+     }
+    }
+   },
+   {
+    "headers": {
+     "x-aura-claim-token": "0191e8c0-1111-4000-8000-00000000abcd"
+    },
+    "frames": [
+     {
+      "heartbeat": {}
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000004",
+       "seq": "4",
+       "atUnixMs": "1797110852000",
+       "agent": {
+        "agentId": "main",
+        "type": "text_delta",
+        "textDelta": {
+         "content": "c"
+        }
+       }
+      }
+     }
+    ],
+    "end": "hold"
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "items": [
+    {
+     "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "event": {
+      "text": {
+       "agent": "main",
+       "text": "a"
+      }
+     }
+    },
+    {
+     "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "event": {
+      "text": {
+       "agent": "main",
+       "text": "b"
+      }
+     }
+    },
+    {
+     "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "event": {
+      "text": {
+       "agent": "main",
+       "text": "c"
+      }
+     }
+    }
+   ],
+   "end": "taken",
+   "position": {
+    "id": "01a26c27-0000-7000-8000-000000000004",
+    "seq": 4
+   },
+   "claim_token": "0191e8c0-1111-4000-8000-00000000abcd"
+  },
+  "calls": [
+   {
+    "call": "FollowSession",
+    "request": {
+     "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+     "claim": true
+    },
+    "headers": {
+     "x-aura-claim-token": null
+    },
+    "at_ms": 0
+   },
+   {
+    "call": "FollowSession",
+    "request": {
+     "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+     "after": {
+      "id": "01a26c27-0000-7000-8000-000000000002",
+      "seq": "2"
+     },
+     "claim": true
+    },
+    "headers": {
+     "x-aura-claim-token": "0191e8c0-1111-4000-8000-00000000abcd"
+    },
+    "at_ms": 1000
+   },
+   {
+    "call": "FollowSession",
+    "request": {
+     "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+     "after": {
+      "id": "01a26c27-0000-7000-8000-000000000002",
+      "seq": "2"
+     },
+     "claim": true
+    },
+    "headers": {
+     "x-aura-claim-token": "0191e8c0-1111-4000-8000-00000000abcd"
+    },
+    "at_ms": 3000
+   },
+   {
+    "call": "FollowSession",
+    "request": {
+     "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+     "after": {
+      "id": "01a26c27-0000-7000-8000-000000000003",
+      "seq": "3"
+     },
+     "claim": true
+    },
+    "headers": {
+     "x-aura-claim-token": "0191e8c0-1111-4000-8000-00000000abcd"
+    },
+    "at_ms": 4000
+   }
+  ]
+ }
+}

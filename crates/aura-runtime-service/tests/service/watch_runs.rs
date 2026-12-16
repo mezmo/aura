@@ -1,4 +1,4 @@
-//! `WatchRuns`.
+//! `WatchRuns`, and the SDK's run watch reading it.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,8 +7,13 @@ use aura::runtime::RuntimeStores;
 use aura::session_store::{RunStatus, RunStore};
 use aura_runtime_proto::CONTRACT_VERSION_HEADER;
 use aura_runtime_proto::aura::runtime::v1 as pb;
+use aura_sdk::{
+    AgentName, Aura, Ending, EventType, EventTypes, History, Prompt, RunActivity, RunEvent,
+    StartRun,
+};
 use connectrpc::ErrorCode;
 use connectrpc::client::{CallOptions, ClientTransport, HttpClient, ServerStream};
+use futures_util::StreamExt;
 use serde_json::{Value, json};
 
 use crate::expected::closing;
@@ -578,4 +583,129 @@ async fn a_client_of_contract_version_1_reads_a_queued_event_as_follow_run_write
             .followed_events(&queued, follow_from_start(&queued), version_1())
             .await
     );
+}
+
+/// The SDK's run watch, reading the served contract: a run started with the
+/// SDK is read through the watch to its ending, with the filter the watch
+/// was given.
+#[tokio::test]
+async fn the_sdks_run_watch_reads_a_run_to_its_ending() {
+    let served = serve().await;
+    let aura = Aura::builder(served.url.parse().expect("a base URL"))
+        .build()
+        .expect("a client");
+    let mut watch = aura
+        .watch_runs()
+        .skip(EventTypes::new(EventType::REASONING))
+        .events();
+    let (sender, mut activities) = tokio::sync::mpsc::unbounded_channel();
+    let reader = tokio::spawn(async move {
+        while let Some(activity) = watch.next().await {
+            if sender.send(activity).is_err() {
+                return;
+            }
+        }
+    });
+
+    // The watch opens when it is first read, and reads the events sent
+    // from then on. A run whose ending it reads shows it is open.
+    loop {
+        let sentinel = served.start(start_of(ANSWERER)).await;
+        if ending_read(
+            &mut activities,
+            &sentinel.run_id,
+            Duration::from_millis(500),
+        )
+        .await
+        .is_some()
+        {
+            break;
+        }
+    }
+    let started = aura
+        .start_run(
+            StartRun::new(
+                History::new().prompt(Prompt::try_from("Say hello".to_owned()).expect("a prompt")),
+            )
+            .agent(AgentName::try_from(REASONER.to_owned()).expect("an agent name")),
+        )
+        .await
+        .expect("the start is accepted");
+    let run = started.run().id().to_string();
+    let events = ending_read(&mut activities, &run, PATIENCE)
+        .await
+        .expect("the run's ending is read");
+    reader.abort();
+
+    let texts: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            RunEvent::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, ["Hello", ", world."]);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, RunEvent::Reasoning { .. })),
+        "the skipped type is not read: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, RunEvent::ToolStarted { .. })),
+        "{events:?}"
+    );
+    let Some(RunEvent::Ended(Ending::Finished { usage })) = events.last() else {
+        panic!("the run ends finished: {events:?}");
+    };
+    assert_eq!(
+        (
+            usage.prompt_tokens(),
+            usage.completion_tokens(),
+            usage.total_tokens()
+        ),
+        (12, 5, 17)
+    );
+}
+
+/// The events of the given run the SDK's watch reads, up to and including
+/// its ending, or `None` when the ending is not read within the given time.
+async fn ending_read(
+    activities: &mut tokio::sync::mpsc::UnboundedReceiver<
+        Result<RunActivity, aura_sdk::RunWatchError>,
+    >,
+    run: &str,
+    within: Duration,
+) -> Option<Vec<RunEvent>> {
+    let mut events = Vec::new();
+    tokio::time::timeout(within, async {
+        loop {
+            let activity = activities
+                .recv()
+                .await
+                .expect("the watch is still read")
+                .expect("the watch reads with no error");
+            let RunActivity::Event {
+                run: event_run,
+                event,
+                ..
+            } = activity
+            else {
+                continue;
+            };
+            if event_run.to_string() != run {
+                continue;
+            }
+            let ends = matches!(event, RunEvent::Ended(_));
+            events.push(event);
+            if ends {
+                return;
+            }
+        }
+    })
+    .await
+    .ok()?;
+    Some(events)
 }

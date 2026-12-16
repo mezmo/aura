@@ -1,0 +1,82 @@
+{
+ "rules": [
+  "B3.3"
+ ],
+ "calls": [
+  "terminal_chat: Aura::start_run"
+ ],
+ "source": {
+  "recorded": [
+   "finished-start.http"
+  ]
+ },
+ "client": {
+  "builder": {
+   "headers": [
+    [
+     "x-team",
+     "sre"
+    ],
+    [
+     "x-trace",
+     "abc"
+    ],
+    [
+     "x-team",
+     "ops"
+    ]
+   ]
+  }
+ },
+ "do": {
+  "op": "start_run",
+  "start": {
+   "prompt": "What is the current time in UTC?"
+  }
+ },
+ "server": {
+  "StartRun": [
+   {
+    "response_from": "finished-start.json"
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "ok": {
+    "started": {
+     "id": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+     "agent": "mezmo-single",
+     "status": "preparing",
+     "labels": {},
+     "usage": {
+      "prompt": 0,
+      "completion": 0,
+      "total": 0
+     }
+    }
+   }
+  },
+  "calls": [
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "What is the current time in UTC?"
+      }
+     ]
+    },
+    "headers": {
+     "x-team": [
+      "sre",
+      "ops"
+     ],
+     "x-trace": "abc"
+    }
+   }
+  ]
+ }
+}

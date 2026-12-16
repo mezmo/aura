@@ -1,0 +1,72 @@
+{
+ "rules": [
+  "B7.1"
+ ],
+ "calls": [
+  "terminal_chat: Aura::start_run"
+ ],
+ "source": "contract",
+ "do": {
+  "op": "start_run",
+  "start": {
+   "messages": [
+    {
+     "user": "  Which pipelines do I have?\n"
+    },
+    {
+     "assistant": " You have five. "
+    }
+   ],
+   "prompt": "\tWhich of them failed today?  \n"
+  }
+ },
+ "server": {
+  "StartRun": [
+   {
+    "response_from": "finished-start.json"
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "ok": {
+    "started": {
+     "id": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+     "agent": "mezmo-single",
+     "status": "preparing",
+     "labels": {},
+     "usage": {
+      "prompt": 0,
+      "completion": 0,
+      "total": 0
+     }
+    }
+   }
+  },
+  "calls": [
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "  Which pipelines do I have?\n"
+      },
+      {
+       "role": "CHAT_ROLE_ASSISTANT",
+       "content": " You have five. "
+      },
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "\tWhich of them failed today?  \n"
+      }
+     ]
+    },
+    "headers": {
+     "x-aura-contract-version": "4"
+    }
+   }
+  ]
+ }
+}

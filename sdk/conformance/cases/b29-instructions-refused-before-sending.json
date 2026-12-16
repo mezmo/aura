@@ -1,0 +1,80 @@
+{
+ "rules": [
+  "B29.2"
+ ],
+ "calls": [
+  "all: the values a program makes"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "parse",
+   "type": "Instructions",
+   "text": ""
+  },
+  {
+   "op": "parse",
+   "type": "Instructions",
+   "text": "  \n "
+  },
+  {
+   "op": "parse",
+   "type": "Instructions",
+   "text": "be concise"
+  },
+  {
+   "op": "parse",
+   "type": "Instructions",
+   "text": "x",
+   "repeat": 32768
+  },
+  {
+   "op": "parse",
+   "type": "Instructions",
+   "text": "x",
+   "repeat": 32769
+  },
+  {
+   "op": "parse",
+   "type": "Instructions",
+   "text": "é",
+   "repeat": 16385
+  }
+ ],
+ "expect": {
+  "result": [
+   {
+    "error": {
+     "error": "InstructionsError",
+     "case": "Blank"
+    }
+   },
+   {
+    "error": {
+     "error": "InstructionsError",
+     "case": "Blank"
+    }
+   },
+   {
+    "ok": "be concise"
+   },
+   {
+    "ok": "made"
+   },
+   {
+    "error": {
+     "error": "InstructionsError",
+     "case": "TooLong",
+     "bytes": 32769
+    }
+   },
+   {
+    "error": {
+     "error": "InstructionsError",
+     "case": "TooLong",
+     "bytes": 32770
+    }
+   }
+  ]
+ }
+}

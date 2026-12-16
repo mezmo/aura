@@ -1,0 +1,106 @@
+{
+ "rules": [
+  "B28.2"
+ ],
+ "calls": [
+  "webhook: StartRun::idempotency_key"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "parse",
+   "type": "IdempotencyKey",
+   "text": "a"
+  },
+  {
+   "op": "parse",
+   "type": "IdempotencyKey",
+   "text": "!~ticket-42:Ev01"
+  },
+  {
+   "op": "parse",
+   "type": "IdempotencyKey",
+   "text": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+  },
+  {
+   "op": "parse",
+   "type": "IdempotencyKey",
+   "text": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+  },
+  {
+   "op": "parse",
+   "type": "IdempotencyKey",
+   "text": ""
+  },
+  {
+   "op": "parse",
+   "type": "IdempotencyKey",
+   "text": "ticket 42"
+  },
+  {
+   "op": "parse",
+   "type": "IdempotencyKey",
+   "text": "ticket\t42"
+  },
+  {
+   "op": "parse",
+   "type": "IdempotencyKey",
+   "text": "tické"
+  },
+  {
+   "op": "extra_header",
+   "name": "Idempotency-Key",
+   "value": "mine"
+  }
+ ],
+ "expect": {
+  "result": [
+   {
+    "ok": "a"
+   },
+   {
+    "ok": "!~ticket-42:Ev01"
+   },
+   {
+    "ok": "kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk"
+   },
+   {
+    "error": {
+     "error": "IdempotencyKeyError",
+     "case": "IdempotencyKeyError"
+    }
+   },
+   {
+    "error": {
+     "error": "IdempotencyKeyError",
+     "case": "IdempotencyKeyError"
+    }
+   },
+   {
+    "error": {
+     "error": "IdempotencyKeyError",
+     "case": "IdempotencyKeyError"
+    }
+   },
+   {
+    "error": {
+     "error": "IdempotencyKeyError",
+     "case": "IdempotencyKeyError"
+    }
+   },
+   {
+    "error": {
+     "error": "IdempotencyKeyError",
+     "case": "IdempotencyKeyError"
+    }
+   },
+   {
+    "error": {
+     "error": "ExtraHeaderError",
+     "case": "Reserved",
+     "name": "idempotency-key"
+    }
+   }
+  ]
+ }
+}

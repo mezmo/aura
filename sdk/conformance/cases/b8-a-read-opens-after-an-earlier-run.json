@@ -1,0 +1,174 @@
+{
+ "rules": [
+  "B8.2"
+ ],
+ "calls": [
+  "terminal_chat: Aura::follow_run(..).after(..)"
+ ],
+ "source": "contract",
+ "do": {
+  "op": "follow",
+  "run": "01a26c28-0000-7000-8000-000000000001",
+  "after": {
+   "id": "01a26c27-7bfd-7ae2-a1f7-5034f1d1ce85",
+   "seq": 34
+  }
+ },
+ "server": {
+  "FollowRun": [
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0000-7000-8000-000000000001",
+       "id": "01a26c28-0000-7000-8000-000000000001",
+       "seq": "35",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "started",
+        "started": {
+         "agent": "mezmo-single",
+         "prompt": "And the pipelines?",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         }
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0000-7000-8000-000000000001",
+       "id": "01a26c28-0000-7000-8000-000000000002",
+       "seq": "36",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "text_delta",
+        "textDelta": {
+         "content": "Listing "
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0000-7000-8000-000000000001",
+       "id": "01a26c28-0000-7000-8000-000000000003",
+       "seq": "37",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "completed",
+        "completed": {}
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0000-7000-8000-000000000001",
+       "id": "01a26c28-0000-7000-8000-000000000004",
+       "seq": "38",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "cancelled",
+        "cancelled": {
+         "cause": "external",
+         "usage": {}
+        }
+       }
+      }
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "items": [
+    {
+     "other": {
+      "type": "started",
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0000-7000-8000-000000000001",
+       "id": "01a26c28-0000-7000-8000-000000000001",
+       "seq": "35",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "started",
+        "started": {
+         "agent": "mezmo-single",
+         "prompt": "And the pipelines?",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         }
+        }
+       }
+      }
+     }
+    },
+    {
+     "text": {
+      "agent": "main",
+      "text": "Listing "
+     }
+    },
+    {
+     "other": {
+      "type": "completed",
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c28-0000-7000-8000-000000000001",
+       "id": "01a26c28-0000-7000-8000-000000000003",
+       "seq": "37",
+       "atUnixMs": "1797110851349",
+       "agent": {
+        "agentId": "main",
+        "type": "completed",
+        "completed": {}
+       }
+      }
+     }
+    },
+    {
+     "ended": {
+      "cancelled": {
+       "cause": "external",
+       "reason": null,
+       "usage": {
+        "prompt": 0,
+        "completion": 0,
+        "total": 0
+       }
+      }
+     }
+    }
+   ],
+   "end": "ended",
+   "resume_point": {
+    "run": "01a26c28-0000-7000-8000-000000000001",
+    "after": {
+     "id": "01a26c28-0000-7000-8000-000000000004",
+     "seq": 38
+    }
+   }
+  },
+  "calls": [
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c28-0000-7000-8000-000000000001",
+     "after": {
+      "id": "01a26c27-7bfd-7ae2-a1f7-5034f1d1ce85",
+      "seq": "34"
+     }
+    }
+   }
+  ]
+ }
+}

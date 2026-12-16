@@ -1,0 +1,454 @@
+{
+ "rules": [
+  "B15.5",
+  "B19.4"
+ ],
+ "calls": [
+  "terminal_chat: Run::cancel",
+  "watcher: Aura::cancel_run"
+ ],
+ "source": "contract",
+ "client": {
+  "builder": {
+   "token": "t0k3n-cancel",
+   "headers": [
+    [
+     "x-api-key",
+     "k3y-cancel"
+    ]
+   ]
+  }
+ },
+ "do": [
+  {
+   "op": "cancel",
+   "run": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+   "reason": "S77 baseline: cancelled on purpose"
+  },
+  {
+   "op": "cancel",
+   "run": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+   "reason": "S77 baseline: cancelled on purpose"
+  },
+  {
+   "op": "cancel",
+   "run": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+   "reason": "S77 baseline: cancelled on purpose"
+  },
+  {
+   "op": "cancel",
+   "run": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+   "reason": "S77 baseline: cancelled on purpose"
+  },
+  {
+   "op": "cancel",
+   "run": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+   "reason": "S77 baseline: cancelled on purpose"
+  },
+  {
+   "op": "cancel",
+   "run": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+   "reason": "S77 baseline: cancelled on purpose"
+  },
+  {
+   "op": "cancel",
+   "run": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+   "reason": "S77 baseline: cancelled on purpose"
+  },
+  {
+   "op": "cancel",
+   "run": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+   "reason": "S77 baseline: cancelled on purpose"
+  },
+  {
+   "op": "cancel",
+   "run": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+   "reason": "S77 baseline: cancelled on purpose"
+  },
+  {
+   "op": "cancel",
+   "run": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+   "reason": "S77 baseline: cancelled on purpose"
+  },
+  {
+   "op": "cancel",
+   "run": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+   "reason": "S77 baseline: cancelled on purpose"
+  },
+  {
+   "op": "cancel",
+   "run": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+   "reason": "S77 baseline: cancelled on purpose"
+  }
+ ],
+ "server": {
+  "CancelRun": [
+   {
+    "error": {
+     "code": "failed_precondition",
+     "message": "refused: token t0k3n-cancel, key k3y-cancel"
+    }
+   },
+   {
+    "error": {
+     "code": "already_exists",
+     "message": "refused: token t0k3n-cancel, key k3y-cancel"
+    }
+   },
+   {
+    "error": {
+     "code": "permission_denied",
+     "message": "refused: token t0k3n-cancel, key k3y-cancel"
+    }
+   },
+   {
+    "error": {
+     "code": "resource_exhausted",
+     "message": "refused: token t0k3n-cancel, key k3y-cancel"
+    }
+   },
+   {
+    "error": {
+     "code": "aborted",
+     "message": "refused: token t0k3n-cancel, key k3y-cancel"
+    }
+   },
+   {
+    "error": {
+     "code": "out_of_range",
+     "message": "refused: token t0k3n-cancel, key k3y-cancel"
+    }
+   },
+   {
+    "error": {
+     "code": "unimplemented",
+     "message": "refused: token t0k3n-cancel, key k3y-cancel"
+    }
+   },
+   {
+    "error": {
+     "code": "data_loss",
+     "message": "refused: token t0k3n-cancel, key k3y-cancel"
+    }
+   },
+   {
+    "error": {
+     "code": "canceled",
+     "message": "refused: token t0k3n-cancel, key k3y-cancel"
+    }
+   },
+   {
+    "error": {
+     "code": "unknown",
+     "message": "refused: token t0k3n-cancel, key k3y-cancel"
+    }
+   },
+   {
+    "error": {
+     "code": "deadline_exceeded",
+     "message": "refused: token t0k3n-cancel, key k3y-cancel"
+    }
+   },
+   {
+    "error": {
+     "code": "unauthenticated",
+     "message": "refused: token t0k3n-cancel, key k3y-cancel"
+    }
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "error": {
+     "error": "CancelError",
+     "case": "Internal",
+     "printed": {
+      "contains": [
+       "failed_precondition"
+      ],
+      "lacks": [
+       "t0k3n-cancel",
+       "k3y-cancel",
+       "refused:",
+       "<redacted>"
+      ]
+     }
+    }
+   },
+   {
+    "error": {
+     "error": "CancelError",
+     "case": "Internal",
+     "printed": {
+      "contains": [
+       "already_exists"
+      ],
+      "lacks": [
+       "t0k3n-cancel",
+       "k3y-cancel",
+       "refused:",
+       "<redacted>"
+      ]
+     }
+    }
+   },
+   {
+    "error": {
+     "error": "CancelError",
+     "case": "Internal",
+     "printed": {
+      "contains": [
+       "permission_denied"
+      ],
+      "lacks": [
+       "t0k3n-cancel",
+       "k3y-cancel",
+       "refused:",
+       "<redacted>"
+      ]
+     }
+    }
+   },
+   {
+    "error": {
+     "error": "CancelError",
+     "case": "Internal",
+     "printed": {
+      "contains": [
+       "resource_exhausted"
+      ],
+      "lacks": [
+       "t0k3n-cancel",
+       "k3y-cancel",
+       "refused:",
+       "<redacted>"
+      ]
+     }
+    }
+   },
+   {
+    "error": {
+     "error": "CancelError",
+     "case": "Internal",
+     "printed": {
+      "contains": [
+       "aborted"
+      ],
+      "lacks": [
+       "t0k3n-cancel",
+       "k3y-cancel",
+       "refused:",
+       "<redacted>"
+      ]
+     }
+    }
+   },
+   {
+    "error": {
+     "error": "CancelError",
+     "case": "Internal",
+     "printed": {
+      "contains": [
+       "out_of_range"
+      ],
+      "lacks": [
+       "t0k3n-cancel",
+       "k3y-cancel",
+       "refused:",
+       "<redacted>"
+      ]
+     }
+    }
+   },
+   {
+    "error": {
+     "error": "CancelError",
+     "case": "Internal",
+     "printed": {
+      "contains": [
+       "unimplemented"
+      ],
+      "lacks": [
+       "t0k3n-cancel",
+       "k3y-cancel",
+       "refused:",
+       "<redacted>"
+      ]
+     }
+    }
+   },
+   {
+    "error": {
+     "error": "CancelError",
+     "case": "Internal",
+     "printed": {
+      "contains": [
+       "data_loss"
+      ],
+      "lacks": [
+       "t0k3n-cancel",
+       "k3y-cancel",
+       "refused:",
+       "<redacted>"
+      ]
+     }
+    }
+   },
+   {
+    "error": {
+     "error": "CancelError",
+     "case": "Internal",
+     "printed": {
+      "contains": [
+       "canceled"
+      ],
+      "lacks": [
+       "t0k3n-cancel",
+       "k3y-cancel",
+       "refused:",
+       "<redacted>"
+      ]
+     }
+    }
+   },
+   {
+    "error": {
+     "error": "CancelError",
+     "case": "Internal",
+     "printed": {
+      "contains": [
+       "unknown"
+      ],
+      "lacks": [
+       "t0k3n-cancel",
+       "k3y-cancel",
+       "refused:",
+       "<redacted>"
+      ]
+     }
+    }
+   },
+   {
+    "error": {
+     "error": "CancelError",
+     "case": "Internal",
+     "printed": {
+      "contains": [
+       "deadline_exceeded"
+      ],
+      "lacks": [
+       "t0k3n-cancel",
+       "k3y-cancel",
+       "refused:",
+       "<redacted>"
+      ]
+     }
+    }
+   },
+   {
+    "error": {
+     "error": "CancelError",
+     "case": "Internal",
+     "printed": {
+      "contains": [
+       "unauthenticated"
+      ],
+      "lacks": [
+       "t0k3n-cancel",
+       "k3y-cancel",
+       "refused:",
+       "<redacted>"
+      ]
+     }
+    }
+   }
+  ],
+  "calls": [
+   {
+    "call": "CancelRun",
+    "request": {
+     "runId": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+     "reason": "S77 baseline: cancelled on purpose"
+    }
+   },
+   {
+    "call": "CancelRun",
+    "request": {
+     "runId": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+     "reason": "S77 baseline: cancelled on purpose"
+    }
+   },
+   {
+    "call": "CancelRun",
+    "request": {
+     "runId": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+     "reason": "S77 baseline: cancelled on purpose"
+    }
+   },
+   {
+    "call": "CancelRun",
+    "request": {
+     "runId": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+     "reason": "S77 baseline: cancelled on purpose"
+    }
+   },
+   {
+    "call": "CancelRun",
+    "request": {
+     "runId": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+     "reason": "S77 baseline: cancelled on purpose"
+    }
+   },
+   {
+    "call": "CancelRun",
+    "request": {
+     "runId": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+     "reason": "S77 baseline: cancelled on purpose"
+    }
+   },
+   {
+    "call": "CancelRun",
+    "request": {
+     "runId": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+     "reason": "S77 baseline: cancelled on purpose"
+    }
+   },
+   {
+    "call": "CancelRun",
+    "request": {
+     "runId": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+     "reason": "S77 baseline: cancelled on purpose"
+    }
+   },
+   {
+    "call": "CancelRun",
+    "request": {
+     "runId": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+     "reason": "S77 baseline: cancelled on purpose"
+    }
+   },
+   {
+    "call": "CancelRun",
+    "request": {
+     "runId": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+     "reason": "S77 baseline: cancelled on purpose"
+    }
+   },
+   {
+    "call": "CancelRun",
+    "request": {
+     "runId": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+     "reason": "S77 baseline: cancelled on purpose"
+    }
+   },
+   {
+    "call": "CancelRun",
+    "request": {
+     "runId": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+     "reason": "S77 baseline: cancelled on purpose"
+    }
+   }
+  ]
+ }
+}

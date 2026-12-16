@@ -1,0 +1,37 @@
+{
+ "rules": [
+  "B1.4",
+  "B2.4",
+  "B25.3"
+ ],
+ "calls": [
+  "all: Aura::from_env"
+ ],
+ "source": "contract",
+ "tls": {
+  "root_store": "empty"
+ },
+ "client": {
+  "env": {}
+ },
+ "do": {
+  "op": "start_run",
+  "start": {
+   "prompt": "What is the current time in UTC?"
+  }
+ },
+ "server": {},
+ "expect": {
+  "result": {
+   "error": {
+    "error": "ConfigError",
+    "case": "Build",
+    "cause": {
+     "error": "ClientBuildError",
+     "case": "Tls"
+    }
+   }
+  },
+  "calls": []
+ }
+}

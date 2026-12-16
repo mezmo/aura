@@ -1,0 +1,37 @@
+{
+ "rules": [
+  "B27.4"
+ ],
+ "calls": [
+  "slack-from-sdk: Aura::start_run"
+ ],
+ "source": "contract",
+ "do": {
+  "op": "start_run",
+  "start": {
+   "prompt": "And now?",
+   "session": {
+    "named": "thread-1"
+   },
+   "when_busy": "queue"
+  }
+ },
+ "server": {
+  "StartRun": [
+   {
+    "error": {
+     "code": "invalid_argument",
+     "type": "invalid_request_error"
+    }
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "error": {
+    "error": "StartError",
+    "case": "InvalidRequest"
+   }
+  }
+ }
+}

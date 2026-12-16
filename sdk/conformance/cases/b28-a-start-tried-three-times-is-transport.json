@@ -1,0 +1,90 @@
+{
+ "rules": [
+  "B28.3"
+ ],
+ "calls": [
+  "slack-from-sdk: Aura::start_and_reply"
+ ],
+ "source": "contract",
+ "clock": "paused",
+ "do": {
+  "op": "start_run",
+  "start": {
+   "prompt": "hi"
+  }
+ },
+ "server": {
+  "StartRun": [
+   {
+    "drop_connection": true
+   },
+   {
+    "drop_connection": true
+   },
+   {
+    "drop_connection": true
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "error": {
+    "error": "StartError",
+    "case": "Transport"
+   }
+  },
+  "calls": [
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "hi"
+      }
+     ]
+    },
+    "headers": {
+     "idempotency-key": {
+      "bind": "the start"
+     }
+    },
+    "at_ms": 0
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "hi"
+      }
+     ]
+    },
+    "headers": {
+     "idempotency-key": {
+      "bind": "the start"
+     }
+    },
+    "at_ms": 500
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "hi"
+      }
+     ]
+    },
+    "headers": {
+     "idempotency-key": {
+      "bind": "the start"
+     }
+    },
+    "at_ms": 1500
+   }
+  ]
+ }
+}

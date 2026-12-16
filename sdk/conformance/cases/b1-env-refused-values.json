@@ -1,0 +1,34 @@
+{
+ "rules": [
+  "B1.3",
+  "B2.1"
+ ],
+ "calls": [
+  "all: Aura::from_env"
+ ],
+ "source": "contract",
+ "client": {
+  "env": {
+   "AURA_URL": "localhost:8080"
+  }
+ },
+ "do": {
+  "op": "start_run",
+  "start": {
+   "prompt": "What is the current time in UTC?"
+  }
+ },
+ "server": {},
+ "expect": {
+  "result": {
+   "error": {
+    "error": "ConfigError",
+    "case": "Url",
+    "cause": {
+     "error": "UrlError",
+     "case": "NotAbsolute"
+    }
+   }
+  }
+ }
+}

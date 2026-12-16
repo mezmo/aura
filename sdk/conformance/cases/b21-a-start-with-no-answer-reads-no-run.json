@@ -1,0 +1,67 @@
+{
+ "rules": [
+  "B21.4"
+ ],
+ "calls": [
+  "slack-from-sdk: Aura::start_and_reply"
+ ],
+ "source": "contract",
+ "unanswered_connections": 3,
+ "do": [
+  {
+   "op": "start_and_reply",
+   "start": {
+    "prompt": "What is the current time in UTC?"
+   }
+  },
+  {
+   "op": "start_and_reply",
+   "start": {
+    "prompt": "What is the current time in UTC?"
+   }
+  }
+ ],
+ "server": {
+  "StartRun": [
+   {
+    "response": {}
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "start_unanswered": {
+     "printed": {
+      "contains": [],
+      "lacks": [
+       "a start's answer holds no run"
+      ]
+     }
+    }
+   },
+   {
+    "start_unanswered": {
+     "printed": {
+      "contains": [
+       "a start's answer holds no run"
+      ]
+     }
+    }
+   }
+  ],
+  "calls": [
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "What is the current time in UTC?"
+      }
+     ]
+    }
+   }
+  ]
+ }
+}

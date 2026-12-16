@@ -1,0 +1,783 @@
+{
+ "rules": [
+  "B12.1@follow",
+  "B12.2@follow"
+ ],
+ "calls": [
+  "terminal_chat: Run::events"
+ ],
+ "source": {
+  "recorded": [
+   "orchestrated-planned-events.sse"
+  ]
+ },
+ "do": {
+  "op": "follow",
+  "run": "01a26c28-119b-7c72-8769-753e987de72f"
+ },
+ "server": {
+  "FollowRun": [
+   {
+    "frames": [
+     {
+      "from": "orchestrated-planned-events.json"
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "items": [
+    {
+     "other": {
+      "type": "accepted",
+      "event": {
+       "sessionId": "cs_d063797932685f11b486876471ce9a5f",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-119b-7c72-8769-75419ff1c3bf",
+       "seq": "1",
+       "atUnixMs": "1797110895003",
+       "lifecycle": {
+        "type": "accepted",
+        "accepted": {
+         "agent": "mezmo-orchestrated",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         }
+        }
+       }
+      }
+     }
+    },
+    {
+     "other": {
+      "type": "started",
+      "event": {
+       "sessionId": "cs_d063797932685f11b486876471ce9a5f",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-119c-7c43-b900-f212ac9fb348",
+       "seq": "2",
+       "atUnixMs": "1797110895004",
+       "lifecycle": {
+        "type": "started",
+        "started": {
+         "agent": "mezmo-orchestrated",
+         "prompt": "Use your workers for this: have the time worker get the current UTC time, and have the pipeline worker count my pipelines. Then give me both in two short lines.",
+         "timeoutMs": "600000",
+         "liveness": {
+          "policy": "LIVENESS_POLICY_CONTINUE"
+         }
+        }
+       }
+      }
+     }
+    },
+    {
+     "other": {
+      "type": "session_info",
+      "event": {
+       "sessionId": "cs_d063797932685f11b486876471ce9a5f",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-119c-7c43-b900-f22da3f6256e",
+       "seq": "3",
+       "atUnixMs": "1797110895004",
+       "agent": {
+        "agentId": "coordinator",
+        "type": "session_info",
+        "sessionInfo": {
+         "model": "openai/gpt-6.1-terra",
+         "modelContextLimit": "1000000"
+        }
+       }
+      }
+     }
+    },
+    {
+     "other": {
+      "type": "mcp_status",
+      "event": {
+       "sessionId": "cs_d063797932685f11b486876471ce9a5f",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-1558-7082-9222-44f405e072ad",
+       "seq": "4",
+       "atUnixMs": "1797110895960",
+       "agent": {
+        "agentId": "coordinator",
+        "type": "mcp_status",
+        "mcpStatus": {
+         "servers": [
+          {
+           "serverName": "github",
+           "transport": "http_streamable",
+           "status": "connected",
+           "toolsCount": 49
+          },
+          {
+           "serverName": "mezmo_log_analysis",
+           "transport": "http_streamable",
+           "status": "connected",
+           "toolsCount": 56
+          }
+         ]
+        }
+       }
+      }
+     }
+    },
+    {
+     "other": {
+      "type": "usage_recorded",
+      "event": {
+       "sessionId": "cs_d063797932685f11b486876471ce9a5f",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-219f-7503-a3df-73690d38d820",
+       "seq": "5",
+       "atUnixMs": "1797110899103",
+       "agent": {
+        "agentId": "coordinator",
+        "type": "usage_recorded",
+        "usageRecorded": {
+         "usage": {
+          "promptTokens": "4607",
+          "completionTokens": "200",
+          "totalTokens": "4807"
+         }
+        }
+       }
+      }
+     }
+    },
+    {
+     "other": {
+      "type": "context_usage",
+      "event": {
+       "sessionId": "cs_d063797932685f11b486876471ce9a5f",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-21a0-7380-83de-03c010aed2a3",
+       "seq": "6",
+       "atUnixMs": "1797110899104",
+       "agent": {
+        "agentId": "main",
+        "type": "context_usage",
+        "parentAgentId": "coordinator",
+        "contextUsage": {
+         "contextTokens": "4607",
+         "responseTokens": "200",
+         "contextWindow": "1000000"
+        }
+       }
+      }
+     }
+    },
+    {
+     "other": {
+      "type": "plan_created",
+      "event": {
+       "sessionId": "cs_d063797932685f11b486876471ce9a5f",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-21a0-7380-83de-03d1231fa075",
+       "seq": "7",
+       "atUnixMs": "1797110899104",
+       "agent": {
+        "agentId": "coordinator",
+        "type": "plan_created",
+        "planCreated": {
+         "goal": "Get the current UTC time and count the user's pipelines, then report both in two short lines.",
+         "tasks": [
+          "Use get_current_time to obtain the current UTC time. The supplied reference time is 2026-12-12T21:28:15Z; report the tool's actual current time.",
+          "List the user's pipelines using the available pipeline tools, following pagination if applicable, and report the total count. If listing or counting is unavailable, state the specific limitation without guessing."
+         ],
+         "routingMode": "orchestrated",
+         "routingRationale": "Both the current time and the user's pipeline count require worker tool execution, and the tasks are independent.",
+         "planningResponse": "In parallel, the time worker will obtain the current UTC time and the pipeline worker will count the user's pipelines. Return the results in two short lines."
+        }
+       }
+      }
+     }
+    },
+    {
+     "other": {
+      "type": "task_started",
+      "event": {
+       "sessionId": "cs_d063797932685f11b486876471ce9a5f",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-21a1-7c01-a038-b5f5c1444685",
+       "seq": "8",
+       "atUnixMs": "1797110899105",
+       "agent": {
+        "agentId": "time",
+        "type": "task_started",
+        "parentAgentId": "coordinator",
+        "taskStarted": {
+         "description": "Use get_current_time to obtain the current UTC time. The supplied reference time is 2026-12-12T21:28:15Z; report the tool's actual current time.",
+         "orchestratorId": "b7595dc4-b8a4-4ba1-83ec-5f3927347d36"
+        }
+       }
+      }
+     }
+    },
+    {
+     "other": {
+      "type": "task_started",
+      "event": {
+       "sessionId": "cs_d063797932685f11b486876471ce9a5f",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-21a1-7c01-a038-b608ed27d7a3",
+       "seq": "9",
+       "atUnixMs": "1797110899105",
+       "agent": {
+        "agentId": "pipeline",
+        "type": "task_started",
+        "parentAgentId": "coordinator",
+        "taskStarted": {
+         "taskId": 1,
+         "description": "List the user's pipelines using the available pipeline tools, following pagination if applicable, and report the total count. If listing or counting is unavailable, state the specific limitation without guessing.",
+         "orchestratorId": "b7595dc4-b8a4-4ba1-83ec-5f3927347d36"
+        }
+       }
+      }
+     }
+    },
+    {
+     "tool_started": {
+      "agent": "pipeline",
+      "call": "task1_list_pipelines_0",
+      "tool": "list_pipelines"
+     }
+    },
+    {
+     "tool_finished": {
+      "agent": "pipeline",
+      "call": "task1_list_pipelines_0",
+      "tool": "list_pipelines",
+      "outcome": {
+       "succeeded": {
+        "result": "{\n  \"data\": [\n    {\n      \"config\": {},\n      \"created_at\": \"2025-05-28T14:59:06.288Z\",\n      \"deploy_type\": \"saas\",\n      \"deployed_revision_id\": \"fbfa155c-e29e-11f1-9e71-56a7f533cc14\",\n      \"deployment_groups\": [],\n      \"description\": null,\n      \"id\": \"4d34d452-3bd4-11f0-924c-1e8166807f89\",\n      \"loaded_revision_id\": \"fbfa155c-e29e-11f1-9e71-56a7f533cc14\",\n      \"name\": \"kind-pipeline\",\n      \"origin\": \"ui\",\n      \"partition_id\": \"gen0\",\n      \"processing_status\": \"enabled\",\n      \"published_at\": \"2026-11-17T15:53:08.524Z\",\n      \"published_revision_id\": \"fbfa155c-e29e-11f1-9e71-56a7f533cc14\",\n      \"updated_at\": \"2026-11-17T15:52:19.637Z\"\n    },\n    {\n      \"config\": {},\n      \"created_at\": \"2025-12-04T20:20:54.075Z\",\n      \"deploy_type\": \"saas\",\n      \"deployed_revision_id\": \"e103fca2-d14e-11f0-8bff-4e61210acec5\",\n      \"deployment_groups\": [],\n      \"description\": null,\n      \"id\": \"bc07dd74-d14e-11f0-9688-4e61210acec5\",\n      \"name\": \"Test Metrics\",\n      \"origin\": \"ui\",\n      \"partition_id\": \"gen0\",\n      \"processing_status\": \"disabled\",\n      \"published_at\": \"2025-12-04T20:21:56.122Z\",\n      \"published_revision_id\": \"e103fca2-d14e-11f0-8bff-4e61210acec5\",\n      \"updated_at\": \"2025-12-04T20:21:52.301Z\"\n    },\n    {\n      \"config\": {},\n      \"created_at\": \"2025-05-27T21:04:18.311Z\",\n      \"deploy_type\": \"saas\",\n      \"deployed_revision_id\": \"83d31506-345c-11f1-9853-4e61210acec5\",\n      \"deployment_groups\": [],\n      \"description\": null,\n      \"id\": \"2760781c-3b3e-11f0-9cf9-1e8166807f89\",\n      \"loaded_revision_id\": \"83d31506-345c-11f1-9853-4e61210acec5\",\n      \"name\": \"A New Hope\",\n      \"origin\": \"ui\",\n      \"partition_id\": \"gen0\",\n      \"processing_status\": \"enabled\",\n      \"published_at\": \"2026-04-09T21:38:57.841Z\",\n      \"published_revision_id\": \"83d31506-345c-11f1-9853-4e61210acec5\",\n      \"updated_at\": \"2026-04-09T21:38:51.931Z\"\n    },\n    {\n      \"config\": {},\n      \"created_at\": \"2025-07-07T18:04:03.973Z\",\n      \"deploy_type\": \"saas\",\n      \"deployed_revision_id\": \"c497d89e-5b5c-11f0-9358-1e8166807f89\",\n      \"deployment_groups\": null,\n      \"description\": null,\n      \"id\": \"c47737ba-5b5c-11f0-9358-1e8166807f89\",\n      \"name\": \"Log Analysis Source Data\",\n      \"origin\": \"system-primary-ingestion-pipeline\",\n      \"partition_id\": \"gen0\",\n      \"processing_status\": \"disabled\",\n      \"published_at\": \"2025-07-07T18:04:03.973Z\",\n      \"published_revision_id\": \"c497d89e-5b5c-11f0-9358-1e8166807f89\",\n      \"updated_at\": \"2025-07-07T18:04:03.973Z\"\n    },\n    {\n      \"config\": {},\n      \"created_at\": \"2025-07-07T03:30:23.189Z\",\n      \"deploy_type\": \"saas\",\n      \"deployed_revision_id\": \"c3ad944c-5b92-11f0-98e1-1e8166807f89\",\n      \"deployment_groups\": [],\n      \"description\": null,\n      \"id\": \"b73e4f2c-5ae2-11f0-b852-1e8166807f89\",\n      \"name\": \"Mezmo RS\",\n      \"origin\": \"ui\",\n      \"partition_id\": \"gen0\",\n      \"processing_status\": \"disabled\",\n      \"published_at\": \"2025-07-08T00:30:35.466Z\",\n      \"published_revision_id\": \"c3ad944c-5b92-11f0-98e1-1e8166807f89\",\n      \"updated_at\": \"2025-07-08T16:59:29.426Z\"\n    }\n  ]\n}\n\n[Tool output saved to artifact: task-1-pipeline-iter-1-list-pipelines-0-output.txt]"
+       }
+      },
+      "duration_ms": 100
+     }
+    },
+    {
+     "other": {
+      "type": "usage_recorded",
+      "event": {
+       "sessionId": "cs_d063797932685f11b486876471ce9a5f",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-2772-75e1-a872-43f1274b9053",
+       "seq": "12",
+       "atUnixMs": "1797110900594",
+       "agent": {
+        "agentId": "coordinator",
+        "type": "usage_recorded",
+        "usageRecorded": {
+         "usage": {
+          "promptTokens": "16892",
+          "completionTokens": "236",
+          "totalTokens": "17128"
+         }
+        }
+       }
+      }
+     }
+    },
+    {
+     "tool_started": {
+      "agent": "time",
+      "call": "task0_get_current_time_1",
+      "tool": "get_current_time"
+     }
+    },
+    {
+     "tool_finished": {
+      "agent": "time",
+      "call": "task0_get_current_time_1",
+      "tool": "get_current_time",
+      "outcome": {
+       "succeeded": {
+        "result": "{\n  \"now\": \"2026-12-12T21:28:20.866Z\",\n  \"one_day_ago\": \"2026-12-11T21:28:20.866Z\",\n  \"one_hour_ago\": \"2026-12-12T20:28:20.866Z\"\n}"
+       }
+      },
+      "duration_ms": 56
+     }
+    },
+    {
+     "other": {
+      "type": "usage_recorded",
+      "event": {
+       "sessionId": "cs_d063797932685f11b486876471ce9a5f",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-2843-76f0-acf7-0b1c8a82523a",
+       "seq": "15",
+       "atUnixMs": "1797110900803",
+       "agent": {
+        "agentId": "coordinator",
+        "type": "usage_recorded",
+        "usageRecorded": {
+         "usage": {
+          "promptTokens": "20990",
+          "completionTokens": "275",
+          "totalTokens": "21265"
+         }
+        }
+       }
+      }
+     }
+    },
+    {
+     "tool_started": {
+      "agent": "pipeline",
+      "call": "call_77dNpzURY5kii9U3b6FqYJwy",
+      "tool": "read_artifact"
+     }
+    },
+    {
+     "tool_finished": {
+      "agent": "pipeline",
+      "call": "call_77dNpzURY5kii9U3b6FqYJwy",
+      "tool": "read_artifact",
+      "outcome": {
+       "succeeded": {
+        "result": "{\"found\":true,\"filename\":\"task-1-pipeline-iter-1-list-pipelines-0-output.txt\",\"content\":\"{\\n  \\\"data\\\": [\\n    {\\n      \\\"config\\\": {},\\n      \\\"created_at\\\": \\\"2025-05-28T14:59:06.288Z\\\",\\n      \\\"deploy_type\\\": \\\"saas\\\",\\n      \\\"deployed_revision_id\\\": \\\"fbfa155c-e29e-11f1-9e71-56a7f533cc14\\\",\\n      \\\"deployment_groups\\\": [],\\n      \\\"description\\\": null,\\n      \\\"id\\\": \\\"4d34d452-3bd4-11f0-924c-1e8166807f89\\\",\\n      \\\"loaded_revision_id\\\": \\\"fbfa155c-e29e-11f1-9e71-56a7f533cc14\\\",\\n      \\\"name\\\": \\\"kind-pipeline\\\",\\n      \\\"origin\\\": \\\"ui\\\",\\n      \\\"partition_id\\\": \\\"gen0\\\",\\n      \\\"processing_status\\\": \\\"enabled\\\",\\n      \\\"published_at\\\": \\\"2026-11-17T15:53:08.524Z\\\",\\n      \\\"published_revision_id\\\": \\\"fbfa155c-e29e-11f1-9e71-56a7f533cc14\\\",\\n      \\\"updated_at\\\": \\\"2026-11-17T15:52:19.637Z\\\"\\n    },\\n    {\\n      \\\"config\\\": {},\\n      \\\"created_at\\\": \\\"2025-12-04T20:20:54.075Z\\\",\\n      \\\"deploy_type\\\": \\\"saas\\\",\\n      \\\"deployed_revision_id\\\": \\\"e103fca2-d14e-11f0-8bff-4e61210acec5\\\",\\n      \\\"deployment_groups\\\": [],\\n      \\\"description\\\": null,\\n      \\\"id\\\": \\\"bc07dd74-d14e-11f0-9688-4e61210acec5\\\",\\n      \\\"name\\\": \\\"Test Metrics\\\",\\n      \\\"origin\\\": \\\"ui\\\",\\n      \\\"partition_id\\\": \\\"gen0\\\",\\n      \\\"processing_status\\\": \\\"disabled\\\",\\n      \\\"published_at\\\": \\\"2025-12-04T20:21:56.122Z\\\",\\n      \\\"published_revision_id\\\": \\\"e103fca2-d14e-11f0-8bff-4e61210acec5\\\",\\n      \\\"updated_at\\\": \\\"2025-12-04T20:21:52.301Z\\\"\\n    },\\n    {\\n      \\\"config\\\": {},\\n      \\\"created_at\\\": \\\"2025-05-27T21:04:18.311Z\\\",\\n      \\\"deploy_type\\\": \\\"saas\\\",\\n      \\\"deployed_revision_id\\\": \\\"83d31506-345c-11f1-9853-4e61210acec5\\\",\\n      \\\"deployment_groups\\\": [],\\n      \\\"description\\\": null,\\n      \\\"id\\\": \\\"2760781c-3b3e-11f0-9cf9-1e8166807f89\\\",\\n      \\\"loaded_revision_id\\\": \\\"83d31506-345c-11f1-9853-4e61210acec5\\\",\\n      \\\"name\\\": \\\"A New Hope\\\",\\n      \\\"origin\\\": \\\"ui\\\",\\n      \\\"partition_id\\\": \\\"gen0\\\",\\n      \\\"processing_status\\\": \\\"enabled\\\",\\n      \\\"published_at\\\": \\\"2026-04-09T21:38:57.841Z\\\",\\n      \\\"published_revision_id\\\": \\\"83d31506-345c-11f1-9853-4e61210acec5\\\",\\n      \\\"updated_at\\\": \\\"2026-04-09T21:38:51.931Z\\\"\\n    },\\n    {\\n      \\\"config\\\": {},\\n      \\\"created_at\\\": \\\"2025-07-07T18:04:03.973Z\\\",\\n      \\\"deploy_type\\\": \\\"saas\\\",\\n      \\\"deployed_revision_id\\\": \\\"c497d89e-5b5c-11f0-9358-1e8166807f89\\\",\\n      \\\"deployment_groups\\\": null,\\n      \\\"description\\\": null,\\n      \\\"id\\\": \\\"c47737ba-5b5c-11f0-9358-1e8166807f89\\\",\\n      \\\"name\\\": \\\"Log Analysis Source Data\\\",\\n      \\\"origin\\\": \\\"system-primary-ingestion-pipeline\\\",\\n      \\\"partition_id\\\": \\\"gen0\\\",\\n      \\\"processing_status\\\": \\\"disabled\\\",\\n      \\\"published_at\\\": \\\"2025-07-07T18:04:03.973Z\\\",\\n      \\\"published_revision_id\\\": \\\"c497d89e-5b5c-11f0-9358-1e8166807f89\\\",\\n      \\\"updated_at\\\": \\\"2025-07-07T18:04:03.973Z\\\"\\n    },\\n    {\\n      \\\"config\\\": {},\\n      \\\"created_at\\\": \\\"2025-07-07T03:30:23.189Z\\\",\\n      \\\"deploy_type\\\": \\\"saas\\\",\\n      \\\"deployed_revision_id\\\": \\\"c3ad944c-5b92-11f0-98e1-1e8166807f89\\\",\\n      \\\"deployment_groups\\\": [],\\n      \\\"description\\\": null,\\n      \\\"id\\\": \\\"b73e4f2c-5ae2-11f0-b852-1e8166807f89\\\",\\n      \\\"name\\\": \\\"Mezmo RS\\\",\\n      \\\"origin\\\": \\\"ui\\\",\\n      \\\"partition_id\\\": \\\"gen0\\\",\\n      \\\"processing_status\\\": \\\"disabled\\\",\\n      \\\"published_at\\\": \\\"2025-07-08T00:30:35.466Z\\\",\\n      \\\"published_revision_id\\\": \\\"c3ad944c-5b92-11f0-98e1-1e8166807f89\\\",\\n      \\\"updated_at\\\": \\\"2025-07-08T16:59:29.426Z\\\"\\n    }\\n  ]\\n}\"}"
+       }
+      },
+      "duration_ms": 15
+     }
+    },
+    {
+     "other": {
+      "type": "usage_recorded",
+      "event": {
+       "sessionId": "cs_d063797932685f11b486876471ce9a5f",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-2c3d-7431-88a2-d968318c6c34",
+       "seq": "18",
+       "atUnixMs": "1797110901821",
+       "agent": {
+        "agentId": "coordinator",
+        "type": "usage_recorded",
+        "usageRecorded": {
+         "usage": {
+          "promptTokens": "34645",
+          "completionTokens": "308",
+          "totalTokens": "34953"
+         }
+        }
+       }
+      }
+     }
+    },
+    {
+     "tool_started": {
+      "agent": "time",
+      "call": "task0_relative_time_to_time_range_2",
+      "tool": "relative_time_to_time_range"
+     }
+    },
+    {
+     "tool_finished": {
+      "agent": "time",
+      "call": "task0_relative_time_to_time_range_2",
+      "tool": "relative_time_to_time_range",
+      "outcome": {
+       "succeeded": {
+        "result": "{\n  \"from_ms\": 1797110897781,\n  \"to_ms\": 1797110902781\n}"
+       }
+      },
+      "duration_ms": 57
+     }
+    },
+    {
+     "other": {
+      "type": "usage_recorded",
+      "event": {
+       "sessionId": "cs_d063797932685f11b486876471ce9a5f",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-2fbc-7631-b6a4-a299bcdc7384",
+       "seq": "21",
+       "atUnixMs": "1797110902716",
+       "agent": {
+        "agentId": "coordinator",
+        "type": "usage_recorded",
+        "usageRecorded": {
+         "usage": {
+          "promptTokens": "38870",
+          "completionTokens": "362",
+          "totalTokens": "39232"
+         }
+        }
+       }
+      }
+     }
+    },
+    {
+     "tool_started": {
+      "agent": "pipeline",
+      "call": "call_2EXa49ENJIQXb4bOnl4jIrcA",
+      "tool": "submit_result"
+     }
+    },
+    {
+     "tool_finished": {
+      "agent": "pipeline",
+      "call": "call_2EXa49ENJIQXb4bOnl4jIrcA",
+      "tool": "submit_result",
+      "outcome": {
+       "succeeded": {
+        "result": "{\"status\":\"Result submitted.\"}"
+       }
+      },
+      "duration_ms": 0
+     }
+    },
+    {
+     "other": {
+      "type": "usage_recorded",
+      "event": {
+       "sessionId": "cs_d063797932685f11b486876471ce9a5f",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-3a82-7393-9655-5e08cccaf5cf",
+       "seq": "24",
+       "atUnixMs": "1797110905474",
+       "agent": {
+        "agentId": "coordinator",
+        "type": "usage_recorded",
+        "usageRecorded": {
+         "usage": {
+          "promptTokens": "53892",
+          "completionTokens": "596",
+          "totalTokens": "54488"
+         }
+        }
+       }
+      }
+     }
+    },
+    {
+     "other": {
+      "type": "scratchpad_usage",
+      "event": {
+       "sessionId": "cs_d063797932685f11b486876471ce9a5f",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-3a83-72e1-bc24-1bbb8c2d7fcd",
+       "seq": "25",
+       "atUnixMs": "1797110905475",
+       "agent": {
+        "agentId": "pipeline",
+        "type": "scratchpad_usage",
+        "parentAgentId": "coordinator",
+        "scratchpadUsage": {
+         "tokensExtracted": "1195"
+        }
+       }
+      }
+     }
+    },
+    {
+     "other": {
+      "type": "context_usage",
+      "event": {
+       "sessionId": "cs_d063797932685f11b486876471ce9a5f",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-3a84-7e81-83e5-e90ef0e0c0c8",
+       "seq": "26",
+       "atUnixMs": "1797110905476",
+       "agent": {
+        "agentId": "pipeline",
+        "type": "context_usage",
+        "parentAgentId": "coordinator",
+        "contextUsage": {
+         "contextTokens": "15022",
+         "responseTokens": "234",
+         "contextWindow": "1000000"
+        }
+       }
+      }
+     }
+    },
+    {
+     "other": {
+      "type": "task_completed",
+      "event": {
+       "sessionId": "cs_d063797932685f11b486876471ce9a5f",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-3a85-75b0-8159-a3ba55a8be4e",
+       "seq": "27",
+       "atUnixMs": "1797110905477",
+       "agent": {
+        "agentId": "pipeline",
+        "type": "task_completed",
+        "parentAgentId": "coordinator",
+        "taskCompleted": {
+         "taskId": 1,
+         "durationMs": "6345",
+         "orchestratorId": "b7595dc4-b8a4-4ba1-83ec-5f3927347d36",
+         "outcome": "success",
+         "result": "Total returned: 5 pipelines. 1. kind-pipeline — enabled — 4d34d452-3bd4-11f0-924c-1e8166807f89. 2. Test Metrics — disabled — bc07dd74-d14e-11f0-9688-4e61210acec5. 3. A New Hope — enabled — 2760781c-3b3e-11f0-9cf9-1e8166807f89. 4. Log Analysis Source Data — disabled, system-origin — c47737ba-5b5c-11f0-9358-1e8166807f89. 5. Mezmo RS — disabled — b73e4f2c-5ae2-11f0-b852-1e8166807f89. The response contained no pagination metadata and the listing tool exposes no pagination parameters."
+        }
+       }
+      }
+     }
+    },
+    {
+     "tool_started": {
+      "agent": "time",
+      "call": "call_jdJxhRQ7QCHQPbPiXqnJT3Wr",
+      "tool": "submit_result"
+     }
+    },
+    {
+     "tool_finished": {
+      "agent": "time",
+      "call": "call_jdJxhRQ7QCHQPbPiXqnJT3Wr",
+      "tool": "submit_result",
+      "outcome": {
+       "succeeded": {
+        "result": "{\"status\":\"Result submitted.\"}"
+       }
+      },
+      "duration_ms": 0
+     }
+    },
+    {
+     "other": {
+      "type": "usage_recorded",
+      "event": {
+       "sessionId": "cs_d063797932685f11b486876471ce9a5f",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-3b9c-7fc0-8b0d-fb5f9fc08663",
+       "seq": "30",
+       "atUnixMs": "1797110905756",
+       "agent": {
+        "agentId": "coordinator",
+        "type": "usage_recorded",
+        "usageRecorded": {
+         "usage": {
+          "promptTokens": "58214",
+          "completionTokens": "714",
+          "totalTokens": "58928"
+         }
+        }
+       }
+      }
+     }
+    },
+    {
+     "other": {
+      "type": "context_usage",
+      "event": {
+       "sessionId": "cs_d063797932685f11b486876471ce9a5f",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-3b9d-7782-b93b-80d6918bb680",
+       "seq": "31",
+       "atUnixMs": "1797110905757",
+       "agent": {
+        "agentId": "time",
+        "type": "context_usage",
+        "parentAgentId": "coordinator",
+        "contextUsage": {
+         "contextTokens": "4322",
+         "responseTokens": "118",
+         "contextWindow": "1000000"
+        }
+       }
+      }
+     }
+    },
+    {
+     "other": {
+      "type": "task_completed",
+      "event": {
+       "sessionId": "cs_d063797932685f11b486876471ce9a5f",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-3b9e-70d2-898a-1fc0768f361d",
+       "seq": "32",
+       "atUnixMs": "1797110905758",
+       "agent": {
+        "agentId": "time",
+        "type": "task_completed",
+        "parentAgentId": "coordinator",
+        "taskCompleted": {
+         "durationMs": "6653",
+         "orchestratorId": "b7595dc4-b8a4-4ba1-83ec-5f3927347d36",
+         "outcome": "success",
+         "result": "The get_current_time tool reported 2026-12-12T21:28:20.866Z UTC, corresponding to Unix timestamp 1797110900866 milliseconds. This is a single time point, not a time window; it is 5.866 seconds later than the supplied reference time."
+        }
+       }
+      }
+     }
+    },
+    {
+     "other": {
+      "type": "synthesizing",
+      "event": {
+       "sessionId": "cs_d063797932685f11b486876471ce9a5f",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-3bb6-7062-a18c-70d1b03aab94",
+       "seq": "33",
+       "atUnixMs": "1797110905782",
+       "agent": {
+        "agentId": "coordinator",
+        "type": "synthesizing",
+        "synthesizing": {
+         "iteration": 1
+        }
+       }
+      }
+     }
+    },
+    {
+     "other": {
+      "type": "usage_recorded",
+      "event": {
+       "sessionId": "cs_d063797932685f11b486876471ce9a5f",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-4132-7a01-a518-73347d995450",
+       "seq": "34",
+       "atUnixMs": "1797110907186",
+       "agent": {
+        "agentId": "coordinator",
+        "type": "usage_recorded",
+        "usageRecorded": {
+         "usage": {
+          "promptTokens": "63917",
+          "completionTokens": "771",
+          "totalTokens": "64688"
+         }
+        }
+       }
+      }
+     }
+    },
+    {
+     "other": {
+      "type": "direct_answer",
+      "event": {
+       "sessionId": "cs_d063797932685f11b486876471ce9a5f",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-4134-7dc2-945f-45cf3459eccf",
+       "seq": "35",
+       "atUnixMs": "1797110907188",
+       "agent": {
+        "agentId": "coordinator",
+        "type": "direct_answer",
+        "directAnswer": {
+         "response": "UTC time: 2026-12-12 21:28:20.866 UTC\nPipelines: 5",
+         "routingRationale": "Both worker results are available and answer the request."
+        }
+       }
+      }
+     }
+    },
+    {
+     "other": {
+      "type": "iteration_complete",
+      "event": {
+       "sessionId": "cs_d063797932685f11b486876471ce9a5f",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-4138-7ea0-b78d-23b8322da1ab",
+       "seq": "36",
+       "atUnixMs": "1797110907192",
+       "agent": {
+        "agentId": "coordinator",
+        "type": "iteration_complete",
+        "iterationComplete": {
+         "iteration": 1,
+         "timings": {
+          "planningMs": "3111",
+          "executionMs": "6655",
+          "taskComputeMs": "12998",
+          "toolMs": "213"
+         }
+        }
+       }
+      }
+     }
+    },
+    {
+     "text": {
+      "agent": "coordinator",
+      "text": "UTC time: 2026-12-12 21:28:20.866 UTC\nPipelines: 5"
+     }
+    },
+    {
+     "other": {
+      "type": "completed",
+      "event": {
+       "sessionId": "cs_d063797932685f11b486876471ce9a5f",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-413a-7c83-91cc-46e72d19ab8d",
+       "seq": "38",
+       "atUnixMs": "1797110907194",
+       "agent": {
+        "agentId": "coordinator",
+        "type": "completed",
+        "completed": {
+         "content": "UTC time: 2026-12-12 21:28:20.866 UTC\nPipelines: 5",
+         "usage": {
+          "promptTokens": "63917",
+          "completionTokens": "771",
+          "totalTokens": "64688"
+         }
+        }
+       }
+      }
+     }
+    },
+    {
+     "other": {
+      "type": "usage",
+      "event": {
+       "sessionId": "cs_d063797932685f11b486876471ce9a5f",
+       "runId": "01a26c28-119b-7c72-8769-753e987de72f",
+       "id": "01a26c28-413a-7c83-91cc-46fdcc1073c3",
+       "seq": "39",
+       "atUnixMs": "1797110907194",
+       "agent": {
+        "agentId": "coordinator",
+        "type": "usage",
+        "usage": {
+         "usage": {
+          "promptTokens": "63917",
+          "completionTokens": "771",
+          "totalTokens": "64688"
+         },
+         "cacheReadInputTokens": "58807",
+         "cacheCreationInputTokens": "0"
+        }
+       }
+      }
+     }
+    },
+    {
+     "ended": {
+      "finished": {
+       "usage": {
+        "prompt": 63917,
+        "completion": 771,
+        "total": 64688
+       }
+      }
+     }
+    }
+   ],
+   "end": "ended",
+   "resume_point": {
+    "run": "01a26c28-119b-7c72-8769-753e987de72f",
+    "after": {
+     "id": "01a26c28-413a-7c83-91cc-470a0b80346e",
+     "seq": 40
+    }
+   }
+  },
+  "calls": [
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c28-119b-7c72-8769-753e987de72f"
+    }
+   }
+  ]
+ }
+}

@@ -1,0 +1,93 @@
+{
+ "rules": [
+  "B15.1",
+  "B15.2"
+ ],
+ "calls": [
+  "terminal_chat: Run::cancel",
+  "watcher: Aura::cancel_run"
+ ],
+ "source": {
+  "recorded": [
+   "cancelled-cancel.http",
+   "cancelled-cancel-again.http"
+  ]
+ },
+ "do": [
+  {
+   "op": "cancel",
+   "run": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+   "reason": "S77 baseline: cancelled on purpose"
+  },
+  {
+   "op": "cancel",
+   "run": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+   "reason": "S77 baseline: cancelled on purpose"
+  }
+ ],
+ "server": {
+  "CancelRun": [
+   {
+    "response_from": "cancelled-cancel.json"
+   },
+   {
+    "response_from": "cancelled-cancel-again.json"
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "ok": {
+     "stopping": {
+      "id": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+      "session": "cs_0714d7b6ccce574fa4cde0d8a17b7c1c",
+      "agent": "mezmo-single",
+      "status": "stopping",
+      "labels": {},
+      "usage": {
+       "prompt": 28560,
+       "completion": 14,
+       "total": 28574
+      }
+     }
+    }
+   },
+   {
+    "ok": {
+     "already_ended": {
+      "id": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+      "session": "cs_0714d7b6ccce574fa4cde0d8a17b7c1c",
+      "agent": "mezmo-single",
+      "status": "cancelled",
+      "labels": {},
+      "usage": {
+       "prompt": 58442,
+       "completion": 223,
+       "total": 58665
+      }
+     }
+    }
+   }
+  ],
+  "calls": [
+   {
+    "call": "CancelRun",
+    "request": {
+     "runId": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+     "reason": "S77 baseline: cancelled on purpose"
+    },
+    "headers": {
+     "x-aura-contract-version": "4"
+    }
+   },
+   {
+    "call": "CancelRun",
+    "request": {
+     "runId": "01a26c27-7cae-7e42-9080-4fcc2bfc3b6f",
+     "reason": "S77 baseline: cancelled on purpose"
+    }
+   }
+  ]
+ }
+}

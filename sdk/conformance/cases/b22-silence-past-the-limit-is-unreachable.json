@@ -1,0 +1,142 @@
+{
+ "rules": [
+  "B22.2",
+  "B22.3",
+  "B22.6"
+ ],
+ "calls": [
+  "slack-from-sdk: Aura::start_and_reply"
+ ],
+ "source": {
+  "recorded": [
+   "finished-start.http",
+   "finished-events.sse"
+  ]
+ },
+ "clock": "paused",
+ "do": [
+  {
+   "op": "start_and_reply",
+   "start": {
+    "prompt": "What is the current time in UTC?"
+   }
+  },
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "What is the current time in UTC?"
+   }
+  }
+ ],
+ "server": {
+  "StartRun": [
+   {
+    "response_from": "finished-start.json"
+   },
+   {
+    "response_from": "finished-start.json"
+   }
+  ],
+  "FollowRun": [
+   {
+    "frames": [
+     {
+      "heartbeat": {}
+     },
+     {
+      "from": "finished-events.json",
+      "last": 4
+     }
+    ],
+    "end": "hold"
+   },
+   {
+    "open": "hold"
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "reply_unread": {
+     "run": {
+      "id": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+      "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+      "agent": "mezmo-single",
+      "status": "preparing",
+      "labels": {},
+      "usage": {
+       "prompt": 0,
+       "completion": 0,
+       "total": 0
+      }
+     },
+     "error": {
+      "error": "ReplyError",
+      "case": "Unreachable"
+     }
+    }
+   },
+   {
+    "ok": {
+     "started": {
+      "id": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+      "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+      "agent": "mezmo-single",
+      "status": "preparing",
+      "labels": {},
+      "usage": {
+       "prompt": 0,
+       "completion": 0,
+       "total": 0
+      }
+     }
+    }
+   }
+  ],
+  "calls": [
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "What is the current time in UTC?"
+      }
+     ]
+    },
+    "at_ms": 0
+   },
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+    },
+    "at_ms": 0
+   },
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "after": {
+      "id": "01a26c27-73d6-7be0-b285-526cc5ba9d44",
+      "seq": "5"
+     }
+    },
+    "at_ms": 46000
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "What is the current time in UTC?"
+      }
+     ]
+    },
+    "at_ms": 60000
+   }
+  ]
+ }
+}

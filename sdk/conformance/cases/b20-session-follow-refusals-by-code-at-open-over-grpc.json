@@ -1,0 +1,205 @@
+{
+ "rules": [
+  "B20.8"
+ ],
+ "calls": [
+  "terminal_chat: Aura::follow_session"
+ ],
+ "source": "contract",
+ "client": {
+  "builder": {
+   "protocol": "grpc"
+  }
+ },
+ "do": [
+  {
+   "op": "follow_session",
+   "session": "cs_17da359a8f64504a9a8460d7dd8b6450"
+  },
+  {
+   "op": "follow_session",
+   "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+   "claim": "0191e8c0-2222-5000-8000-00000000beef"
+  },
+  {
+   "op": "follow_session",
+   "session": "cs_17da359a8f64504a9a8460d7dd8b6450"
+  },
+  {
+   "op": "follow_session",
+   "session": "cs_17da359a8f64504a9a8460d7dd8b6450"
+  },
+  {
+   "op": "follow_session",
+   "session": "cs_17da359a8f64504a9a8460d7dd8b6450"
+  }
+ ],
+ "server": {
+  "FollowSession": [
+   {
+    "refuse": {
+     "code": "not_found"
+    }
+   },
+   {
+    "refuse": {
+     "code": "failed_precondition"
+    }
+   },
+   {
+    "refuse": {
+     "code": "invalid_argument"
+    }
+   },
+   {
+    "refuse": {
+     "code": "internal"
+    }
+   },
+   {
+    "refuse": {
+     "code": "unimplemented"
+    }
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "items": [
+     {
+      "error": {
+       "error": "SessionStreamError",
+       "case": "SessionNotFound"
+      }
+     }
+    ],
+    "end": "ended",
+    "position": null,
+    "claim_token": null
+   },
+   {
+    "items": [
+     {
+      "error": {
+       "error": "SessionStreamError",
+       "case": "SessionClaimed"
+      }
+     }
+    ],
+    "end": "ended",
+    "position": null,
+    "claim_token": null
+   },
+   {
+    "items": [
+     {
+      "error": {
+       "error": "SessionStreamError",
+       "case": "Refused",
+       "printed": {
+        "contains": [],
+        "lacks": [
+         "refused by the conformance case"
+        ]
+       }
+      }
+     }
+    ],
+    "end": "ended",
+    "position": null,
+    "claim_token": null
+   },
+   {
+    "items": [
+     {
+      "error": {
+       "error": "SessionStreamError",
+       "case": "Internal",
+       "printed": {
+        "contains": [
+         "internal"
+        ],
+        "lacks": [
+         "refused by the conformance case"
+        ]
+       }
+      }
+     }
+    ],
+    "end": "ended",
+    "position": null,
+    "claim_token": null
+   },
+   {
+    "items": [
+     {
+      "error": {
+       "error": "SessionStreamError",
+       "case": "Internal",
+       "printed": {
+        "contains": [
+         "unimplemented"
+        ],
+        "lacks": [
+         "refused by the conformance case"
+        ]
+       }
+      }
+     }
+    ],
+    "end": "ended",
+    "position": null,
+    "claim_token": null
+   }
+  ],
+  "calls": [
+   {
+    "call": "FollowSession",
+    "request": {
+     "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450"
+    },
+    "headers": {
+     "x-aura-claim-token": null
+    }
+   },
+   {
+    "call": "FollowSession",
+    "request": {
+     "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+     "claim": true
+    },
+    "headers": {
+     "x-aura-claim-token": "0191e8c0-2222-5000-8000-00000000beef"
+    }
+   },
+   {
+    "call": "FollowSession",
+    "request": {
+     "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450"
+    },
+    "headers": {
+     "x-aura-claim-token": null
+    }
+   },
+   {
+    "call": "FollowSession",
+    "request": {
+     "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450"
+    },
+    "headers": {
+     "x-aura-claim-token": null
+    }
+   },
+   {
+    "call": "FollowSession",
+    "request": {
+     "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450"
+    },
+    "headers": {
+     "x-aura-claim-token": null
+    }
+   }
+  ]
+ }
+}

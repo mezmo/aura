@@ -1,0 +1,246 @@
+{
+ "rules": [
+  "B40.6"
+ ],
+ "calls": [
+  "watcher: Aura::watch_runtime"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "watch_runtime",
+   "take": 1
+  },
+  {
+   "op": "watch_runtime",
+   "take": 1
+  },
+  {
+   "op": "watch_runtime",
+   "take": 1
+  },
+  {
+   "op": "watch_runtime",
+   "take": 1
+  },
+  {
+   "op": "watch_runtime",
+   "take": 1
+  },
+  {
+   "op": "watch_runtime",
+   "take": 1
+  },
+  {
+   "op": "watch_runtime",
+   "take": 1
+  }
+ ],
+ "server": {
+  "WatchRuntime": [
+   {
+    "frames": [
+     {
+      "event": {
+       "type": "start_refused",
+       "startRefused": {
+        "ingress": "runtime_service",
+        "reason": "session_busy",
+        "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+        "agent": "solo"
+       }
+      }
+     }
+    ],
+    "end": "hold"
+   },
+   {
+    "frames": [
+     {
+      "event": {
+       "type": "start_refused",
+       "startRefused": {
+        "ingress": "runtime_service",
+        "reason": "session_busy",
+        "status": 1000,
+        "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+        "agent": "solo"
+       }
+      }
+     }
+    ],
+    "end": "hold"
+   },
+   {
+    "frames": [
+     {
+      "event": {
+       "type": "session_journal_stalled",
+       "sessionJournalStalled": {
+        "sessionId": "s1",
+        "eventId": "01a26c27-7bfd-7ae2-a1f7-5034f1d1ce85",
+        "attempt": 5,
+        "refusalClass": "request",
+        "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+        "eventType": "observer_detached"
+       }
+      }
+     }
+    ],
+    "end": "hold"
+   },
+   {
+    "frames": [
+     {
+      "event": {
+       "type": "session_journal_stalled",
+       "sessionJournalStalled": {
+        "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+        "eventId": "01a26c27-7bfd-7ae2-a1f7-5034f1d1ce85",
+        "attempt": 5,
+        "refusalClass": "request",
+        "runId": " ",
+        "eventType": "observer_detached"
+       }
+      }
+     }
+    ],
+    "end": "hold"
+   },
+   {
+    "frames": [
+     {
+      "event": {
+       "type": "session_journal_stalled",
+       "sessionJournalStalled": {
+        "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+        "eventId": " ",
+        "attempt": 5,
+        "refusalClass": "request",
+        "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+        "eventType": "observer_detached"
+       }
+      }
+     }
+    ],
+    "end": "hold"
+   },
+   {
+    "frames": [
+     {
+      "event": {
+       "type": "session_journal_stalled",
+       "sessionJournalStalled": {
+        "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+        "eventId": "01a26c27-7bfd-7ae2-a1f7-5034f1d1ce85",
+        "attempt": 5,
+        "refusalClass": "request",
+        "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+        "eventType": "Observer Detached"
+       }
+      }
+     }
+    ],
+    "end": "hold"
+   },
+   {
+    "frames": [
+     {
+      "event": {
+       "type": "start_refused",
+       "startRefused": {
+        "ingress": "runtime_service",
+        "reason": "session_busy",
+        "status": 409,
+        "sessionId": "cl_1234",
+        "agent": "solo"
+       }
+      }
+     }
+    ],
+    "end": "hold"
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "items": [
+     {
+      "error": {
+       "error": "RuntimeWatchError",
+       "case": "Transport"
+      }
+     }
+    ],
+    "end": "taken"
+   },
+   {
+    "items": [
+     {
+      "error": {
+       "error": "RuntimeWatchError",
+       "case": "Transport"
+      }
+     }
+    ],
+    "end": "taken"
+   },
+   {
+    "items": [
+     {
+      "error": {
+       "error": "RuntimeWatchError",
+       "case": "Transport"
+      }
+     }
+    ],
+    "end": "taken"
+   },
+   {
+    "items": [
+     {
+      "error": {
+       "error": "RuntimeWatchError",
+       "case": "Transport"
+      }
+     }
+    ],
+    "end": "taken"
+   },
+   {
+    "items": [
+     {
+      "error": {
+       "error": "RuntimeWatchError",
+       "case": "Transport"
+      }
+     }
+    ],
+    "end": "taken"
+   },
+   {
+    "items": [
+     {
+      "error": {
+       "error": "RuntimeWatchError",
+       "case": "Transport"
+      }
+     }
+    ],
+    "end": "taken"
+   },
+   {
+    "items": [
+     {
+      "error": {
+       "error": "RuntimeWatchError",
+       "case": "Transport"
+      }
+     }
+    ],
+    "end": "taken"
+   }
+  ]
+ }
+}

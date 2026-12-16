@@ -1,0 +1,294 @@
+{
+ "rules": [
+  "B33.1@follow",
+  "B33.1@run-watch"
+ ],
+ "calls": [
+  "terminal_chat: Run::events",
+  "watcher: Aura::watch_runs"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "follow",
+   "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+   "take": 4
+  },
+  {
+   "op": "watch_runs",
+   "include": [
+    "approval_pending"
+   ],
+   "take": 2
+  }
+ ],
+ "server": {
+  "FollowRun": [
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000001",
+       "seq": "1",
+       "atUnixMs": "1797110851350",
+       "agent": {
+        "agentId": "main",
+        "type": "approval_requested",
+        "approvalRequested": {
+         "decisionId": "7b0e3c52-2f7d-4c55-9c39-4a3c2f8e1d01",
+         "toolName": "delete_pod",
+         "toolNamespace": "kubernetes"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000002",
+       "seq": "2",
+       "atUnixMs": "1797110851351",
+       "agent": {
+        "agentId": "main",
+        "type": "approval_pending",
+        "approvalPending": {
+         "decisionId": "7b0e3c52-2f7d-4c55-9c39-4a3c2f8e1d01",
+         "toolName": "delete_pod",
+         "toolNamespace": "kubernetes",
+         "arguments": {
+          "name": "checkout-7d9f",
+          "namespace": "shop"
+         },
+         "expiresAt": "2026-12-14T18:01:00Z"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000003",
+       "seq": "3",
+       "atUnixMs": "1797110851352",
+       "agent": {
+        "agentId": "main",
+        "type": "approval_completed",
+        "approvalCompleted": {
+         "decisionId": "7b0e3c52-2f7d-4c55-9c39-4a3c2f8e1d01",
+         "durationMs": "5300"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000004",
+       "seq": "4",
+       "atUnixMs": "1797110851353",
+       "agent": {
+        "agentId": "main",
+        "type": "approval_pending",
+        "approvalPending": {
+         "decisionId": "7b0e3c52-2f7d-4c55-9c39-4a3c2f8e1d02",
+         "toolName": "restart",
+         "expiresAt": "2026-12-14T18:02:00Z"
+        }
+       }
+      }
+     }
+    ],
+    "end": "hold"
+   }
+  ],
+  "WatchRuns": [
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000002",
+       "seq": "2",
+       "atUnixMs": "1797110851351",
+       "agent": {
+        "agentId": "main",
+        "type": "approval_pending",
+        "approvalPending": {
+         "decisionId": "7b0e3c52-2f7d-4c55-9c39-4a3c2f8e1d01",
+         "toolName": "delete_pod",
+         "toolNamespace": "kubernetes",
+         "arguments": {
+          "name": "checkout-7d9f",
+          "namespace": "shop"
+         },
+         "expiresAt": "2026-12-14T18:01:00Z"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000004",
+       "seq": "4",
+       "atUnixMs": "1797110851353",
+       "agent": {
+        "agentId": "main",
+        "type": "approval_pending",
+        "approvalPending": {
+         "decisionId": "7b0e3c52-2f7d-4c55-9c39-4a3c2f8e1d02",
+         "toolName": "restart",
+         "expiresAt": "2026-12-14T18:02:00Z"
+        }
+       }
+      }
+     }
+    ],
+    "end": "hold"
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "items": [
+     {
+      "other": {
+       "type": "approval_requested",
+       "event": {
+        "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+        "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+        "id": "01a26c27-0000-7000-8000-000000000001",
+        "seq": "1",
+        "atUnixMs": "1797110851350",
+        "agent": {
+         "agentId": "main",
+         "type": "approval_requested",
+         "approvalRequested": {
+          "decisionId": "7b0e3c52-2f7d-4c55-9c39-4a3c2f8e1d01",
+          "toolName": "delete_pod",
+          "toolNamespace": "kubernetes"
+         }
+        }
+       }
+      }
+     },
+     {
+      "approval_pending": {
+       "agent": "main",
+       "decision": "7b0e3c52-2f7d-4c55-9c39-4a3c2f8e1d01",
+       "tool": "delete_pod",
+       "mcp_server": "kubernetes",
+       "arguments": {
+        "name": "checkout-7d9f",
+        "namespace": "shop"
+       },
+       "expires_at": "2026-12-14T18:01:00Z"
+      }
+     },
+     {
+      "other": {
+       "type": "approval_completed",
+       "event": {
+        "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+        "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+        "id": "01a26c27-0000-7000-8000-000000000003",
+        "seq": "3",
+        "atUnixMs": "1797110851352",
+        "agent": {
+         "agentId": "main",
+         "type": "approval_completed",
+         "approvalCompleted": {
+          "decisionId": "7b0e3c52-2f7d-4c55-9c39-4a3c2f8e1d01",
+          "durationMs": "5300"
+         }
+        }
+       }
+      }
+     },
+     {
+      "approval_pending": {
+       "agent": "main",
+       "decision": "7b0e3c52-2f7d-4c55-9c39-4a3c2f8e1d02",
+       "tool": "restart",
+       "mcp_server": null,
+       "arguments": {},
+       "expires_at": "2026-12-14T18:02:00Z"
+      }
+     }
+    ],
+    "end": "taken",
+    "resume_point": {
+     "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "after": {
+      "id": "01a26c27-0000-7000-8000-000000000004",
+      "seq": 4
+     }
+    }
+   },
+   {
+    "items": [
+     {
+      "event": {
+       "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "event": {
+        "approval_pending": {
+         "agent": "main",
+         "decision": "7b0e3c52-2f7d-4c55-9c39-4a3c2f8e1d01",
+         "tool": "delete_pod",
+         "mcp_server": "kubernetes",
+         "arguments": {
+          "name": "checkout-7d9f",
+          "namespace": "shop"
+         },
+         "expires_at": "2026-12-14T18:01:00Z"
+        }
+       }
+      }
+     },
+     {
+      "event": {
+       "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "event": {
+        "approval_pending": {
+         "agent": "main",
+         "decision": "7b0e3c52-2f7d-4c55-9c39-4a3c2f8e1d02",
+         "tool": "restart",
+         "mcp_server": null,
+         "arguments": {},
+         "expires_at": "2026-12-14T18:02:00Z"
+        }
+       }
+      }
+     }
+    ],
+    "end": "taken"
+   }
+  ],
+  "calls": [
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+    }
+   },
+   {
+    "call": "WatchRuns",
+    "request": {
+     "includeTypes": [
+      "approval_pending"
+     ]
+    }
+   }
+  ]
+ }
+}

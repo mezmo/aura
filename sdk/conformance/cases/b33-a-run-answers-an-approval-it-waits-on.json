@@ -1,0 +1,99 @@
+{
+ "rules": [
+  "B33.2"
+ ],
+ "calls": [
+  "terminal_chat: Run::answer_approval"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "answer_approval",
+   "start": {
+    "prompt": "Restart the ingest pipeline."
+   },
+   "decision": "7b0e3c52-2f7d-4c55-9c39-4a3c2f8e1d01",
+   "allow": true
+  },
+  {
+   "op": "answer_approval",
+   "start": {
+    "prompt": "Restart the ingest pipeline."
+   },
+   "decision": "7b0e3c52-2f7d-4c55-9c39-4a3c2f8e1d02",
+   "deny": {
+    "reason": "not on the production cluster"
+   }
+  }
+ ],
+ "server": {
+  "StartRun": [
+   {
+    "response_from": "finished-start.json"
+   },
+   {
+    "response_from": "finished-start.json"
+   }
+  ],
+  "AnswerApproval": [
+   {
+    "response": {}
+   },
+   {
+    "response": {}
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "ok": "answered"
+   },
+   {
+    "ok": "answered"
+   }
+  ],
+  "calls": [
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "Restart the ingest pipeline."
+      }
+     ]
+    }
+   },
+   {
+    "call": "AnswerApproval",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "decisionId": "7b0e3c52-2f7d-4c55-9c39-4a3c2f8e1d01",
+     "allow": {}
+    }
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "Restart the ingest pipeline."
+      }
+     ]
+    }
+   },
+   {
+    "call": "AnswerApproval",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "decisionId": "7b0e3c52-2f7d-4c55-9c39-4a3c2f8e1d02",
+     "deny": {
+      "reason": "not on the production cluster"
+     }
+    }
+   }
+  ]
+ }
+}

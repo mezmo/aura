@@ -1,0 +1,148 @@
+{
+ "rules": [
+  "B7.6",
+  "B32.3"
+ ],
+ "calls": [
+  "terminal_chat: Aura::start_run"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "start_run",
+   "start": {
+    "prompt": "Which pipelines failed today?",
+    "client_tools": [
+     {
+      "name": "lookup",
+      "description": "Looks a pipeline up by name.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "q": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "q"
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "op": "start_and_reply",
+   "start": {
+    "prompt": "Which pipelines failed today?",
+    "client_tools": [
+     {
+      "name": "lookup",
+      "description": "Looks a pipeline up by name.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "q": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "q"
+       ]
+      }
+     }
+    ]
+   }
+  }
+ ],
+ "server": {
+  "StartRun": [
+   {
+    "error": {
+     "code": "invalid_argument",
+     "type": "client_tools_not_taken"
+    }
+   },
+   {
+    "error": {
+     "code": "invalid_argument",
+     "type": "client_tools_not_taken"
+    }
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "error": {
+     "error": "StartError",
+     "case": "ClientToolsNotTaken"
+    }
+   },
+   {
+    "refused": {
+     "error": "StartRefusal",
+     "case": "ClientToolsNotTaken"
+    }
+   }
+  ],
+  "calls": [
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "Which pipelines failed today?"
+      }
+     ],
+     "clientTools": [
+      {
+       "name": "lookup",
+       "description": "Looks a pipeline up by name.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "q": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "q"
+        ]
+       }
+      }
+     ]
+    }
+   },
+   {
+    "call": "StartRun",
+    "request": {
+     "messages": [
+      {
+       "role": "CHAT_ROLE_USER",
+       "content": "Which pipelines failed today?"
+      }
+     ],
+     "clientTools": [
+      {
+       "name": "lookup",
+       "description": "Looks a pipeline up by name.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "q": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "q"
+        ]
+       }
+      }
+     ]
+    }
+   }
+  ]
+ }
+}

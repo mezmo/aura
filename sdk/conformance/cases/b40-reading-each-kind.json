@@ -1,0 +1,146 @@
+{
+ "rules": [
+  "B40.2",
+  "B40.3",
+  "B40.8",
+  "B40.10"
+ ],
+ "calls": [
+  "watcher: Aura::watch_runtime"
+ ],
+ "source": "contract",
+ "do": {
+  "op": "watch_runtime",
+  "take": 5
+ },
+ "server": {
+  "WatchRuntime": [
+   {
+    "frames": [
+     {
+      "heartbeat": {}
+     },
+     {
+      "event": {
+       "type": "session_journal_stalled",
+       "sessionJournalStalled": {
+        "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+        "eventId": "01a26c27-7bfd-7ae2-a1f7-5034f1d1ce85",
+        "attempt": 5,
+        "refusalClass": "request",
+        "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+        "eventType": "observer_detached"
+       }
+      }
+     },
+     {},
+     {
+      "event": {
+       "type": "start_refused",
+       "startRefused": {
+        "ingress": "runtime_service",
+        "reason": "session_busy",
+        "status": 409,
+        "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+        "agent": "solo"
+       }
+      }
+     },
+     {
+      "resync": {
+       "missedEvents": "12"
+      }
+     },
+     {
+      "event": {
+       "type": "session_journal_stalled",
+       "sessionJournalStalled": {
+        "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+        "eventId": "01a26c27-9d07-70b0-9095-d990987b8ab0",
+        "attempt": 9,
+        "refusalClass": "recoverable"
+       }
+      }
+     },
+     {
+      "event": {
+       "type": "start_refused",
+       "startRefused": {
+        "ingress": "chat_completions",
+        "reason": "agent_not_found",
+        "status": 404,
+        "agent": "gpt-4o"
+       }
+      }
+     }
+    ],
+    "end": "hold"
+   }
+  ]
+ },
+ "expect": {
+  "result": {
+   "items": [
+    {
+     "event": {
+      "session_journal_stalled": {
+       "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "event": "01a26c27-7bfd-7ae2-a1f7-5034f1d1ce85",
+       "event_type": "observer_detached",
+       "attempt": 5,
+       "refusal_class": "request"
+      }
+     }
+    },
+    {
+     "event": {
+      "start_refused": {
+       "ingress": "runtime_service",
+       "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "agent": "solo",
+       "reason": "session_busy",
+       "status": 409
+      }
+     }
+    },
+    {
+     "missed": 12
+    },
+    {
+     "event": {
+      "session_journal_stalled": {
+       "session": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "run": null,
+       "event": "01a26c27-9d07-70b0-9095-d990987b8ab0",
+       "event_type": null,
+       "attempt": 9,
+       "refusal_class": "recoverable"
+      }
+     }
+    },
+    {
+     "event": {
+      "start_refused": {
+       "ingress": "chat_completions",
+       "session": null,
+       "agent": "gpt-4o",
+       "reason": "agent_not_found",
+       "status": 404
+      }
+     }
+    }
+   ],
+   "end": "taken"
+  },
+  "calls": [
+   {
+    "call": "WatchRuntime",
+    "request": {},
+    "headers": {
+     "x-aura-contract-version": "4"
+    }
+   }
+  ]
+ }
+}

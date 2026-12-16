@@ -1,0 +1,315 @@
+{
+ "rules": [
+  "B12.3@follow",
+  "B12.8@follow"
+ ],
+ "calls": [
+  "terminal_chat: Run::events"
+ ],
+ "source": "contract",
+ "do": [
+  {
+   "op": "follow",
+   "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+  },
+  {
+   "op": "follow",
+   "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+  },
+  {
+   "op": "follow",
+   "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+  },
+  {
+   "op": "follow",
+   "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+  },
+  {
+   "op": "follow",
+   "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+  }
+ ],
+ "server": {
+  "FollowRun": [
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000009",
+       "seq": "9",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "parked",
+        "parked": {
+         "checkpoint": "ckpt_01",
+         "decisionIds": [
+          "dec_1"
+         ],
+         "usage": {
+          "promptTokens": "100",
+          "completionTokens": "5",
+          "totalTokens": "105"
+         }
+        }
+       }
+      }
+     }
+    ]
+   },
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000009",
+       "seq": "9",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "failed",
+        "failed": {
+         "error": "provider returned 500",
+         "usage": {
+          "promptTokens": "100",
+          "completionTokens": "5",
+          "totalTokens": "105"
+         }
+        }
+       }
+      }
+     }
+    ]
+   },
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000009",
+       "seq": "9",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "cancelled",
+        "cancelled": {
+         "cause": "deadline",
+         "reason": "the run outlived its 900s timeout",
+         "usage": {
+          "promptTokens": "40",
+          "completionTokens": "3",
+          "totalTokens": "43"
+         }
+        }
+       }
+      }
+     }
+    ]
+   },
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000009",
+       "seq": "9",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "cancelled",
+        "cancelled": {
+         "cause": "unclaimed",
+         "usage": {
+          "promptTokens": "7",
+          "totalTokens": "7"
+         }
+        }
+       }
+      }
+     }
+    ]
+   },
+   {
+    "frames": [
+     {
+      "event": {
+       "sessionId": "cs_17da359a8f64504a9a8460d7dd8b6450",
+       "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+       "id": "01a26c27-0000-7000-8000-000000000009",
+       "seq": "9",
+       "atUnixMs": "1797110851349",
+       "lifecycle": {
+        "type": "cancelled",
+        "cancelled": {
+         "cause": "shutdown",
+         "reason": "the server is shutting down",
+         "usage": {}
+        }
+       }
+      }
+     }
+    ]
+   }
+  ]
+ },
+ "expect": {
+  "result": [
+   {
+    "items": [
+     {
+      "ended": {
+       "parked": {
+        "checkpoint": "ckpt_01",
+        "usage": {
+         "prompt": 100,
+         "completion": 5,
+         "total": 105
+        }
+       }
+      }
+     }
+    ],
+    "end": "ended",
+    "resume_point": {
+     "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "after": {
+      "id": "01a26c27-0000-7000-8000-000000000009",
+      "seq": 9
+     }
+    }
+   },
+   {
+    "items": [
+     {
+      "ended": {
+       "failed": {
+        "message": "provider returned 500",
+        "usage": {
+         "prompt": 100,
+         "completion": 5,
+         "total": 105
+        }
+       }
+      }
+     }
+    ],
+    "end": "ended",
+    "resume_point": {
+     "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "after": {
+      "id": "01a26c27-0000-7000-8000-000000000009",
+      "seq": 9
+     }
+    }
+   },
+   {
+    "items": [
+     {
+      "ended": {
+       "cancelled": {
+        "cause": "deadline",
+        "reason": "the run outlived its 900s timeout",
+        "usage": {
+         "prompt": 40,
+         "completion": 3,
+         "total": 43
+        }
+       }
+      }
+     }
+    ],
+    "end": "ended",
+    "resume_point": {
+     "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "after": {
+      "id": "01a26c27-0000-7000-8000-000000000009",
+      "seq": 9
+     }
+    }
+   },
+   {
+    "items": [
+     {
+      "ended": {
+       "cancelled": {
+        "cause": "unclaimed",
+        "reason": null,
+        "usage": {
+         "prompt": 7,
+         "completion": 0,
+         "total": 7
+        }
+       }
+      }
+     }
+    ],
+    "end": "ended",
+    "resume_point": {
+     "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "after": {
+      "id": "01a26c27-0000-7000-8000-000000000009",
+      "seq": 9
+     }
+    }
+   },
+   {
+    "items": [
+     {
+      "ended": {
+       "cancelled": {
+        "cause": "shutdown",
+        "reason": "the server is shutting down",
+        "usage": {
+         "prompt": 0,
+         "completion": 0,
+         "total": 0
+        }
+       }
+      }
+     }
+    ],
+    "end": "ended",
+    "resume_point": {
+     "run": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5",
+     "after": {
+      "id": "01a26c27-0000-7000-8000-000000000009",
+      "seq": 9
+     }
+    }
+   }
+  ],
+  "calls": [
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+    }
+   },
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+    }
+   },
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+    }
+   },
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+    }
+   },
+   {
+    "call": "FollowRun",
+    "request": {
+     "runId": "01a26c27-6715-78c0-b5c4-cfbcdeffeec5"
+    }
+   }
+  ]
+ }
+}
