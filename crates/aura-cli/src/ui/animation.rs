@@ -12,6 +12,7 @@ use crossterm::cursor;
 use crossterm::execute;
 use crossterm::style::{Attribute, Color, Stylize};
 use crossterm::terminal;
+use unicode_width::UnicodeWidthStr;
 
 use crate::theme::{AuraStyle, Themed};
 
@@ -45,12 +46,24 @@ pub(crate) fn pulse_color(base: Color, tick: u32) -> Color {
     }
 }
 
+const LABEL_BULLET: &str = "●";
+const THOUGHT_PREFIX: &str = "  ⎿ ";
+
+/// `text` cut to what is left of a `width`-column row after `prefix`. The
+/// animation redraws a fixed two rows, so neither may wrap.
+fn fit_row(text: &str, prefix: &str, width: u16) -> String {
+    let prefix_cols = UnicodeWidthStr::width(prefix);
+    crate::ui::text::truncate_with_ellipsis(text, (width as usize).saturating_sub(prefix_cols))
+}
+
 /// Render "● {label}" with a brightness wave across the label characters.
 fn render_label_wave(label: &str, wave_pos: f32, bullet_color: Color, tick: u32) -> String {
+    let prefix = format!("{LABEL_BULLET} ");
+    let label = fit_row(label, &prefix, term_size().0);
     let mut result = String::new();
     result.push_str(&format!(
         "{} ",
-        "●"
+        LABEL_BULLET
             .with(pulse_color(bullet_color, tick))
             .attribute(Attribute::Bold)
     ));
@@ -71,8 +84,9 @@ fn render_label_wave(label: &str, wave_pos: f32, bullet_color: Color, tick: u32)
 
 /// Render "  ⎿ {text}" with a wide brightness wave.
 fn render_thought_wave(text: &str, wave_pos: f32) -> String {
+    let text = fit_row(text, THOUGHT_PREFIX, term_size().0);
     let mut result = String::new();
-    result.push_str(&format!("{}", "  ⎿ ".themed(AuraStyle::Connector)));
+    result.push_str(&format!("{}", THOUGHT_PREFIX.themed(AuraStyle::Connector)));
     for (i, ch) in text.chars().enumerate() {
         let distance = (i as f32 - wave_pos).abs();
         let brightness = (255.0 - distance * 2.5).clamp(100.0, 255.0) as u8;
@@ -742,4 +756,29 @@ pub fn print_tool_call_line(
         "tool requested".themed(AuraStyle::Primary),
     );
     redraw_input_frame();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_row_fits_its_width_with_its_prefix() {
+        for prefix in [format!("{LABEL_BULLET} "), THOUGHT_PREFIX.to_string()] {
+            for text in [
+                "batch({\"note\":\"a long call\"})",
+                "日本語のツール呼び出し",
+            ] {
+                for width in [0, 3, 8, 12, 80] {
+                    let row = format!("{prefix}{}", fit_row(text, &prefix, width));
+                    let cols = UnicodeWidthStr::width(row.as_str());
+                    let floor = UnicodeWidthStr::width(prefix.as_str());
+                    assert!(
+                        cols <= usize::from(width).max(floor),
+                        "{row:?} is {cols} columns in a {width}-column row"
+                    );
+                }
+            }
+        }
+    }
 }

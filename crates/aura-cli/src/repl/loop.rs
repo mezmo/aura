@@ -1584,6 +1584,7 @@ pub fn run_repl(
                             anim_cleared: anim_cleared.clone(),
                             cancel: cancel_flag.clone(),
                             post_tool_wave: post_tool_wave.clone(),
+                            running_tool: None,
                             input_buf: input_buf.clone(),
                             orch_state: orch_state.clone(),
                             needs_blank: needs_blank.clone(),
@@ -4458,6 +4459,7 @@ fn watch_run(
         anim_cleared: anim_cleared.clone(),
         cancel: cancel.clone(),
         post_tool_wave: post_tool_wave.clone(),
+        running_tool: None,
         input_buf: input_buf.clone(),
         orch_state: Arc::new(Mutex::new(OrchDisplayState {
             tasks: std::collections::HashMap::new(),
@@ -4575,6 +4577,9 @@ struct ReplStreamHandler {
     cancel: Arc<AtomicBool>,
     #[allow(clippy::type_complexity)]
     post_tool_wave: Arc<Mutex<Option<(WaveAnimation, Arc<AtomicBool>)>>>,
+    /// The server-side tool call that started and has not completed: id,
+    /// name and the call as displayed.
+    running_tool: Option<(String, String, String)>,
     input_buf: Arc<Mutex<String>>,
     orch_state: Arc<Mutex<OrchDisplayState>>,
     needs_blank: Arc<AtomicBool>,
@@ -4737,10 +4742,57 @@ impl ReplStreamHandler {
     }
 }
 
+impl ReplStreamHandler {
+    /// Stop the animation: prefer ptw (later iterations), fall back to the
+    /// initial animation (first iteration).
+    fn stop_animation(&self) {
+        let had_ptw = if let Ok(mut guard) = self.post_tool_wave.lock() {
+            if let Some((ptw_anim, _)) = guard.take() {
+                ptw_anim.finish();
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !had_ptw && !self.anim_cleared.load(Ordering::Relaxed) {
+            stop_and_clear_animation(&self.stop_flag);
+            self.anim_cleared.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Fill the gap until the next event with an animation: the tool call
+    /// that is running, or "Thinking" when none is.
+    fn start_wave(&self) {
+        let (label, thoughts) = match &self.running_tool {
+            Some((_, name, call)) => {
+                // Progress text left by an earlier tool would be drawn in
+                // place of the call.
+                crate::ui::prompt::clear_agent_reasoning();
+                (format!("Running {name}"), vec![call.clone()])
+            }
+            None => ("Thinking".to_string(), vec![]),
+        };
+        let (wave_anim, wave_stop) = {
+            let _term = lock_term();
+            WaveAnimation::start(
+                &label,
+                thoughts,
+                self.input_buf.clone(),
+                Some(self.cancel.clone()),
+            )
+        };
+        if let Ok(mut guard) = self.post_tool_wave.lock() {
+            *guard = Some((wave_anim, wave_stop));
+        }
+        prepare_input_line(&self.input_buf, Some(&self.cancel));
+    }
+}
+
 impl StreamHandler for ReplStreamHandler {
-    // on_token / on_tool_start stay no-ops (trait defaults): text is
-    // accumulated silently and the animation keeps running until a later
-    // event needs to display.
+    // on_token stays a no-op (trait default): text is accumulated silently
+    // and the animation keeps running until a later event needs to display.
 
     fn on_lifecycle_event(&mut self, event: &aura_events::run::SessionEvent) {
         if let Some(note) = session_notes::lifecycle_note(event, session_notes::NoteScope::Turn)
@@ -4777,6 +4829,24 @@ impl StreamHandler for ReplStreamHandler {
         }
     }
 
+    fn on_tool_start(&mut self, tool_id: &str, tool_name: &str) {
+        flush_live_reasoning(&self.live_reasoning);
+        let args = self
+            .pending_args
+            .lock()
+            .ok()
+            .and_then(|map| map.get(tool_id).cloned())
+            .unwrap_or_default();
+        let call = crate::tools::format_tool_call_display_from_args(tool_name, &args);
+        self.running_tool = Some((tool_id.to_string(), tool_name.to_string(), call));
+        self.stop_animation();
+        {
+            let _term = lock_term();
+            erase_input_frame();
+        }
+        self.start_wave();
+    }
+
     fn on_tool_complete(
         &mut self,
         tool_id: &str,
@@ -4785,22 +4855,10 @@ impl StreamHandler for ReplStreamHandler {
         result: Option<&str>,
     ) {
         flush_live_reasoning(&self.live_reasoning);
-        // Stop animation: prefer ptw (later iterations), fall back
-        // to initial animation (first iteration).
-        let had_ptw = if let Ok(mut guard) = self.post_tool_wave.lock() {
-            if let Some((ptw_anim, _)) = guard.take() {
-                ptw_anim.finish();
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        if !had_ptw && !self.anim_cleared.load(Ordering::Relaxed) {
-            stop_and_clear_animation(&self.stop_flag);
-            self.anim_cleared.store(true, Ordering::Relaxed);
+        if matches!(&self.running_tool, Some((id, _, _)) if id == tool_id) {
+            self.running_tool = None;
         }
+        self.stop_animation();
         // Show server-side tool result
         {
             let _term = lock_term();
@@ -4826,20 +4884,7 @@ impl StreamHandler for ReplStreamHandler {
                 });
             }
         }
-        // Start "Thinking" animation to fill gap until next event
-        let (wave_anim, wave_stop) = {
-            let _term = lock_term();
-            WaveAnimation::start(
-                "Thinking",
-                vec![],
-                self.input_buf.clone(),
-                Some(self.cancel.clone()),
-            )
-        };
-        if let Ok(mut guard) = self.post_tool_wave.lock() {
-            *guard = Some((wave_anim, wave_stop));
-        }
-        prepare_input_line(&self.input_buf, Some(&self.cancel));
+        self.start_wave();
     }
 
     fn on_tool_usage(&mut self, prompt_tokens: u64, completion_tokens: u64) {
