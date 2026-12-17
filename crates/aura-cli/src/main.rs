@@ -127,6 +127,18 @@ fn main() -> Result<()> {
             telemetry.shutdown(std::time::Duration::from_secs(2)).await;
             #[cfg(feature = "standalone-cli")]
             aura::logging::shutdown_tracer().await;
+            // Restore the terminal last: the REPL runs through the flush.
+            // Only where aura is the terminal's foreground group: from the
+            // background, touching the terminal can stop it with SIGTTOU.
+            let in_foreground = |fd| unsafe { libc::tcgetpgrp(fd) == libc::getpgrp() };
+            if in_foreground(libc::STDIN_FILENO) {
+                // A keypress prompt may hold crossterm's raw mode.
+                let _ = crossterm::terminal::disable_raw_mode();
+                aura_cli::ui::prompt::restore_terminal_mode();
+            }
+            if in_foreground(libc::STDOUT_FILENO) {
+                let _ = crossterm::execute!(std::io::stdout(), crossterm::cursor::Show);
+            }
             std::process::exit(143); // 128 + SIGTERM
         });
     }
