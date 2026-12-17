@@ -91,6 +91,10 @@ currently record content independently of that flag; AURA translates their
 prompt, response, structured-message, tool-argument, and tool-result attributes
 for export. Those attributes are subject to `OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT`
 (65,536 bytes by default), not `OTEL_CONTENT_MAX_LENGTH`.
+With `OTEL_KEEP_GEN_AI_ATTRIBUTES=true`, AURA also exports Rig's raw
+`gen_ai.*` attributes beside their translations, under the same length limit.
+These include the content keys on every span kind, not only the kinds AURA
+translates them for.
 
 Accordingly, `OTEL_RECORD_CONTENT=false` is not currently a complete content
 suppression control. Do not set `OTEL_EXPORTER_OTLP_ENDPOINT` unless the

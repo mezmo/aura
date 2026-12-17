@@ -580,6 +580,7 @@ server):
 | `OTEL_LOG_LEVEL`                        | Override the OTel layer's filter. Default captures `aura=trace`, `aura_cli=info`, and rig spans.     |
 | `OTEL_RECORD_CONTENT`                   | When `true`, prompt/completion/tool args/results are recorded as span attributes.                    |
 | `OTEL_CONTENT_MAX_LENGTH`               | Max bytes for content attributes (default 1000, rounded down to UTF-8 boundary).                     |
+| `OTEL_KEEP_GEN_AI_ATTRIBUTES`           | When `true`, Rig's raw `gen_ai.*` keys are exported beside the OpenInference names (default `false`). |
 
 ---
 
