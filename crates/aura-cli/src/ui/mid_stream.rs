@@ -72,6 +72,25 @@ fn execute_immediate_command(input: &str) -> ImmediateResult {
                 run(args);
                 ImmediateResult::Handled
             }
+            MidStream::LiveWithoutArgs(run) => {
+                let effective_args = if cmd.name == "/model" {
+                    let tab_pick =
+                        get_tab_select_index().and_then(|i| get_model_matches().get(i).cloned());
+                    set_tab_select_index(None);
+                    tab_pick.unwrap_or_else(|| args.to_string())
+                } else {
+                    args.to_string()
+                };
+                if effective_args.is_empty() {
+                    run("");
+                } else {
+                    add_pending_command(PendingCommand {
+                        command: cmd,
+                        args: effective_args,
+                    });
+                }
+                ImmediateResult::Handled
+            }
             MidStream::Defer => {
                 let command = PendingCommand {
                     command: cmd,
@@ -781,5 +800,31 @@ mod tests {
         let mut input = String::new();
         delete_last_word(&mut input);
         assert_eq!(input, "");
+    }
+
+    #[test]
+    fn model_with_arg_mid_stream_queues_pending_command_without_cancelling() {
+        let _ = crate::ui::state::take_pending_commands();
+        set_tab_select_index(None);
+
+        let result = execute_immediate_command("/model sonnet");
+        assert!(matches!(result, ImmediateResult::Handled));
+
+        let pending = crate::ui::state::take_pending_commands();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].command.name, "/model");
+        assert_eq!(pending[0].args, "sonnet");
+    }
+
+    #[test]
+    fn bare_model_mid_stream_runs_live_without_queuing() {
+        let _ = crate::ui::state::take_pending_commands();
+        set_tab_select_index(None);
+
+        let result = execute_immediate_command("/model");
+        assert!(matches!(result, ImmediateResult::Handled));
+
+        let pending = crate::ui::state::take_pending_commands();
+        assert!(pending.is_empty());
     }
 }

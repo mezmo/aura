@@ -95,6 +95,10 @@ pub(crate) enum MidStream {
     /// Run immediately without interrupting the stream. The handler receives
     /// the post-command argument string and touches only global display state.
     Live(fn(&str)),
+    /// Run immediately without interrupting the stream when invoked with no
+    /// arguments; when given an argument, queue it as a pending command to run
+    /// in the main loop once the stream finishes (without cancelling the stream).
+    LiveWithoutArgs(fn(&str)),
     /// Cancel the stream and re-run the command line in the main loop, where
     /// the full session state (and `handler`) is available.
     Defer,
@@ -199,7 +203,7 @@ pub(crate) const COMMANDS: &[Command] = &[
         usage_hint: Some("<filter>"),
         handler: cmd_model,
         validate: Some(validate_model),
-        mid_stream: MidStream::Live(crate::ui::mid_stream::live_model),
+        mid_stream: MidStream::LiveWithoutArgs(crate::ui::mid_stream::live_model),
     },
     Command {
         name: "/style",
