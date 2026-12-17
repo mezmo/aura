@@ -802,6 +802,7 @@ pub fn run_repl(
     is_standalone: bool,
 ) -> Result<()> {
     let mut conversation = ConversationHistory::new(config.system_prompt.as_deref());
+    let _terminal_status = crate::ui::terminal_status::session();
 
     // Catch SIGINT so Ctrl-C works even when ISIG is unexpectedly enabled.
     install_sigint_handler();
@@ -1557,6 +1558,7 @@ pub fn run_repl(
 
                 // Tool execution loop: send request → process stream → if tool calls,
                 // execute locally and send results back → repeat until text response.
+                let turn_status = crate::ui::terminal_status::working();
                 'tool_loop: loop {
                     let chat_session_id = session_name_of_conversation(
                         &config,
@@ -2235,6 +2237,7 @@ pub fn run_repl(
                         }
                     }
                 }
+                drop(turn_status);
 
                 // Hide cursor for final rendering; drain any remaining keystrokes
                 let _ = execute!(io::stdout(), cursor::Hide);
@@ -3060,7 +3063,9 @@ fn read_runs_through_newest(
         let approvals = live_run_approvals
             .filter(|_| Some(run.run_id) == live_run)
             .cloned();
+        crate::ui::terminal_status::quiet(Some(run.run_id) != live_run);
         let read = reading.read_run(rt, follow, run, input_buf, approvals);
+        crate::ui::terminal_status::quiet(false);
         display_events.extend(read.display_events);
         readings.update_with(read.readings);
         if !matches!(read.stop, ReadStop::RunEnded | ReadStop::RunEndingLost) {
@@ -4000,20 +4005,20 @@ fn follow_runs_of_other_clients(
     };
     let opened = rt.block_on(async {
         let summary = http.session(session).await?;
-        let newest_run = summary
-            .current_run
+        let live_run = summary.current_run;
+        let newest_run = live_run
             .or(summary.last_run)
             .or(first_run.map(|run| run.run_id));
         let follow = http
             .follow_session_after(session.clone(), read_after)
             .await?;
-        Ok::<_, RuntimeApiError>((follow, newest_run))
+        Ok::<_, RuntimeApiError>((follow, newest_run, live_run))
     });
-    let (mut follow, newest_run) = match opened {
-        Ok((follow, Some(newest_run))) => (follow, newest_run),
+    let (mut follow, newest_run, live_run) = match opened {
+        Ok((follow, Some(newest_run), live_run)) => (follow, newest_run, live_run),
         // The session has no run to follow. A queued prompt goes back on
         // the input line rather than being sent again at once.
-        Ok((_, None)) => {
+        Ok((_, None, _)) => {
             redraw_input_frame();
             return FollowedRuns {
                 end: FollowEnd::Stopped,
@@ -4110,7 +4115,9 @@ fn follow_runs_of_other_clients(
         };
         let run_id = started.run_id;
         let prompt = started.prompt.clone();
+        crate::ui::terminal_status::quiet(Some(run_id) != live_run);
         let read = reading.read_run(rt, &mut follow, started, input_buf, None);
+        crate::ui::terminal_status::quiet(false);
         let is_ended = matches!(read.stop, ReadStop::RunEnded | ReadStop::RunEndingLost);
         if is_ended {
             ended_runs.push(run_id);
@@ -4415,6 +4422,7 @@ fn watch_run(
         .unwrap_or_else(|| "(the run had started before the stream joined it)".to_owned());
     print_user_echo(&prompt_shown);
     println!();
+    let _working = crate::ui::terminal_status::working();
     // The handler records some of what it draws in the event log and the
     // rest in the turn's events. Both are taken back below, so the run's
     // display events stay together and in order.
@@ -5752,6 +5760,7 @@ impl StreamHandler for ReplStreamHandler {
     }
 
     fn on_approval_requested(&mut self, requested: &aura_events::ApprovalRequested) {
+        crate::ui::terminal_status::approval_pending(&requested.decision_id);
         flush_live_reasoning(&self.live_reasoning);
         flush_all_worker_reasoning(&self.live_worker_reasoning);
 
@@ -5794,6 +5803,7 @@ impl StreamHandler for ReplStreamHandler {
     }
 
     fn on_approval_pending(&mut self, pending: &aura_events::ApprovalPending) {
+        crate::ui::terminal_status::approval_pending(&pending.decision_id);
         flush_live_reasoning(&self.live_reasoning);
         flush_all_worker_reasoning(&self.live_worker_reasoning);
 
@@ -6006,6 +6016,7 @@ impl StreamHandler for ReplStreamHandler {
     }
 
     fn on_approval_completed(&mut self, completed: &aura_events::ApprovalCompleted) {
+        crate::ui::terminal_status::approval_completed(&completed.decision_id);
         flush_live_reasoning(&self.live_reasoning);
         flush_all_worker_reasoning(&self.live_worker_reasoning);
 

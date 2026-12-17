@@ -277,6 +277,7 @@ impl PermissionChecker {
         // One-time hint: if there are many path-specific allow rules for this
         // tool, suggest the user consolidate with a wildcard pattern.
         self.maybe_show_wildcard_hint(tool_name);
+        let _blocked = crate::ui::terminal_status::blocked();
 
         eprint!(
             "{}  {} ",

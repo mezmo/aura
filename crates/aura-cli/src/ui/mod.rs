@@ -21,5 +21,6 @@ pub(crate) mod session_watch;
 pub(crate) mod state;
 pub(crate) mod status_bar;
 pub(crate) mod stream_panel;
+pub(crate) mod terminal_status;
 pub(crate) mod text;
 pub(crate) mod wrap;
