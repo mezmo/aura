@@ -707,16 +707,22 @@ impl WebhookClient {
     ) -> Result<WebhookReply, ApprovalError> {
         let mut url = reqwest::Url::parse(self.url.as_str())
             .map_err(|e| ApprovalError::Transport(e.to_string()))?;
-        // The receiver may route or authorize by the configured query, so keep
-        // it. `response_type` is for the POST alone.
-        let configured_query: Vec<(String, String)> = url
-            .query_pairs()
-            .filter(|(name, _)| name != "response_type" && name != "decision_id")
-            .map(|(name, value)| (name.into_owned(), value.into_owned()))
-            .collect();
+        // The receiver may route or authorize by the configured query, so send
+        // it with its encoding as configured: a signature may cover the raw
+        // text. `response_type` is for the POST alone.
+        let configured_query = url
+            .query()
+            .unwrap_or_default()
+            .split('&')
+            .filter(|segment| {
+                url::form_urlencoded::parse(segment.as_bytes())
+                    .next()
+                    .is_some_and(|(name, _)| name != "response_type" && name != "decision_id")
+            })
+            .collect::<Vec<_>>()
+            .join("&");
+        url.set_query(Some(&configured_query));
         url.query_pairs_mut()
-            .clear()
-            .extend_pairs(configured_query)
             .append_pair("decision_id", decision_id);
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -2961,18 +2967,18 @@ mod tests {
         (lookup, decision_id)
     }
 
-    /// The lookup needs the query the receiver routes or authorizes by.
-    /// `response_type` is for the POST alone, and a configured `decision_id`
-    /// would name another request.
+    /// The lookup needs the query the receiver routes or authorizes by, with its
+    /// encoding as configured. `response_type` is for the POST alone, and a
+    /// configured `decision_id` would name another request.
     #[tokio::test]
     async fn webhook_pending_lookup_keeps_the_configured_query() {
         let (lookup, decision_id) = captured_pending_lookup(
-            "/authorize?tenant=a&response_type=sync&decision_id=other&token=b%26c",
+            "/authorize?tenant=a&response_type=sync&decision_id=other&sig=a/b%20c==",
         )
         .await;
         assert!(
             lookup.starts_with(&format!(
-                "GET /authorize?tenant=a&token=b%26c&decision_id={decision_id} "
+                "GET /authorize?tenant=a&sig=a/b%20c==&decision_id={decision_id} "
             )),
             "got: {lookup}"
         );
