@@ -623,19 +623,19 @@ impl McpClient {
             self.server_url
         );
 
-        let tools_response = self
+        let tools = self
             .client
-            .list_tools(Default::default())
+            .list_all_tools()
             .await
             .context("Failed to list tools from MCP server")?;
 
         info!(
             "Discovered {} tools from server: {}",
-            tools_response.tools.len(),
+            tools.len(),
             self.server_url
         );
 
-        for tool in &tools_response.tools {
+        for tool in &tools {
             debug!(
                 "  - Tool: {} ({})",
                 tool.name,
@@ -643,7 +643,7 @@ impl McpClient {
             );
         }
 
-        Ok(tools_response.tools)
+        Ok(tools)
     }
 
     /// Execute a tool, tracking it for cancellation when called inside a run.
@@ -1276,14 +1276,20 @@ pub(crate) mod tests {
 
     impl RecordingMcpServer {
         pub(crate) async fn start() -> Self {
+            Self::with_tool_pages(Vec::new()).await
+        }
+
+        async fn with_tool_pages(pages: Vec<(Vec<Tool>, Option<String>)>) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}/mcp", listener.local_addr().unwrap());
             let received = Arc::new(Mutex::new(Vec::new()));
             let sink = Arc::clone(&received);
+            let pages = Arc::new(pages);
             tokio::spawn(async move {
                 while let Ok((socket, _)) = listener.accept().await {
                     let sink = Arc::clone(&sink);
-                    tokio::spawn(serve_one_request(socket, sink));
+                    let pages = Arc::clone(&pages);
+                    tokio::spawn(serve_one_request(socket, sink, pages));
                 }
             });
             Self { url, received }
@@ -1318,7 +1324,11 @@ pub(crate) mod tests {
     const SESSION_ID: &str = "recording-session";
 
     /// Read one HTTP request off `socket`, record it, answer it, and close. Answering `connection: close` keeps the framing to one request per connection.
-    async fn serve_one_request(mut socket: TcpStream, sink: Arc<Mutex<Vec<RecordedRequest>>>) {
+    async fn serve_one_request(
+        mut socket: TcpStream,
+        sink: Arc<Mutex<Vec<RecordedRequest>>>,
+        tool_pages: Arc<Vec<(Vec<Tool>, Option<String>)>>,
+    ) {
         let mut buf = Vec::new();
         let head_end = loop {
             let mut chunk = [0u8; 4096];
@@ -1362,7 +1372,7 @@ pub(crate) mod tests {
             // rmcp opens a server-to-client stream once it has a session; 405 is the documented "this server has none", which the worker absorbs instead of failing the connection.
             "GET" => ("405 Method Not Allowed", Vec::new(), String::new()),
             "DELETE" => ("202 Accepted", Vec::new(), String::new()),
-            _ => reply_to_rpc(&body),
+            _ => reply_to_rpc(&body, &tool_pages),
         };
 
         sink.lock().unwrap().push(RecordedRequest { headers, body });
@@ -1385,7 +1395,10 @@ pub(crate) mod tests {
 
     /// Answer a JSON-RPC POST: a result for a request, a bare ack for a
     /// notification.
-    fn reply_to_rpc(body: &[u8]) -> (&'static str, Vec<(String, String)>, String) {
+    fn reply_to_rpc(
+        body: &[u8],
+        tool_pages: &[(Vec<Tool>, Option<String>)],
+    ) -> (&'static str, Vec<(String, String)>, String) {
         let message = serde_json::from_slice::<Value>(body).expect("client sends valid JSON-RPC");
         let method = message
             .get("method")
@@ -1403,6 +1416,26 @@ pub(crate) mod tests {
         let result = match method.as_str() {
             "initialize" => {
                 rmcp::model::ServerResult::InitializeResult(rmcp::model::InitializeResult::default())
+            }
+            "tools/list" => {
+                let cursor = message
+                    .get("params")
+                    .and_then(|p| p.get("cursor"))
+                    .and_then(Value::as_str);
+                let page_index = match cursor {
+                    None => 0,
+                    Some(c) => tool_pages
+                        .iter()
+                        .position(|(_, next)| next.as_deref() == Some(c))
+                        .map(|i| i + 1)
+                        .expect("requested cursor matches a previous page's nextCursor"),
+                };
+                let (tools, next_cursor) = tool_pages.get(page_index).cloned().unwrap_or_default();
+                rmcp::model::ServerResult::ListToolsResult(rmcp::model::ListToolsResult {
+                    tools,
+                    next_cursor,
+                    meta: None,
+                })
             }
             "tools/call" => rmcp::model::ServerResult::CallToolResult(
                 rmcp::model::CallToolResult::success(vec![rmcp::model::Content::text("ok")]),
@@ -1745,5 +1778,37 @@ pub(crate) mod tests {
         let calls = server.tool_calls();
         assert_eq!(calls[0].header_values("x-forwarded-user"), vec!["alice"]);
         assert_eq!(calls[1].header_values("x-forwarded-user"), vec!["bob"]);
+    }
+
+    #[tokio::test]
+    async fn discover_tools_follows_pagination_cursors() {
+        let make_tool = |name: &'static str| {
+            Tool::new(
+                name,
+                format!("description for {name}"),
+                Arc::new(Map::new()),
+            )
+        };
+        let pages = vec![
+            (vec![make_tool("tool_a")], Some("cursor-2".to_owned())),
+            (vec![make_tool("tool_b")], Some("cursor-3".to_owned())),
+            (vec![make_tool("tool_c")], None),
+        ];
+        let server = RecordingMcpServer::with_tool_pages(pages).await;
+        let client = McpClient::new(
+            server.url.clone(),
+            "test".into(),
+            &requester_headers(),
+            "test/0",
+        )
+        .await
+        .expect("the loopback server completes the handshake");
+
+        let tools = client
+            .discover_tools()
+            .await
+            .expect("paginated discovery succeeds");
+        let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
+        assert_eq!(names, vec!["tool_a", "tool_b", "tool_c"]);
     }
 }
