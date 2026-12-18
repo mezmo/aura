@@ -449,13 +449,16 @@ pub(crate) fn is_quit_pending() -> bool {
         .is_ok_and(|pending| pending.iter().any(PendingCommand::quits))
 }
 
-/// Drops the commands waiting for the main loop, except one that quits the
-/// CLI.
-pub(crate) fn drop_pending_commands_that_do_not_quit() {
+/// Drops the commands waiting for the main loop, except those that leave the
+/// session (quitting or `/detach`).
+pub(crate) fn drop_pending_commands_that_do_not_leave_the_session() {
     if let Ok(mut pending) = PENDING_COMMANDS.lock() {
-        pending.retain(PendingCommand::quits);
+        pending.retain(PendingCommand::leaves_the_session);
     }
 }
+
+#[cfg(test)]
+pub(crate) static PENDING_COMMANDS_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// Mark whether the app is actively processing a request.
 pub fn set_processing(active: bool) {
@@ -748,9 +751,17 @@ pub fn check_resize() -> Option<u16> {
 mod tests {
     use super::*;
     #[test]
-    fn pending_commands_wait_in_order_and_a_quit_outlasts_dropping_them() {
+    fn pending_commands_wait_in_order_and_leaving_commands_outlast_dropping_them() {
+        let _guard = PENDING_COMMANDS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ = take_pending_commands();
         let command = |name: &str| PendingCommand {
-            command: crate::repl::registry::lookup(name).expect("a command"),
+            command: crate::repl::registry::COMMANDS
+                .iter()
+                .chain(crate::repl::registry::RUNTIME_COMMANDS)
+                .find(|command| command.name == name)
+                .expect("a command"),
             args: String::new(),
         };
         add_pending_command(command("/clear"));
@@ -763,10 +774,13 @@ mod tests {
 
         add_pending_command(command("/clear"));
         add_pending_command(command("/quit"));
+        add_pending_command(command("/detach"));
         add_pending_command(command("/rename"));
-        drop_pending_commands_that_do_not_quit();
-        let left = take_pending_commands();
-        assert_eq!(left.len(), 1);
-        assert!(left[0].quits());
+        drop_pending_commands_that_do_not_leave_the_session();
+        let left: Vec<&str> = take_pending_commands()
+            .iter()
+            .map(|pending| pending.command.name)
+            .collect();
+        assert_eq!(left, ["/quit", "/detach"]);
     }
 }

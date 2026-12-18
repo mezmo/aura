@@ -117,15 +117,15 @@ enum DeferredCommandEffect {
 /// While a take-control or a resume reads a session to make it the
 /// conversation, a command typed acts as if the reading had been instant:
 /// `/stop` stops the run going on that session now, and another command
-/// runs on the session once it is the conversation. Only quitting stops the
-/// reading. Otherwise a command stops the stream or the reading, and runs
-/// on the conversation as it is.
+/// runs on the session once it is the conversation. Only leaving the session
+/// (quitting or `/detach`) stops the reading. Otherwise a command stops the
+/// stream or the reading, and runs on the conversation as it is.
 fn effect_of_deferred_command(
     command: PendingCommand,
     session_taken_up: Option<Arc<SessionBeingTakenUp>>,
 ) -> DeferredCommandEffect {
     match session_taken_up {
-        Some(_) if command.quits() => DeferredCommandEffect::StopsTheStream(command),
+        Some(_) if command.leaves_the_session() => DeferredCommandEffect::StopsTheStream(command),
         Some(session) if command.stops_the_run_going() => {
             DeferredCommandEffect::StopsTheRunOf(session)
         }
@@ -713,6 +713,37 @@ mod tests {
             effect_of_deferred_command(command("/quit"), taken_up()),
             DeferredCommandEffect::StopsTheStream(pending) if pending.quits()
         ));
+        assert!(matches!(
+            effect_of_deferred_command(command("/detach"), taken_up()),
+            DeferredCommandEffect::StopsTheStream(pending) if pending.command.name == "/detach"
+        ));
+    }
+
+    #[tokio::test]
+    async fn detach_typed_while_a_session_is_taken_up_survives_cut_short_cleanup() {
+        let _guard = crate::ui::state::PENDING_COMMANDS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ = crate::ui::state::take_pending_commands();
+
+        let taken_up = session_taken_up("http://localhost:8080".to_owned());
+        crate::ui::session_list::set_runtime_client(taken_up.client.clone());
+        let _take_up = taken_up.begin();
+        assert!(matches!(
+            execute_immediate_command("/rename"),
+            ImmediateResult::Handled
+        ));
+        assert!(matches!(
+            execute_immediate_command("/detach"),
+            ImmediateResult::HandledCancel
+        ));
+
+        crate::ui::state::drop_pending_commands_that_do_not_leave_the_session();
+        let left: Vec<&str> = crate::ui::state::take_pending_commands()
+            .iter()
+            .map(|pending| pending.command.name)
+            .collect();
+        assert_eq!(left, ["/detach"]);
     }
 
     #[test]
