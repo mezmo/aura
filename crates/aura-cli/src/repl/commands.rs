@@ -637,6 +637,17 @@ pub(crate) fn handle_model(
         }
         set_tab_select_index(None);
     }
+    handle_model_by_name(filter, conv_store, rt, backend)
+}
+
+/// Select a model by its already-resolved name or filter without reading or
+/// clearing `TAB_SELECT_INDEX` (used for `/model <name>` queued mid-stream).
+pub(crate) fn handle_model_by_name(
+    filter: &str,
+    conv_store: &Option<ConversationStore>,
+    rt: &tokio::runtime::Runtime,
+    backend: &Backend,
+) -> InputFrameDrawn {
     let matches = model_matches_for_command(filter);
     if matches.len() == 1 {
         // Exact or unique match — use it directly

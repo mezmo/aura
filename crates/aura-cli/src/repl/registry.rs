@@ -95,6 +95,8 @@ pub(crate) enum MidStream {
     /// Run immediately without interrupting the stream. The handler receives
     /// the post-command argument string and touches only global display state.
     Live(fn(&str)),
+    /// Live when invoked bare; deferred without cancelling when given arguments.
+    LiveWithoutArgs(fn(&str)),
     /// Cancel the stream and re-run the command line in the main loop, where
     /// the full session state (and `handler`) is available.
     Defer,
@@ -125,6 +127,18 @@ pub(crate) const QUIT_COMMAND: Command = Command {
     handler: cmd_exit,
     validate: None,
     mid_stream: MidStream::Defer,
+};
+
+/// The `/model` command queued mid-stream with an already-resolved argument.
+/// Uses `cmd_queued_model` so it neither reads nor clears `TAB_SELECT_INDEX`,
+/// avoiding stale Tab picks and preserving the index for any later queued command.
+pub(crate) const QUEUED_MODEL_COMMAND: Command = Command {
+    name: "/model",
+    description: "Switch or view model",
+    usage_hint: Some("<filter>"),
+    handler: cmd_queued_model,
+    validate: Some(validate_model),
+    mid_stream: MidStream::LiveWithoutArgs(crate::ui::mid_stream::live_model),
 };
 
 pub(crate) const COMMANDS: &[Command] = &[
@@ -199,7 +213,7 @@ pub(crate) const COMMANDS: &[Command] = &[
         usage_hint: Some("<filter>"),
         handler: cmd_model,
         validate: Some(validate_model),
-        mid_stream: MidStream::Live(crate::ui::mid_stream::live_model),
+        mid_stream: MidStream::LiveWithoutArgs(crate::ui::mid_stream::live_model),
     },
     Command {
         name: "/style",
@@ -395,6 +409,15 @@ fn cmd_rename(ctx: &mut CommandContext, args: &str) -> CommandOutcome {
 
 fn cmd_model(ctx: &mut CommandContext, args: &str) -> CommandOutcome {
     CommandOutcome::Handled(commands::handle_model(
+        args,
+        ctx.conv_store,
+        ctx.rt,
+        ctx.backend,
+    ))
+}
+
+fn cmd_queued_model(ctx: &mut CommandContext, args: &str) -> CommandOutcome {
+    CommandOutcome::Handled(commands::handle_model_by_name(
         args,
         ctx.conv_store,
         ctx.rt,
