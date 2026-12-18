@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use aura_events::idempotency::IdempotencyKey;
 use aura_events::run::{Liveness, LivenessPolicy, ObserverId};
 use aura_events::{RunId, SessionId};
 use rig::completion::Message;
@@ -12,6 +13,7 @@ use crate::conversation::{Conversation, LANES_PER_CONVERSATION, LaneNumber, RunS
 use crate::session_store::SessionStoreError;
 
 use super::observe::Subscription;
+use super::snapshot::RunSnapshot;
 
 /// A run to start: which agent, where, with what input.
 pub struct StartRun {
@@ -33,6 +35,7 @@ pub struct StartRun {
     pub liveness: Liveness,
     /// Who asked for the run.
     pub caller: Option<Caller>,
+    pub idempotency_key: Option<IdempotencyKey>,
     /// The run's `agent.stream` span, which the caller creates, or
     /// `Span::none()` for an untraced run.
     pub span: tracing::Span,
@@ -91,6 +94,7 @@ impl StartRun {
             timeout: None,
             liveness: Liveness::default(),
             caller: None,
+            idempotency_key: None,
             span: tracing::Span::none(),
         }
     }
@@ -104,6 +108,7 @@ impl std::fmt::Debug for StartRun {
             .field("history", &self.history.len())
             .field("timeout", &self.timeout)
             .field("liveness", &self.liveness)
+            .field("idempotency_key", &self.idempotency_key)
             .finish_non_exhaustive()
     }
 }
@@ -202,6 +207,29 @@ fn busy_lanes(lanes: &[BusyLane]) -> String {
         .map(|(number, busy)| format!("lane {number} {busy}"))
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+/// The run a start that waits for its `Accepted` answers with.
+#[derive(Debug)]
+pub enum AcceptedStart {
+    /// The run this start started.
+    Started(RunSnapshot),
+    /// The run an earlier start with the same idempotency key started.
+    FoundByKey(RunSnapshot),
+}
+
+impl AcceptedStart {
+    pub fn snapshot(&self) -> &RunSnapshot {
+        match self {
+            Self::Started(snapshot) | Self::FoundByKey(snapshot) => snapshot,
+        }
+    }
+
+    pub fn into_snapshot(self) -> RunSnapshot {
+        match self {
+            Self::Started(snapshot) | Self::FoundByKey(snapshot) => snapshot,
+        }
+    }
 }
 
 /// A run started with an observer attached to its session.

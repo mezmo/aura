@@ -17,6 +17,7 @@
 //! never handed out.
 
 mod follow;
+mod idempotency;
 mod lanes;
 mod observe;
 mod otel;
@@ -38,6 +39,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 
 use aura_config::Config;
+use aura_events::idempotency::IdempotencyKey;
 use aura_events::run::{
     CancelCause, LifecycleEvent, Liveness, LivenessPolicy, Observer, ObserverId, SessionEvent,
     SessionEventPayload, SessionEventRef,
@@ -58,6 +60,7 @@ use crate::session_store::{
     SessionRuns, SessionStoreError, SkillInvocationStore,
 };
 
+use idempotency::{IdempotencyKeyReservation, IdempotencyKeyReservations};
 use projection::RunProjection;
 
 pub use crate::conversation::RunSession;
@@ -72,7 +75,7 @@ pub use snapshot::{
     EventRange, PageLimit, RunPage, RunQuery, RunSnapshot, SessionPage, SessionQuery,
     SessionSnapshot, StopOutcome,
 };
-pub use start::{Admitted, BusyLane, Caller, RunTarget, StartError, StartRun};
+pub use start::{AcceptedStart, Admitted, BusyLane, Caller, RunTarget, StartError, StartRun};
 pub use state::{AgentState, AgentStateKind, BlockReason};
 
 use prepare::AgentPreparer;
@@ -124,6 +127,8 @@ struct Shared {
     shut_down: CancellationToken,
     /// The task that does the async work a `Drop` cannot.
     recorder: OnceLock<recorder::Recorder>,
+    /// The idempotency keys of starts not yet accepted or refused.
+    idempotency_keys: IdempotencyKeyReservations,
 }
 
 impl AgentRuntime {
@@ -165,6 +170,7 @@ impl AgentRuntime {
                 draining: AtomicBool::new(false),
                 shut_down: CancellationToken::new(),
                 recorder: OnceLock::new(),
+                idempotency_keys: IdempotencyKeyReservations::default(),
             }),
         }
     }
@@ -226,7 +232,7 @@ impl AgentRuntime {
     /// `Shared::admit_lane`. Once [`drain`](Self::drain) has begun, every
     /// start is refused.
     pub async fn start(&self, start: StartRun) -> Result<RunId, StartError> {
-        let launched = self.launch(start, |_, _| Ok(())).await?;
+        let launched = self.launch(start, None, |_, _| Ok(())).await?;
         Ok(launched.record.id)
     }
 
@@ -246,17 +252,37 @@ impl AgentRuntime {
     /// [`StartError::AlreadyClaimed`]. This run has no observer, so on a
     /// claimed session it would run under someone else's claim.
     ///
+    /// A start with an idempotency key ([`StartRun::idempotency_key`]) that
+    /// the run store holds a run for answers with that run as it reads now,
+    /// [`AcceptedStart::FoundByKey`], and starts nothing, whatever else the
+    /// start asks for and however the run stands: preparing,
+    /// running or ended. Otherwise the run it starts records the key in its
+    /// `Accepted`. The run store finds a run by its key for as long as it
+    /// holds the run, so after a restart, or once the store has let an ended
+    /// run go, the key starts a new run. See
+    /// [`run_for_key_or_reservation`](Self::run_for_key_or_reservation) for
+    /// two starts with one key at once.
+    ///
     /// If the caller stops waiting, the run keeps going. Nothing is
     /// watching it, so there is nobody to stop it for.
-    pub async fn start_accepted(&self, start: StartRun) -> Result<RunSnapshot, StartError> {
+    pub async fn start_accepted(&self, mut start: StartRun) -> Result<AcceptedStart, StartError> {
+        let reservation = match start.idempotency_key.take() {
+            None => None,
+            Some(key) => match self.run_for_key_or_reservation(&key).await? {
+                RunForKey::Found(snapshot) => return Ok(AcceptedStart::FoundByKey(*snapshot)),
+                RunForKey::NoneYet(reservation) => Some(reservation),
+            },
+        };
         // This runs with the session locked, after the live-run check. So a
         // session that is both busy and claimed is reported as busy.
         let Launched { record, .. } = self
-            .launch(start, |state, _| match state.observers.claimant() {
-                Some(claimant) => Err(StartError::AlreadyClaimed {
-                    by: claimant.clone(),
-                }),
-                None => Ok(()),
+            .launch(start, reservation, |state, _| {
+                match state.observers.claimant() {
+                    Some(claimant) => Err(StartError::AlreadyClaimed {
+                        by: claimant.clone(),
+                    }),
+                    None => Ok(()),
+                }
             })
             .await?;
         // A drain can let the run go before it is accepted or settled, and
@@ -267,7 +293,7 @@ impl AgentRuntime {
             () = self.shared.shut_down.cancelled() => {}
         }
         if let Some(snapshot) = self.snapshot_from_record(&record) {
-            return Ok(snapshot);
+            return Ok(AcceptedStart::Started(snapshot));
         }
         Err(record.refusal_that_stopped_run().map_or_else(
             || {
@@ -277,6 +303,44 @@ impl AgentRuntime {
             },
             |refusal_that_stopped_run| StartError::Store(refusal_that_stopped_run.refusal.clone()),
         ))
+    }
+
+    /// The run the run store holds for the given idempotency key, or, when
+    /// it holds none, this start's reservation of the key.
+    ///
+    /// The key is reserved before the run store is asked, so two starts with
+    /// one key never both find no run and both start one. A start that finds
+    /// the key reserved waits until the start holding it lets it go: once
+    /// that start's run is accepted, the run store holds the key and this
+    /// start answers with that run; once that start is refused, nothing
+    /// holds the key and this start goes on as a start of its own. The wait
+    /// ends with [`StartError::ShuttingDown`] at shutdown.
+    async fn run_for_key_or_reservation(
+        &self,
+        key: &IdempotencyKey,
+    ) -> Result<RunForKey, StartError> {
+        loop {
+            let reservation = match self.shared.idempotency_keys.reserve(key) {
+                Ok(reservation) => reservation,
+                Err(another_start) => {
+                    tokio::select! {
+                        () = another_start.let_go() => continue,
+                        () = self.shared.shut_down.cancelled() => {
+                            return Err(StartError::ShuttingDown);
+                        }
+                    }
+                }
+            };
+            let Some(facts) = self.shared.run_store.run_with_idempotency_key(key).await? else {
+                return Ok(RunForKey::NoneYet(reservation));
+            };
+            // The store can let the run go between the two reads, and then
+            // the key belongs to no run.
+            return Ok(match self.run(&facts.run().run_id).await? {
+                Some(snapshot) => RunForKey::Found(Box::new(snapshot)),
+                None => RunForKey::NoneYet(reservation),
+            });
+        }
     }
 
     /// Starts a run as [`start`](Self::start) does, attaches an observer as
@@ -310,7 +374,7 @@ impl AgentRuntime {
             run_session,
             joined: (write, refusals),
         } = self
-            .launch(start, |state, session| {
+            .launch(start, None, |state, session| {
                 state
                     .observers
                     .attach(observer.clone())
@@ -353,6 +417,7 @@ impl AgentRuntime {
     async fn launch<T>(
         &self,
         start: StartRun,
+        idempotency_key: Option<IdempotencyKeyReservation>,
         join: impl FnOnce(&mut SessionState, &SessionRecord) -> Result<T, StartError>,
     ) -> Result<Launched<T>, StartError> {
         self.shared.start_recorder();
@@ -473,6 +538,7 @@ impl AgentRuntime {
             Arc::clone(&record),
             config,
             start,
+            idempotency_key,
             tracing::Span::current(),
         ));
         record.hold_task(task);
@@ -1486,6 +1552,14 @@ impl From<Refused> for AttachError {
             Refused::RunEndedBeforeAccepted(run) => Self::RunEndedBeforeAccepted { run },
         }
     }
+}
+
+/// What the run store holds for a start's idempotency key.
+enum RunForKey {
+    /// The run an earlier start with the key started, as it reads now.
+    Found(Box<RunSnapshot>),
+    /// No run yet, and this start's reservation of the key.
+    NoneYet(IdempotencyKeyReservation),
 }
 
 /// A run [`AgentRuntime::launch`] admitted, with its task spawned.

@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use aura::journal::{Cursor, JournalItem};
 use aura::runtime::{
-    AgentForRun, AgentRuntime, AgentState, Attach, ObserverCounts, RunTarget, RuntimeStores,
-    StartError, StartRun,
+    AcceptedStart, AgentForRun, AgentRuntime, AgentState, Attach, ObserverCounts, RunTarget,
+    RuntimeStores, StartError, StartRun,
 };
 use aura::session_store::{
     InMemoryJournalStore, InMemoryRunStore, InMemorySkillInvocationStore, JournalEntry,
@@ -214,6 +214,13 @@ impl RunStore for RunStoreHoldingEndings {
 
     async fn list(&self, filter: &RunFilter) -> Result<Vec<RunFacts>, SessionStoreError> {
         self.inner.list(filter).await
+    }
+
+    async fn run_with_idempotency_key(
+        &self,
+        key: &aura_events::idempotency::IdempotencyKey,
+    ) -> Result<Option<RunFacts>, SessionStoreError> {
+        self.inner.run_with_idempotency_key(key).await
     }
 
     async fn newest_per_session(
@@ -4204,6 +4211,7 @@ mod starts {
                 .runtime
                 .start_accepted(start_with(&headers))
                 .await
+                .map(AcceptedStart::into_snapshot)
                 .expect("the run is accepted");
             runs.push(snapshot.facts().run().run_id);
         }
@@ -5838,5 +5846,239 @@ mod store_refusals {
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(kind, "internal_error");
         assert_eq!(message, "The session store failed");
+    }
+}
+
+mod idempotency_keys {
+    use super::*;
+
+    /// One `Idempotency-Key` header per given value, in order.
+    fn key_headers(values: &[&str]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for value in values {
+            headers.append(
+                "idempotency-key",
+                HeaderValue::from_str(value).expect("a header value"),
+            );
+        }
+        headers
+    }
+
+    /// `POST /aura/runs` with the given body and `Idempotency-Key`.
+    async fn post_keyed(state: &Arc<AppState>, body: &Value, key: &str) -> Response {
+        post_start_with_headers(state, body, key_headers(&[key])).await
+    }
+
+    /// The status of a start's response and its run summary.
+    async fn answered(response: Response) -> (StatusCode, Value) {
+        let status = response.status();
+        (status, json_body(response).await)
+    }
+
+    async fn stored_run_count(state: &Arc<AppState>) -> usize {
+        state
+            .runtime
+            .list(&RunFilter::default())
+            .await
+            .expect("the run store lists runs")
+            .len()
+    }
+
+    /// A start repeated with the key of a running run is a 200 with that
+    /// run's summary as it reads now, whatever the repeat's body says, and
+    /// starts nothing. The first start is the 202.
+    #[tokio::test]
+    async fn a_repeated_key_is_200_with_the_running_run() {
+        let stores = Stores::new();
+        let gate = Arc::new(Semaphore::new(0));
+        let state = gated_state(&stores, &gate);
+        let first =
+            accepted_summary(post_keyed(&state, &json!({ "messages": prompt() }), "retry-1").await)
+                .await;
+        running(&state, run_in(&first)).await;
+
+        let other_body = json!({
+            "messages": [{ "role": "user", "content": "something else" }],
+            "session_id": "s9",
+        });
+        let (status, repeat) = answered(post_keyed(&state, &other_body, "retry-1").await).await;
+        assert_eq!(status, StatusCode::OK, "{repeat}");
+        assert_eq!(run_in(&repeat), run_in(&first));
+        assert_eq!(repeat["status"], "running", "{repeat}");
+        assert_eq!(stored_run_count(&state).await, 1);
+
+        gate.add_permits(1);
+        ended(&state, run_in(&first)).await;
+    }
+
+    /// A start repeated with the key of a run that has ended is a 200 with
+    /// the ended run.
+    #[tokio::test]
+    async fn a_repeated_key_is_200_with_the_ended_run() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let body = json!({ "messages": prompt() });
+        let first = accepted_summary(post_keyed(&state, &body, "retry-1").await).await;
+        ended(&state, run_in(&first)).await;
+
+        let (status, repeat) = answered(post_keyed(&state, &body, "retry-1").await).await;
+        assert_eq!(status, StatusCode::OK, "{repeat}");
+        assert_eq!(run_in(&repeat), run_in(&first));
+        assert_eq!(repeat["status"], "finished", "{repeat}");
+        assert_eq!(stored_run_count(&state).await, 1);
+    }
+
+    /// Starts with different keys each start a run and are 202s.
+    #[tokio::test]
+    async fn distinct_keys_start_distinct_runs() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let body = json!({ "messages": prompt() });
+        let first = accepted_summary(post_keyed(&state, &body, "retry-1").await).await;
+        let second = accepted_summary(post_keyed(&state, &body, "retry-2").await).await;
+        assert_ne!(run_in(&first), run_in(&second));
+        ended(&state, run_in(&first)).await;
+        ended(&state, run_in(&second)).await;
+    }
+
+    /// Two starts with one key sent at once start one run: one is a 202 and
+    /// the other a 200 with the same run.
+    #[tokio::test]
+    async fn two_starts_with_one_key_at_once_start_one_run() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let body = json!({ "messages": prompt() });
+        let (one, other) = tokio::join!(
+            post_keyed(&state, &body, "retry-1"),
+            post_keyed(&state, &body, "retry-1"),
+        );
+        let (one, other) = (answered(one).await, answered(other).await);
+        let mut statuses = [one.0, other.0];
+        statuses.sort();
+        assert_eq!(statuses, [StatusCode::OK, StatusCode::ACCEPTED]);
+        assert_eq!(run_in(&one.1), run_in(&other.1));
+        assert_eq!(stored_run_count(&state).await, 1);
+        ended(&state, run_in(&one.1)).await;
+    }
+
+    /// A key that is empty, too long, holds a space or a byte past ASCII, or
+    /// is sent twice, is a 400 that starts nothing and never repeats the
+    /// value.
+    #[tokio::test]
+    async fn a_malformed_key_is_400_and_starts_nothing() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let too_long = "k".repeat(256);
+        let mut cases = vec![
+            key_headers(&[""]),
+            key_headers(&["has space"]),
+            key_headers(&[too_long.as_str()]),
+            key_headers(&["one", "two"]),
+        ];
+        let mut not_ascii = HeaderMap::new();
+        not_ascii.insert(
+            "idempotency-key",
+            HeaderValue::from_bytes(b"caf\xe9").expect("a header value"),
+        );
+        cases.push(not_ascii);
+        for headers in cases {
+            let response =
+                post_start_with_headers(&state, &json!({ "messages": prompt() }), headers.clone())
+                    .await;
+            let (status, message, kind) = refusal(response).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{headers:?}");
+            assert_eq!(kind, "invalid_request_error", "{headers:?}");
+            assert!(message.contains("`idempotency-key`"), "{message}");
+            assert!(!message.contains("has space"), "{message}");
+        }
+        assert_eq!(stored_run_count(&state).await, 0);
+    }
+
+    /// `POST /aura/runs` sent as JSON with the given headers and a body that
+    /// never ends. Panics if no response comes within [`PATIENCE`].
+    async fn post_start_with_unending_body(state: &Arc<AppState>, headers: HeaderMap) -> Response {
+        let unending = futures_util::stream::pending::<Result<bytes::Bytes, std::io::Error>>();
+        let mut request = Request::post("/aura/runs")
+            .header("content-type", "application/json")
+            .body(Body::from_stream(unending))
+            .expect("a request");
+        request.headers_mut().extend(headers);
+        tokio::time::timeout(PATIENCE, send(state, request))
+            .await
+            .expect("refused without reading the body")
+    }
+
+    /// A malformed key is refused before the body is read, so a start whose
+    /// body never ends is refused at once.
+    #[tokio::test]
+    async fn a_malformed_key_is_refused_before_the_body_is_read() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let response = post_start_with_unending_body(&state, key_headers(&["has space"])).await;
+        let (status, message, _) = refusal(response).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(message.contains("`idempotency-key`"), "{message}");
+        assert_eq!(stored_run_count(&state).await, 0);
+    }
+
+    /// A run's `Accepted` keeps its key in the journal, and neither the
+    /// run's summary nor its events as the routes send them carry it.
+    #[tokio::test]
+    async fn the_key_is_journaled_and_kept_off_the_summary_and_the_events() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        let summary = accepted_summary(
+            post_keyed(&state, &json!({ "messages": prompt() }), "retry-secretless").await,
+        )
+        .await;
+        let run = run_in(&summary);
+        ended(&state, run).await;
+
+        let journal = stores
+            .journals
+            .read(
+                &session_id(&session_in(&summary)),
+                seq(1),
+                seq(u64::MAX),
+                usize::MAX,
+            )
+            .await
+            .expect("the journal store reads");
+        let journaled_key = journal.iter().find_map(|entry| match entry {
+            JournalEntry::Event(event) => match &event.payload {
+                SessionEventPayload::Lifecycle(LifecycleEvent::Accepted {
+                    idempotency_key,
+                    ..
+                }) => idempotency_key.clone(),
+                _ => None,
+            },
+            JournalEntry::Undecodable { .. } => None,
+        });
+        assert_eq!(
+            journaled_key.as_ref().map(|key| key.as_str()),
+            Some("retry-secretless")
+        );
+
+        let read = json_body(get(&state, &format!("/aura/runs/{run}")).await).await;
+        let events = SseReader::new(get(&state, &format!("/aura/runs/{run}/events")).await)
+            .rest()
+            .await;
+        assert!(
+            !summary.to_string().contains("retry-secretless"),
+            "{summary}"
+        );
+        assert!(!read.to_string().contains("retry-secretless"), "{read}");
+        assert!(
+            events
+                .iter()
+                .any(|message| message.data["payload"]["event"]["type"] == "accepted"),
+            "{events:?}"
+        );
+        for message in &events {
+            assert!(
+                !message.data.to_string().contains("idempotency_key"),
+                "{message:?}"
+            );
+        }
     }
 }

@@ -397,6 +397,7 @@ pub(crate) async fn start_run(
                 timeout: optional_secs(state.streaming_timeout_secs),
                 liveness,
                 caller: Some(Caller { user, metadata }),
+                idempotency_key: None,
                 span: span.clone(),
             },
             attach,

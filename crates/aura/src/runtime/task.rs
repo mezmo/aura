@@ -28,6 +28,7 @@ use crate::skill_tool::SkillInvocationRecorder;
 use crate::streaming::{RunOptions, StreamingAgent, tee_run_events};
 use crate::streaming_request_hook::{BilledUsage, UsageState, resolve_billed_usage};
 
+use super::idempotency::IdempotencyKeyReservation;
 use super::otel::{RunMode, RunSpan};
 use super::prepare::{PrepareRequest, PreparedForRun};
 use super::record::{EmittedEnding, RefusalThatStoppedRun, RunRecord, SessionRecord};
@@ -87,6 +88,7 @@ pub(super) async fn run(
     record: Arc<RunRecord>,
     config: Config,
     start: StartRun,
+    reservation: Option<IdempotencyKeyReservation>,
     preparing: tracing::Span,
 ) {
     let span = start.span.clone();
@@ -97,6 +99,7 @@ pub(super) async fn run(
         &record,
         &config,
         start,
+        reservation,
         preparing,
         &mut traced,
     );
@@ -226,12 +229,14 @@ struct Deadline {
 /// run. The caller has to declare the `run.id` field when it creates the
 /// span, because a span records only the fields it declares. `traced` is
 /// set to the attributes the span records.
+#[allow(clippy::too_many_arguments)]
 async fn execute(
     shared: &Shared,
     session: &SessionRecord,
     record: &Arc<RunRecord>,
     config: &Config,
     start: StartRun,
+    reservation: Option<IdempotencyKeyReservation>,
     preparing: tracing::Span,
     traced: &mut Option<RunSpan>,
 ) -> Outcome {
@@ -258,7 +263,8 @@ async fn execute(
     );
 
     let ready: Result<_, Outcome> = async {
-        let accepted = run_session.accepted_event(&agent_id, liveness);
+        let key = reservation.as_ref().map(|reservation| reservation.key().clone());
+        let accepted = run_session.accepted_event(&agent_id, liveness, key);
         if let Err(refused) = session
             .journal
             .append_returning_refused_write(Some(record.id), SessionEventPayload::Lifecycle(accepted))
@@ -270,6 +276,9 @@ async fn execute(
                 ..Outcome::default()
             });
         }
+
+        // A retry can read the run from the store once Accepted has been projected.
+        drop(reservation);
 
         // A later run of the same agent rehydrates the skill invocations
         // logged here. Each one is anchored at this turn's position: after

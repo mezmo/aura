@@ -78,10 +78,12 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::agent::AgentEvent;
+use crate::idempotency::IdempotencyKey;
 use crate::{
     nonempty_string_newtype, RunId, SequenceNumber, SessionEventId, SessionId, Timestamp,
     TokenUsage,
 };
+use std::borrow::Cow;
 
 nonempty_string_newtype! {
     /// Identifier for one observer of a session, unique among its observers.
@@ -231,6 +233,9 @@ pub enum LifecycleEvent {
         /// Which lane of a conversation the run's session is.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lane: Option<ChatLane>,
+        /// The key the run's caller gave its start.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        idempotency_key: Option<IdempotencyKey>,
     },
 
     Started {
@@ -396,6 +401,35 @@ pub struct SessionEvent {
 }
 
 impl SessionEvent {
+    /// The event without the idempotency key an `Accepted` keeps, and any
+    /// other event as it is.
+    pub fn without_idempotency_key(&self) -> Cow<'_, SessionEvent> {
+        let SessionEventPayload::Lifecycle(
+            accepted @ LifecycleEvent::Accepted {
+                idempotency_key: Some(_),
+                ..
+            },
+        ) = &self.payload
+        else {
+            return Cow::Borrowed(self);
+        };
+        let mut accepted = accepted.clone();
+        if let LifecycleEvent::Accepted {
+            idempotency_key, ..
+        } = &mut accepted
+        {
+            *idempotency_key = None;
+        }
+        Cow::Owned(SessionEvent {
+            session_id: self.session_id.clone(),
+            run_id: self.run_id,
+            id: self.id,
+            seq: self.seq,
+            at: self.at,
+            payload: SessionEventPayload::Lifecycle(accepted),
+        })
+    }
+
     /// See [`LifecycleEvent::ends_run`].
     pub fn ends_run(&self) -> bool {
         match &self.payload {
@@ -568,6 +602,40 @@ mod tests {
         assert_eq!(roundtrip(&event).run_id, None);
     }
 
+    /// An `Accepted` with no key writes no `idempotency_key` field. The
+    /// stored form keeps a key, and the form a client reads has none.
+    #[test]
+    fn the_form_a_client_reads_has_no_idempotency_key() {
+        let accepted = |idempotency_key| {
+            lifecycle(
+                1,
+                LifecycleEvent::Accepted {
+                    agent: "sre".to_string(),
+                    liveness: Liveness::default(),
+                    lane: None,
+                    idempotency_key,
+                },
+            )
+        };
+        let unkeyed = accepted(None);
+        let json = serde_json::to_value(&unkeyed).unwrap();
+        assert!(
+            json["payload"]["event"].get("idempotency_key").is_none(),
+            "{json}"
+        );
+        assert!(matches!(
+            unkeyed.without_idempotency_key(),
+            Cow::Borrowed(_)
+        ));
+
+        let keyed = accepted(Some("retry-1".parse().unwrap()));
+        let stored = serde_json::to_value(&keyed).unwrap();
+        assert_eq!(stored["payload"]["event"]["idempotency_key"], "retry-1");
+        let for_client = keyed.without_idempotency_key();
+        assert!(matches!(for_client, Cow::Owned(_)));
+        assert_eq!(serde_json::to_value(&*for_client).unwrap(), json);
+    }
+
     /// Every lifecycle variant, every cancel cause and every detach cause
     /// survives a roundtrip. A field named after a tag — `type` on a lifecycle
     /// variant, `cause` beside a flattened cancel cause — serializes as a
@@ -579,6 +647,7 @@ mod tests {
                 agent: "sre".to_string(),
                 liveness: Liveness::default(),
                 lane: None,
+                idempotency_key: None,
             },
             LifecycleEvent::Accepted {
                 agent: "math".to_string(),
@@ -590,6 +659,7 @@ mod tests {
                     chat: SessionId::new("chat-1").unwrap(),
                     number: 2,
                 }),
+                idempotency_key: Some("retry-1".parse().unwrap()),
             },
             LifecycleEvent::Started {
                 agent: "sre".to_string(),
@@ -1189,6 +1259,7 @@ mod tests {
                 agent: "sre".to_string(),
                 liveness: Liveness::default(),
                 lane: None,
+                idempotency_key: None,
             },
             LifecycleEvent::StopRequested {
                 cause: CancelCause::External,
@@ -1248,6 +1319,7 @@ mod tests {
                 agent: "sre".to_string(),
                 liveness: Liveness::default(),
                 lane: None,
+                idempotency_key: None,
             },
             LifecycleEvent::StopRequested {
                 cause: CancelCause::External,

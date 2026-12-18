@@ -385,6 +385,7 @@ mod tests {
             latest_event: event(1),
             pending_approvals: Vec::new(),
             checkpoint: None,
+            idempotency_key: None,
         }
     }
 

@@ -41,6 +41,7 @@ impl RunFacts {
             agent,
             liveness,
             lane,
+            idempotency_key,
         }) = &event.payload
         else {
             return refuse(InvalidAcceptedEvent::NotAccepted);
@@ -81,6 +82,7 @@ impl RunFacts {
                 latest_event: accepted,
                 pending_approvals: Vec::new(),
                 checkpoint: None,
+                idempotency_key: idempotency_key.clone(),
             },
         })
     }

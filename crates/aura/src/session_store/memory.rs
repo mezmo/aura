@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use aura_events::idempotency::IdempotencyKey;
 use aura_events::run::{SessionEvent, SessionEventPayload};
 use aura_events::{RunId, SequenceNumber, SessionEventId};
 use bytes::Bytes;
@@ -462,12 +463,16 @@ struct StoredRuns {
     ended_runs: VecDeque<RunId>,
     /// The ids of each session's runs, by session id.
     run_ids_by_session: BTreeMap<SessionId, BTreeSet<RunId>>,
+    /// The id of the run each idempotency key belongs to, by key.
+    run_ids_by_idempotency_key: HashMap<IdempotencyKey, RunId>,
 }
 
 impl StoredRuns {
     /// Stores the given facts, replacing any earlier facts of the same run.
     /// A run stays on the session it started on, so its id is filed under
-    /// that session only once.
+    /// that session only once. A run's idempotency key comes from its
+    /// `Accepted`, so it is filed once too. When two runs hold one key, the
+    /// key names the run stored last.
     fn insert(&mut self, facts: &RunFacts) {
         let id = facts.run().run_id;
         self.facts.insert(id, facts.clone());
@@ -475,15 +480,24 @@ impl StoredRuns {
             .entry(facts.session_id())
             .or_default()
             .insert(id);
+        if let Some(key) = &facts.run().idempotency_key {
+            self.run_ids_by_idempotency_key.insert(key.clone(), id);
+        }
     }
 
     /// Removes the given run's facts and takes its id out of its session's
-    /// run ids. Removes the session's entry once it has no runs left. Does
+    /// run ids, and its idempotency key out of the keys when the key names
+    /// this run. Removes the session's entry once it has no runs left. Does
     /// not change `ended_runs`. The caller updates it.
     fn remove(&mut self, id: &RunId) {
         let Some(facts) = self.facts.remove(id) else {
             return;
         };
+        if let Some(key) = &facts.run().idempotency_key
+            && self.run_ids_by_idempotency_key.get(key) == Some(id)
+        {
+            self.run_ids_by_idempotency_key.remove(key);
+        }
         let session = facts.session_id();
         if let Some(ids) = self.run_ids_by_session.get_mut(&session) {
             ids.remove(id);
@@ -597,6 +611,18 @@ impl RunStore for InMemoryRunStore {
             .take(filter.limit)
             .cloned()
             .collect())
+    }
+
+    async fn run_with_idempotency_key(
+        &self,
+        key: &IdempotencyKey,
+    ) -> Result<Option<RunFacts>, SessionStoreError> {
+        let runs = self.lock();
+        Ok(runs
+            .run_ids_by_idempotency_key
+            .get(key)
+            .and_then(|id| runs.facts.get(id))
+            .cloned())
     }
 
     async fn newest_per_session(
@@ -1523,6 +1549,7 @@ mod tests {
                 latest_event: accepted,
                 pending_approvals,
                 checkpoint: None,
+                idempotency_key: None,
             },
         )
     }
@@ -1701,6 +1728,55 @@ mod tests {
         store.put(&facts(4, "sess-d", Cancelled)).await.unwrap();
 
         assert_eq!(listed(&store, RunFilter::default()).await, vec![1, 4]);
+    }
+
+    /// A run's idempotency key finds the run while the store holds its row,
+    /// through every later write of its facts, and goes when its row goes.
+    #[tokio::test]
+    async fn run_store_finds_a_run_by_its_key_while_it_holds_the_run() {
+        use RunStatus::*;
+        let keyed = |n: u128, key: &str, status| {
+            let facts = facts(n, &format!("sess-{n}"), status);
+            RunFacts::from_parts(
+                facts.session().clone(),
+                RunDetails {
+                    idempotency_key: Some(key.parse().unwrap()),
+                    ..facts.run().clone()
+                },
+            )
+        };
+        let found = |store: &InMemoryRunStore, key: &str| {
+            let key: IdempotencyKey = key.parse().unwrap();
+            let runs = store.lock();
+            runs.run_ids_by_idempotency_key
+                .get(&key)
+                .and_then(|id| runs.facts.get(id))
+                .map(|facts| facts.run().run_id)
+        };
+        let store = InMemoryRunStore::with_bounds(1);
+        store.put(&keyed(1, "k1", Running)).await.unwrap();
+        store.put(&facts(2, "sess-2", Running)).await.unwrap();
+        assert_eq!(
+            store
+                .run_with_idempotency_key(&"k1".parse().unwrap())
+                .await
+                .unwrap()
+                .map(|facts| facts.run().run_id),
+            Some(run_id(1))
+        );
+        assert_eq!(found(&store, "k2"), None);
+
+        store.put(&keyed(1, "k1", Finished)).await.unwrap();
+        assert_eq!(
+            found(&store, "k1"),
+            Some(run_id(1)),
+            "a later write keeps it"
+        );
+
+        store.put(&keyed(3, "k3", Finished)).await.unwrap();
+        assert_eq!(found(&store, "k1"), None, "the key goes with its row");
+        assert_eq!(found(&store, "k3"), Some(run_id(3)));
+        assert_eq!(store.lock().run_ids_by_idempotency_key.len(), 1);
     }
 
     /// The bound counts ended runs only, so runs that haven't ended take

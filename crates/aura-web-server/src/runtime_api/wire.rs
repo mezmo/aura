@@ -11,6 +11,8 @@ use aura::runtime::{
     SessionPage, SessionQuery, SessionSnapshot,
 };
 use aura::session_store::{RunDetails, RunStatus};
+use aura_events::header_names::IDEMPOTENCY_KEY;
+use aura_events::idempotency::{IdempotencyKey, MalformedIdempotencyKey};
 use aura_events::run::{CheckpointRef, Liveness, LivenessPolicy, SessionEventRef};
 use aura_events::{RunId, SequenceNumber, SessionEventId, SessionId, Timestamp, TokenUsage};
 use axum::http::HeaderMap;
@@ -195,6 +197,7 @@ impl<'a> From<&'a RunSnapshot> for RunSummary<'a> {
             latest_event,
             pending_approvals,
             checkpoint,
+            idempotency_key: _,
         } = run.facts().run();
         let session = run.facts().session();
         Self {
@@ -506,6 +509,25 @@ impl From<RunMetadata> for HashMap<String, String> {
     fn from(metadata: RunMetadata) -> Self {
         metadata.0
     }
+}
+
+/// Reads the `Idempotency-Key` header. No header gives no key. A header
+/// sent twice, or one that is not a key, is an error.
+pub fn idempotency_key_from_headers(
+    headers: &HeaderMap,
+) -> Result<Option<IdempotencyKey>, MalformedIdempotencyKey> {
+    let mut values = headers.get_all(IDEMPOTENCY_KEY).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(MalformedIdempotencyKey);
+    }
+    value
+        .to_str()
+        .map_err(|_| MalformedIdempotencyKey)?
+        .parse()
+        .map(Some)
 }
 
 #[cfg(test)]

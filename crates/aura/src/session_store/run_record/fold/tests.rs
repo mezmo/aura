@@ -75,6 +75,7 @@ fn accepted_event() -> LifecycleEvent {
         agent: AGENT.to_owned(),
         liveness: Liveness::default(),
         lane: None,
+        idempotency_key: None,
     }
 }
 
@@ -167,6 +168,7 @@ fn details_at_acceptance(run_id: RunId, accepted: &SessionEvent) -> RunDetails {
         latest_event: SessionEventRef::from(accepted),
         pending_approvals: Vec::new(),
         checkpoint: None,
+        idempotency_key: None,
     }
 }
 
@@ -650,6 +652,7 @@ fn an_accepted_event_on_a_plain_session_starts_the_run_preparing() {
             agent: "sre".to_owned(),
             liveness,
             lane: None,
+            idempotency_key: Some("retry-1".parse().unwrap()),
         },
     );
 
@@ -669,6 +672,7 @@ fn an_accepted_event_on_a_plain_session_starts_the_run_preparing() {
                 latest_event: SessionEventRef::from(&accepted),
                 pending_approvals: Vec::new(),
                 checkpoint: None,
+                idempotency_key: Some("retry-1".parse().unwrap()),
             }
         )
     );
@@ -686,7 +690,7 @@ fn an_accepted_event_on_a_lane_starts_the_run_on_that_lane() {
         LaneNumber::new(2).unwrap(),
     ));
     let mut events = SessionEvents::on(lane_session.id());
-    let accepted = events.lifecycle(run_id, lane_session.accepted_event("a:b", liveness));
+    let accepted = events.lifecycle(run_id, lane_session.accepted_event("a:b", liveness, None));
 
     assert_eq!(
         RunFacts::from_accepted_event(&accepted).unwrap(),
@@ -747,6 +751,7 @@ fn an_accepted_event_naming_a_lane_past_the_cap_starts_no_facts() {
                 chat: SessionId::new("chat-1").unwrap(),
                 number: cap,
             }),
+            idempotency_key: None,
         },
     );
 
@@ -784,6 +789,7 @@ fn an_accepted_event_naming_a_lane_of_another_session_starts_no_facts() {
                 agent: AGENT.to_owned(),
                 liveness: Liveness::default(),
                 lane: Some(lane_two.clone()),
+                idempotency_key: None,
             },
         );
 
@@ -875,6 +881,7 @@ fn a_later_accepted_event_changes_nothing() {
                 grace: Duration::from_secs(30),
             },
             lane: None,
+            idempotency_key: None,
         },
     );
 

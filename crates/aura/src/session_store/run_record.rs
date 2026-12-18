@@ -9,6 +9,7 @@
 
 mod fold;
 
+use aura_events::idempotency::IdempotencyKey;
 use aura_events::run::{CheckpointRef, Liveness, SessionEventRef};
 use aura_events::{RunId, SessionId, Timestamp, TokenUsage};
 use serde::{Deserialize, Serialize};
@@ -50,6 +51,8 @@ pub struct RunDetails {
     pub pending_approvals: Vec<DecisionId>,
     /// Where a parked run's checkpoint is.
     pub checkpoint: Option<CheckpointRef>,
+    /// The idempotency key the run's caller gave its start.
+    pub idempotency_key: Option<IdempotencyKey>,
 }
 
 impl RunFacts {
@@ -347,6 +350,7 @@ mod tests {
             },
             pending_approvals: vec![DecisionId::generate()],
             checkpoint: Some(CheckpointRef::new("run:abc").unwrap()),
+            idempotency_key: None,
         };
         let on_lane = RunFacts::from_parts(
             RunSession::Lane(Lane::new(
@@ -407,6 +411,7 @@ mod tests {
                 latest_event: accepted,
                 pending_approvals: Vec::new(),
                 checkpoint: None,
+                idempotency_key: None,
             },
         }
     }

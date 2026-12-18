@@ -247,6 +247,7 @@ pub(super) fn opened_with_gap(
     }
 }
 
+/// Removes the idempotency key from `Accepted` before sending it.
 /// The given item as the events routes send it. In a run's `failed` event,
 /// the run's own error is replaced by the [`client_error_message`] that
 /// chat completions send for that error, for the model of the run's agent
@@ -257,6 +258,9 @@ pub(super) async fn item_for_clients(state: &AppState, item: JournalItem) -> Jou
     let JournalItem::Recorded(event) = &item else {
         return item;
     };
+    if let std::borrow::Cow::Owned(redacted) = event.without_idempotency_key() {
+        return JournalItem::Recorded(Arc::new(redacted));
+    }
     let SessionEventPayload::Lifecycle(LifecycleEvent::Failed { error, usage }) = &event.payload
     else {
         return item;
