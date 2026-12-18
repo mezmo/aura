@@ -29,7 +29,9 @@ use super::stream_panel::{
     scroll_stream_page_up, scroll_stream_up, set_stream_show_all, toggle_stream_expand,
     toggle_stream_panel,
 };
-use crate::repl::registry::{MidStream, PendingCommand, QUIT_COMMAND, lookup, split_command};
+use crate::repl::registry::{
+    MidStream, PendingCommand, QUEUED_MODEL_COMMAND, QUIT_COMMAND, lookup, split_command,
+};
 
 const PROMPT_COLS: usize = 2; // "❯ " occupies 2 display columns
 
@@ -72,6 +74,10 @@ fn execute_immediate_command(input: &str) -> ImmediateResult {
                 run(args);
                 ImmediateResult::Handled
             }
+            // Run immediately without interrupting the stream when invoked with
+            // no arguments; when given an argument (or a Tab-selected model),
+            // queue it as a pending command to run in the main loop once the
+            // stream finishes without cancelling the stream.
             MidStream::LiveWithoutArgs(run) => {
                 let effective_args = if cmd.name == "/model" {
                     let tab_pick =
@@ -84,8 +90,13 @@ fn execute_immediate_command(input: &str) -> ImmediateResult {
                 if effective_args.is_empty() {
                     run("");
                 } else {
+                    let command = if cmd.name == "/model" {
+                        &QUEUED_MODEL_COMMAND
+                    } else {
+                        cmd
+                    };
                     add_pending_command(PendingCommand {
-                        command: cmd,
+                        command,
                         args: effective_args,
                     });
                 }
@@ -803,21 +814,76 @@ mod tests {
     }
 
     #[test]
-    fn model_with_arg_mid_stream_queues_pending_command_without_cancelling() {
+    fn model_with_arg_mid_stream_queues_and_selects_model_ignoring_later_tab_index() {
+        let _guard = crate::ui::state::lock_ui_state_for_tests();
         let _ = crate::ui::state::take_pending_commands();
         set_tab_select_index(None);
+        crate::ui::state::set_selected_model(None);
+        crate::ui::input_hint::set_model_cache(vec![
+            crate::api::types::ModelEntry {
+                id: "foo".to_string(),
+                description: None,
+            },
+            crate::api::types::ModelEntry {
+                id: "foo-v2".to_string(),
+                description: None,
+            },
+        ]);
 
-        let result = execute_immediate_command("/model sonnet");
+        let result = execute_immediate_command("/model foo");
         assert!(matches!(result, ImmediateResult::Handled));
 
         let pending = crate::ui::state::take_pending_commands();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].command.name, "/model");
-        assert_eq!(pending[0].args, "sonnet");
+        assert_eq!(pending[0].args, "foo");
+
+        // Simulate a subsequent Tab-pick (e.g. for a queued `/resume` or an
+        // unfinished `/model` input) before the queued `/model` runs.
+        set_tab_select_index(Some(1));
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let config = crate::test_fixtures::app_config();
+        let api_url = crate::api::api_url::ApiUrl::parse("http://127.0.0.1:1").unwrap();
+        let backend =
+            crate::backend::Backend::Http(crate::backend::http::HttpBackend::new(config, api_url));
+        let mut conversation = crate::repl::history::ConversationHistory::new(None);
+        let mut conv_store = None;
+        let mut input_reader = rustyline::Editor::new().unwrap();
+        let mut telemetry_cfg = aura_telemetry::TelemetryConfig::default_for(
+            aura_telemetry::properties::Source::Cli,
+            uuid::Uuid::nil(),
+            "http://127.0.0.1:1".to_string(),
+            String::new(),
+            None,
+        );
+        telemetry_cfg.state =
+            aura_telemetry::TelemetryState::Disabled(aura_telemetry::DisableReason::CargoTest);
+        let telemetry = aura_telemetry::init(telemetry_cfg);
+        let mut ctx = crate::repl::registry::CommandContext {
+            conversation: &mut conversation,
+            conv_store: &mut conv_store,
+            input_reader: &mut input_reader,
+            telemetry: &telemetry,
+            rt: &rt,
+            backend: &backend,
+        };
+
+        (pending[0].command.handler)(&mut ctx, &pending[0].args);
+
+        assert_eq!(get_selected_model().as_deref(), Some("foo"));
+        // The queued `/model` handler must not clear the Tab index needed by a
+        // later queued command such as `/resume`.
+        assert_eq!(get_tab_select_index(), Some(1));
+
+        set_tab_select_index(None);
+        crate::ui::state::set_selected_model(None);
+        crate::ui::input_hint::set_model_cache(Vec::new());
     }
 
     #[test]
     fn bare_model_mid_stream_runs_live_without_queuing() {
+        let _guard = crate::ui::state::lock_ui_state_for_tests();
         let _ = crate::ui::state::take_pending_commands();
         set_tab_select_index(None);
 
