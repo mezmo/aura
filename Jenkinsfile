@@ -5,6 +5,8 @@ def RELEASE_BRANCHES = ['main', 'beta', 'nightly']
 def CURRENT_BRANCH = [env.CHANGE_BRANCH, env.BRANCH_NAME]?.find{branch -> branch != null}
 def DOCKER_REPO = "docker.io/mezmo"
 def BUILD_SLUG = slugify(env.BUILD_TAG)
+// Whether the head commit's message holds [skip ci].
+def HEAD_SKIPS_CI = false
 
 def RELEASE_CREDENTIALS = [
    usernamePassword(
@@ -113,6 +115,13 @@ pipeline {
 
     stage('Setup') {
       steps{
+        script {
+          // Only the head commit counts. A build's changelog holds every
+          // commit since the branch's last build, so a merge from another
+          // branch can carry in a copy of a [skip ci] release commit.
+          HEAD_SKIPS_CI = sh(script: 'git log -1 --format=%B', returnStdout: true)
+            .contains('[skip ci]')
+        }
         sh 'make setup'
       }
     } // end setup
@@ -199,7 +208,7 @@ pipeline {
         beforeAgent true
         allOf {
           not {
-            changelog '\\[skip ci\\]'
+            expression { HEAD_SKIPS_CI }
           }
           // rustfmt and hadolint fail through quality gates, which mark the
           // build without throwing; this skips the expensive work after them.
@@ -252,7 +261,7 @@ pipeline {
             beforeAgent true
             allOf {
               not {
-                changelog '\\[skip ci\\]'
+                expression { HEAD_SKIPS_CI }
               }
               // Skipped with Build Images, whose tags it consumes.
               expression { currentBuild.currentResult == 'SUCCESS' }
@@ -400,7 +409,7 @@ pipeline {
             beforeAgent true
             not {
               anyOf {
-                changelog '\\[skip ci\\]'
+                expression { HEAD_SKIPS_CI }
                 expression { RELEASE_BRANCHES.contains(CURRENT_BRANCH) }
               }
             }
@@ -508,7 +517,7 @@ pipeline {
         expression { RELEASE_BRANCHES.contains(env.BRANCH_NAME) }
         not {
           anyOf {
-            changelog '\\[skip ci\\]';
+            expression { HEAD_SKIPS_CI }
             environment name: 'SANITY_BUILD', value: 'true'
           }
         }
