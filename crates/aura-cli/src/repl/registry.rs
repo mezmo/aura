@@ -73,6 +73,12 @@ impl PendingCommand {
         matches!(self.command.name, "/quit" | "/exit")
     }
 
+    /// Whether running the command leaves the conversation's session,
+    /// whether by quitting or by `/detach` for a new conversation.
+    pub(crate) fn leaves_the_session(&self) -> bool {
+        self.quits() || self.command.name == "/detach"
+    }
+
     /// Whether running the command stops the run going on the
     /// conversation's session.
     pub(crate) fn stops_the_run_going(&self) -> bool {

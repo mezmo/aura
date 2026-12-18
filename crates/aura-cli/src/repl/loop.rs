@@ -3474,8 +3474,8 @@ fn return_to_conversation(
 enum ControlReading {
     /// Read through the session's newest run, which has ended.
     CaughtUp,
-    /// Did not reach the end of the newest run: quitting stopped the
-    /// reading, or the stream ended.
+    /// Did not reach the end of the newest run: leaving the session
+    /// (quitting or `/detach`) stopped the reading, or the stream ended.
     CutShort,
 }
 
@@ -3500,8 +3500,9 @@ pub(crate) enum SessionAdoption {
 /// The session's stream is read from the start of what the server holds.
 /// Each run renders as `/attach` to watch renders it, through the session's
 /// newest run. A run still going is followed to its ending. Esc does
-/// nothing, since the run may be another client's. Only quitting stops the
-/// reading, and the run goes on. A command typed meanwhile acts as if the
+/// nothing, since the run may be another client's. Only leaving the
+/// session (quitting or `/detach`) stops the reading, and the run goes on.
+/// A command typed meanwhile acts as if the
 /// reading had been instant: `/stop` stops the run going on the session,
 /// and other commands and a prompt sent meanwhile go once the session is
 /// the conversation.
@@ -3621,8 +3622,8 @@ fn take_control_of_session(
         }
         _ => None,
     };
-    // Only quitting stops the reading. A run going on goes on, unless
-    // `/stop` is typed meanwhile.
+    // Only leaving the session (quitting or `/detach`) stops the reading. A
+    // run going on goes on, unless `/stop` is typed meanwhile.
     let take_up = http.runtime_client().map(|client| {
         crate::ui::mid_stream::SessionBeingTakenUp {
             session: session.clone(),
@@ -3662,8 +3663,8 @@ fn take_control_of_session(
         ControlReading::CutShort => {
             // A command typed meanwhile waited to run on the session, which
             // is not the conversation, so it is not run on the conversation
-            // either. Quitting still quits.
-            crate::ui::state::drop_pending_commands_that_do_not_quit();
+            // either. Quitting and `/detach` still run.
+            crate::ui::state::drop_pending_commands_that_do_not_leave_the_session();
             conversation_view.put_back();
             Some(
                 "Stopped before the session's newest run; your conversation is unchanged"
