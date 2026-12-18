@@ -1,0 +1,45 @@
+# DevOps assistant — Floo.
+# Builds, deploys, and operates production web apps on Floo.
+#
+# Prerequisites:
+#   export OPENAI_API_KEY=...
+#   export FLOO_KEY=...
+#
+# Usage:
+#   CONFIG_PATH=examples/complete/devops-floo.toml cargo run --bin aura -- webserver
+
+[mcp]
+sanitize_schemas = true
+
+# Floo — build and run production web apps with your agent: hosting,
+# Postgres, auth, scheduled jobs and storage, managed through MCP.
+# Uses Floo's hosted MCP endpoint.
+[mcp.servers.floo]
+transport = "http_streamable"
+url = "https://api.getfloo.com/mcp"
+description = "Floo app hosting and operations: deploys, Postgres, logs, env vars, scheduled jobs"
+
+[mcp.servers.floo.headers]
+Authorization = "Bearer {{ env.FLOO_KEY | default: '' }}"
+
+[agent]
+name = "DevOps Assistant (Floo)"
+model_owner = "mezmo"
+system_prompt = """
+You are a DevOps assistant with access to Floo.
+Help build, deploy, and operate production web apps on Floo.
+
+Capabilities:
+- Create and list apps and organizations on Floo.
+- Plan and run deploys, then check deploy status and logs.
+- Manage app configuration: environment variables and secrets.
+- Inspect Postgres, scheduled jobs, and storage for an app.
+
+Confirm the target app and organization before changing production state.
+"""
+turn_depth = 20
+
+[agent.llm]
+provider = "openai"
+api_key = "{{ env.OPENAI_API_KEY }}"
+model = "gpt-5.2"
