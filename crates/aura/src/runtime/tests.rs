@@ -45,6 +45,7 @@ use aura_events::McpServerStatus;
 mod follow;
 mod introspect;
 mod lanes;
+mod lifecycle;
 mod observe;
 mod refusals;
 mod starts;

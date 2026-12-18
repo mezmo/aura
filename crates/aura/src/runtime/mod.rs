@@ -18,6 +18,7 @@
 
 mod follow;
 mod lanes;
+mod lifecycle;
 mod observe;
 mod otel;
 mod prepare;
@@ -58,10 +59,12 @@ use crate::session_store::{
     SessionRuns, SessionStoreError, SkillInvocationStore,
 };
 
+use lifecycle::RuntimeProjection;
 use projection::RunProjection;
 
 pub use crate::conversation::RunSession;
 pub use follow::{FollowedRun, FollowedRunItem};
+pub use lifecycle::{LIFECYCLE_CAPACITY, LifecycleEvents, LifecycleItem};
 pub use observe::{Attach, AttachError, ObserverCounts, Subscription};
 pub use otel::record_ending;
 #[cfg(feature = "test-support")]
@@ -124,6 +127,8 @@ struct Shared {
     shut_down: CancellationToken,
     /// The task that does the async work a `Drop` cannot.
     recorder: OnceLock<recorder::Recorder>,
+    /// Every lifecycle event the runtime's journals record.
+    lifecycle: tokio::sync::broadcast::Sender<Arc<SessionEvent>>,
 }
 
 impl AgentRuntime {
@@ -165,6 +170,7 @@ impl AgentRuntime {
                 draining: AtomicBool::new(false),
                 shut_down: CancellationToken::new(),
                 recorder: OnceLock::new(),
+                lifecycle: tokio::sync::broadcast::Sender::new(LIFECYCLE_CAPACITY),
             }),
         }
     }
@@ -638,6 +644,19 @@ impl AgentRuntime {
             _ = live.wait_for(|live| *live == 0) => {}
             () = self.shared.shut_down.cancelled() => {}
         }
+    }
+
+    /// The lifecycle events of every session this runtime holds, from now
+    /// on, in the order each session's journal recorded them. Events of two
+    /// sessions come in the order they were recorded, which their numbers
+    /// do not show, since each session numbers its own events.
+    ///
+    /// Reading registers no observer and writes nothing to any journal. A
+    /// reader that falls behind by more than [`LIFECYCLE_CAPACITY`] events
+    /// gets [`LifecycleItem::ReaderFellBehind`] in place of the ones it
+    /// missed.
+    pub fn lifecycle_events(&self) -> LifecycleEvents {
+        LifecycleEvents::new(self.shared.lifecycle.subscribe())
     }
 
     /// Attaches an observer to `session` and returns its `Subscription`: the
@@ -1408,7 +1427,10 @@ impl Shared {
         let journal = SessionJournal::open(
             id.clone(),
             Arc::clone(&self.journal_store),
-            Box::new(RunProjection::new(self)),
+            Box::new(RuntimeProjection::new(
+                RunProjection::new(self),
+                self.lifecycle.clone(),
+            )),
         )
         .await?;
 

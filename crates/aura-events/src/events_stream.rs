@@ -15,6 +15,12 @@ pub mod message_names {
     pub const UNKNOWN: &str = "unknown";
     /// The stream closes before its end.
     pub const STREAM_CLOSING: &str = "stream_closing";
+    /// Every session, each with its row.
+    pub const SESSIONS: &str = "sessions";
+    /// A lifecycle event of any session, with the rows it changed.
+    pub const LIFECYCLE: &str = "lifecycle";
+    /// The reader missed lifecycle events.
+    pub const RESYNC: &str = "resync";
 }
 
 /// The data of a `gap` message.
@@ -46,6 +52,13 @@ impl From<&SessionEvent> for UnknownEvent {
             at: event.at,
         }
     }
+}
+
+/// The data of a `resync` message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resync {
+    /// How many lifecycle events the reader missed.
+    pub missed_events: u64,
 }
 
 /// Why an events stream closes before its end.
