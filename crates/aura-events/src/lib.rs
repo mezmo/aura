@@ -17,6 +17,7 @@
 //! producing SSE (server) and parsing SSE (client) with the same types.
 
 pub mod agent;
+pub mod conversation_turns;
 pub mod duration_ms;
 pub mod env_flags;
 pub mod error_response;

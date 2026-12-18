@@ -88,6 +88,8 @@ impl RunFacts {
 pub enum RunStatus {
     /// Accepted; its agent is being prepared.
     Preparing,
+    /// Accepted, and waiting for the session's runs ahead of it to end.
+    Queued,
     Running,
     /// Asked to stop, and not yet ended.
     Stopping,
@@ -102,7 +104,7 @@ impl RunStatus {
     /// Whether the run has ended: finished, failed, cancelled, or parked.
     pub fn is_terminal(self) -> bool {
         match self {
-            Self::Preparing | Self::Running | Self::Stopping => false,
+            Self::Preparing | Self::Queued | Self::Running | Self::Stopping => false,
             Self::Finished | Self::Failed | Self::Cancelled | Self::Parked => true,
         }
     }

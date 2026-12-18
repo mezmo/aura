@@ -653,6 +653,7 @@ fn accepted_payload(agent: &str, session: &str) -> Value {
         "type": "accepted",
         "agent": agent,
         "liveness": { "policy": "cancel", "grace_ms": 0 },
+        "prompt": "q",
     });
     if session == LANE {
         accepted["lane"] = json!({ "chat": CHAT, "number": 0 });
@@ -3676,6 +3677,128 @@ mod starts {
         );
     }
 
+    #[tokio::test]
+    async fn a_when_busy_other_than_refuse_or_queue_is_400_and_starts_nothing() {
+        let stores = Stores::new();
+        let state = answering_state(&stores);
+        for value in [json!("wait"), json!(""), json!(true)] {
+            let body = json!({ "messages": prompt(), "when_busy": value });
+            let (status, message, kind) = refusal(post_start(&state, &body).await).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(kind, "invalid_request_error", "{body}");
+            assert!(
+                message.contains("`when_busy` takes `refuse` or `queue`"),
+                "{body}: {message}"
+            );
+        }
+        assert!(
+            state
+                .runtime
+                .list(&RunFilter::default())
+                .await
+                .expect("the run store lists runs")
+                .is_empty()
+        );
+    }
+
+    /// A start with `when_busy` `queue` on a busy session is a 202 whose
+    /// summary reads `queued`, the run lists under `status=queued`, and it
+    /// runs once the run ahead of it ends. `refuse`, like no `when_busy`,
+    /// gets 409 `session_busy`.
+    #[tokio::test]
+    async fn a_start_that_queues_on_a_busy_session_is_202_queued_and_runs_after() {
+        let stores = Stores::new();
+        let gate = Arc::new(Semaphore::new(0));
+        let state = gated_state(&stores, &gate);
+        let live = accepted_summary(
+            post_start(&state, &json!({ "messages": prompt(), "session_id": "s1" })).await,
+        )
+        .await;
+
+        let refused = json!({ "messages": prompt(), "session_id": "s1", "when_busy": "refuse" });
+        let (status, _, kind) = refusal(post_start(&state, &refused).await).await;
+        assert_eq!(
+            (status, kind.as_str()),
+            (StatusCode::CONFLICT, "session_busy")
+        );
+
+        let queued = accepted_summary(
+            post_start(
+                &state,
+                &json!({ "messages": prompt(), "session_id": "s1", "when_busy": "Queue" }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(queued["status"], "queued", "{queued}");
+        let listed = json_body(get(&state, "/aura/runs?status=queued").await).await;
+        assert_eq!(run_ids_of(&listed), [run_in(&queued).to_string()]);
+
+        gate.add_permits(2);
+        assert_eq!(
+            ended(&state, run_in(&live)).await.run().status,
+            RunStatus::Finished
+        );
+        assert_eq!(
+            ended(&state, run_in(&queued)).await.run().status,
+            RunStatus::Finished
+        );
+    }
+
+    /// A run queued behind another writes its `Accepted` and `Queued` among
+    /// the other run's events. The run route reads past them: following the
+    /// running run live, and reading it back once it has ended, each sends
+    /// that run's events through its ending, and only its own.
+    #[tokio::test]
+    async fn the_run_route_reads_past_the_events_of_a_run_queued_behind_it() {
+        let stores = Stores::new();
+        let gate = Arc::new(Semaphore::new(0));
+        let state = gated_state(&stores, &gate);
+        let live = accepted_summary(
+            post_start(&state, &json!({ "messages": prompt(), "session_id": "s1" })).await,
+        )
+        .await;
+        let mut followed =
+            SseReader::new(get(&state, &format!("/aura/runs/{}/events", run_in(&live))).await);
+        let queued = accepted_summary(
+            post_start(
+                &state,
+                &json!({ "messages": prompt(), "session_id": "s1", "when_busy": "queue" }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(queued["status"], "queued", "{queued}");
+
+        gate.add_permits(2);
+        let is_only_the_runs_through_its_ending = |messages: &[SseMessage]| {
+            let live_run = json!(run_in(&live).to_string());
+            assert!(
+                messages
+                    .iter()
+                    .all(|message| message.data["run_id"] == live_run),
+                "only the run's own events: {messages:?}"
+            );
+            assert_eq!(
+                messages
+                    .last()
+                    .map(|message| message.data["payload"]["event"]["type"].clone()),
+                Some(json!("finished")),
+                "the run's ending comes last: {messages:?}"
+            );
+        };
+        is_only_the_runs_through_its_ending(&followed.rest().await);
+        assert_eq!(
+            ended(&state, run_in(&queued)).await.run().status,
+            RunStatus::Finished
+        );
+        let read_back =
+            SseReader::new(get(&state, &format!("/aura/runs/{}/events", run_in(&live))).await)
+                .rest()
+                .await;
+        is_only_the_runs_through_its_ending(&read_back);
+    }
+
     /// A named agent must match exactly, by alias, or by name if it has no
     /// alias. With no name, the default agent runs.
     #[tokio::test]
@@ -4888,16 +5011,17 @@ mod sse_body {
 
     /// The journal keeps three events of a session, so a reader of the
     /// first run never sees its ending: a gap, then events of the second
-    /// run. The body ends at the second run's first event without sending
-    /// it.
+    /// run, which the body skips. The items end after the second run's
+    /// first event, as the runtime ends them at a gap past an ending on
+    /// record, and the body ends with the gap alone.
     #[tokio::test]
-    async fn the_body_of_a_run_ends_at_an_event_of_another_run() {
+    async fn the_body_of_a_run_skips_an_event_of_another_run_after_a_gap() {
         let stores = Stores::with_journals(InMemoryJournalStore::with_bounds(3, 8));
         let (state, first) = one_ended_run(&stores).await;
         let second = start_next(&state, || on_session("s1")).await;
         ended(&state, second).await;
         let body = sse_body(
-            reader_of(&state, "s1").await,
+            reader_of(&state, "s1").await.take(2),
             named_frame,
             EventsRoute::Run {
                 run: first,
@@ -4962,12 +5086,13 @@ mod sse_body {
     }
 
     /// A live run read whose run's ending is not on the stream, as when it
-    /// was given up, and that then reaches the session's next run, ends
+    /// was given up, skips the session's next run's events, and when its
+    /// items end, as the runtime ends them once the run settles, it ends
     /// with `stream_closing` and `store_unavailable`, naming the last event
-    /// it sent. The next run's event is not sent.
+    /// it sent.
     #[tokio::test]
-    async fn a_live_run_read_that_reaches_the_next_run_without_the_ending_is_closed_as_unavailable()
-    {
+    async fn a_live_run_read_skips_the_next_runs_events_and_without_the_ending_is_closed_as_unavailable()
+     {
         let (state, first) = one_ended_run(&Stores::new()).await;
         let second = start_next(&state, || on_session("s1")).await;
         ended(&state, second).await;
@@ -4975,7 +5100,7 @@ mod sse_body {
         let JournalItem::Recorded(last_sent) = &sent[4] else {
             panic!("not recorded: {:?}", sent[4]);
         };
-        let items = reader_of(&state, "s1").await.filter(|item| {
+        let items = reader_of(&state, "s1").await.take(8).filter(|item| {
             let ending = matches!(item, JournalItem::Recorded(event) if event.ends_run());
             std::future::ready(!ending)
         });

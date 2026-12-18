@@ -32,6 +32,8 @@ impl AgentState {
     /// - the run ended any other way: `Done`
     /// - the run is stopping: `Stopping`
     /// - the run's agent is being prepared: `Preparing`
+    /// - the run is queued: `Running`, since a run ahead of it on the
+    ///   session has not ended
     /// - the run waits on approvals: `Blocked`
     /// - otherwise: `Running`
     pub fn from_run(status: RunStatus, pending_approvals: Vec<DecisionId>) -> Self {
@@ -40,6 +42,7 @@ impl AgentState {
             RunStatus::Finished | RunStatus::Failed | RunStatus::Cancelled => Self::Done,
             RunStatus::Stopping => Self::Stopping,
             RunStatus::Preparing => Self::Preparing,
+            RunStatus::Queued => Self::Running,
             RunStatus::Running if !pending_approvals.is_empty() => Self::Blocked {
                 on: BlockReason::Approval {
                     decisions: pending_approvals,
@@ -107,6 +110,10 @@ mod tests {
             (
                 RunStatus::Preparing,
                 [AgentState::Preparing, AgentState::Preparing],
+            ),
+            (
+                RunStatus::Queued,
+                [AgentState::Running, AgentState::Running],
             ),
             (RunStatus::Running, [AgentState::Running, blocked]),
             (

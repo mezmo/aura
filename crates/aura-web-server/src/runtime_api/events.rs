@@ -59,17 +59,12 @@ enum Wake {
 ///
 /// - On the run route, an item that [`ends_body`] says is the last one. The
 ///   item is sent first.
-/// - On the run route, an event of another run. It is not sent. A
-///   session's next run starts only after the run before it has ended, so
-///   such an event means the reader lost the run's ending in a gap. When
-///   that event's number is at or before the last number, the journal's
-///   numbers up to there belong to another run: the store forgot the
-///   session and a later run numbered it again. None of the run's events
-///   are left to send, so one gap past the last number is sent first. On a
-///   live read, which has no last number, the body sends `stream_closing`
-///   with `store_unavailable` first, unless a gap that lost the ending came
-///   last: a run whose ending was given up can be followed by the session's
-///   next run before its items end.
+/// - On the run route, an event of another run at or past the last
+///   number. It is not sent. The run's last event is its own, so the store
+///   forgot the session and a later run numbered it again. None of the
+///   run's events are left to send, so one gap past the last number is
+///   sent first. Any other event of another run is skipped, since runs
+///   queued on the session write their events among the run's own.
 /// - On the run route, the end of the items before the run's ending, unless
 ///   a gap that lost the ending came last. A live run's items end that way
 ///   once the run settles with its ending given up. The body sends
@@ -153,23 +148,16 @@ pub(super) fn sse_body(
                     break;
                 }
                 Wake::Item(Some(item)) if is_event_of_another_run(&item, route) => {
-                    match route {
-                        EventsRoute::Run { last_number: Some(last_number), .. } => {
-                            if item.seq().is_some_and(|seq| seq <= last_number)
-                                && let Some(gap) = frame(&JournalItem::Gap {
-                                    resumed_at: last_number.next(),
-                                })
-                            {
-                                yield Ok(gap);
-                            }
-                        }
-                        EventsRoute::Run { last_number: None, .. } if !gap_came_last => {
-                            yield Ok(stream_closing_message(
-                                StreamClosingReason::StoreUnavailable,
-                                last_sent_event,
-                            ));
-                        }
-                        EventsRoute::Run { last_number: None, .. } | EventsRoute::Session => {}
+                    let EventsRoute::Run { last_number: Some(last_number), .. } = route else {
+                        continue;
+                    };
+                    if item.seq().is_none_or(|seq| seq < last_number) {
+                        continue;
+                    }
+                    if let Some(gap) = frame(&JournalItem::Gap {
+                        resumed_at: last_number.next(),
+                    }) {
+                        yield Ok(gap);
                     }
                     break;
                 }

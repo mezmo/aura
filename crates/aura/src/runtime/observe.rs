@@ -348,23 +348,22 @@ pub(super) struct Detached {
     observer: Observer,
     /// The session's live run.
     live: Option<Arc<RunRecord>>,
+    /// The session's waiting runs at detach.
+    waiting_runs: Vec<Arc<RunRecord>>,
     /// Whether the observer held the session's claim.
     claimant: bool,
 }
 
 impl Detached {
-    /// Stops the live run as `Unclaimed` if this observer held the claim and
-    /// the run's liveness policy is Cancel. Under other policies the run
-    /// goes on. A run nobody claimed, or one a collecting observer left, is
-    /// not touched.
+    /// Losing the claim stops each live or waiting run under `cancel`.
     pub(super) fn react_unclaimed(&self) {
         if !self.claimant {
             return;
         }
-        if let Some(live) = &self.live
-            && live.liveness().policy == LivenessPolicy::Cancel
-        {
-            live.stop(CancelCause::Unclaimed, None);
+        for run in self.live.iter().chain(&self.waiting_runs) {
+            if run.liveness().policy == LivenessPolicy::Cancel {
+                run.stop(CancelCause::Unclaimed, None);
+            }
         }
     }
 }
@@ -462,6 +461,18 @@ impl Shared {
         if let Some(live) = &live {
             live.mirror(state.observers.attendance());
         }
+        // Capture the runs before releasing the lock. A waiting run may
+        // start before the detach is written, or another start may arrive.
+        let waiting_runs = if claimant {
+            state
+                .admitted_to_queue
+                .iter()
+                .chain(state.queued_starts.values().map(|start| &start.record))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
         drop(state);
         drop(sessions);
         Some(Detached {
@@ -469,6 +480,7 @@ impl Shared {
             write,
             observer,
             live,
+            waiting_runs,
             claimant,
         })
     }

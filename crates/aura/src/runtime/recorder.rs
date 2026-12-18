@@ -6,6 +6,7 @@
 //! - the append of an attach event to settle, by a dropped attach whose
 //!   event was being appended
 //! - a run's `StopRequested` to write, by the run's first stop
+//! - a queued run with no task to end, by the run's first stop
 //!
 //! Each chore runs on a task of its own, so a write that stalls on one
 //! session holds up no other.
@@ -19,7 +20,7 @@ use tokio::task::{AbortHandle, JoinSet};
 
 use super::Shared;
 use super::observe::{Detached, DroppedAttach};
-use super::record::StopRequestedWrite;
+use super::record::{RunRecord, StopRequestedWrite};
 
 /// Work handed to the recorder.
 pub(super) enum Chore {
@@ -35,6 +36,8 @@ pub(super) enum Chore {
     DroppedAttach(DroppedAttach),
     /// A run's first stop, to write to its session's stream.
     StopRequested(StopRequestedWrite),
+    /// A stopped run, to end if it is queued with no task.
+    EndQueuedRun(Arc<RunRecord>),
 }
 
 impl Chore {
@@ -47,6 +50,7 @@ impl Chore {
             Self::LetGo(id) => shared.let_go_if_idle(&id),
             Self::DroppedAttach(dropped) => shared.settle_dropped_attach(dropped).await,
             Self::StopRequested(stop) => stop.journal(&shared).await,
+            Self::EndQueuedRun(record) => shared.end_queued_run(&record),
         }
     }
 }

@@ -41,6 +41,7 @@ impl RunFacts {
             agent,
             liveness,
             lane,
+            ..
         }) = &event.payload
         else {
             return refuse(InvalidAcceptedEvent::NotAccepted);
@@ -100,6 +101,7 @@ impl RunFacts {
     /// - A later `Accepted` changes nothing.
     /// - Any other event becomes the run's newest event, an observer's attach
     ///   or detach and `ClaimsExhausted` included. Some also change more:
+    ///   - `Queued` sets the status of a preparing run to queued.
     ///   - `Started` sets the status to running, unless a stop was already
     ///     asked for. Its agent, liveness and continued run change nothing,
     ///     since those are the `Accepted`'s.
@@ -130,6 +132,10 @@ impl RunFacts {
         let payload_changed = match &event.payload {
             SessionEventPayload::Lifecycle(lifecycle) => match lifecycle {
                 LifecycleEvent::Accepted { .. } => return false,
+                LifecycleEvent::Queued if run.status == RunStatus::Preparing => {
+                    overwrite(&mut run.status, RunStatus::Queued)
+                }
+                LifecycleEvent::Queued => false,
                 LifecycleEvent::Started { .. } if run.status == RunStatus::Stopping => false,
                 LifecycleEvent::Started { .. } => overwrite(&mut run.status, RunStatus::Running),
                 LifecycleEvent::StopRequested { .. } => {

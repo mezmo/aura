@@ -231,7 +231,16 @@ pub enum LifecycleEvent {
         /// Which lane of a conversation the run's session is.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lane: Option<ChatLane>,
+        /// The prompt the run answers.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        prompt: String,
+        /// The conversation before the prompt, as the start gave it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        history: Vec<HistoryMessage>,
     },
+
+    /// The run waits for the session's runs ahead of it to end.
+    Queued,
 
     Started {
         /// The configured agent running, matching
@@ -315,6 +324,22 @@ pub enum LifecycleEvent {
     /// A value this version of the crate does not know.
     #[serde(other, skip_serializing)]
     Unknown,
+}
+
+/// One message of the conversation a run was started with, as JSON in the
+/// shape the runtime's model client reads and writes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct HistoryMessage(serde_json::Value);
+
+impl HistoryMessage {
+    pub fn from_json(message: serde_json::Value) -> Self {
+        Self(message)
+    }
+
+    pub fn as_json(&self) -> &serde_json::Value {
+        &self.0
+    }
 }
 
 /// Reads `null` as the field's default, as a missing field already is.
@@ -579,6 +604,8 @@ mod tests {
                 agent: "sre".to_string(),
                 liveness: Liveness::default(),
                 lane: None,
+                prompt: String::new(),
+                history: Vec::new(),
             },
             LifecycleEvent::Accepted {
                 agent: "math".to_string(),
@@ -590,6 +617,11 @@ mod tests {
                     chat: SessionId::new("chat-1").unwrap(),
                     number: 2,
                 }),
+                prompt: "and then?".to_string(),
+                history: vec![
+                    HistoryMessage::from_json(json!({"role": "user", "content": "hi"})),
+                    HistoryMessage::from_json(json!({"role": "assistant", "content": "hello"})),
+                ],
             },
             LifecycleEvent::Started {
                 agent: "sre".to_string(),
@@ -613,6 +645,7 @@ mod tests {
                 because: DetachCause::Displaced,
             },
             LifecycleEvent::ClaimsExhausted,
+            LifecycleEvent::Queued,
             LifecycleEvent::LivenessDecided {
                 policy: LivenessPolicy::Park,
             },
@@ -1189,6 +1222,8 @@ mod tests {
                 agent: "sre".to_string(),
                 liveness: Liveness::default(),
                 lane: None,
+                prompt: String::new(),
+                history: Vec::new(),
             },
             LifecycleEvent::StopRequested {
                 cause: CancelCause::External,
@@ -1248,6 +1283,8 @@ mod tests {
                 agent: "sre".to_string(),
                 liveness: Liveness::default(),
                 lane: None,
+                prompt: String::new(),
+                history: Vec::new(),
             },
             LifecycleEvent::StopRequested {
                 cause: CancelCause::External,
@@ -1267,6 +1304,7 @@ mod tests {
                 because: DetachCause::Released,
             },
             LifecycleEvent::ClaimsExhausted,
+            LifecycleEvent::Queued,
             LifecycleEvent::LivenessDecided {
                 policy: LivenessPolicy::Continue,
             },

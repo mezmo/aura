@@ -144,6 +144,8 @@ pub(crate) struct RefusedWrite {
 pub(crate) enum JournalEventKind {
     /// A run's `Accepted`.
     Accepted,
+    /// A run's `Queued`.
+    Queued,
     /// A run's `Started`.
     Started,
     /// An event a run's agent emitted.
@@ -173,6 +175,7 @@ impl JournalEventKind {
             | Self::ObserverDetached
             | Self::ClaimsExhausted => true,
             Self::Accepted
+            | Self::Queued
             | Self::Started
             | Self::AgentOutput
             | Self::ObserverAttached
@@ -192,6 +195,7 @@ impl JournalEventKind {
             Self::ClosingReading
             | Self::Ending
             | Self::Accepted
+            | Self::Queued
             | Self::Started
             | Self::AgentOutput
             | Self::ObserverAttached
@@ -212,6 +216,7 @@ impl JournalEventKind {
         }
         match lifecycle {
             LifecycleEvent::Accepted { .. } => Self::Accepted,
+            LifecycleEvent::Queued => Self::Queued,
             LifecycleEvent::Started { .. } => Self::Started,
             LifecycleEvent::ObserverAttached { .. } => Self::ObserverAttached,
             LifecycleEvent::ObserverDetached { .. } => Self::ObserverDetached,
@@ -720,6 +725,66 @@ impl AppendPermit {
         })
     }
 
+    /// Appends the given events of the given run once each, in order,
+    /// under the permit's one hold of the lock, each as
+    /// [`append`](Self::append) appends one. No other append lands between
+    /// them. The first refusal stops the appends, and is returned as the
+    /// refused try, so the events after it are not appended. Returns the
+    /// events as stored.
+    pub(crate) async fn append_all_returning_refused_write(
+        self,
+        run_id: Option<RunId>,
+        payloads: Vec<SessionEventPayload>,
+    ) -> Result<Vec<Arc<SessionEvent>>, RefusedWrite> {
+        let Self {
+            lock_guard,
+            writer,
+            broadcasts,
+        } = self;
+        let newest_recorded_number = writer.latest();
+        let kind = payloads
+            .first()
+            .map_or(JournalEventKind::AgentOutput, |payload| {
+                JournalEventKind::of(payload, JournalEventKind::AgentOutput)
+            });
+        let task = tokio::spawn(
+            async move {
+                let mut stored = Vec::with_capacity(payloads.len());
+                for payload in payloads {
+                    let kind = JournalEventKind::of(&payload, JournalEventKind::AgentOutput);
+                    let event_to_write = EventToWrite {
+                        id: SessionEventId::mint(),
+                        at: Timestamp::now(),
+                        run_id,
+                        payload,
+                        kind,
+                    };
+                    stored.push(
+                        writer
+                            .append_under_lock(&lock_guard, event_to_write, &broadcasts)
+                            .await?,
+                    );
+                }
+                drop(lock_guard);
+                Ok(stored)
+            }
+            .in_current_span(),
+        );
+        match task.await {
+            Ok(written) => written,
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(_) => Err(RefusedWrite {
+                run_id,
+                kind,
+                error: SessionStoreError::Request {
+                    reason: "the append's task was cancelled; the async runtime is shutting down"
+                        .to_owned(),
+                },
+                newest_recorded_number,
+            }),
+        }
+    }
+
     /// Writes the given event under the permit's lock, as
     /// [`append`](Self::append) describes. The journal's newest number is
     /// read here, while the permit holds the lock, for a task cancelled
@@ -737,7 +802,7 @@ impl AppendPermit {
             task: tokio::spawn(
                 async move {
                     writer
-                        .append_under_lock(lock_guard, event_to_write, &broadcasts)
+                        .append_under_lock(&lock_guard, event_to_write, &broadcasts)
                         .await
                 }
                 .in_current_span(),
@@ -830,7 +895,7 @@ impl JournalWriter {
     /// the given broadcast of refusals, once.
     async fn append_under_lock(
         &self,
-        _lock_guard: OwnedMutexGuard<()>,
+        _lock_guard: &OwnedMutexGuard<()>,
         event_to_write: EventToWrite,
         broadcasts: &WeakBroadcasts,
     ) -> Result<Arc<SessionEvent>, RefusedWrite> {

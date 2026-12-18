@@ -58,6 +58,7 @@ impl JournalProjection for RunProjection {
         let Some(shared) = self.shared.upgrade() else {
             return;
         };
+        shared.apply_to_run_queue(event);
         let record = shared.run(&run_id);
         let held_facts = match &record {
             Some(record) => record.facts(),

@@ -31,11 +31,23 @@ pub struct StartRun {
     /// The longest the run may take.
     pub timeout: Option<Duration>,
     pub liveness: Liveness,
+    /// What the start does on a session that has a run going.
+    pub when_busy: WhenBusy,
     /// Who asked for the run.
     pub caller: Option<Caller>,
     /// The run's `agent.stream` span, which the caller creates, or
     /// `Span::none()` for an untraced run.
     pub span: tracing::Span,
+}
+
+/// What a start does on a session that has a run going.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WhenBusy {
+    /// The start is refused.
+    #[default]
+    Refuse,
+    /// The run waits its turn after the session's runs ahead of it.
+    Queue,
 }
 
 /// The session a start asks for.
@@ -90,6 +102,7 @@ impl StartRun {
             history: Vec::new(),
             timeout: None,
             liveness: Liveness::default(),
+            when_busy: WhenBusy::Refuse,
             caller: None,
             span: tracing::Span::none(),
         }
@@ -104,6 +117,7 @@ impl std::fmt::Debug for StartRun {
             .field("history", &self.history.len())
             .field("timeout", &self.timeout)
             .field("liveness", &self.liveness)
+            .field("when_busy", &self.when_busy)
             .finish_non_exhaustive()
     }
 }
@@ -119,6 +133,9 @@ pub enum StartError {
     /// The session's live run.
     #[error("the session is already running `{0}`; it runs one run at a time")]
     RunInProgress(RunId),
+    /// A start on a conversation's lane asked to queue.
+    #[error("a start on a conversation's lane cannot queue; it takes a lane that is free")]
+    QueueOnLane,
     /// The session already has a claimant.
     #[error("observer `{by}` holds the session's claim")]
     AlreadyClaimed {

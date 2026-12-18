@@ -7,7 +7,7 @@
 use std::fmt;
 
 use aura_events::SessionId;
-use aura_events::run::{ChatLane, LifecycleEvent, Liveness};
+use aura_events::run::{ChatLane, HistoryMessage, LifecycleEvent, Liveness};
 use serde::{Deserialize, Serialize};
 
 /// The most lanes one conversation has.
@@ -109,10 +109,15 @@ impl RunSession {
         }
     }
 
-    /// The `Accepted` event that opens a run on this session, for a run of
-    /// the given agent with the given liveness. On a lane, the event records
-    /// the lane's chat id and number.
-    pub(crate) fn accepted_event(&self, agent: &str, liveness: Liveness) -> LifecycleEvent {
+    /// Builds the run's `Accepted` event with its original prompt and history.
+    /// On a lane, the event also records the chat id and lane number.
+    pub(crate) fn accepted_event(
+        &self,
+        agent: &str,
+        liveness: Liveness,
+        prompt: String,
+        history: Vec<HistoryMessage>,
+    ) -> LifecycleEvent {
         LifecycleEvent::Accepted {
             agent: agent.to_owned(),
             liveness,
@@ -120,6 +125,8 @@ impl RunSession {
                 chat: lane.conversation().chat().clone(),
                 number: lane.number().get(),
             }),
+            prompt,
+            history,
         }
     }
 }
@@ -300,12 +307,15 @@ mod tests {
                 agent,
                 liveness: event_liveness,
                 lane: Some(chat_lane),
-            } = lane_session.accepted_event(run_agent, liveness)
+                prompt,
+                ..
+            } = lane_session.accepted_event(run_agent, liveness, "q".to_owned(), Vec::new())
             else {
                 panic!("expected an `Accepted` that names a lane");
             };
             assert_eq!(agent, run_agent);
             assert_eq!(event_liveness, liveness);
+            assert_eq!(prompt, "q");
             let lane_from_event = Lane::new(
                 Conversation::new(chat_lane.chat),
                 LaneNumber::new(chat_lane.number).unwrap(),
@@ -315,7 +325,7 @@ mod tests {
 
         let plain_session = RunSession::Plain(SessionId::new("sess-1").unwrap());
         let LifecycleEvent::Accepted { agent, lane, .. } =
-            plain_session.accepted_event("math", Liveness::default())
+            plain_session.accepted_event("math", Liveness::default(), String::new(), Vec::new())
         else {
             panic!("expected an `Accepted`");
         };

@@ -1,7 +1,9 @@
-//! The task that executes one run. It journals the run's `Accepted`,
-//! prepares the agent, streams the run, appends everything the run emits to
-//! the session's journal, and journals how the run ended. The journal's
-//! projection builds the run's facts from those events.
+//! The task that executes one run. It journals the run's `Accepted`, and
+//! its `Queued` when it waits behind the session's runs, prepares the agent,
+//! streams the run, appends everything the run emits to the session's
+//! journal, and journals how the run ended. The journal's projection builds
+//! the run's facts from those events. A queued run has no task while it
+//! waits; it gets one when its turn comes or it is stopped.
 
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -10,7 +12,7 @@ use std::time::Duration;
 use aura_config::Config;
 use aura_events::agent::{AgentEvent, AgentEventPayload};
 use aura_events::run::{
-    CancelCause, CheckpointRef, LifecycleEvent, SessionEvent, SessionEventPayload,
+    CancelCause, CheckpointRef, LifecycleEvent, SessionEvent, SessionEventPayload, SessionEventRef,
 };
 use aura_events::{EmittingAgent, RunId, TokenCount};
 use futures::stream::BoxStream;
@@ -28,10 +30,11 @@ use crate::skill_tool::SkillInvocationRecorder;
 use crate::streaming::{RunOptions, StreamingAgent, tee_run_events};
 use crate::streaming_request_hook::{BilledUsage, UsageState, resolve_billed_usage};
 
+use super::history::{QueuedInputPlace, history_from_message, queued_run_input};
 use super::otel::{RunMode, RunSpan};
 use super::prepare::{PrepareRequest, PreparedForRun};
-use super::record::{EmittedEnding, RefusalThatStoppedRun, RunRecord, SessionRecord};
-use super::{Caller, Shared, StartRun};
+use super::record::{EmittedEnding, RefusalThatStoppedRun, RunRecord, SessionRecord, SessionWrite};
+use super::{Caller, Shared, StartRun, WhenBusy};
 
 /// How long a stopped run's stream is given to end on its own.
 pub(super) const STOP_GRACE: Duration = Duration::from_secs(5);
@@ -68,8 +71,19 @@ impl Outcome {
     }
 }
 
-/// Executes the run `record` on `session` (see [`execute`] for how the agent
-/// is prepared and streamed under its spans) and records how it ended.
+/// Executes the run `record` on `session` and records how it ended.
+///
+/// [`accept`] journals the run's `Accepted`, and its `Queued` when the run
+/// waits behind the session's runs ahead of it. Then the run takes its place
+/// ([`take_place`]):
+///
+/// - A run that holds the session goes on here: [`execute_accepted`]
+///   prepares the agent and streams the run.
+/// - A queued run's turn may have come already, and then it goes on here
+///   from what the journal holds, as [`run_queued`] goes on.
+/// - Otherwise a queued run waits with no task. The run ahead of it that
+///   ends hands the session on, and the runtime then gives it a task (see
+///   [`free`]).
 ///
 /// When the agent was prepared, the ending is written inside the run's span,
 /// `start.span`, and recorded on it. Otherwise nothing is recorded there.
@@ -87,11 +101,107 @@ pub(super) async fn run(
     record: Arc<RunRecord>,
     config: Config,
     start: StartRun,
+    acceptance_write: SessionWrite,
+    preparing: tracing::Span,
+) {
+    let accepting =
+        accept(&session, &record, &config, &start, acceptance_write).instrument(preparing.clone());
+    let accepted = match AssertUnwindSafe(accepting).catch_unwind().await {
+        Ok(accepted) => accepted,
+        Err(panic) => Err(panicked(&record, &*panic)),
+    };
+    match accepted {
+        Ok(Accepted::Holding) => {
+            take_place_holding(&session, &record);
+            execute_to_end(shared, session, record, config, start, preparing).await;
+        }
+        Ok(Accepted::Queued(place)) => {
+            let queued = QueuedStart {
+                record: Arc::clone(&record),
+                config,
+                start: StartRun {
+                    prompt: String::new(),
+                    history: Vec::new(),
+                    ..start
+                },
+                preparing,
+                place,
+            };
+            match take_place(&session, queued) {
+                Place::Waiting => {}
+                Place::TurnCame(queued) => run_queued(shared, session, *queued).await,
+            }
+        }
+        Err(outcome) => {
+            end_and_retire(&shared, &session, &record, outcome, None, start.span).await;
+        }
+    }
+}
+
+/// Runs a queued run whose turn has come, on the task the runtime gave it:
+/// reads its prompt and history from the session's journal (see
+/// [`queued_run_input`]), then prepares the agent and streams the run as
+/// [`execute_accepted`] does, and records how it ended as [`run`] does. A
+/// run stopped while it waited ends here without reading anything, and so
+/// without `Started`. A run whose input cannot be read fails without
+/// preparing its agent.
+pub(super) async fn run_queued(
+    shared: Arc<Shared>,
+    session: Arc<SessionRecord>,
+    queued: QueuedStart,
+) {
+    let QueuedStart {
+        record,
+        config,
+        mut start,
+        preparing,
+        place,
+    } = queued;
+    if session.journal.is_fenced() {
+        let outcome = Outcome::failed("the session journal is fenced".to_owned());
+        end_and_retire(&shared, &session, &record, outcome, None, start.span).await;
+        return;
+    }
+    if record.cancel.is_cancelled() {
+        end_and_retire(
+            &shared,
+            &session,
+            &record,
+            Outcome::default(),
+            None,
+            start.span,
+        )
+        .await;
+        return;
+    }
+    match queued_run_input(&shared.journal_store, &session.id, record.id, place).await {
+        Ok((prompt, history)) => {
+            start.prompt = prompt;
+            start.history = history;
+            execute_to_end(shared, session, record, config, start, preparing).await;
+        }
+        Err(error) => {
+            tracing::warn!(run_id = %record.id, %error, "the queued run's input could not be read; the run fails without starting");
+            let outcome =
+                Outcome::failed(format!("the queued run's input could not be read: {error}"));
+            end_and_retire(&shared, &session, &record, outcome, None, start.span).await;
+        }
+    }
+}
+
+/// Executes an accepted run (see [`execute_accepted`]), then records how it
+/// ended (see [`end_and_retire`]).
+async fn execute_to_end(
+    shared: Arc<Shared>,
+    session: Arc<SessionRecord>,
+    record: Arc<RunRecord>,
+    config: Config,
+    start: StartRun,
     preparing: tracing::Span,
 ) {
     let span = start.span.clone();
     let mut traced = None;
-    let execution = execute(
+    let execution = execute_accepted(
         &shared,
         &session,
         &record,
@@ -102,14 +212,32 @@ pub(super) async fn run(
     );
     let outcome = match AssertUnwindSafe(execution).catch_unwind().await {
         Ok(outcome) => outcome,
-        Err(panic) => {
-            let error = format!("the run's task panicked: {}", panic_message(&*panic));
-            tracing::error!(run_id = %record.id, "{error}");
-            Outcome::failed(error)
-        }
+        Err(panic) => panicked(&record, &*panic),
     };
+    end_and_retire(&shared, &session, &record, outcome, traced, span).await;
+}
+
+/// The outcome of a run whose task panicked with the given payload, logged.
+fn panicked(record: &RunRecord, panic: &(dyn std::any::Any + Send)) -> Outcome {
+    let error = format!("the run's task panicked: {}", panic_message(panic));
+    tracing::error!(run_id = %record.id, "{error}");
+    Outcome::failed(error)
+}
+
+/// Writes the run's ending (see [`end`]) inside the run's span when the
+/// agent was prepared, closes the span and flushes the tracer, then holds
+/// the run for the retention window. `traced` is the attributes the span
+/// records, set once the agent was prepared.
+async fn end_and_retire(
+    shared: &Arc<Shared>,
+    session: &Arc<SessionRecord>,
+    record: &Arc<RunRecord>,
+    outcome: Outcome,
+    traced: Option<RunSpan>,
+    span: tracing::Span,
+) {
     let traced = traced.as_ref().map(|attributes| (attributes, &span));
-    let ending = AssertUnwindSafe(end(&shared, &session, &record, outcome, traced)).catch_unwind();
+    let ending = AssertUnwindSafe(end(shared, session, record, outcome, traced)).catch_unwind();
     let ended = match traced {
         Some(_) => ending.instrument(span.clone()).await,
         None => ending.await,
@@ -119,14 +247,14 @@ pub(super) async fn run(
     drop(span);
     crate::logging::flush_tracer().await;
     match ended {
-        Ok(true) => shared.retire(&session, &record).await,
+        Ok(true) => shared.retire(session, record).await,
         Ok(false) => {}
         Err(panic) => {
             let error = format!("ending the run panicked: {}", panic_message(&*panic));
             tracing::error!(run_id = %record.id, "{error}");
-            fail_after_ending_panicked(&shared, &session, &record, error).await;
+            fail_after_ending_panicked(shared, session, record, error).await;
             record.settle();
-            shared.retire(&session, &record).await;
+            shared.retire(session, record).await;
         }
     }
 }
@@ -146,25 +274,19 @@ pub(super) fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
 /// applies to the run's facts. The ending is appended until the journal
 /// takes it, as any run's is. The panic may have come from the journal
 /// store, so a panic here is only logged. Then, like any other ended run:
-/// frees the session, records the run as the session's last run
-/// ([`set_last_run`]) and its agent as the session's agent
-/// ([`set_agent_of_newest_accepted_run`]), and counts the run as retained so
-/// `retire` releases it later.
+/// frees the session ([`free`]), records the run as the session's last run
+/// ([`set_last_run`]), and counts the run as retained so `retire` releases
+/// it later.
 ///
 /// A panic after `finish_run` freed the session changes nothing: the run
 /// already has the ending it reached, and `finish_run` already counted it.
 async fn fail_after_ending_panicked(
-    shared: &Shared,
-    session: &SessionRecord,
+    shared: &Arc<Shared>,
+    session: &Arc<SessionRecord>,
     record: &RunRecord,
     error: String,
 ) {
-    let live = session
-        .lock()
-        .live
-        .as_ref()
-        .is_some_and(|live| live.id == record.id);
-    if !live {
+    if record.is_released() {
         return;
     }
     let failed = LifecycleEvent::Failed {
@@ -177,27 +299,154 @@ async fn fail_after_ending_panicked(
     if let Err(panic) = journaled {
         tracing::error!(run_id = %record.id, "journaling the failed run's ending panicked: {}", panic_message(&*panic));
     }
-    let mut state = session.lock();
-    if free(shared, &mut state, record) {
-        state.retained += 1;
-        set_last_run(&mut state, record);
-        set_agent_of_newest_accepted_run(&mut state, record);
-        record.unbind_context();
+    let turn_came = {
+        let mut state = session.lock();
+        let freed = free(shared, &mut state, record);
+        if freed.released {
+            state.retained += 1;
+            set_last_run(&mut state, record);
+            record.unbind_context();
+        }
+        freed.turn_came
+    };
+    if let Some(queued) = turn_came {
+        shared.spawn_queued(session, queued);
     }
 }
 
-/// If `record` is the session's live run, clears it from the session and
-/// takes one off the runtime's count of live runs. Returns whether `record`
-/// was the live run.
-fn free(shared: &Shared, state: &mut super::record::SessionState, record: &RunRecord) -> bool {
-    if state.live.as_ref().is_none_or(|live| live.id != record.id) {
-        return false;
+/// What [`free`] did.
+pub(super) struct Freed {
+    /// Whether this call took the run out of its session's runs.
+    pub(super) released: bool,
+    /// A queued run whose turn has come, with no task yet.
+    pub(super) turn_came: Option<QueuedStart>,
+}
+
+/// Takes `record` out of its session's runs, the first time it is called
+/// for the run: out of the live slot, the runs admitted to queue and the
+/// queued starts, and off the runtime's count of runs going. Then, while no
+/// run is live, makes the run that holds the session in its journaled line
+/// the live one (see `RunQueue`): a run admitted to queue goes on with its
+/// own task, and a queued run with no task is returned for the caller to
+/// give it one with `Shared::spawn_queued` once the session's lock is let
+/// go.
+pub(super) fn free(
+    shared: &Shared,
+    state: &mut super::record::SessionState,
+    record: &RunRecord,
+) -> Freed {
+    let released = record.mark_released();
+    if released {
+        // A permanent refusal can leave an accepted run without a terminal
+        // event. No later append will release its place in the queue.
+        if record
+            .facts()
+            .is_some_and(|facts| !facts.run().status.is_terminal())
+        {
+            state.queue.release(record.id);
+        }
+        if state.live.as_ref().is_some_and(|live| live.id == record.id) {
+            state.live = None;
+        }
+        state.admitted_to_queue.retain(|run| run.id != record.id);
+        state.queued_starts.remove(&record.id);
+        shared
+            .live_runs
+            .send_modify(|live| *live = live.saturating_sub(1));
     }
-    state.live = None;
-    shared
-        .live_runs
-        .send_modify(|live| *live = live.saturating_sub(1));
-    true
+    let turn_came = hand_session_to_holder(state);
+    Freed {
+        released,
+        turn_came,
+    }
+}
+
+/// Makes the run that holds the session in its journaled line the live run,
+/// when no run is live. A run admitted to queue that holds the session has a
+/// task already, and goes on with it. A queued run with no task is taken out
+/// of the queued starts and returned, for its caller to give it one.
+pub(super) fn hand_session_to_holder(
+    state: &mut super::record::SessionState,
+) -> Option<QueuedStart> {
+    if state.live.is_some() {
+        return None;
+    }
+    let holder = state.queue.holder()?.run_id;
+    if let Some(queued) = state.queued_starts.remove(&holder) {
+        state.live = Some(Arc::clone(&queued.record));
+        return Some(queued);
+    }
+    let admitted = state
+        .admitted_to_queue
+        .iter()
+        .position(|run| run.id == holder)?;
+    state.live = Some(state.admitted_to_queue.remove(admitted));
+    None
+}
+
+/// A queued run with no task, and what its start gave that its journaled
+/// events do not hold.
+pub(crate) struct QueuedStart {
+    pub(super) record: Arc<RunRecord>,
+    pub(super) config: Config,
+    /// The start, without its prompt and history, which the run's
+    /// `Accepted` holds.
+    pub(super) start: StartRun,
+    /// The span the run's agent is prepared under.
+    pub(super) preparing: tracing::Span,
+    pub(super) place: QueuedInputPlace,
+}
+
+/// Where a queued run is once its `Queued` has landed.
+enum Place {
+    /// It waits with no task.
+    Waiting,
+    /// Its turn has come, or it was stopped, so it goes on with this task.
+    TurnCame(Box<QueuedStart>),
+}
+
+/// Puts a run whose `Queued` has landed in its place. Under the session's
+/// lock:
+///
+/// - When the run holds the session in its journaled line and no other run
+///   is live, its turn has come: it becomes the live run.
+/// - When it was stopped, it goes on to its ending.
+/// - Otherwise it waits among the session's queued starts with no task. The
+///   run ahead of it that ends hands the session on (see [`free`]).
+fn take_place(session: &SessionRecord, queued: QueuedStart) -> Place {
+    let mut state = session.lock();
+    let id = queued.record.id;
+    state.admitted_to_queue.retain(|run| run.id != id);
+    let holds = state
+        .queue
+        .holder()
+        .is_some_and(|holder| holder.run_id == id);
+    let live_is_other = state.live.as_ref().is_some_and(|live| live.id != id);
+    if holds && !live_is_other {
+        state.live = Some(Arc::clone(&queued.record));
+        return Place::TurnCame(Box::new(queued));
+    }
+    if queued.record.cancel.is_cancelled() {
+        return Place::TurnCame(Box::new(queued));
+    }
+    state.queued_starts.insert(id, queued);
+    Place::Waiting
+}
+
+/// Puts a run that holds the session in its journaled line in the live
+/// slot, unless another run is still live there. A run admitted to queue
+/// that took the session as it was being freed stays among the runs
+/// admitted to queue, and [`free`] makes it live once that run is freed.
+fn take_place_holding(session: &SessionRecord, record: &Arc<RunRecord>) {
+    let mut state = session.lock();
+    if state.live.is_none()
+        && let Some(admitted) = state
+            .admitted_to_queue
+            .iter()
+            .position(|run| run.id == record.id)
+    {
+        state.live = Some(state.admitted_to_queue.remove(admitted));
+    }
 }
 
 /// When the run's timeout expires, and the timeout itself.
@@ -207,18 +456,80 @@ struct Deadline {
     after: Duration,
 }
 
-/// Journals the run's `Accepted`, prepares the agent, and streams the run.
-/// Appends `Started`, then the agent's session info, the skills rehydrated
-/// into its history and its MCP status, then every event the run emits. For
-/// a single agent, the item stream also passes through `tee_run_events`,
-/// which copies the agent's content and tool results onto the run's event
-/// channel. Returns how the run came out. [`end`] writes the ending.
+/// How a run was accepted.
+enum Accepted {
+    /// The run holds the session.
+    Holding,
+    /// The run is queued behind the session's runs ahead of it.
+    Queued(QueuedInputPlace),
+}
+
+/// Journals the run's `Accepted`, and its `Queued` when it waits behind a
+/// run that holds the session, and returns how the run was accepted, or the
+/// outcome of a run that was not.
 ///
-/// The `Accepted` is the run's first event. The task appends it without
-/// waiting for any observer write, so an attach, detach or stop that is
-/// waiting for the `Accepted` never holds it up. If the journal refuses the
-/// `Accepted`, or the event cannot be built because the lane's conversation
-/// runs another agent, the run fails without preparing its agent.
+/// The journal's append lock protects the choice of holder and both
+/// appends. A run that is already stopped needs no place in the queue.
+async fn accept(
+    session: &SessionRecord,
+    record: &Arc<RunRecord>,
+    config: &Config,
+    start: &StartRun,
+    write: SessionWrite,
+) -> Result<Accepted, Outcome> {
+    let history = start
+        .history
+        .iter()
+        .map(history_from_message)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| {
+            Outcome::failed(format!("the run's history cannot be journaled: {error}"))
+        })?;
+    let accepted = record.session().accepted_event(
+        config.agent_id(),
+        start.liveness,
+        start.prompt.clone(),
+        history,
+    );
+    write.turn().await;
+    let permit = session.journal.append_permit().await;
+    let holder = (start.when_busy == WhenBusy::Queue && !record.cancel.is_cancelled())
+        .then(|| session.lock().queue.holder())
+        .flatten();
+    let mut payloads = vec![SessionEventPayload::Lifecycle(accepted)];
+    if holder.is_some() {
+        payloads.push(SessionEventPayload::Lifecycle(LifecycleEvent::Queued));
+    }
+    let appended = permit
+        .append_all_returning_refused_write(Some(record.id), payloads)
+        .await;
+    drop(write);
+    let events = match appended {
+        Ok(events) => events,
+        Err(refused) => {
+            tracing::warn!(run_id = %record.id, journal_error = %refused.error, kind = ?refused.kind, "the session journal refused the run's Accepted or Queued event");
+            return Err(Outcome {
+                journal_error: Some(keep_refusal_that_stopped_run(record, refused)),
+                ..Outcome::default()
+            });
+        }
+    };
+    Ok(match (holder, events.as_slice()) {
+        (Some(holder), [accepted, queued]) => Accepted::Queued(QueuedInputPlace {
+            accepted: SessionEventRef::from(accepted.as_ref()),
+            queued_seq: queued.seq,
+            holder_accepted_seq: holder.accepted_seq,
+        }),
+        _ => Accepted::Holding,
+    })
+}
+
+/// Prepares the agent of an accepted run and streams the run. Appends
+/// `Started`, then the agent's session info, the skills rehydrated into its
+/// history and its MCP status, then every event the run emits. For a single
+/// agent, the item stream also passes through `tee_run_events`, which copies
+/// the agent's content and tool results onto the run's event channel.
+/// Returns how the run came out. [`end`] writes the ending.
 ///
 /// Preparing the agent runs inside the `preparing` span, so what it logs
 /// belongs to the caller's trace. Once the agent is prepared, the run's span
@@ -226,7 +537,8 @@ struct Deadline {
 /// run. The caller has to declare the `run.id` field when it creates the
 /// span, because a span records only the fields it declares. `traced` is
 /// set to the attributes the span records.
-async fn execute(
+#[allow(clippy::too_many_arguments)]
+async fn execute_accepted(
     shared: &Shared,
     session: &SessionRecord,
     record: &Arc<RunRecord>,
@@ -258,19 +570,6 @@ async fn execute(
     );
 
     let ready: Result<_, Outcome> = async {
-        let accepted = run_session.accepted_event(&agent_id, liveness);
-        if let Err(refused) = session
-            .journal
-            .append_returning_refused_write(Some(record.id), SessionEventPayload::Lifecycle(accepted))
-            .await
-        {
-            tracing::warn!(run_id = %record.id, journal_error = %refused.error, "the session journal refused the run's Accepted event");
-            return Err(Outcome {
-                journal_error: Some(keep_refusal_that_stopped_run(record, refused)),
-                ..Outcome::default()
-            });
-        }
-
         // A later run of the same agent rehydrates the skill invocations
         // logged here. Each one is anchored at this turn's position: after
         // the history and the prompt.
@@ -883,8 +1182,8 @@ fn parked_decisions(run: RunId, payload: &AgentEventPayload) -> Option<Vec<Decis
 /// ending is decided, the ending and the run's answer are recorded on the
 /// span.
 async fn end(
-    shared: &Shared,
-    session: &SessionRecord,
+    shared: &Arc<Shared>,
+    session: &Arc<SessionRecord>,
     record: &RunRecord,
     outcome: Outcome,
     traced: Option<(&RunSpan, &tracing::Span)>,
@@ -1009,7 +1308,11 @@ fn closing_readings(
 /// even without the task. So the ending first waits for the journal's
 /// earlier appends. By then the run's facts show whether the run was
 /// accepted.
-pub(super) async fn end_abandoned(shared: &Shared, session: &SessionRecord, record: &RunRecord) {
+pub(super) async fn end_abandoned(
+    shared: &Arc<Shared>,
+    session: &Arc<SessionRecord>,
+    record: &RunRecord,
+) {
     session.journal.wait_for_earlier_appends().await;
     record.close_to_stops();
     let (cause, reason) = record.stopped().unwrap_or((CancelCause::Shutdown, None));
@@ -1089,9 +1392,9 @@ async fn journal_ending(
     let _ = journal.append_until_recorded(emitted_terminal).await;
 }
 
-/// Frees the session, records the run as the session's last run
-/// ([`set_last_run`]) and its agent as the session's agent
-/// ([`set_agent_of_newest_accepted_run`]). If the caller asks, also counts
+/// Frees the session ([`free`]), giving a queued run whose turn came its
+/// task, and records the run as the session's last run ([`set_last_run`]).
+/// If the caller asks, also counts
 /// the run as held for the retention window. Then cancels any approvals
 /// still waiting under the run's id, as the server does when a request
 /// ends, and marks the run's ending settled.
@@ -1110,16 +1413,24 @@ async fn journal_ending(
 /// The session is freed before the approvals, which are keyed by this run's
 /// id, so a client that starts its next turn as soon as it reads the ending
 /// is not refused while they are cancelled.
-async fn finish_run(shared: &Shared, session: &SessionRecord, record: &RunRecord, retained: bool) {
-    {
+async fn finish_run(
+    shared: &Arc<Shared>,
+    session: &Arc<SessionRecord>,
+    record: &RunRecord,
+    retained: bool,
+) {
+    let turn_came = {
         let mut state = session.lock();
-        free(shared, &mut state, record);
+        let freed = free(shared, &mut state, record);
         set_last_run(&mut state, record);
-        set_agent_of_newest_accepted_run(&mut state, record);
         if retained {
             state.retained += 1;
         }
         record.unbind_context();
+        freed.turn_came
+    };
+    if let Some(queued) = turn_came {
+        shared.spawn_queued(session, queued);
     }
 
     shared
@@ -1140,15 +1451,6 @@ fn set_last_run(state: &mut super::record::SessionState, record: &RunRecord) {
         .filter(|status| status.is_terminal());
     if let Some(status) = ending_status {
         state.last_run = Some((record.id, status));
-    }
-}
-
-/// Records the run's agent as the session's agent, if the run was ever
-/// accepted (it has facts). This holds even if its ending never made it
-/// into the journal. A run that was never accepted changes nothing.
-fn set_agent_of_newest_accepted_run(state: &mut super::record::SessionState, record: &RunRecord) {
-    if let Some(facts) = record.facts() {
-        state.agent_of_newest_accepted_run = Some(facts.run().agent.clone());
     }
 }
 

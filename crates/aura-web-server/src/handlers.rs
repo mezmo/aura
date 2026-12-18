@@ -19,6 +19,7 @@ use uuid::Uuid;
 use aura::journal::JournalItem;
 use aura::runtime::{
     Admitted, Attach, Caller, FollowedRun, FollowedRunItem, RunTarget, StartError, StartRun,
+    WhenBusy,
 };
 use aura::session_store::SessionStoreError;
 use aura_events::run::{
@@ -397,6 +398,7 @@ pub(crate) async fn start_run(
                 timeout: optional_secs(state.streaming_timeout_secs),
                 liveness,
                 caller: Some(Caller { user, metadata }),
+                when_busy: WhenBusy::Refuse,
                 span: span.clone(),
             },
             attach,
