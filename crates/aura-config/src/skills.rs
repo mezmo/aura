@@ -124,7 +124,7 @@ fn validate_skill_name(name: &str) -> Result<(), String> {
 /// Also enforces the spec constraints: a valid skill name and a non-empty
 /// description of at most 1024 characters.
 fn parse_skill_frontmatter(content: &str) -> Result<SkillFrontmatter, ConfigError> {
-    let trimmed = content.trim_start();
+    let trimmed = content.trim_start_matches('\u{feff}').trim_start();
     if !trimmed.starts_with("---") {
         return Err(ConfigError::Validation(
             "SKILL.md must start with YAML frontmatter (---)".to_string(),
@@ -330,6 +330,14 @@ mod tests {
     #[test]
     fn parse_frontmatter_valid() {
         let content = "---\nname: my-skill\ndescription: A test skill\n---\n# Body";
+        let fm = parse_skill_frontmatter(content).unwrap();
+        assert_eq!(fm.name, "my-skill");
+        assert_eq!(fm.description, "A test skill");
+    }
+
+    #[test]
+    fn parse_frontmatter_accepts_utf8_bom() {
+        let content = "\u{feff}---\nname: my-skill\ndescription: A test skill\n---\n# Body";
         let fm = parse_skill_frontmatter(content).unwrap();
         assert_eq!(fm.name, "my-skill");
         assert_eq!(fm.description, "A test skill");
