@@ -147,7 +147,7 @@ pub struct LoadSkillArgs {
 
 /// Strip YAML frontmatter from content, returning only the body.
 fn strip_frontmatter(content: &str) -> &str {
-    let trimmed = content.trim_start();
+    let trimmed = content.trim_start_matches('\u{feff}').trim_start();
     if !trimmed.starts_with("---") {
         return content;
     }
@@ -632,6 +632,12 @@ mod tests {
     fn test_strip_frontmatter_basic() {
         let content = "---\nname: test\ndescription: test\n---\n# Body\nContent here.";
         assert_eq!(strip_frontmatter(content), "# Body\nContent here.");
+    }
+
+    #[test]
+    fn test_strip_frontmatter_utf8_bom() {
+        let content = "\u{feff}---\nname: my-skill\ndescription: A test skill\n---\n# Body";
+        assert_eq!(strip_frontmatter(content), "# Body");
     }
 
     #[test]
