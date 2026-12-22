@@ -2,13 +2,14 @@
 import { createServer } from 'node:http';
 
 const model = 'Aura Orchestrator';
+const endingDelayMs = 15000;
 let calls = 0;
 createServer(async (req, res) => {
   const json = data => {
     res.setHeader('Content-Type', 'application/json');
     res.end(JSON.stringify(data));
   };
-  if (req.url === '/stats') return json({ calls });
+  if (req.url === '/stats') return json({ calls, endingDelayMs });
   if (req.url === '/v1/models') return json({ data: [{ id: model, object: 'model' }] });
   if (req.url !== '/v1/chat/completions') return res.writeHead(404).end();
   let body = '';
@@ -30,6 +31,6 @@ createServer(async (req, res) => {
   const timer = setTimeout(() => {
     send(' Investigation complete.', 'stop');
     res.end('data: [DONE]\n\n');
-  }, 15000);
+  }, endingDelayMs);
   res.on('close', () => clearTimeout(timer));
 }).listen(8080);
