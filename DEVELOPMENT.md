@@ -117,6 +117,10 @@ docker build --build-arg CARGO_FEATURES=session-store-redis --target release -t 
 
 ## Testing
 
+The optional [LibreChat Stop and reload check](tests/librechat-stop/README.md)
+uses Chromium, a disposable database and a scripted endpoint to test the
+quickstart client without model credentials. Run it before updating LibreChat.
+
 ### Unit Tests
 
 ```bash

@@ -1,0 +1,31 @@
+# Isolated copy of the quickstart client. No host database or model credentials.
+services:
+  librechat:
+    image: ${CLIENT_IMAGE:?run via run.sh}
+    ports: ["127.0.0.1::3080"]
+    depends_on: [aura, librechat-mongodb]
+    networks: [default, browser]
+    environment:
+      HOST: 0.0.0.0
+      PORT: '3080'
+      MONGO_URI: mongodb://librechat-mongodb:27017/LibreChat
+      ENDPOINTS: custom
+      ALLOW_REGISTRATION: 'true'
+      CONFIG_PATH: /app/librechat.yaml
+      CREDS_KEY: ${TEST_KEY}
+      CREDS_IV: ${TEST_IV}
+      JWT_SECRET: ${TEST_JWT}
+      JWT_REFRESH_SECRET: ${TEST_REFRESH}
+    volumes:
+      - ../../quickstart/librechat.yaml:/app/librechat.yaml:ro
+  librechat-mongodb:
+    image: mongo:8.0
+  aura:
+    image: node:22-alpine
+    command: node /fixture.mjs
+    volumes:
+      - ./fixture.mjs:/fixture.mjs:ro
+networks:
+  browser: {}
+  default:
+    internal: true

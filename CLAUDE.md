@@ -2,6 +2,11 @@
 
 > If `CLAUDE.local.md` exists in this directory, read it first — it contains current session state.
 
+## Quickstart browser check
+
+See [tests/librechat-stop](tests/librechat-stop/README.md) for the opt-in
+client test. Its scripted endpoint does not exercise the AURA server.
+
 ## Overview
 AURA is a TOML-based configuration system for composing Rig.rs AI agents with MCP tools and RAG pipelines.
 
