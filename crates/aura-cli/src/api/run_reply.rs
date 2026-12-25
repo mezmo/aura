@@ -603,6 +603,7 @@ impl RunReply {
                 duration_ms,
                 orchestrator_id,
                 outcome,
+                quota_exhausted: _,
             } => {
                 let (success, result) = outcome_text(outcome);
                 OrchestrationStreamEvent::task_completed(
