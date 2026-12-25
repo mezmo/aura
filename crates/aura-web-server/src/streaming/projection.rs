@@ -1436,6 +1436,7 @@ mod tests {
     /// How the stream ends for each run ending, and for a gap.
     mod endings {
         use super::*;
+        use aura::provider_error::QUOTA_EXHAUSTED_MESSAGE;
 
         fn assert_closes_with_the_final_chunk(frames: &[Bytes]) {
             let body = body_of(frames);
@@ -1592,6 +1593,44 @@ mod tests {
                 content_of(&events)
             );
             assert_closes_with_the_final_chunk(&frames);
+        }
+
+        /// An exhausted provider quota ends the stream with the message that
+        /// says what to do. The provider's body and request id go out only with
+        /// the debug flag on.
+        #[test]
+        fn an_exhausted_quota_ends_with_the_quota_message() {
+            let error = r#"CompletionError: ProviderError: Invalid status code 400 Bad Request with message: {"error":{"message":"Your credit balance is too low to access the Anthropic API."},"request_id":"req_011secret"}"#;
+
+            let (frames, ending) = end_of(&mut projector(true), failed(error));
+            assert_eq!(
+                ending,
+                Ending::Run(RunEnding::Failed {
+                    error: error.to_string()
+                })
+            );
+            assert_closes_with_the_final_chunk(&frames);
+            let body = body_of(&frames);
+            let (events, _) = parse_sse_stream(&body);
+            assert_eq!(content_of(&events), QUOTA_EXHAUSTED_MESSAGE);
+            assert!(
+                !body.contains("req_011secret"),
+                "the detail stays hidden: {body}"
+            );
+
+            let mut debug = projector_with(
+                RunId::mint(),
+                config(true).with_debug_provider_errors(true),
+                SESSION_ID,
+            );
+            let (frames, _) = end_of(&mut debug, failed(error));
+            assert_closes_with_the_final_chunk(&frames);
+            let (events, _) = parse_sse_stream(&body_of(&frames));
+            let content = content_of(&events);
+            assert!(
+                content.starts_with(QUOTA_EXHAUSTED_MESSAGE) && content.contains("req_011secret"),
+                "got: {content}"
+            );
         }
 
         /// The subscription lost events the store no longer holds. The
