@@ -12,13 +12,6 @@ use serde::{Deserialize, Deserializer, Serialize};
 /// A header table keyed by header name: every name is a valid HTTP header
 /// name, stored in lowercase, and no two configured names are equal ignoring
 /// case.
-///
-/// Header names are case-insensitive, so two spellings of one name would
-/// collapse into one entry and the value that survives would depend on
-/// iteration order. Parsing rejects such a pair instead.
-///
-/// The map is read-only through [`Deref`]. [`HeaderMap::insert`] takes a
-/// [`HeaderName`], so every key stays valid and lowercase.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct HeaderMap(HashMap<String, String>);
@@ -40,7 +33,8 @@ impl HeaderMap {
         Self::default()
     }
 
-    /// Set `name` to `value`, returning the value it replaces, if any.
+    /// Set `name` to `value`, returning the value it replaces, if any. Taking a
+    /// [`HeaderName`] keeps every key valid and lowercase.
     pub fn insert(&mut self, name: HeaderName, value: String) -> Option<String> {
         self.0.insert(name.as_str().to_owned(), value)
     }
@@ -83,6 +77,9 @@ impl Builder {
         }
     }
 
+    /// Add one configured entry. Header names are case-insensitive, so two
+    /// spellings of one name would collapse into one entry and the value that
+    /// survives would depend on iteration order; such a pair is an error.
     fn push(&mut self, name: String, value: String) -> Result<(), HeaderMapError> {
         let parsed = HeaderName::from_bytes(name.as_bytes())
             .map_err(|_| HeaderMapError::InvalidName { name: name.clone() })?;
