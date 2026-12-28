@@ -110,7 +110,7 @@ It will:
 
 - **Ask where the config should live**: `./config.toml` (this directory only) or `~/.aura/agents/<name>.toml`, which `aura` finds from any directory. Choosing global also asks for the agent name, which becomes both the filename and `[agent].name` — so a second global install lands beside the first instead of colliding with it. `--output` and `--global` answer the location up front (`--global` uses `--name`, default `assistant`); a non-interactive run always writes `./config.toml`, so scripted `aura init` never depends on your home directory.
 - **Sense** your environment for a provider API key (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, …) and suggest that provider.
-- **Pick a provider** from a validated list (openai, anthropic, bedrock, gemini, ollama, openrouter).
+- **Pick a provider** from a validated list (openai, anthropic, bedrock, gemini, ollama, openrouter, trustedrouter).
 - **Handle the API key**: if the provider's conventional env var is already set it asks whether to use it; otherwise it prompts for the key (input is masked). The generated config references the key by its native env var (`api_key = "{{ env.OPENAI_API_KEY }}"`) — secrets are never written into `config.toml`.
 - **Verify & list models**: it queries the provider's live model list and shows a short, curated shortlist (newest per family — pick by number, accept the default, or type any id). For Ollama it lists whatever you have installed.
 - **Write** `config.toml`, plus a `.env` **only when you enter a new key** that isn't already in your environment. The `.env` holds a secret — add it to your `.gitignore`.
@@ -140,7 +140,7 @@ aura init --global --name work --api-key-env OPENAI_API_KEY_WORK
 |------|-------------|
 | `-o, --output <PATH>` | Output config path. Omit to be asked local vs. global (`config.toml` when non-interactive). |
 | `--global` | Install to `~/.aura/agents/<name>.toml` instead of asking. Conflicts with `--output`. |
-| `--provider <P>` | Provider: openai, anthropic, bedrock, gemini, ollama, openrouter. |
+| `--provider <P>` | Provider: openai, anthropic, bedrock, gemini, ollama, openrouter, trustedrouter. |
 | `--model <ID>` | Model id (skips the model picker). |
 | `--api-key-env <VAR>` | Env var to read the key from (default per provider). |
 | `--region <R>` | AWS region (bedrock only). |

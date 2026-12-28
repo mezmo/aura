@@ -414,6 +414,31 @@ model = "gpt-4o"
         assert_eq!(labels, crate::metrics::AgentLabels::main("declared"));
     }
 
+    #[tokio::test]
+    async fn a_trustedrouter_config_builds_an_agent_under_its_own_name() {
+        let config: aura_config::Config = toml::from_str(
+            r#"
+[agent]
+name = "routed"
+system_prompt = "route"
+
+[agent.llm]
+provider = "trustedrouter"
+api_key = "test"
+model = "vendor/some-model"
+"#,
+        )
+        .expect("config");
+        let agent = RigBuilder::new(config, PendingApprovals::new())
+            .prepare_agent(None, vec![], None, None)
+            .await
+            .expect("agent");
+        assert_eq!(
+            agent.get_provider_info(),
+            ("trustedrouter", "vendor/some-model")
+        );
+    }
+
     #[test]
     fn headers_from_request_resolves_from_req_headers() {
         let mut headers_from_request = HashMap::new();

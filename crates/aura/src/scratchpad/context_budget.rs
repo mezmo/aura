@@ -169,8 +169,8 @@ impl TokenCounter for ClaudeApproxCounter {
 
 /// Best-effort counter for providers without a dedicated tokenizer.
 ///
-/// Covers Ollama, OpenRouter, non-Claude Bedrock models, and any unrecognized
-/// provider. Resolves the model id against tiktoken when it is recognized,
+/// Covers Ollama, OpenRouter, TrustedRouter, non-Claude Bedrock models, and any
+/// unrecognized provider. Resolves the model id against tiktoken when it is recognized,
 /// otherwise `o200k_base`. These all sit close to an o200k-family tokenizer,
 /// so the residual error is small — unlike Gemini and Claude, whose
 /// tokenizers differ enough to warrant the dedicated counters above.
@@ -783,6 +783,7 @@ mod tests {
             ("bedrock", "meta.llama3-70b-instruct-v1:0"),
             ("ollama", "llama3"),
             ("openrouter", "anthropic/claude-3-opus"),
+            ("trustedrouter", "anthropic/claude-sonnet-5.6"),
             ("some-future-provider", "whatever-model"),
         ];
         for (provider, model) in cases {

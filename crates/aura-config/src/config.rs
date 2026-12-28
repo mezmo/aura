@@ -195,6 +195,22 @@ pub enum LlmConfig {
         #[serde(default)]
         additional_params: Option<serde_json::Value>,
     },
+    TrustedRouter {
+        api_key: String,
+        model: String,
+        #[serde(default)]
+        base_url: Option<String>,
+        #[serde(default, deserialize_with = "lenient_int::deserialize_option_u64")]
+        max_tokens: Option<u64>,
+        #[serde(default, deserialize_with = "lenient_int::deserialize_option_u64")]
+        context_window: Option<u64>,
+        #[serde(default)]
+        reasoning_effort: Option<ReasoningEffort>,
+        #[serde(default)]
+        temperature: Option<f64>,
+        #[serde(default)]
+        additional_params: Option<serde_json::Value>,
+    },
 }
 
 fn default_ollama_base_url() -> Option<String> {
@@ -239,7 +255,8 @@ impl LlmConfig {
             | LlmConfig::Bedrock { max_tokens, .. }
             | LlmConfig::Gemini { max_tokens, .. }
             | LlmConfig::Ollama { max_tokens, .. }
-            | LlmConfig::OpenRouter { max_tokens, .. } => *max_tokens,
+            | LlmConfig::OpenRouter { max_tokens, .. }
+            | LlmConfig::TrustedRouter { max_tokens, .. } => *max_tokens,
         }
     }
 
@@ -251,7 +268,8 @@ impl LlmConfig {
             | LlmConfig::Bedrock { context_window, .. }
             | LlmConfig::Gemini { context_window, .. }
             | LlmConfig::Ollama { context_window, .. }
-            | LlmConfig::OpenRouter { context_window, .. } => *context_window,
+            | LlmConfig::OpenRouter { context_window, .. }
+            | LlmConfig::TrustedRouter { context_window, .. } => *context_window,
         }
     }
 
@@ -275,6 +293,9 @@ impl LlmConfig {
             }
             | LlmConfig::OpenRouter {
                 additional_params, ..
+            }
+            | LlmConfig::TrustedRouter {
+                additional_params, ..
             } => additional_params.clone(),
         }
     }
@@ -287,7 +308,8 @@ impl LlmConfig {
             | LlmConfig::Bedrock { model, .. }
             | LlmConfig::Gemini { model, .. }
             | LlmConfig::Ollama { model, .. }
-            | LlmConfig::OpenRouter { model, .. } => model,
+            | LlmConfig::OpenRouter { model, .. }
+            | LlmConfig::TrustedRouter { model, .. } => model,
         }
     }
 
@@ -300,6 +322,7 @@ impl LlmConfig {
             LlmConfig::Gemini { model, .. } => ("gemini", model),
             LlmConfig::Ollama { model, .. } => ("ollama", model),
             LlmConfig::OpenRouter { model, .. } => ("openrouter", model),
+            LlmConfig::TrustedRouter { model, .. } => ("trustedrouter", model),
         }
     }
 
@@ -311,7 +334,8 @@ impl LlmConfig {
             | LlmConfig::Bedrock { temperature, .. }
             | LlmConfig::Gemini { temperature, .. }
             | LlmConfig::Ollama { temperature, .. }
-            | LlmConfig::OpenRouter { temperature, .. } => *temperature,
+            | LlmConfig::OpenRouter { temperature, .. }
+            | LlmConfig::TrustedRouter { temperature, .. } => *temperature,
         }
     }
 }
@@ -581,7 +605,8 @@ fn validate_llm_api_key(llm: &LlmConfig, location: &str) -> Result<(), crate::Co
         LlmConfig::OpenAI { api_key, .. }
         | LlmConfig::Anthropic { api_key, .. }
         | LlmConfig::Gemini { api_key, .. }
-        | LlmConfig::OpenRouter { api_key, .. } => {
+        | LlmConfig::OpenRouter { api_key, .. }
+        | LlmConfig::TrustedRouter { api_key, .. } => {
             if api_key.is_empty() {
                 return Err(crate::ConfigError::Validation(format!(
                     "LLM API key is required for [{location}]"

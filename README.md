@@ -53,7 +53,7 @@ aura
 
 - **Operate inside your own security boundary.** Run AURA in your infrastructure, including air-gapped and highly regulated environments, with control over model, tool, storage, and telemetry destinations.
 - **Define the entire agent system in reviewable TOML.** Keep models, specialist agent teams, per-agent prompts, tools, approval policies, and guardrails together in configuration that can be versioned and reviewed.
-- **Use different model providers without rebuilding workflows.** Run OpenAI, Anthropic, Bedrock, Gemini, Ollama, or OpenRouter; switch providers with a configuration change or assign different models to different roles.
+- **Use different model providers without rebuilding workflows.** Run OpenAI, Anthropic, Bedrock, Gemini, Ollama, OpenRouter, or TrustedRouter; switch providers with a configuration change or assign different models to different roles.
 - **Put sensitive actions behind human approval.** Require webhook or in-conversation approval before configured tool calls execute, with denial, timeout, and transport failures handled fail-closed.
 - **Trace every model, tool, and orchestration decision.** Export [OpenTelemetry traces](https://docs.mezmo.com/aura/tracing-spans) for requests, LLM turns, tool calls, and multi-agent execution so each result can be investigated end to end.
 

@@ -1671,6 +1671,7 @@ context_window = 200000
             std::env::set_var("GITHUB_PERSONAL_ACCESS_TOKEN", "test-github");
             std::env::set_var("MCP_TOKEN", "test-mcp");
             std::env::set_var("OPENROUTER_API_KEY", "test-openrouter");
+            std::env::set_var("TRUSTEDROUTER_API_KEY", "test-trustedrouter");
         }
 
         let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2329,6 +2330,42 @@ user_agent = "aura-legacy/1"
         assert_eq!(tagged("tagged_http"), Some("aura-prod-us/1"));
         assert_eq!(tagged("tagged_stdio"), Some("aura-kb/1"));
         assert_eq!(tagged("tagged_sse"), Some("aura-legacy/1"));
+    }
+
+    #[test]
+    fn trustedrouter_is_a_provider_of_its_own() {
+        let toml = |api_key: &str| {
+            format!(
+                r#"
+[agent]
+name = "routed"
+system_prompt = "route"
+
+[agent.llm]
+provider = "trustedrouter"
+api_key = "{api_key}"
+model = "vendor/some-model"
+reasoning_effort = "high"
+max_tokens = 1000
+context_window = 200000
+temperature = 0.5
+additional_params = {{ top_p = 0.9 }}
+"#
+            )
+        };
+        let llm = load_config_from_str(&toml("key")).unwrap().agent.llm;
+        assert_eq!(llm.model_info(), ("trustedrouter", "vendor/some-model"));
+        assert_eq!(llm.model_name(), "vendor/some-model");
+        assert_eq!(llm.max_tokens(), Some(1000));
+        assert_eq!(llm.context_window(), Some(200_000));
+        assert_eq!(llm.temperature(), Some(0.5));
+        assert_eq!(
+            llm.additional_params(),
+            Some(serde_json::json!({ "top_p": 0.9 }))
+        );
+
+        let err = load_config_from_str(&toml("")).unwrap_err().to_string();
+        assert!(err.contains("LLM API key is required"), "{err}");
     }
 
     /// An identity that would announce an empty client name or could not

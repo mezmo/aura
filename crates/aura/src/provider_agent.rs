@@ -53,6 +53,9 @@ pub(crate) enum ProviderAgent {
     Gemini(GeminiAgent),
     Ollama(OllamaAgent),
     OpenRouter(OpenRouterAgent),
+    /// TrustedRouter speaks OpenAI Chat Completions, so it runs on the same rig
+    /// agent type and differs only in its endpoint and provider label.
+    TrustedRouter(OpenAIAgent),
     /// Scripted-model agent (test-only): the worker-model injection seam the
     /// park/reify rig queues through `install_worker_overrides` and the
     /// orchestrator's cfg(test) prelude consumes. Never constructed outside
@@ -71,6 +74,7 @@ impl ProviderAgent {
             Self::Gemini(_) => "gemini",
             Self::Ollama(_) => "ollama",
             Self::OpenRouter(_) => "openrouter",
+            Self::TrustedRouter(_) => "trustedrouter",
             #[cfg(test)]
             Self::Scripted(_) => "scripted",
         }
@@ -88,7 +92,9 @@ impl ProviderAgent {
         args: &str,
     ) -> Result<String, rig::tool::server::ToolServerError> {
         match self {
-            Self::OpenAI(agent) => agent.tool_server_handle.call_tool(tool_name, args).await,
+            Self::OpenAI(agent) | Self::TrustedRouter(agent) => {
+                agent.tool_server_handle.call_tool(tool_name, args).await
+            }
             Self::Anthropic(agent) => agent.tool_server_handle.call_tool(tool_name, args).await,
             Self::Bedrock(agent) => agent.tool_server_handle.call_tool(tool_name, args).await,
             Self::Gemini(agent) => agent.tool_server_handle.call_tool(tool_name, args).await,
@@ -121,7 +127,7 @@ impl ProviderAgent {
         );
 
         match self {
-            Self::OpenAI(agent) => {
+            Self::OpenAI(agent) | Self::TrustedRouter(agent) => {
                 let stream = agent
                     .stream_chat(prompt, chat_history)
                     .with_hook(hook)
@@ -219,7 +225,7 @@ impl ProviderAgent {
         max_depth: usize,
     ) -> Pin<Box<dyn futures::Stream<Item = Result<StreamItem, StreamError>> + Send>> {
         match self {
-            Self::OpenAI(agent) => {
+            Self::OpenAI(agent) | Self::TrustedRouter(agent) => {
                 let stream = agent.stream_prompt(query).multi_turn(max_depth).await;
                 Box::pin(stream.map::<Result<StreamItem, StreamError>, _>(map_stream_item))
             }
@@ -259,7 +265,7 @@ impl ProviderAgent {
         max_depth: usize,
     ) -> Pin<Box<dyn futures::Stream<Item = Result<StreamItem, StreamError>> + Send>> {
         match self {
-            Self::OpenAI(agent) => {
+            Self::OpenAI(agent) | Self::TrustedRouter(agent) => {
                 let stream = agent
                     .stream_chat(query, chat_history)
                     .multi_turn(max_depth)
@@ -332,7 +338,7 @@ impl ProviderAgent {
         );
 
         match self {
-            Self::OpenAI(agent) => {
+            Self::OpenAI(agent) | Self::TrustedRouter(agent) => {
                 let stream = agent
                     .stream_prompt(query)
                     .with_hook(hook)
@@ -442,7 +448,7 @@ impl ProviderAgent {
         );
 
         match self {
-            Self::OpenAI(agent) => {
+            Self::OpenAI(agent) | Self::TrustedRouter(agent) => {
                 let stream = agent
                     .stream_chat(query, chat_history)
                     .with_hook(hook)
