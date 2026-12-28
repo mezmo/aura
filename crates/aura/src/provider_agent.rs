@@ -53,8 +53,7 @@ pub(crate) enum ProviderAgent {
     Gemini(GeminiAgent),
     Ollama(OllamaAgent),
     OpenRouter(OpenRouterAgent),
-    /// TrustedRouter speaks OpenAI Chat Completions, so it runs on the same rig
-    /// agent type and differs only in its endpoint and provider label.
+    /// TrustedRouter agent, on the OpenAI Chat Completions model.
     TrustedRouter(OpenAIAgent),
     /// Scripted-model agent (test-only): the worker-model injection seam the
     /// park/reify rig queues through `install_worker_overrides` and the
