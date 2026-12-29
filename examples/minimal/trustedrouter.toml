@@ -2,7 +2,7 @@
 #
 # Routes to models from many vendors via a single API key, over OpenAI Chat
 # Completions. Create a key at
-# https://trustedrouter.com/console/api-keys?utm_source=aura
+# https://trustedrouter.com/console/api-keys
 #
 # Model ids are listed at https://api.trustedrouter.com/v1/models (no key needed).
 #
