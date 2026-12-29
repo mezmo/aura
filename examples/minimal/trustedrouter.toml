@@ -1,0 +1,20 @@
+# TrustedRouter provider configuration.
+#
+# Routes to models from many vendors via a single API key, over OpenAI Chat
+# Completions. Create a key at
+# https://trustedrouter.com/console/api-keys
+#
+# Model ids are listed at https://api.trustedrouter.com/v1/models (no key needed).
+#
+# Usage:
+#   export TRUSTEDROUTER_API_KEY="..."
+#   CONFIG_PATH=examples/minimal/trustedrouter.toml cargo run --bin aura -- webserver
+
+[agent]
+name = "TrustedRouter Assistant"
+system_prompt = "You are a helpful assistant."
+
+[agent.llm]
+provider = "trustedrouter"
+api_key = "{{ env.TRUSTEDROUTER_API_KEY }}"
+model = "anthropic/claude-sonnet-5.6"

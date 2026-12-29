@@ -68,6 +68,34 @@ pub(crate) fn merge_json(a: serde_json::Value, b: serde_json::Value) -> serde_js
     }
 }
 
+const TRUSTEDROUTER_BASE_URL: &str = "https://api.trustedrouter.com/v1";
+
+/// Build the client for a provider that speaks the OpenAI wire format.
+///
+/// TrustedRouter gets its own endpoint and names this app in `X-Title`. A
+/// `base_url` override replaces both, so the title only goes to TrustedRouter.
+pub(crate) fn openai_client(
+    llm: &LlmConfig,
+    api_key: &str,
+    base_url: Option<&str>,
+) -> rig::http_client::Result<rig::providers::openai::Client<reqwest::Client>> {
+    let builder = rig::providers::openai::Client::<reqwest::Client>::builder().api_key(api_key);
+    match (llm, base_url) {
+        (_, Some(url)) => builder.base_url(url),
+        (LlmConfig::TrustedRouter { .. }, None) => {
+            let title = (
+                http::HeaderName::from_static("x-title"),
+                http::HeaderValue::from_static("AURA"),
+            );
+            builder
+                .base_url(TRUSTEDROUTER_BASE_URL)
+                .http_headers(http::HeaderMap::from_iter([title]))
+        }
+        (_, None) => builder,
+    }
+    .build()
+}
+
 /// Log tool count with optional filter indication
 fn log_filtered_tools(emoji: &str, transport: &str, server: &str, filtered: usize, total: usize) {
     if filtered < total {
@@ -833,20 +861,25 @@ impl PreparedAgent {
                 temperature,
                 additional_params,
                 ..
+            }
+            | LlmConfig::TrustedRouter {
+                api_key,
+                model,
+                base_url,
+                reasoning_effort,
+                temperature,
+                additional_params,
+                ..
             } => {
-                tracing::info!("Initializing OpenAI provider");
+                tracing::info!("Initializing {llm_provider} provider");
                 tracing::debug!("  Model: {}", model);
-
-                let mut client_builder =
-                    rig::providers::openai::Client::<reqwest::Client>::builder().api_key(api_key);
 
                 if let Some(url) = base_url {
                     tracing::info!("  Using custom base URL: {}", url);
-                    client_builder = client_builder.base_url(url);
                 }
 
-                let client = client_builder.build()?;
-                tracing::info!("OpenAI client initialized successfully");
+                let client = openai_client(&build_context.llm, api_key, base_url.as_deref())?;
+                tracing::info!("{llm_provider} client initialized successfully");
 
                 // Use completions_api() for OpenAI Chat Completions API (not Responses API)
                 // Note: rig 0.25.0 defaults to Responses API, so we must switch to completions_api first
@@ -902,7 +935,10 @@ impl PreparedAgent {
                 .await?;
                 let agent = builder_state.build();
 
-                ProviderAgent::OpenAI(agent)
+                match &build_context.llm {
+                    LlmConfig::TrustedRouter { .. } => ProviderAgent::TrustedRouter(agent),
+                    _ => ProviderAgent::OpenAI(agent),
+                }
             }
             LlmConfig::Anthropic {
                 api_key,
@@ -2621,6 +2657,15 @@ impl AgentBuilder {
                 model, base_url, ..
             } => {
                 tracing::info!("LLM Provider: OpenRouter");
+                tracing::info!("LLM Model: {}", model);
+                if let Some(url) = base_url {
+                    tracing::info!("Base URL: {}", url);
+                }
+            }
+            LlmConfig::TrustedRouter {
+                model, base_url, ..
+            } => {
+                tracing::info!("LLM Provider: TrustedRouter");
                 tracing::info!("LLM Model: {}", model);
                 if let Some(url) = base_url {
                     tracing::info!("Base URL: {}", url);
@@ -4913,6 +4958,41 @@ timeout_secs = 60
             prepared
                 .begin_run(crate::run_context::named_run_id("req_b"), None, None)
                 .expect("the slot frees with the stream");
+        }
+    }
+}
+
+#[cfg(test)]
+mod openai_client_tests {
+    use super::*;
+
+    fn llm(provider: &str) -> LlmConfig {
+        serde_json::from_value(serde_json::json!({
+            "provider": provider,
+            "api_key": "key",
+            "model": "vendor/some-model",
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn trustedrouter_gets_its_endpoint_and_the_app_title() {
+        let client = openai_client(&llm("trustedrouter"), "key", None).unwrap();
+        assert_eq!(client.base_url(), "https://api.trustedrouter.com/v1");
+        assert_eq!(client.headers()["x-title"], "AURA");
+        assert_eq!(client.headers()["authorization"], "Bearer key");
+    }
+
+    #[test]
+    fn the_app_title_goes_to_trustedrouter_only() {
+        for (provider, base_url) in [
+            ("openai", None),
+            ("openai", Some("https://proxy.example.com/v1")),
+            ("trustedrouter", Some("https://proxy.example.com/v1")),
+        ] {
+            let client = openai_client(&llm(provider), "key", base_url).unwrap();
+            assert_ne!(client.base_url(), "https://api.trustedrouter.com/v1");
+            assert!(!client.headers().contains_key("x-title"), "{provider}");
         }
     }
 }

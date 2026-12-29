@@ -3376,17 +3376,22 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 base_url,
                 reasoning_effort,
                 ..
+            }
+            | LlmConfig::TrustedRouter {
+                api_key,
+                model,
+                base_url,
+                reasoning_effort,
+                ..
             } => {
-                let mut cb =
-                    rig::providers::openai::Client::<reqwest::Client>::builder().api_key(api_key);
-                if let Some(url) = base_url {
-                    cb = cb.base_url(url);
-                }
-                let cm = cb
-                    .build()
-                    .map_err(|e| format!("Failed to build OpenAI coordinator: {}", e))?
-                    .completions_api()
-                    .completion_model(model);
+                let cm = crate::builder::openai_client(
+                    &self.agent_build_context.llm,
+                    api_key,
+                    base_url.as_deref(),
+                )
+                .map_err(|e| format!("Failed to build {llm_provider} coordinator: {e}"))?
+                .completions_api()
+                .completion_model(model);
                 let mut combined_params: Option<serde_json::Value> = None;
                 if let Some(effort) = reasoning_effort {
                     combined_params =
@@ -3398,7 +3403,7 @@ Assign tasks to the worker whose tools best match the required operations."#,
                         None => params.clone(),
                     });
                 }
-                Ok(ProviderAgent::OpenAI(Self::build_agent_with_tools(
+                let agent = Self::build_agent_with_tools(
                     &self.agent_build_context.agent_labels(),
                     cm,
                     preamble,
@@ -3408,7 +3413,11 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     llm_provider,
                     llm_model,
                     tools,
-                )))
+                );
+                Ok(match &self.agent_build_context.llm {
+                    LlmConfig::TrustedRouter { .. } => ProviderAgent::TrustedRouter(agent),
+                    _ => ProviderAgent::OpenAI(agent),
+                })
             }
             LlmConfig::Anthropic {
                 api_key,
@@ -3639,17 +3648,23 @@ Assign tasks to the worker whose tools best match the required operations."#,
                 reasoning_effort,
                 additional_params,
                 ..
+            }
+            | LlmConfig::TrustedRouter {
+                api_key,
+                model,
+                base_url,
+                reasoning_effort,
+                additional_params,
+                ..
             } => {
-                let mut cb =
-                    rig::providers::openai::Client::<reqwest::Client>::builder().api_key(api_key);
-                if let Some(url) = base_url {
-                    cb = cb.base_url(url);
-                }
-                let cm = cb
-                    .build()
-                    .map_err(|e| format!("Failed to build OpenAI worker: {}", e))?
-                    .completions_api()
-                    .completion_model(model);
+                let cm = crate::builder::openai_client(
+                    &worker_build_context.llm,
+                    api_key,
+                    base_url.as_deref(),
+                )
+                .map_err(|e| format!("Failed to build {llm_provider} worker: {e}"))?
+                .completions_api()
+                .completion_model(model);
                 let mut builder = rig::agent::AgentBuilder::new(cm);
                 builder = builder.name(&worker_build_context.agent.name);
                 builder = builder.provider_name(llm_provider).model_name(llm_model);
@@ -3684,7 +3699,12 @@ Assign tasks to the worker whose tools best match the required operations."#,
                     wait_for_tools(),
                 )
                 .await?;
-                Ok((ProviderAgent::OpenAI(state.build()), model.clone()))
+                let agent = state.build();
+                let agent = match &worker_build_context.llm {
+                    LlmConfig::TrustedRouter { .. } => ProviderAgent::TrustedRouter(agent),
+                    _ => ProviderAgent::OpenAI(agent),
+                };
+                Ok((agent, model.clone()))
             }
             LlmConfig::Anthropic {
                 api_key,
@@ -6770,7 +6790,8 @@ mod tests {
             | LlmConfig::Bedrock { context_window, .. }
             | LlmConfig::Gemini { context_window, .. }
             | LlmConfig::Ollama { context_window, .. }
-            | LlmConfig::OpenRouter { context_window, .. } => *context_window = Some(window),
+            | LlmConfig::OpenRouter { context_window, .. }
+            | LlmConfig::TrustedRouter { context_window, .. } => *context_window = Some(window),
         }
     }
 
@@ -11922,6 +11943,35 @@ mod coordinator_artifact_tests {
         let content = read_prior(&artifacts.read_artifact, &prior).await;
         assert!(content.contains("too large to return inline"));
         assert!(content.len() < crate::orchestration::tools::PREVIEW_BYTES + 512);
+    }
+
+    #[tokio::test]
+    async fn trustedrouter_runs_the_coordinator_and_the_workers() {
+        let build_context = AgentBuildContext {
+            llm: serde_json::from_value(serde_json::json!({
+                "provider": "trustedrouter",
+                "api_key": "key",
+                "model": "vendor/some-model",
+            }))
+            .unwrap(),
+            ..AgentBuildContext::default()
+        };
+        let orchestrator = Orchestrator::new(build_context).await.unwrap();
+
+        let coordinator = orchestrator
+            .create_coordinator(RoutingToolSet::new(), true)
+            .await
+            .unwrap();
+        let worker = orchestrator
+            .create_worker(0, 1, None, None, None)
+            .await
+            .unwrap();
+        for agent in [coordinator.agent, worker.agent] {
+            assert_eq!(
+                agent.get_provider_info(),
+                ("trustedrouter", "vendor/some-model")
+            );
+        }
     }
 
     #[tokio::test]

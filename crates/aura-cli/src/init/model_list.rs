@@ -11,6 +11,10 @@ use super::provider::{DEFAULT_OLLAMA_URL, Provider};
 /// Pinned Anthropic API version header for the models endpoint.
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
+/// Public TrustedRouter model list, limited to models that answer in text.
+const TRUSTEDROUTER_MODELS_URL: &str =
+    "https://api.trustedrouter.com/v1/models?output_modalities=text&view=compact";
+
 /// Outcome of a model-list attempt.
 pub(crate) enum ModelList {
     /// Models fetched — the key works.
@@ -102,6 +106,13 @@ impl ModelLister for HttpModelLister {
             ),
             Provider::OpenRouter => Self::extract(
                 &Self::get_json(Self::client()?.get("https://openrouter.ai/api/v1/models"))?,
+                "data",
+                "id",
+            ),
+            // Public list, so the key stays local. Only ids are read, so ask for
+            // text models in the compact view.
+            Provider::TrustedRouter => Self::extract(
+                &Self::get_json(Self::client()?.get(TRUSTEDROUTER_MODELS_URL))?,
                 "data",
                 "id",
             ),

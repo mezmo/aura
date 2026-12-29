@@ -11,6 +11,8 @@
 #   examples/minimal/bedrock.toml    - AWS Bedrock
 #   examples/minimal/gemini.toml     - Google Gemini
 #   examples/minimal/openrouter.toml - OpenRouter (300+ models, or any compatible API)
+#   examples/minimal/trustedrouter.toml
+#                                    - TrustedRouter (many vendors' models, one key)
 #
 # Complete agent configs (LLM + MCP tools + system prompts):
 #   examples/complete/incident-response-mezmo.toml    - PagerDuty + Mezmo
@@ -262,4 +264,10 @@ model = "gpt-5.2"
 # api_key = "{{ env.OPENROUTER_API_KEY }}"
 # model = "anthropic/claude-sonnet-4"
 # base_url = "https://custom-endpoint/v1"  # optional: OpenRouter-compatible proxies only
+
+# TrustedRouter alternative (many vendors' models via single key):
+# provider = "trustedrouter"
+# api_key = "{{ env.TRUSTEDROUTER_API_KEY }}"
+# model = "anthropic/claude-sonnet-5.6"
+# reasoning_effort = "medium"  # levels per model: reasoning.supported_efforts in GET /v1/models
 

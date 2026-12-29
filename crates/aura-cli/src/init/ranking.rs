@@ -103,9 +103,9 @@ pub(crate) fn rank_shortlist(provider: Provider, models: &[String]) -> Vec<Strin
         // matching and the chat-marker filter are both unreliable (many good
         // local models are tagged `*-instruct`). Show the list as-is.
         Provider::Ollama => return models.to_vec(),
-        // OpenRouter has thousands of models and opinionated users; we make no
+        // Routers have huge catalogs and opinionated users; we make no
         // recommendation. An empty shortlist makes the operator type an id.
-        Provider::OpenRouter => return Vec::new(),
+        Provider::OpenRouter | Provider::TrustedRouter => return Vec::new(),
         _ => {}
     }
     let chat = filter_chat_models(models);
@@ -179,6 +179,7 @@ mod tests {
                 Provider::Bedrock,
                 Provider::Ollama,
                 Provider::OpenRouter,
+                Provider::TrustedRouter,
             ]
         );
     }
@@ -196,6 +197,15 @@ mod tests {
         assert_eq!(
             sensed_providers(&two),
             vec![Provider::Anthropic, Provider::OpenRouter]
+        );
+    }
+
+    #[test]
+    fn a_trustedrouter_key_suggests_trustedrouter() {
+        let only_trustedrouter = |var: &str| var == "TRUSTEDROUTER_API_KEY";
+        assert_eq!(
+            sensed_providers(&only_trustedrouter),
+            vec![Provider::TrustedRouter]
         );
     }
 
@@ -290,12 +300,13 @@ mod tests {
     }
 
     #[test]
-    fn rank_shortlist_openrouter_makes_no_recommendation() {
+    fn rank_shortlist_routers_make_no_recommendation() {
         let models = vec![
             "openai/gpt-5".to_string(),
             "anthropic/claude-sonnet-4".to_string(),
         ];
         assert!(rank_shortlist(Provider::OpenRouter, &models).is_empty());
+        assert!(rank_shortlist(Provider::TrustedRouter, &models).is_empty());
     }
 
     #[test]

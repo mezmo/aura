@@ -16,8 +16,8 @@
 //!    listing and is skipped with a note).
 //! 5. **Model**: rank the fetched list into a short, best-first shortlist of
 //!    per-provider recommended ids (clean id preferred over dated snapshots).
-//!    OpenRouter and Ollama are uncurated — the user types an id / picks from
-//!    what's installed. Pick by number, accept the default, or type any id.
+//!    [`ranking`] says which providers are uncurated. Pick by number, accept
+//!    the default, or type any id.
 //! 6. Write a minimal **complete** config referencing the provider's native
 //!    env vars.
 //!
@@ -69,7 +69,7 @@ pub struct InitArgs {
     #[arg(long, conflicts_with = "output")]
     pub global: bool,
 
-    /// LLM provider (openai, anthropic, bedrock, gemini, ollama, openrouter)
+    /// LLM provider (openai, anthropic, bedrock, gemini, ollama, openrouter, trustedrouter)
     #[arg(long, value_enum)]
     pub provider: Option<Provider>,
 
