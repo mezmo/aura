@@ -5804,19 +5804,6 @@ impl StreamHandler for ReplStreamHandler {
 
     fn on_approval_pending(&mut self, pending: &aura_events::ApprovalPending) {
         crate::ui::terminal_status::approval_pending(&pending.decision_id);
-        flush_live_reasoning(&self.live_reasoning);
-        flush_all_worker_reasoning(&self.live_worker_reasoning);
-
-        // Stop animation — same dance as on_tool_complete / on_orchestrator_event.
-        let had_ptw = if let Ok(mut guard) = self.post_tool_wave.lock() {
-            guard.take().map(|(a, _)| a.finish()).is_some()
-        } else {
-            false
-        };
-        if !had_ptw && !self.anim_cleared.load(Ordering::Relaxed) {
-            stop_and_clear_animation(&self.stop_flag);
-            self.anim_cleared.store(true, Ordering::Relaxed);
-        }
 
         // Determine resolution path: HTTP poster (web-server mode) or
         // in-process registry (standalone mode).
@@ -5829,7 +5816,8 @@ impl StreamHandler for ReplStreamHandler {
         // A reader that does not answer the run's approvals leaves them to
         // the session's claimant. The request line and the "Awaiting
         // approval" wave already show the call waits, and the outcome is
-        // drawn when it lands.
+        // drawn when it lands. The wave has to keep running until then, since
+        // only an animation reads the keys that leave the run.
         if !has_poster && !has_registry {
             return;
         }
@@ -5843,6 +5831,20 @@ impl StreamHandler for ReplStreamHandler {
             if !is_waiting {
                 return;
             }
+        }
+
+        flush_live_reasoning(&self.live_reasoning);
+        flush_all_worker_reasoning(&self.live_worker_reasoning);
+
+        // Stop animation — same dance as on_tool_complete / on_orchestrator_event.
+        let had_ptw = if let Ok(mut guard) = self.post_tool_wave.lock() {
+            guard.take().map(|(a, _)| a.finish()).is_some()
+        } else {
+            false
+        };
+        if !had_ptw && !self.anim_cleared.load(Ordering::Relaxed) {
+            stop_and_clear_animation(&self.stop_flag);
+            self.anim_cleared.store(true, Ordering::Relaxed);
         }
 
         // Render the prompt and read the human's decision.
@@ -6069,6 +6071,7 @@ mod tests {
     use crate::repl::registry;
     use crate::ui::prompt::ContextWindowUsage;
     use std::num::NonZeroU64;
+    use std::sync::{Arc, Mutex};
 
     const REASONING: &str = "The user is asking how to update so they run the version with \
         the fix.\n\nOptions:\n1. respond_directly with general knowledge about \
@@ -6652,5 +6655,121 @@ mod tests {
             String::new(),
         );
         assert_eq!(lines_of(nothing_typed), [waiting_line("/clear", true)]);
+    }
+
+    /// A handler of a run that is watched, with the given answering of its
+    /// approvals.
+    fn handler_of_a_watched_run(
+        live_run_approvals: Option<crate::api::approval::LiveRunApprovals>,
+    ) -> super::ReplStreamHandler {
+        super::ReplStreamHandler {
+            pending_args: Arc::default(),
+            turn_events: Arc::default(),
+            live_reasoning: Arc::default(),
+            live_worker_reasoning: Arc::default(),
+            worker_reasoning_seen: Arc::default(),
+            session_info_seen: Arc::default(),
+            stop_flag: Arc::default(),
+            anim_cleared: Arc::default(),
+            cancel: Arc::default(),
+            post_tool_wave: Arc::default(),
+            input_buf: Arc::default(),
+            orch_state: Arc::new(Mutex::new(super::OrchDisplayState {
+                tasks: std::collections::HashMap::new(),
+            })),
+            needs_blank: Arc::default(),
+            in_update_group: Arc::default(),
+            approval_poster: live_run_approvals
+                .as_ref()
+                .map(|approvals| approvals.poster().clone()),
+            live_run_approvals,
+            #[cfg(feature = "standalone-cli")]
+            pending_approvals: None,
+            turn_context_peak: 0,
+            run_notes: Arc::default(),
+            readings: Arc::default(),
+        }
+    }
+
+    /// Sends the handler the two events of an approval the run waits on, and
+    /// tells whether an animation is running after them, which is what reads
+    /// the keys while a run renders. Stops it.
+    fn takes_keys_during_an_approval(handler: &mut super::ReplStreamHandler) -> bool {
+        use crate::api::stream::StreamHandler;
+        // Keeps the test from waiting for a key at the terminal it runs in.
+        let _stdin_reads = crate::ui::state::lock_stdin_reads();
+        let origin = aura_events::ApprovalOriginWire::ConfigGate {
+            matched_pattern: "lookup_order".to_owned(),
+            agent_name: "support".to_owned(),
+        };
+        let scope = aura_events::AgentScopeWire::Single { session_id: None };
+        handler.on_approval_requested(&aura_events::ApprovalRequested {
+            decision_id: "decision-1".to_owned(),
+            tool_name: "lookup_order".to_owned(),
+            tool_namespace: None,
+            origin: origin.clone(),
+            scope: scope.clone(),
+        });
+        handler.on_approval_pending(&aura_events::ApprovalPending {
+            decision_id: "decision-1".to_owned(),
+            tool_name: "lookup_order".to_owned(),
+            tool_namespace: None,
+            arguments: serde_json::json!({ "order": "A17" }),
+            origin,
+            scope,
+            expires_at: "2026-12-30T00:00:00Z".to_owned(),
+        });
+
+        let wave = handler.post_tool_wave.lock().expect("the wave").take();
+        wave.is_some_and(|(animation, stop)| {
+            let running = !stop.load(std::sync::atomic::Ordering::Relaxed);
+            animation.finish();
+            running
+        })
+    }
+
+    #[test]
+    fn a_watched_run_that_waits_on_an_approval_takes_keys() {
+        let mut handler = handler_of_a_watched_run(None);
+        assert!(takes_keys_during_an_approval(&mut handler));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_whose_approval_was_answered_elsewhere_takes_keys() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let session = aura_events::SessionId::new("cs_0123456789abcdef0123456789abcdef")
+            .expect("a session id");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a local port");
+        let address = listener.local_addr().expect("an address");
+        // The session's summary names no approval the run waits on.
+        let summary = serde_json::json!({
+            "session_id": session.as_str(), "agent": "support", "state": "running",
+        })
+        .to_string();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("a request");
+            let _ = socket.read(&mut [0_u8; 4096]).await;
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n\
+                 content-length: {}\r\n\r\n{summary}",
+                summary.len()
+            );
+            let _ = socket.write_all(answer.as_bytes()).await;
+        });
+
+        let mut config = crate::test_fixtures::app_config();
+        config.api_url = format!("http://{address}");
+        let poster = crate::api::approval::ApprovalPoster::new(
+            Arc::new(config.clone()),
+            crate::api::api_url::ApiUrl::parse(&config.api_url).expect("the server's URL"),
+        );
+        let runtime = crate::test_fixtures::runtime_client(config);
+        let mut handler = handler_of_a_watched_run(Some(
+            crate::api::approval::LiveRunApprovals::new(poster, runtime, session),
+        ));
+        assert!(takes_keys_during_an_approval(&mut handler));
+        server.await.expect("the summary was read");
     }
 }
