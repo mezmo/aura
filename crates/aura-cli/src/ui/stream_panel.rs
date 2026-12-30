@@ -12,6 +12,8 @@ use crossterm::execute;
 use crossterm::terminal;
 
 use serde::{Deserialize, Serialize};
+use unicode_segmentation::UnicodeSegmentation as _;
+use unicode_width::UnicodeWidthStr;
 
 use super::state::{
     CURSOR_ROW, EXPANDED_OUTPUT, FRAME_LINES, STREAM_CONV_DIR, STREAM_PANEL, STREAM_PANEL_DIRTY,
@@ -124,14 +126,39 @@ fn visible_event_indices(state: &StreamPanelState) -> Vec<usize> {
         .collect()
 }
 
-/// Truncate a string to at most `max` display characters.
+/// Byte length of the longest run of whole graphemes at the start of `s` that
+/// fits in `max` display columns.
+fn prefix_fitting(s: &str, max: usize) -> usize {
+    let mut width = 0;
+    let mut end = 0;
+    for (i, grapheme) in s.grapheme_indices(true) {
+        width += UnicodeWidthStr::width(grapheme);
+        if width > max {
+            break;
+        }
+        end = i + grapheme.len();
+    }
+    end
+}
+
+/// Truncate a string to at most `max` display columns.
 fn truncate_to_width(s: &str, max: usize) -> String {
-    let chars: Vec<(usize, char)> = s.char_indices().collect();
-    if chars.len() <= max {
+    // Columns, not chars: a row of wide glyphs counted by chars is wider than
+    // the terminal, wraps, and pushes the panel's rows out of place.
+    s[..prefix_fitting(s, max)].to_string()
+}
+
+/// Cut `s` to at most `max` display columns, ending a cut value with `…`.
+fn cut_with_ellipsis(s: &str, max: usize) -> String {
+    if UnicodeWidthStr::width(s) <= max {
         return s.to_string();
     }
-    // Truncate at the byte offset of the (max)th character.
-    s[..chars[max].0].to_string()
+    if max == 0 {
+        return String::new();
+    }
+    // Event data is arbitrary text, so cut on a grapheme boundary: a byte
+    // index can land inside a character and panic.
+    format!("{}…", &s[..prefix_fitting(s, max - 1)])
 }
 
 /// One display line in the expanded event detail view.
@@ -181,11 +208,7 @@ fn build_detail_lines(
                 let l2_connector = if is_last_l2 { "└─" } else { "├─" };
                 let sub_str = sub_val.to_string().replace('\n', " ");
                 let max_val = width.saturating_sub(sub_key.len() + 8);
-                let display = if sub_str.len() > max_val {
-                    format!("{}…", &sub_str[..max_val.saturating_sub(1)])
-                } else {
-                    sub_str
-                };
+                let display = cut_with_ellipsis(&sub_str, max_val);
                 lines.push(DetailLine {
                     prefix: format!("{}{}", l1_child_cont, l2_connector),
                     key: (*sub_key).clone(),
@@ -198,11 +221,7 @@ fn build_detail_lines(
                 other => other.to_string(),
             };
             let max_val = width.saturating_sub(key.len() + 6);
-            let display = if val_str.len() > max_val {
-                format!("{}…", &val_str[..max_val.saturating_sub(1)])
-            } else {
-                val_str
-            };
+            let display = cut_with_ellipsis(&val_str, max_val);
             lines.push(DetailLine {
                 prefix: l1_connector.to_string(),
                 key: (*key).clone(),
@@ -284,11 +303,7 @@ pub(crate) fn write_stream_panel_rows_locked(
                 }
             } else {
                 let max_data = width.saturating_sub(6);
-                let display = if evt.data.len() > max_data {
-                    format!("{}…", &evt.data[..max_data.saturating_sub(1)])
-                } else {
-                    evt.data.clone()
-                };
+                let display = cut_with_ellipsis(&evt.data, max_data);
                 let _ = execute!(stdout, cursor::MoveDown(1), cursor::MoveToColumn(0));
                 let _ = execute!(stdout, terminal::Clear(terminal::ClearType::CurrentLine));
                 print!(
@@ -408,11 +423,7 @@ pub(crate) fn render_stream_panel() {
                     }
                 } else {
                     let max_data = (width as usize).saturating_sub(6);
-                    let display = if evt.data.len() > max_data {
-                        format!("{}…", &evt.data[..max_data.saturating_sub(1)])
-                    } else {
-                        evt.data.clone()
-                    };
+                    let display = cut_with_ellipsis(&evt.data, max_data);
                     println!(
                         "{} {}",
                         "└─".themed_with(detail_style),
@@ -905,8 +916,13 @@ pub fn toggle_stream_expand() {
 
 #[cfg(test)]
 mod tests {
-    use super::{last_sse_event, push_sse_event};
+    use super::{
+        UnicodeWidthStr, build_detail_lines, cut_with_ellipsis, last_sse_event, push_sse_event,
+        truncate_to_width,
+    };
     use serde_json::json;
+    use std::collections::BTreeMap;
+    use unicode_segmentation::UnicodeSegmentation;
 
     #[cfg(unix)]
     #[test]
@@ -928,5 +944,106 @@ mod tests {
         push_sse_event("test.other", r#"{"seq":2}"#);
         push_sse_event(name, r#"{"seq":3}"#);
         assert_eq!(last_sse_event(name), Some(json!({"seq": 3})));
+    }
+
+    fn width(s: &str) -> usize {
+        UnicodeWidthStr::width(s)
+    }
+
+    fn detail_value(key: &str, value: serde_json::Value, panel_width: usize) -> String {
+        let map = BTreeMap::from([(key.to_string(), value)]);
+        let lines = build_detail_lines(&map, 10, panel_width);
+        lines[0].value.clone().expect("a leaf value")
+    }
+
+    fn nested_value(sub_key: &str, value: &str, panel_width: usize) -> String {
+        let map = BTreeMap::from([("outer".to_string(), json!({ sub_key: value }))]);
+        let lines = build_detail_lines(&map, 10, panel_width);
+        lines[1].value.clone().expect("a nested leaf value")
+    }
+
+    #[test]
+    fn a_top_level_value_cut_inside_a_multibyte_char_does_not_panic() {
+        // Width 20 leaves 13 columns for key "k"; byte 12 falls inside "é".
+        let value = format!("{}é tail that does not fit", "a".repeat(11));
+        let out = detail_value("k", json!(value), 20);
+        assert!(out.ends_with('…'));
+        assert_eq!(out.matches('…').count(), 1);
+        assert!(width(&out) <= 13, "{out:?} is wider than 13 columns");
+    }
+
+    #[test]
+    fn a_nested_value_cut_inside_a_multibyte_char_does_not_panic() {
+        // Nested values are JSON-encoded, so the leading quote shifts the cut.
+        let value = format!("{}— and more text beyond the edge", "a".repeat(8));
+        let out = nested_value("k", &value, 20);
+        assert!(out.ends_with('…'));
+        assert!(width(&out) <= 11, "{out:?} is wider than 11 columns");
+    }
+
+    #[test]
+    fn a_value_of_wide_chars_is_cut_by_columns() {
+        let out = detail_value("k", json!("漢字".repeat(20)), 20);
+        assert_eq!(out, "漢字漢字漢字…");
+        assert_eq!(width(&out), 13);
+        // A boundary inside a wide glyph rounds down instead of overflowing.
+        let out = detail_value("k", json!("漢字".repeat(20)), 19);
+        assert_eq!(out, "漢字漢字漢…");
+    }
+
+    #[test]
+    fn a_cut_never_splits_a_grapheme() {
+        let family = "👨\u{200d}👩\u{200d}👧";
+        let out = detail_value("k", json!(family.repeat(20)), 20);
+        let kept = out.trim_end_matches('…');
+        assert!(kept.graphemes(true).all(|g| g == family));
+        assert!(width(&out) <= 13);
+    }
+
+    #[test]
+    fn a_non_ascii_value_that_fits_is_shown_whole() {
+        // 13 chars, 13 columns, but 15 bytes: it fits the 13 columns given.
+        let value = "café crème ok";
+        assert_eq!(detail_value("k", json!(value), 20), value);
+        let nested = "naïve résumé";
+        assert_eq!(nested_value("k", nested, 24), format!("\"{nested}\""));
+    }
+
+    #[test]
+    fn ascii_values_are_cut_as_before() {
+        let value = "abcdefghijklmnopqrstuvwxyz";
+        assert_eq!(detail_value("k", json!(value), 20), "abcdefghijkl…");
+        assert_eq!(
+            detail_value("k", json!("abcdefghijklm"), 20),
+            "abcdefghijklm"
+        );
+        assert_eq!(nested_value("k", value, 20), "\"abcdefghi…");
+    }
+
+    #[test]
+    fn unparsed_data_is_cut_by_columns() {
+        assert_eq!(cut_with_ellipsis("plain ascii text", 6), "plain…");
+        assert_eq!(cut_with_ellipsis("plain", 6), "plain");
+        assert_eq!(cut_with_ellipsis("abcdé tail", 6), "abcdé…");
+        assert_eq!(cut_with_ellipsis("abcde\u{301}fgh", 6), "abcde\u{301}…");
+        assert_eq!(cut_with_ellipsis("“quoted” text", 4), "“qu…");
+        assert_eq!(cut_with_ellipsis("漢字漢字", 6), "漢字…");
+        assert_eq!(cut_with_ellipsis("anything", 1), "…");
+        assert_eq!(cut_with_ellipsis("anything", 0), "");
+    }
+
+    #[test]
+    fn truncate_to_width_counts_columns_and_keeps_graphemes_whole() {
+        assert_eq!(truncate_to_width("hello world", 5), "hello");
+        assert_eq!(truncate_to_width("hello", 5), "hello");
+        assert_eq!(truncate_to_width("漢字漢字", 5), "漢字");
+        assert_eq!(
+            truncate_to_width("e\u{301}e\u{301}e\u{301}", 2),
+            "e\u{301}e\u{301}"
+        );
+        let flag = "🇯🇵";
+        let out = truncate_to_width(&flag.repeat(5), 5);
+        assert_eq!(out, flag.repeat(2));
+        assert!(width(&out) <= 5);
     }
 }
